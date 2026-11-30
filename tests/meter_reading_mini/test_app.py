@@ -1150,6 +1150,152 @@ runpy.run_module("building_manager_mini", run_name="__main__")
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
+def test_common_entry_point_recovers_interrupted_initial_migration_before_selection(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "new-data"
+    legacy_data_dir = tmp_path / "legacy-data"
+    legacy_data_dir.mkdir()
+    legacy_database_path = legacy_data_dir / "meter_reading.db"
+    with closing(
+        open_database(
+            legacy_database_path,
+            legacy_data_dir / "backups",
+            backup_timestamp=lambda: "test",
+        )
+    ) as connection:
+        connection.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
+
+    environment = os.environ.copy()
+    environment[DATA_DIR_ENV] = str(data_dir)
+    environment[LEGACY_DATA_DIR_ENV] = str(legacy_data_dir)
+    environment["PYTHONIOENCODING"] = "utf-8"
+    interrupt_script = """
+import os
+import runpy
+from meter_reading_mini import app as app_module
+
+class Lock:
+    def try_acquire(self, timeout_ms=100):
+        return True
+    def release(self):
+        pass
+
+app_module.SingleInstanceLock = lambda _path: Lock()
+original_migrate = app_module.migrate_legacy_database
+def interrupt_after_publish(*args, **kwargs):
+    kwargs["after_publish"] = lambda: os._exit(73)
+    return original_migrate(*args, **kwargs)
+app_module.migrate_legacy_database = interrupt_after_publish
+run_app = app_module.run_app
+app_module.run_app = lambda: run_app(
+    application_selector=lambda applications, *, last_application=None: "meter-reading",
+)
+runpy.run_module("building_manager_mini", run_name="__main__")
+"""
+    interrupted = subprocess.run(
+        [sys.executable, "-c", interrupt_script],
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert interrupted.returncode == 73, interrupted.stderr
+    new_database_path = data_dir / "meter_reading" / "meter_reading.db"
+    pending_path = data_dir / "recovery" / "pending.json"
+    assert new_database_path.is_file()
+    assert pending_path.is_file()
+
+    interrupt_recovery_script = """
+import os
+import runpy
+from pathlib import Path
+
+target = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"]) / "meter_reading" / "meter_reading.db"
+original_unlink = Path.unlink
+def interrupt_after_rollback(path, *args, **kwargs):
+    result = original_unlink(path, *args, **kwargs)
+    if path == target:
+        os._exit(74)
+    return result
+Path.unlink = interrupt_after_rollback
+
+from meter_reading_mini import app as app_module
+class Lock:
+    def try_acquire(self, timeout_ms=100):
+        return True
+    def release(self):
+        pass
+
+app_module.SingleInstanceLock = lambda _path: Lock()
+runpy.run_module("building_manager_mini", run_name="__main__")
+"""
+    interrupted_recovery = subprocess.run(
+        [sys.executable, "-c", interrupt_recovery_script],
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert interrupted_recovery.returncode == 74, interrupted_recovery.stderr
+    assert not new_database_path.exists()
+    assert pending_path.is_file()
+
+    resume_script = """
+import os
+import runpy
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from building_manager_mini.ui.application_host import ApplicationHostWindow
+from meter_reading_mini import app as app_module
+
+class Lock:
+    def try_acquire(self, timeout_ms=100):
+        return True
+    def release(self):
+        pass
+
+app_module.SingleInstanceLock = lambda _path: Lock()
+def inspect_recovered_startup(application):
+    data_dir = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"])
+    assert not (data_dir / "meter_reading" / "meter_reading.db").exists()
+    assert not (data_dir / "recovery" / "pending.json").exists()
+    assert not list((data_dir / "backups" / "safety").iterdir())
+    host = next(
+        widget
+        for widget in application.topLevelWidgets()
+        if isinstance(widget, ApplicationHostWindow)
+    )
+    assert host.isVisible()
+    assert host.current_application is None
+    QTimer.singleShot(0, application.quit)
+    return application.exec()
+
+run_app = app_module.run_app
+app_module.run_app = lambda: run_app(
+    event_loop_runner=inspect_recovered_startup,
+)
+runpy.run_module("building_manager_mini", run_name="__main__")
+"""
+    resumed = subprocess.run(
+        [sys.executable, "-c", resume_script],
+        env=environment,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert resumed.returncode == 0, resumed.stderr
+    assert not new_database_path.exists()
+    with closing(sqlite3.connect(legacy_database_path)) as connection:
+        assert connection.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+
+
 @pytest.mark.parametrize(
     ("setup", "argument", "expected"),
     [
