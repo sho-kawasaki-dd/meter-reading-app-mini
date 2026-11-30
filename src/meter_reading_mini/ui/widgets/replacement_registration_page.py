@@ -62,7 +62,7 @@ class ReplacementRegistrationPage(QWidget):
         self.old_meter_combo = QComboBox()
         self.old_meter_combo.setObjectName("replacementOldMeter")
         self.replaced_at = WallDateTimeEdit(
-            services.current_datetime(), services.timezone_settings.get_timezone()
+            services.current_datetime(), services.timezone_provider()
         )
         self.new_meter_mode = QComboBox()
         self.new_meter_mode.addItem("登録済みメーターを選択", "existing")
@@ -73,7 +73,7 @@ class ReplacementRegistrationPage(QWidget):
         self.new_category_combo = category_combo()
         self.new_serial_edit = QLineEdit()
         form.addRow("交換元メーター", self.old_meter_combo)
-        form.addRow(f"交換日時（{services.timezone_settings.get_timezone()}）", self.replaced_at)
+        form.addRow(f"交換日時（{services.timezone_provider()}）", self.replaced_at)
         form.addRow("交換先", self.new_meter_mode)
         form.addRow("登録済みメーター", self.new_meter_combo)
         form.addRow("新規メーター名", self.new_name_edit)

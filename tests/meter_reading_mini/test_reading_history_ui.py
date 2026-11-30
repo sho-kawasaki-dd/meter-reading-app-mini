@@ -33,6 +33,7 @@ from meter_reading_mini.ui.reading_history_export import (
 )
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import DEFINITION_ID, STAFF_ID, build_services, create_plan
 from .test_reading_history import REPLACED, START, ZONE, _assignments, _boundary, _build, _reading
 
@@ -196,7 +197,11 @@ def history_dialog(
     )
     create_plan(repository, "plan", datetime(2026, 2, 2, 3, tzinfo=UTC))
     dialog = ReadingHistoryDialog(
-        create_app_context(conn, clock=lambda: fixed_clock),
+        create_app_context(
+            conn,
+            clock=lambda: fixed_clock,
+            staff_repository=build_test_staff_repository(),
+        ),
         StaffSelectionMemory(),
         definition_id=DEFINITION_ID,
     )

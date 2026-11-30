@@ -7,14 +7,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from building_manager_mini.core.settings_contracts import SettingsRepository
 from meter_reading_mini.core.aggregation_formulas import AggregationFormulaService
 from meter_reading_mini.core.assignment_calculation_settings import (
     AssignmentCalculationSettingsService,
 )
+from meter_reading_mini.core.errors import InvalidTimezoneError
 from meter_reading_mini.core.measurement_definition_service import MeasurementDefinitionService
 from meter_reading_mini.core.meter_master_service import MeterMasterService
 from meter_reading_mini.core.meter_reading_sync import MeterReadingSyncService
+from meter_reading_mini.core.meter_reading_sync_repositories import (
+    StaffRecord,
+    StaffRepository,
+)
 from meter_reading_mini.core.meter_replacement_service import MeterReplacementService
 from meter_reading_mini.core.mobile_reading_import import MobileReadingImportService
 from meter_reading_mini.core.mobile_reading_sheet import MobileReadingSheetService
@@ -31,10 +38,13 @@ from meter_reading_mini.core.schedule_settings import (
     ReleaseOffsetSettingsService,
     ScheduleSettingsService,
 )
-from meter_reading_mini.core.staff_service import StaffService
+from meter_reading_mini.core.staff_service import StaffService, normalize_staff_id
 from meter_reading_mini.core.startup_preparation import StartupPreparationService
 from meter_reading_mini.core.timeutil import utc_now
-from meter_reading_mini.core.timezone_settings import TimezoneSettingsService, normalize_to_utc
+from meter_reading_mini.core.timezone_settings import (
+    DEFAULT_APP_TIMEZONE,
+    normalize_to_utc,
+)
 from meter_reading_mini.core.work_package_download import (
     PlannedReadingGeneratorService,
     PlannedReadingLifecycleService,
@@ -42,6 +52,52 @@ from meter_reading_mini.core.work_package_download import (
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
 from meter_reading_mini.db.connection import read_transaction, transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
+
+
+class CommonStaffRepositoryAdapter:
+    """共通設定 DB の担当者を検針の読み取り専用契約へ変換する。"""
+
+    def __init__(self, repository: SettingsRepository) -> None:
+        self._repository = repository
+
+    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+        return [
+            StaffRecord(item.staff_id, item.display_name, item.is_active)
+            for item in self._repository.list_staff(include_inactive=include_inactive)
+        ]
+
+    def get_staff(self, staff_id: str) -> StaffRecord | None:
+        item = self._repository.get_staff(normalize_staff_id(staff_id))
+        if item is None:
+            return None
+        return StaffRecord(item.staff_id, item.display_name, item.is_active)
+
+
+class _EmptyStaffRepository:
+    """共通設定のない単体サービス構築時に担当者を返さない。"""
+
+    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+        del include_inactive
+        return []
+
+    def get_staff(self, staff_id: str) -> StaffRecord | None:
+        del staff_id
+        return None
+
+
+def build_common_timezone_provider(
+    repository: SettingsRepository,
+) -> Callable[[], ZoneInfo]:
+    """共通設定 DB から検証済み業務タイムゾーンを取得する関数を作る。"""
+
+    def provide_timezone() -> ZoneInfo:
+        name = repository.get_timezone()
+        try:
+            return ZoneInfo(name)
+        except (ValueError, ZoneInfoNotFoundError) as error:
+            raise InvalidTimezoneError(f"共通 DB の業務タイムゾーンが不正です: {name}") from error
+
+    return provide_timezone
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,25 +121,29 @@ class AppContext:
     schedule_defaults: ScheduleSettingsService
     measurement_schedules: MeasurementDefinitionScheduleService
     release_offsets: ReleaseOffsetSettingsService
-    timezone_settings: TimezoneSettingsService
+    timezone_provider: Callable[[], ZoneInfo]
     cutoff_settings: CutoffSettingsService
     current_datetime: Callable[[], datetime]
 
 
 def create_app_context(
-    connection: sqlite3.Connection, *, clock: Callable[[], datetime] = utc_now
+    connection: sqlite3.Connection,
+    *,
+    clock: Callable[[], datetime] = utc_now,
+    staff_repository: StaffRepository | None = None,
+    timezone_provider: Callable[[], ZoneInfo] | None = None,
 ) -> AppContext:
     transaction_factory = partial(transaction, connection)
-    timezone_settings: TimezoneSettingsService
+    resolved_timezone_provider = timezone_provider or (lambda: DEFAULT_APP_TIMEZONE)
+    resolved_staff_repository = staff_repository or _EmptyStaffRepository()
     repository = SQLiteRepository(
         connection,
         clock=clock,
-        business_timezone_provider=lambda: timezone_settings.get_timezone(),
+        business_timezone_provider=resolved_timezone_provider,
     )
-    timezone_settings = TimezoneSettingsService(repository, transaction_factory=transaction_factory)
 
     def current_datetime() -> datetime:
-        return normalize_to_utc(clock()).astimezone(timezone_settings.get_timezone())
+        return normalize_to_utc(clock()).astimezone(resolved_timezone_provider())
 
     def business_date() -> date:
         return current_datetime().date()
@@ -99,7 +159,7 @@ def create_app_context(
     generator = PlannedReadingGeneratorService(
         repository,
         release_date_calculator=release_offsets,
-        scheduled_timezone_provider=timezone_settings.get_timezone,
+        scheduled_timezone_provider=resolved_timezone_provider,
     )
     lifecycle = PlannedReadingLifecycleService(
         repository,
@@ -127,7 +187,7 @@ def create_app_context(
         repository,
         repository,
         repository,
-        repository,
+        resolved_staff_repository,
         transaction_factory=transaction_factory,
         now_provider=clock,
     )
@@ -140,7 +200,7 @@ def create_app_context(
         assignment_repository=repository,
         boundary_repository=repository,
         boundary_maintenance_repository=repository,
-        staff_repository=repository,
+        staff_repository=resolved_staff_repository,
         transaction_factory=transaction_factory,
         now_provider=clock,
     )
@@ -150,7 +210,7 @@ def create_app_context(
         repository,
         reading_writer,
         repository,
-        repository,
+        resolved_staff_repository,
         replacement_reflection_repository=repository,
         assignment_repository=repository,
     )
@@ -171,12 +231,12 @@ def create_app_context(
         repository,
         repository,
         repository,
-        repository,
+        resolved_staff_repository,
         meter_master,
         reading_writer,
         transaction_factory=transaction_factory,
         now_provider=clock,
-        timezone_provider=timezone_settings.get_timezone,
+        timezone_provider=resolved_timezone_provider,
     )
     return AppContext(
         startup_preparation=startup,
@@ -204,16 +264,16 @@ def create_app_context(
             repository,
             read_transaction_factory=partial(read_transaction, connection),
             current_business_date_provider=business_date,
-            timezone_provider=timezone_settings.get_timezone,
+            timezone_provider=resolved_timezone_provider,
             clock=clock,
         ),
         reading_history=ReadingHistoryService(
             repository,
             read_transaction_factory=partial(read_transaction, connection),
             current_business_date_provider=business_date,
-            timezone_provider=timezone_settings.get_timezone,
+            timezone_provider=resolved_timezone_provider,
         ),
-        staff=StaffService(repository, transaction_factory=transaction_factory),
+        staff=StaffService(resolved_staff_repository),
         reading_preview=reading_preview,
         reading_writer=reading_writer,
         meter_replacement=meter_replacement,
@@ -227,7 +287,7 @@ def create_app_context(
             boundary_repository=repository,
             reading_route_repository=repository,
             transaction_factory=transaction_factory,
-            timezone_provider=timezone_settings.get_timezone,
+            timezone_provider=resolved_timezone_provider,
             clock=clock,
         ),
         reading_route=ReadingRouteService(repository, transaction_factory=transaction_factory),
@@ -252,7 +312,7 @@ def create_app_context(
             clock=clock,
         ),
         release_offsets=release_offsets,
-        timezone_settings=timezone_settings,
+        timezone_provider=resolved_timezone_provider,
         cutoff_settings=cutoff_settings,
         current_datetime=current_datetime,
     )

@@ -29,6 +29,7 @@ from meter_reading_mini.core.reading_preview import ReadingPreviewService
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -239,7 +240,7 @@ def test_preview_includes_new_reading_in_later_replacement_boundary(
         repository,
         repository,
         repository,
-        repository,
+        build_test_staff_repository(),
         MeterMasterService(repository, transaction_factory=lambda: transaction(conn)),
         writer,
         transaction_factory=lambda: transaction(conn),
@@ -315,7 +316,7 @@ def test_preview_rejects_correction_that_makes_a_later_replacement_boundary_nega
         repository,
         repository,
         repository,
-        repository,
+        build_test_staff_repository(),
         MeterMasterService(repository, transaction_factory=lambda: transaction(conn)),
         writer,
         transaction_factory=lambda: transaction(conn),

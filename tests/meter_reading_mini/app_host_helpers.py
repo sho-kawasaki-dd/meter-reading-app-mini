@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
+from building_manager_mini.db.migrations import (
+    open_database as open_common_database,
+)
+from building_manager_mini.db.migrations import (
+    open_database_readonly,
+)
 from building_manager_mini.ui.host_runner import HostDependencies, run_host
 from meter_reading_mini import app
 from meter_reading_mini.core.errors import DomainError
 from meter_reading_mini.runtime import (
     MeterRuntimeDependencies,
 )
+
+
+def _open_test_common_database(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with closing(open_common_database(path)):
+            pass
+    return open_database_readonly(path)
 
 
 def run_meter_host(paths: Any = None, **overrides: Any) -> int:
@@ -19,6 +36,7 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
     startup_error_notifier = overrides.get("startup_error_notifier")
     runtime_dependencies = MeterRuntimeDependencies(
         database_opener=overrides.get("database_opener", app.open_database),
+        common_database_opener=overrides.get("common_database_opener", _open_test_common_database),
         startup_preparer=overrides.get("startup_preparer"),
         migration_notifier=overrides.get("migration_notifier"),
         main_window_factory=overrides.get("main_window_factory"),

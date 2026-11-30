@@ -8,6 +8,7 @@ from decimal import Decimal
 from functools import partial
 from itertools import count
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -535,8 +536,10 @@ def test_app_context_uses_business_date_across_daylight_saving_transition(
     memory_conn: sqlite3.Connection, sample_master: tuple[str, str]
 ) -> None:
     now = datetime(2026, 3, 8, 4, 59, tzinfo=UTC)
-    context = create_app_context(memory_conn, clock=lambda: now)
-    context.timezone_settings.save_timezone("America/New_York")
+    timezone = [ZoneInfo("America/New_York")]
+    context = create_app_context(
+        memory_conn, clock=lambda: now, timezone_provider=lambda: timezone[0]
+    )
     assert context.aggregation_formulas.current_business_date() == date(2026, 3, 7)
     now = datetime(2026, 3, 8, 5, 0, tzinfo=UTC)
     assert context.aggregation_formulas.current_business_date() == date(2026, 3, 8)

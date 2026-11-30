@@ -33,6 +33,7 @@ from meter_reading_mini.ui.dialogs.direct_reading_dialog import DirectReadingDia
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.wall_datetime_edit import WallDateTimeEdit
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -84,7 +85,9 @@ def direct_data(
         "UPDATE planned_readings SET task_state = 'auto_closed', close_reason = 'cutoff_elapsed' "
         "WHERE planned_reading_id = 'target'"
     )
-    services = create_app_context(connection, clock=lambda: NOW)
+    services = create_app_context(
+        connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
     return DirectData(connection, repository, writer, services)
 
 
@@ -139,7 +142,9 @@ def test_direct_input_displays_and_saves_definition_initial(
     conn, repository = file_database_repository
     writer, _ = build_services(conn, repository, multiplier=Decimal("2"))
     create_plan(repository, "first", _at(5))
-    services = create_app_context(conn, clock=lambda: NOW)
+    services = create_app_context(
+        conn, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
     services.measurement_definitions.set_initial_reading(DEFINITION_ID, Decimal("10"))
     data = DirectData(conn, repository, writer, services)
     dialog = _dialog(data, qtbot, "first")

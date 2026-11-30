@@ -835,10 +835,11 @@ def _validate_cutoff_time(value: object) -> time:
     if isinstance(value, str):
         if re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) is None:
             raise ScheduleValidationError(["締め時刻は HH:MM 形式で指定してください"])
-        try:
-            value = time.fromisoformat(value)
-        except ValueError as exc:
-            raise ScheduleValidationError(["締め時刻が正しくありません"]) from exc
+        hour_text, minute_text = value.split(":")
+        hour, minute = int(hour_text), int(minute_text)
+        if hour > 23 or minute > 59:
+            raise ScheduleValidationError(["締め時刻が正しくありません"])
+        value = time(hour, minute)
     if not isinstance(value, time) or value.tzinfo is not None or value.second or value.microsecond:
         raise ScheduleValidationError(["締め時刻はタイムゾーンなしの分単位で指定してください"])
     return value

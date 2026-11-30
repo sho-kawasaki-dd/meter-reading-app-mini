@@ -43,17 +43,15 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeterMasterCreateRequest,
     MeterMasterUpdateRequest,
     PlannedReadingCloseReason,
-    StaffCreateRequest,
-    StaffUpdateRequest,
 )
 from meter_reading_mini.core.staff_service import (
-    StaffNotFoundError,
     StaffService,
     StaffValidationError,
 )
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import TestStaffRepository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -954,44 +952,30 @@ def test_definition_deactivation_failure_rolls_back_open_slot_updates(
     assert slot.task_state.value == "open"
 
 
-def test_staff_service_crud_and_inactive_staff_rejection(
-    file_database_repository: tuple,
-) -> None:
-    conn, repository = file_database_repository
-    service = StaffService(repository, transaction_factory=partial(transaction, conn))
+def test_staff_service_reads_uuid_records_and_rejects_invalid_or_inactive_ids() -> None:
+    repository = TestStaffRepository()
+    staff = repository.add_staff(
+        "担当者A",
+        staff_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    )
+    inactive = repository.add_staff(
+        "担当者B",
+        staff_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        is_active=False,
+    )
+    service = StaffService(repository)
 
-    staff = service.create_staff(StaffCreateRequest("  担当者A  "))
-    assert staff.staff_id == "1"
-    assert staff.display_name == "担当者A"
+    assert service.list_staff() == [staff]
+    assert service.list_staff(include_inactive=True) == [staff, inactive]
+    assert service.get_staff(staff.staff_id) == staff
     assert service.require_active_staff(staff.staff_id) == staff
-    updated = service.update_staff(staff.staff_id, StaffUpdateRequest("担当者B"))
-    assert updated.display_name == "担当者B"
-    service.deactivate_staff(staff.staff_id)
-    assert service.list_staff() == []
     with pytest.raises(InactiveMasterError):
-        service.require_active_staff(staff.staff_id)
-    with pytest.raises(StaffValidationError, match="既に登録"):
-        service.create_staff(StaffCreateRequest("担当者B"))
-    service.activate_staff(staff.staff_id)
-    assert service.require_active_staff(staff.staff_id).is_active is True
-    with pytest.raises(StaffValidationError, match="既に登録"):
-        service.create_staff(StaffCreateRequest("担当者B"))
-    another = service.create_staff(StaffCreateRequest("担当者C"))
-    assert another.staff_id == "2"
-    with pytest.raises(StaffValidationError, match="既に登録"):
-        service.update_staff(another.staff_id, StaffUpdateRequest("担当者B"))
-    with pytest.raises(StaffValidationError, match="整数"):
+        service.require_active_staff(inactive.staff_id)
+    with pytest.raises(StaffValidationError, match="UUID"):
         service.get_staff("invalid")
-    with pytest.raises(StaffValidationError, match="正の整数"):
-        service.get_staff("0")
-    with pytest.raises(StaffValidationError, match="担当者名"):
-        service.update_staff(staff.staff_id, StaffUpdateRequest("  "))
-    with pytest.raises(StaffNotFoundError):
-        service.update_staff("99", StaffUpdateRequest("担当者"))
-    with pytest.raises(StaffNotFoundError):
-        service.deactivate_staff("99")
-    with pytest.raises(StaffNotFoundError):
-        service.activate_staff("99")
+    with pytest.raises(StaffValidationError, match="正規形式"):
+        service.get_staff(staff.staff_id.upper())
+    assert service.get_staff("cccccccc-cccc-4ccc-8ccc-cccccccccccc") is None
 
 
 def test_auto_closed_slot_does_not_block_meter_deactivation(

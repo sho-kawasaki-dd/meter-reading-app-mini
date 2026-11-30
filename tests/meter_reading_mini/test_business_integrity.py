@@ -40,6 +40,7 @@ from meter_reading_mini.db.migrations import create_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -116,7 +117,7 @@ def prepared_database(
         repository,
         repository,
         repository,
-        repository,
+        build_test_staff_repository(),
         transaction_factory=partial(transaction, conn),
         now_provider=lambda: datetime(2026, 2, 5, tzinfo=UTC),
         id_provider=lambda: "correction",
@@ -537,7 +538,7 @@ def test_foreign_key_corruption_is_reported_before_business_checks(
     conn, _ = prepared_database
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
-        conn.execute("DELETE FROM staff")
+        conn.execute("DELETE FROM physical_meters WHERE meter_id = ?", (METER_ID,))
         assert any("外部キー制約" in reason for reason in check_business_integrity(conn))
     finally:
         conn.execute("PRAGMA foreign_keys = ON")

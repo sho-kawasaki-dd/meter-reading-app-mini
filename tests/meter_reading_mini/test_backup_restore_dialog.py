@@ -224,7 +224,7 @@ def test_legacy_backup_is_selected_but_refused_until_migrated(
     assert not harness.dialog.restore_button.isEnabled()
     assert not harness.dialog.preview_text.toPlainText()
     assert messages[-1][0] == "warning"
-    assert "旧版 DB を移行できません" in messages[-1][2]
+    assert "暫定の単体復元" in messages[-1][2]
 
 
 def test_confirmed_candidate_is_kept_for_shutdown_and_replaces_current(

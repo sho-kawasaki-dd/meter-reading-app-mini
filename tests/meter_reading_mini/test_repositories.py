@@ -22,7 +22,6 @@ from meter_reading_mini.core.errors import (
     InactiveMasterError,
     InvalidTimezoneError,
     MasterInUseError,
-    TimezoneChangeError,
     ValidationError,
 )
 from meter_reading_mini.core.meter_reading_sync_repositories import (
@@ -46,12 +45,9 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ReplacementUpsertRequest,
     ResultSource,
     ScheduleItem,
-    StaffCreateRequest,
-    StaffUpdateRequest,
     UpsertDisposition,
     WeeklySchedule,
 )
-from meter_reading_mini.core.timezone_settings import TimezoneSettingsService
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 from meter_reading_mini.db.migrations import create_schema
@@ -798,25 +794,104 @@ def test_repository_timezone_invalid_and_naive_clock_errors(
         invalid_timezone_repository._business_date()
 
 
-def test_timezone_change_uses_repository_planned_reading_guard(
+def test_business_date_dependencies_ignore_initial_schedule_defaults(
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    assert not sqlite_repository.has_business_date_dependencies()
+
+
+@pytest.mark.parametrize(
+    ("table", "statement"),
+    [
+        (
+            "planned_readings",
+            "INSERT INTO planned_readings (planned_reading_id, measurement_definition_id, "
+            "meter_id, location_id, business_date, release_date, reading_session, scheduled_at) "
+            "VALUES ('p', 'd', 'm', 'l', '2026-01-01', '2026-01-01', '08:00', "
+            "'2026-01-01 08:00:00')",
+        ),
+        (
+            "reading_transactions",
+            "INSERT INTO reading_transactions (planned_reading_id, result_status, recorded_at, "
+            "client_updated_at, updated_by, signature, result_source) VALUES "
+            "('p', 'measured', '2026-01-01 08:00:00', '2026-01-01 08:00:00', 'user', "
+            "'signature', 'manual')",
+        ),
+        (
+            "measurement_definitions",
+            "INSERT INTO measurement_definitions (measurement_definition_id, location_id, "
+            "display_name, category, unit, value_schema, multiplier, calculation_method, "
+            "reading_cycle, purpose, generation_start_date) VALUES "
+            "('d', 'l', 'definition', 'water', 'm3', 'decimal_string', '1', 'delta', "
+            "'daily_1x', 'operational', '2026-01-01')",
+        ),
+        (
+            "meter_assignments",
+            "INSERT INTO meter_assignments (measurement_definition_id, meter_id, effective_from, "
+            "multiplier) VALUES ('d', 'm', '2026-01-01 00:00:00', '1')",
+        ),
+        (
+            "replacement_events",
+            "INSERT INTO replacement_events (replacement_event_id, location_id, old_meter_id, "
+            "new_meter_id, replaced_at, client_updated_at, updated_by) VALUES "
+            "('e', 'l', 'old', 'new', '2026-01-01 00:00:00', "
+            "'2026-01-01 00:00:00', 'tester')",
+        ),
+        (
+            "replacement_boundaries",
+            "INSERT INTO replacement_boundaries (replacement_event_id, measurement_definition_id, "
+            "location_id, business_date, old_meter_id, new_meter_id, replaced_at, "
+            "old_assignment_effective_from, new_assignment_effective_from, created_at, updated_at) "
+            "VALUES ('e', 'd', 'l', '2026-01-01', 'old', 'new', '2026-01-01 00:00:00', "
+            "'2025-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00', "
+            "'2026-01-01 00:00:00')",
+        ),
+        (
+            "aggregation_formula_versions",
+            "INSERT INTO aggregation_formula_versions (formula_id, effective_from_date, "
+            "is_active, is_initial, created_at, registered_business_date) VALUES "
+            "('f', '2026-01-01', 1, 1, '2026-01-01 00:00:00', '2026-01-01')",
+        ),
+    ],
+)
+def test_business_date_dependency_checks_each_data_table(
     memory_conn: sqlite3.Connection,
     sqlite_repository: SQLiteRepository,
-    sample_master: tuple[str, str],
+    table: str,
+    statement: str,
 ) -> None:
-    _, definition_id = sample_master
-    timezone_service = TimezoneSettingsService(
-        sqlite_repository,
-        transaction_factory=lambda: transaction(memory_conn),
-    )
-    assert timezone_service.get_timezone().key == "Asia/Tokyo"
-    assert timezone_service.save_timezone("Asia/Tokyo").key == "Asia/Tokyo"
-    assert not sqlite_repository.has_planned_readings()
+    memory_conn.execute("PRAGMA foreign_keys = OFF")
+    memory_conn.execute(statement)
 
-    sqlite_repository.create_planned_reading_if_missing(
-        _planned("plan-timezone-guard", definition_id, "meter-test-001")
-    )
-    with pytest.raises(TimezoneChangeError):
-        timezone_service.save_timezone("UTC")
+    assert sqlite_repository.has_business_date_dependencies(), table
+
+
+@pytest.mark.parametrize(
+    ("table", "statement"),
+    [
+        (
+            "reading_cycle_schedule_defaults",
+            "INSERT INTO reading_cycle_schedule_defaults "
+            "(reading_cycle, effective_from_date, schedule_json, created_at) "
+            "VALUES ('daily_1x', '2026-01-01', '{}', '2026-01-01 00:00:00')",
+        ),
+        (
+            "reading_session_release_offsets",
+            "INSERT INTO reading_session_release_offsets "
+            "(reading_session, effective_from_date, offset_days, created_at) "
+            "VALUES ('08:00', '2026-01-01', 1, '2026-01-01 00:00:00')",
+        ),
+    ],
+)
+def test_business_date_dependency_checks_noninitial_schedule_history(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    table: str,
+    statement: str,
+) -> None:
+    memory_conn.execute(statement)
+
+    assert sqlite_repository.has_business_date_dependencies(), table
 
 
 def test_reading_upsert_duplicate_tie_stale_and_decimal_storage(
@@ -1310,7 +1385,7 @@ def test_replacement_reflection_preserves_boundary_even_without_initial_value(
     )
 
 
-def test_master_use_protection_and_staff_constraints(
+def test_master_use_protection(
     memory_conn: sqlite3.Connection,
     sqlite_repository: SQLiteRepository,
     sample_master: tuple[str, str],
@@ -1381,26 +1456,6 @@ def test_master_use_protection_and_staff_constraints(
     assert completed.task_state is not None
     assert completed.task_state.value == "completed"
     sqlite_repository.set_meter_master_active(meter_id, False)
-
-    staff = sqlite_repository.create_staff(StaffCreateRequest("試験担当"))
-    assert staff.staff_id == "1"
-    assert sqlite_repository.get_staff("1") == staff
-    with pytest.raises(ValidationError, match="整数"):
-        sqlite_repository.get_staff("staff-1")
-    with pytest.raises(ValidationError, match="制約"):
-        sqlite_repository.create_staff(StaffCreateRequest("試験担当"))
-    assert memory_conn.execute("SELECT COUNT(*) FROM staff WHERE name = '試験担当'").fetchone() == (
-        1,
-    )
-    updated_staff = sqlite_repository.update_staff("1", StaffUpdateRequest("更新後の試験担当"))
-    assert updated_staff.display_name == "更新後の試験担当"
-    with pytest.raises(ValidationError, match="見つかりません"):
-        sqlite_repository.update_staff("99", StaffUpdateRequest("存在しない担当者"))
-    sqlite_repository.set_staff_active("1", False)
-    assert sqlite_repository.list_staff() == []
-    assert sqlite_repository.list_staff(include_inactive=True)[0].is_active is False
-    with pytest.raises(ValidationError, match="見つかりません"):
-        sqlite_repository.set_staff_active("99", True)
 
 
 def test_schema_checks_result_source_and_close_reason(

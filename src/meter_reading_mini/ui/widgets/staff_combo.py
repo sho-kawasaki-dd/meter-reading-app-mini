@@ -19,7 +19,7 @@ class StaffComboBox(QComboBox):
         self._memory = memory
         self.addItem("担当者を選択してください", "")
         for staff in service.list_staff():
-            self.addItem(f"{staff.display_name} [ID: {staff.staff_id}]", staff.staff_id)
+            self.addItem(staff.display_name, staff.staff_id)
         self.setCurrentIndex(max(self.findData(memory.staff_id or ""), 0))
         self.currentIndexChanged.connect(self._remember_selection)
 

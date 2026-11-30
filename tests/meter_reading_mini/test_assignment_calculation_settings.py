@@ -33,6 +33,7 @@ from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.migrations import create_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -62,7 +63,7 @@ def _service(
         repository,
         repository,
         repository,
-        repository,
+        build_test_staff_repository(),
         transaction_factory=partial(transaction, conn),
         now_provider=lambda: NOW,
         id_provider=lambda: next(ids),

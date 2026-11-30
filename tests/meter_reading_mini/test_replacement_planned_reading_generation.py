@@ -18,11 +18,12 @@ from meter_reading_mini.core.contract_models import (
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionCreateRequest,
     MeterMasterCreateRequest,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.meter_replacement_service import MeterReplacementInput
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
+
+from .conftest import build_test_staff_repository
 
 
 @pytest.mark.parametrize("registration_delay_days", [0, 1], ids=["same-day", "previous-day"])
@@ -65,8 +66,10 @@ def test_replacement_does_not_keep_generating_old_meter_slots(
                 initial_meter_id="old",
             )
         )
-    services = create_app_context(conn, clock=lambda: current)
-    staff = services.staff.create_staff(StaffCreateRequest("試験担当"))
+    staff_repository = build_test_staff_repository()
+    services = create_app_context(conn, clock=lambda: current, staff_repository=staff_repository)
+    staff = staff_repository.get_staff("11111111-1111-4111-8111-111111111111")
+    assert staff is not None
     services.planned_reading_maintenance.refresh()
     current = datetime(2026, 2, 3, 1, 0, tzinfo=UTC) + timedelta(days=registration_delay_days)
     services.planned_reading_maintenance.refresh()

@@ -23,6 +23,7 @@ from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.dashboard import DashboardWindow
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     STAFF_ID,
@@ -50,7 +51,11 @@ def test_file_database_formula_to_dashboard_and_exports(
             ),
             staff_id=STAFF_ID,
         )
-    services = create_app_context(connection, clock=lambda: fixed_clock)
+    services = create_app_context(
+        connection,
+        clock=lambda: fixed_clock,
+        staff_repository=build_test_staff_repository(),
+    )
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
     monkeypatch.setattr(QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Ok)
     master = MasterDialog(services, StaffSelectionMemory())

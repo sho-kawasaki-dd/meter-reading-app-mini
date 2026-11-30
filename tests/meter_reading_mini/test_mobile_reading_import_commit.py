@@ -70,6 +70,7 @@ from meter_reading_mini.core.reading_write_orchestration import ReadingWriteOrch
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import TestStaffRepository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -86,6 +87,7 @@ from .reading_service_helpers import (
 class ImportServices:
     conn: sqlite3.Connection
     repository: SQLiteRepository
+    staff_repository: TestStaffRepository
     writer: ReadingWriteOrchestrationService
     sync: MeterReadingSyncService
     importer: MobileReadingImportService
@@ -95,10 +97,12 @@ class ImportServices:
 def services(
     memory_conn: sqlite3.Connection, sqlite_repository: SQLiteRepository
 ) -> ImportServices:
-    writer, sync = build_services(memory_conn, sqlite_repository)
+    staff_repository = TestStaffRepository()
+    writer, sync = build_services(memory_conn, sqlite_repository, staff_repository=staff_repository)
     return ImportServices(
         memory_conn,
         sqlite_repository,
+        staff_repository,
         writer,
         sync,
         MobileReadingImportService(
@@ -716,11 +720,11 @@ def test_commit_validates_staff_before_repreview(
     preview = services.importer.preview(result)
     staff_id = STAFF_ID
     if staff_case == "missing":
-        staff_id = "9999"
+        staff_id = "99999999-9999-4999-8999-999999999999"
     elif staff_case == "inactive":
-        services.conn.execute("UPDATE staff SET is_active = 0 WHERE id = ?", (STAFF_ID,))
+        services.staff_repository.set_active(STAFF_ID, False)
     else:
-        services.conn.execute("UPDATE staff SET name = '  ' WHERE id = ?", (STAFF_ID,))
+        services.staff_repository.set_display_name(STAFF_ID, "  ")
     before = tuple(services.conn.iterdump())
 
     def unexpected_preview(_: MobileReadingResult) -> None:
@@ -1634,7 +1638,11 @@ def test_commit_structured_result_preserves_normalized_payload_and_signature(
 
 def test_app_context_wires_sheet_and_commit_with_business_clock(services: ImportServices) -> None:
     current = datetime(2026, 2, 4, 15, 30, tzinfo=UTC)
-    context = create_app_context(services.conn, clock=lambda: current)
+    context = create_app_context(
+        services.conn,
+        clock=lambda: current,
+        staff_repository=services.staff_repository,
+    )
     create_plan(services.repository, "target", datetime(2026, 2, 5, 8, tzinfo=UTC))
 
     sheet = context.mobile_reading_sheet.create_sheet(date(2026, 2, 5))

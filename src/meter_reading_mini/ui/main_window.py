@@ -448,7 +448,7 @@ class MainWindow(QMainWindow):
             self.review_group.hide()
             self.review_text.clear()
             return
-        timezone = self._services.timezone_settings.get_timezone()
+        timezone = self._services.timezone_provider()
         lines = []
         for review in self._review_assignments:
             flag = review.flag
@@ -496,7 +496,7 @@ class MainWindow(QMainWindow):
         selected = self._selected_reading()
         readings = filter_reading_overview(self._all_readings, self._criteria())
         counts = summarize_reading_overview(readings)
-        self.table_model.set_readings(readings, self._services.timezone_settings.get_timezone())
+        self.table_model.set_readings(readings, self._services.timezone_provider())
         if selected is not None:
             row = self.table_model.row_for_id(selected.planned_reading_id)
             if row is not None:

@@ -21,9 +21,7 @@ from meter_reading_mini.core.backup_restore_contracts import (
 from meter_reading_mini.core.errors import (
     FileOutputError,
     InvalidBackupError,
-    MigrationError,
     RestoreError,
-    UnsupportedSchemaError,
 )
 from meter_reading_mini.db.backup import check_sqlite_integrity, copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly
@@ -34,10 +32,7 @@ from meter_reading_mini.db.integrity import (
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
     SCHEMA_VERSION,
-    check_migration_path,
-    check_migration_prechecks,
     inspect_schema,
-    migrate_schema,
 )
 
 _SIDECARS = ("-wal", "-shm", "-journal")
@@ -141,6 +136,10 @@ def _inspect_supported_database(conn: sqlite3.Connection) -> int:
             raise InvalidBackupError((f"スキーマ版 {version} は対応版より新しいです。",))
         if version < MIN_SUPPORTED_SCHEMA_VERSION:
             raise InvalidBackupError((f"スキーマ版 {version} はサポートされていません。",))
+        if version != SCHEMA_VERSION:
+            raise InvalidBackupError(
+                (f"暫定の単体復元ではスキーマ版 {SCHEMA_VERSION} のみ復元できます。",)
+            )
         schema_reasons = inspect_schema(conn, version)
         if schema_reasons:
             raise InvalidBackupError(
@@ -243,12 +242,32 @@ def _cleanup_after_error(workspace: _Workspace, error: BaseException) -> None:
 class SQLiteBackupRestoreRepository:
     """候補を一つだけ保持し、確認後も同じ内容だけを置換する。"""
 
-    def __init__(self, connection: sqlite3.Connection, database_path: Path) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        database_path: Path,
+        *,
+        staff_exists: Callable[[str], bool] | None = None,
+    ) -> None:
         self._connection = connection
         self._configured_path = Path(database_path).absolute()
         self._database_path = self._configured_path.resolve(strict=True)
         self._database_identity = _identity(self._database_path.stat())
+        self._staff_exists = staff_exists
         self._candidate: _Candidate | None = None
+
+    def _validate_common_staff_references(self, connection: sqlite3.Connection) -> None:
+        if self._staff_exists is None:
+            return
+        rows = connection.execute(
+            "SELECT DISTINCT staff_id FROM assignment_calculation_corrections"
+        )
+        for row in rows:
+            staff_id = str(row[0])
+            if not self._staff_exists(staff_id):
+                raise InvalidBackupError(
+                    (f"復元候補の担当者 ID が共通 DB にありません: {staff_id}",)
+                )
 
     def _check_current_path(self) -> None:
         if self._configured_path.resolve(strict=True) != self._database_path:
@@ -375,15 +394,10 @@ class SQLiteBackupRestoreRepository:
                 copied_version = _inspect_supported_database(candidate_conn)
                 if copied_version != source_version:
                     raise InvalidBackupError(("コピー前後でスキーマ版が一致しません。",))
-                if copied_version < SCHEMA_VERSION:
-                    check_migration_path(copied_version, SCHEMA_VERSION)
-                    check_migration_prechecks(candidate_conn, copied_version, SCHEMA_VERSION)
-                    migrate_schema(candidate_conn, copied_version, SCHEMA_VERSION)
                 warnings = _business_warnings(candidate_conn)
                 summary = _restore_summary(candidate_conn)
+                self._validate_common_staff_references(candidate_conn)
                 _checkpoint(candidate_conn)
-        except (MigrationError, UnsupportedSchemaError) as error:
-            raise InvalidBackupError((f"旧版 DB を移行できません: {error}",)) from error
         except sqlite3.Error as error:
             raise RestoreError(
                 f"一時 DB の移行またはチェックポイントに失敗しました: {error}",
@@ -450,6 +464,7 @@ class SQLiteBackupRestoreRepository:
                     raise InvalidBackupError(("一時候補の警告が変わりました。",))
                 if _restore_summary(conn) != candidate.preview.summary:
                     raise InvalidBackupError(("一時候補の件数が変わりました。",))
+                self._validate_common_staff_references(conn)
             _require_single_file(candidate.path)
             _require_private_file(candidate.path)
             if _fingerprint(candidate.path) != candidate.candidate_fingerprint:

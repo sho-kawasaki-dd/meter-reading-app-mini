@@ -6,14 +6,29 @@ import argparse
 import os
 import sqlite3
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from shlex import quote
+from uuid import uuid4
 
+from building_manager_mini.core.settings_contracts import Staff
+from building_manager_mini.db.migrations import (
+    open_database as open_common_database,
+)
+from building_manager_mini.db.migrations import (
+    open_database_readonly,
+)
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from building_manager_mini.paths import AppPaths, ensure_dirs
-from meter_reading_mini.app_context import AppContext, create_app_context
+from meter_reading_mini.app_context import (
+    AppContext,
+    CommonStaffRepositoryAdapter,
+    build_common_timezone_provider,
+    create_app_context,
+)
 from meter_reading_mini.core.contract_models import (
     CalculationMethod,
     Category,
@@ -26,10 +41,8 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateInput,
     MeterMasterCreateInput,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename, utc_now
-from meter_reading_mini.core.timezone_settings import DEFAULT_APP_TIMEZONE
 from meter_reading_mini.db.migrations import open_database
 
 MAX_DAYS_BACK = 90
@@ -67,23 +80,39 @@ def create_manual_test_data(
 
     resolved_dir = data_dir.expanduser().resolve()
     paths = AppPaths.from_root(resolved_dir)
-    if paths.db_path.exists():
-        raise FileExistsError(f"既存 DB を上書きしません: {paths.db_path}")
+    if paths.db_path.exists() or paths.common_db_path.exists():
+        raise FileExistsError("既存 DB を上書きしません。")
 
     ensure_dirs(paths)
-    connection = open_database(
-        paths.db_path,
-        paths.backup_dir,
-        backup_timestamp=local_timestamp_for_filename,
-    )
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_database(paths.common_db_path)) as common_writer:
+        common_settings = SQLiteSettingsRepository(common_writer)
+        staff = Staff(str(uuid4()), "確認担当", True, "")
+        with transaction(common_writer):
+            common_settings.insert_staff(staff)
+    common_connection = open_database_readonly(paths.common_db_path)
     try:
-        context = create_app_context(connection)
+        connection = open_database(
+            paths.db_path,
+            paths.backup_dir,
+            backup_timestamp=local_timestamp_for_filename,
+        )
+    except BaseException:
+        common_connection.close()
+        raise
+    try:
+        common_settings = SQLiteSettingsRepository(common_connection)
+        timezone_provider = build_common_timezone_provider(common_settings)
+        context = create_app_context(
+            connection,
+            staff_repository=CommonStaffRepositoryAdapter(common_settings),
+            timezone_provider=timezone_provider,
+        )
         context.startup_preparation.prepare()
 
-        today = utc_now().astimezone(DEFAULT_APP_TIMEZONE).date()
+        business_timezone = timezone_provider()
+        today = utc_now().astimezone(business_timezone).date()
         generation_start_date = today - timedelta(days=days_back)
-
-        staff = context.staff.create_staff(StaffCreateRequest(display_name="確認担当"))
 
         main_meter = context.meter_master.create_meter(
             MeterMasterCreateInput(
@@ -203,6 +232,7 @@ def create_manual_test_data(
             context,
             staff_id=staff.staff_id,
             today=today,
+            timezone=business_timezone,
             measured_percent=measured_percent,
         )
 
@@ -226,7 +256,10 @@ def create_manual_test_data(
             saved_result_count=saved_result_count,
         )
     finally:
-        connection.close()
+        try:
+            connection.close()
+        finally:
+            common_connection.close()
 
 
 def _save_example_readings(
@@ -235,6 +268,7 @@ def _save_example_readings(
     *,
     staff_id: str,
     today: date,
+    timezone: tzinfo,
     measured_percent: int,
 ) -> None:
     slots = connection.execute(
@@ -272,7 +306,7 @@ def _save_example_readings(
                 recorded_at=datetime.combine(
                     business_date,
                     reading_session,
-                    tzinfo=DEFAULT_APP_TIMEZONE,
+                    tzinfo=timezone,
                 ),
                 raw_reading=(
                     None

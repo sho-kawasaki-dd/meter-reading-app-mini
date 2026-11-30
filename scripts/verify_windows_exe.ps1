@@ -541,13 +541,14 @@ with sync_playwright() as playwright:
     $marker = @'
 import sys
 from pathlib import Path
-from meter_reading_mini.app_context import create_app_context
-from meter_reading_mini.core.meter_reading_sync_repositories import StaffCreateRequest
 from meter_reading_mini.db.connection import connect
 
 connection = connect(Path(sys.argv[1]))
 try:
-    create_app_context(connection).staff.create_staff(StaffCreateRequest(display_name="復元前変更"))
+    connection.execute(
+        "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES ('verify.restore.marker', '復元前変更', '2026-01-01 00:00:00')"
+    )
 finally:
     connection.close()
 '@
@@ -566,7 +567,7 @@ finally:
     }
     $preview = Find-IdSuffix $backup 'restorePreview'
     $previewText = $preview.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    if ($previewText -notmatch '元のスキーマ版: 6' -or $previewText -notmatch '担当者: 1 件') {
+    if ($previewText -notmatch '元のスキーマ版: 7' -or $previewText -notmatch '訂正記録の担当者参照: 0 件') {
         throw '復元候補の内容が期待値と一致しません。'
     }
     Send-Click ([IntPtr]$backup.Current.NativeWindowHandle) $button
@@ -608,21 +609,25 @@ for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
     $prepareTimezone = @'
 import sys
 from pathlib import Path
-from meter_reading_mini.app_context import create_app_context
 from building_manager_mini.paths import AppPaths, ensure_dirs
+from building_manager_mini.db.migrations import open_database as open_common_database
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.migrations import open_database
 
 data = Path(sys.argv[1])
 paths = AppPaths.from_root(data)
 ensure_dirs(paths)
-connection = open_database(paths.db_path, paths.backup_dir, backup_timestamp=local_timestamp_for_filename)
+paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+common = open_common_database(paths.common_db_path)
 try:
-    context = create_app_context(connection)
-    context.startup_preparation.prepare()
-    context.timezone_settings.save_timezone("America/New_York")
+    settings = SQLiteSettingsRepository(common)
+    with transaction(common):
+        settings.set_timezone("America/New_York")
 finally:
-    connection.close()
+    common.close()
+connection = open_database(paths.db_path, paths.backup_dir, backup_timestamp=local_timestamp_for_filename)
+connection.close()
 '@
     Invoke-ProjectPython @('-c', $prepareTimezone, $otherData)
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $otherData

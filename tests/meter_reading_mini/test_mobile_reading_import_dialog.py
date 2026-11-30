@@ -7,7 +7,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 from playwright.sync_api import expect
@@ -31,7 +30,6 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
     ResultSource,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.mobile_reading import (
     DRAFT_KIND,
@@ -49,7 +47,12 @@ from meter_reading_mini.ui.models.mobile_reading_preview_model import HEADERS
 from meter_reading_mini.ui.sheet_save_directory_memory import SheetSaveDirectoryMemory
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 
-from .conftest import SheetBrowser
+from .conftest import (
+    SheetBrowser,
+    TestStaffRepository,
+    TestTimezoneProvider,
+    build_test_staff_repository,
+)
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -71,6 +74,8 @@ class ImportData:
     repository: SQLiteRepository
     writer: ReadingWriteOrchestrationService
     sync: MeterReadingSyncService
+    staff_repository: TestStaffRepository
+    timezone_provider: TestTimezoneProvider
     services: AppContext
     staff_memory: StaffSelectionMemory = field(default_factory=StaffSelectionMemory)
 
@@ -122,20 +127,56 @@ def _save_mobile(data: ImportData, *entries: dict[str, object]) -> None:
     assert response.accepted_reading_items == len(entries)
 
 
-def _build_import_data(connection: sqlite3.Connection, repository: SQLiteRepository) -> ImportData:
-    writer, sync = build_services(connection, repository)
-    for planned_id, hour in (("previous", 3), ("early", 8), ("late", 14), ("stale", 15)):
-        create_plan(repository, planned_id, _at(hour))
-    writer.save_manual_reading(
-        ManualReadingInput("previous", ResultStatus.MEASURED, _at(3), Decimal("100"), None),
-        staff_id=STAFF_ID,
+def _import_data(
+    connection: sqlite3.Connection,
+    repository: SQLiteRepository,
+    writer: ReadingWriteOrchestrationService,
+    sync: MeterReadingSyncService,
+    *,
+    timezone_name: str = "Asia/Tokyo",
+) -> ImportData:
+    staff_repository = build_test_staff_repository()
+    timezone_provider = TestTimezoneProvider(timezone_name)
+    services = create_app_context(
+        connection,
+        clock=lambda: NOW,
+        staff_repository=staff_repository,
+        timezone_provider=timezone_provider,
     )
     return ImportData(
         connection,
         repository,
         writer,
         sync,
-        create_app_context(connection, clock=lambda: NOW),
+        staff_repository,
+        timezone_provider,
+        services,
+    )
+
+
+def _build_import_data(connection: sqlite3.Connection, repository: SQLiteRepository) -> ImportData:
+    staff_repository = build_test_staff_repository()
+    writer, sync = build_services(connection, repository, staff_repository=staff_repository)
+    for planned_id, hour in (("previous", 3), ("early", 8), ("late", 14), ("stale", 15)):
+        create_plan(repository, planned_id, _at(hour))
+    writer.save_manual_reading(
+        ManualReadingInput("previous", ResultStatus.MEASURED, _at(3), Decimal("100"), None),
+        staff_id=STAFF_ID,
+    )
+    timezone_provider = TestTimezoneProvider()
+    return ImportData(
+        connection,
+        repository,
+        writer,
+        sync,
+        staff_repository,
+        timezone_provider,
+        create_app_context(
+            connection,
+            clock=lambda: NOW,
+            staff_repository=staff_repository,
+            timezone_provider=timezone_provider,
+        ),
     )
 
 
@@ -248,8 +289,8 @@ def test_clipboard_auto_previews_and_clears_old_preview_before_read_failure(
     import_data: ImportData,
     qtbot: QtBot,
     messages: Messages,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dialog = _dialog(import_data, qtbot)
     _select_staff(dialog)
@@ -472,13 +513,11 @@ def test_timezone_failure_clears_old_preview_before_error_notification(
     assert dialog.preview_model.rowCount() == 1 and dialog.commit_button.isEnabled()
     before = tuple(import_data.connection.iterdump())
 
-    def fail() -> ZoneInfo:
-        assert dialog.preview_model.rowCount() == 0 and not dialog.commit_button.isEnabled()
-        if unexpected:
-            raise RuntimeError("タイムゾーン取得失敗")
-        raise ValidationError("タイムゾーン設定エラー")
-
-    monkeypatch.setattr(import_data.services.timezone_settings, "get_timezone", fail)
+    import_data.timezone_provider.error = (
+        RuntimeError("タイムゾーン取得失敗")
+        if unexpected
+        else ValidationError("タイムゾーン設定エラー")
+    )
     dialog.preview_button.click()
 
     assert dialog.preview_model.rowCount() == 0 and not dialog.commit_button.isEnabled()
@@ -506,9 +545,13 @@ def test_preview_shows_scheduled_and_previous_local_datetime(
     previous_time: str,
     scheduled_time: str,
 ) -> None:
-    writer, sync = build_services(memory_conn, sqlite_repository)
-    services = create_app_context(memory_conn, clock=lambda: NOW)
-    services.timezone_settings.save_timezone(timezone_name)
+    data = _import_data(
+        memory_conn,
+        sqlite_repository,
+        *build_services(memory_conn, sqlite_repository),
+        timezone_name=timezone_name,
+    )
+    writer = data.writer
     previous_at = datetime(2026, 2, 3, 13, tzinfo=UTC)
     scheduled_at = datetime(2026, 2, 4, 21, tzinfo=UTC)
     create_plan(sqlite_repository, "previous-day", previous_at)
@@ -519,7 +562,6 @@ def test_preview_shows_scheduled_and_previous_local_datetime(
         ),
         staff_id=STAFF_ID,
     )
-    data = ImportData(memory_conn, sqlite_repository, writer, sync, services)
     dialog = _dialog(data, qtbot)
     _preview(dialog, _payload(_entry("next-day", "110", 8), _entry("missing", "1", 8)))
 
@@ -591,7 +633,7 @@ def test_staff_selection_is_shared_and_inactive_staff_cannot_be_selected(
     assert fresh_memory.staff_id is None and fresh.staff_combo.currentData() == ""
     assert not fresh.commit_button.isEnabled()
 
-    import_data.services.staff.deactivate_staff(STAFF_ID)
+    import_data.staff_repository.set_active(STAFF_ID, False)
     second.show()
     assert not second.commit_button.isEnabled()
 
@@ -868,13 +910,7 @@ def test_rollover_and_threshold_warnings_are_both_visible(
         "WHERE measurement_definition_id = ?",
         ("10", DEFINITION_ID),
     )
-    data = ImportData(
-        memory_conn,
-        sqlite_repository,
-        writer,
-        sync,
-        create_app_context(memory_conn, clock=lambda: NOW),
-    )
+    data = _import_data(memory_conn, sqlite_repository, writer, sync)
     dialog = _dialog(data, qtbot)
     _select_staff(dialog)
     _preview(dialog, _payload(_entry("early", "5", 8)))
@@ -945,13 +981,7 @@ def test_repeated_boundary_recalculation_count_is_shown_once(
     )
     _replace_meter(memory_conn, sqlite_repository, writer, initial="5")
     create_plan(sqlite_repository, "new", _at(8), meter_id="new-meter")
-    data = ImportData(
-        memory_conn,
-        sqlite_repository,
-        writer,
-        sync,
-        create_app_context(memory_conn, clock=lambda: NOW),
-    )
+    data = _import_data(memory_conn, sqlite_repository, writer, sync)
     _save_mobile(data, _entry("new", "8", 8))
     dialog = _dialog(data, qtbot)
     _select_staff(dialog)
@@ -983,13 +1013,7 @@ def test_replacement_previous_source_is_displayed(
     )
     _replace_meter(memory_conn, sqlite_repository, writer, initial=initial)
     create_plan(sqlite_repository, "new", _at(8), meter_id="new-meter")
-    data = ImportData(
-        memory_conn,
-        sqlite_repository,
-        writer,
-        sync,
-        create_app_context(memory_conn, clock=lambda: NOW),
-    )
+    data = _import_data(memory_conn, sqlite_repository, writer, sync)
     dialog = _dialog(data, qtbot)
     _preview(dialog, _payload(_entry("new", "8", 8)))
     assert expected in _cell(dialog, 0, "入力計算時の前回値・出所")
@@ -1005,9 +1029,8 @@ def test_definition_initial_source_is_displayed_in_mobile_preview_and_commit(
 ) -> None:
     writer, sync = build_services(memory_conn, sqlite_repository, multiplier=Decimal("2"))
     create_plan(sqlite_repository, "initial", _at(8))
-    services = create_app_context(memory_conn, clock=lambda: NOW)
-    services.measurement_definitions.set_initial_reading(DEFINITION_ID, Decimal("10"))
-    data = ImportData(memory_conn, sqlite_repository, writer, sync, services)
+    data = _import_data(memory_conn, sqlite_repository, writer, sync)
+    data.services.measurement_definitions.set_initial_reading(DEFINITION_ID, Decimal("10"))
     dialog = _dialog(data, qtbot)
     _select_staff(dialog)
     before = tuple(memory_conn.iterdump())
@@ -1154,7 +1177,9 @@ def test_confirmation_revalidates_input_and_staff_after_nested_event_loop(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    second_staff = import_data.services.staff.create_staff(StaffCreateRequest("別の担当者"))
+    second_staff = import_data.staff_repository.add_staff(
+        "別の担当者", staff_id="22222222-2222-4222-8222-222222222222"
+    )
     dialog = _dialog(import_data, qtbot)
     _select_staff(dialog)
     _preview(dialog, _payload(_entry("early", "110", 8)))
@@ -1173,7 +1198,7 @@ def test_confirmation_revalidates_input_and_staff_after_nested_event_loop(
             if change == "staff_reverted":
                 _select_staff(dialog)
         else:
-            import_data.services.staff.deactivate_staff(STAFF_ID)
+            import_data.staff_repository.set_active(STAFF_ID, False)
         return QMessageBox.StandardButton.Yes
 
     monkeypatch.setattr(QMessageBox, "question", change_during_confirmation)

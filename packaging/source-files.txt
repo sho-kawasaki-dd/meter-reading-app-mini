@@ -243,6 +243,7 @@ tests/meter_reading_mini/test_assignment_calculation_settings.py
 tests/meter_reading_mini/test_backup.py
 tests/meter_reading_mini/test_backup_restore_dialog.py
 tests/meter_reading_mini/test_business_integrity.py
+tests/meter_reading_mini/test_common_settings_integration.py
 tests/meter_reading_mini/test_connection.py
 tests/meter_reading_mini/test_contract_boundaries.py
 tests/meter_reading_mini/test_csv_export.py

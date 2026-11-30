@@ -284,7 +284,7 @@ class MobileReadingDialog(QDialog):
             text = self.result_edit.toPlainText()
             result = parse_mobile_reading_result(text)
             preview = self._services.mobile_reading_import.preview(result)
-            timezone = self._services.timezone_settings.get_timezone()
+            timezone = self._services.timezone_provider()
             self.preview_model.set_preview(preview, timezone=timezone)
             self._ensure_preview_input_current(text, revision)
             self.summary_label.setText(preview_summary_text(preview))

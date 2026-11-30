@@ -658,9 +658,7 @@ class DashboardWindow(QDialog):
     def _local_datetime(self, value: datetime | None) -> str:
         if value is None or value.tzinfo is None or value.utcoffset() is None:
             raise ValidationError("確認待ち割当の開始日時が不正です。")
-        return value.astimezone(self._services.timezone_settings.get_timezone()).strftime(
-            "%Y/%m/%d %H:%M:%S %z"
-        )
+        return value.astimezone(self._services.timezone_provider()).strftime("%Y/%m/%d %H:%M:%S %z")
 
     def _open_correction(self) -> None:
         index = self.pending_combo.currentIndex()

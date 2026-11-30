@@ -51,7 +51,6 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionCreateRequest,
     MeterMasterCreateRequest,
     PlannedReadingCreateRequest,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.meter_replacement_service import (
     MeterReplacementCorrectionInput,
@@ -66,6 +65,8 @@ from meter_reading_mini.core.reports import AggregationReportService
 from meter_reading_mini.db.connection import connect, read_transaction, transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import build_test_staff_repository
+
 NOW = datetime(2026, 3, 15, 12, tzinfo=UTC)
 
 
@@ -73,8 +74,15 @@ class Scenario:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
         self.repository = SQLiteRepository(conn, clock=lambda: NOW)
-        self.context: AppContext = create_app_context(conn, clock=lambda: NOW)
-        self.staff_id = self.repository.create_staff(StaffCreateRequest("試験担当")).staff_id
+        self.staff_repository = build_test_staff_repository()
+        self.timezone = ZoneInfo("Asia/Tokyo")
+        self.context: AppContext = create_app_context(
+            conn,
+            clock=lambda: NOW,
+            staff_repository=self.staff_repository,
+            timezone_provider=lambda: self.timezone,
+        )
+        self.staff_id = self.staff_repository.list_staff()[0].staff_id
         self.locations: dict[str, str] = {}
         self.meters: dict[str, str] = {}
         self.times: dict[str, datetime] = {}
@@ -669,7 +677,7 @@ def test_fiscal_boundary_and_monthly_progress_are_clipped_to_business_date(
 
 
 def test_timezone_and_daylight_saving_use_stored_business_dates(scenario: Scenario) -> None:
-    scenario.context.timezone_settings.save_timezone("America/New_York")
+    scenario.timezone = ZoneInfo("America/New_York")
     scenario.definition("a")
     scenario.plan("base", "a", date(2026, 3, 7), value="100")
     scenario.plan(
@@ -692,10 +700,14 @@ def test_timezone_and_daylight_saving_use_stored_business_dates(scenario: Scenar
     assert not result.is_reference
 
     before_midnight = create_app_context(
-        scenario.conn, clock=lambda: datetime(2026, 3, 16, 3, 30, tzinfo=UTC)
+        scenario.conn,
+        clock=lambda: datetime(2026, 3, 16, 3, 30, tzinfo=UTC),
+        timezone_provider=lambda: scenario.timezone,
     )
     after_midnight = create_app_context(
-        scenario.conn, clock=lambda: datetime(2026, 3, 16, 4, 30, tzinfo=UTC)
+        scenario.conn,
+        clock=lambda: datetime(2026, 3, 16, 4, 30, tzinfo=UTC),
+        timezone_provider=lambda: scenario.timezone,
     )
     start, end = date(2026, 3, 15), date(2026, 3, 17)
     assert before_midnight.aggregation_reports.get_report(start, end).as_of == date(2026, 3, 15)

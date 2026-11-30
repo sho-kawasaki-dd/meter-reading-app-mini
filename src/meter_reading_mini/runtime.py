@@ -21,6 +21,9 @@ from building_manager_mini.core.application_contracts import (
     shutdown_registered_application,
 )
 from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.db.migrations import (
+    open_database_readonly as open_common_database_readonly,
+)
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
     cancel_unpublished_initial_migration,
@@ -29,6 +32,7 @@ from building_manager_mini.db.recovery import (
     prepare_operation,
     recover_pending,
 )
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
     InstanceLockFactory,
@@ -37,7 +41,12 @@ from building_manager_mini.startup import (
     register_recovery_databases,
     validate_recovery_databases,
 )
-from meter_reading_mini.app_context import AppContext, create_app_context
+from meter_reading_mini.app_context import (
+    AppContext,
+    CommonStaffRepositoryAdapter,
+    build_common_timezone_provider,
+    create_app_context,
+)
 from meter_reading_mini.core.backup_restore_contracts import RestoreResult
 from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.errors import (
@@ -79,6 +88,10 @@ class DatabaseOpener(Protocol):
         *,
         backup_timestamp: Callable[[], str],
     ) -> sqlite3.Connection: ...
+
+
+class CommonDatabaseOpener(Protocol):
+    def __call__(self, path: Path) -> sqlite3.Connection: ...
 
 
 class StartupPreparer(Protocol):
@@ -125,6 +138,7 @@ def validate_meter_reading_database(path: Path) -> None:
 @dataclass(slots=True)
 class MeterRuntimeDependencies:
     database_opener: DatabaseOpener = open_database
+    common_database_opener: CommonDatabaseOpener = open_common_database_readonly
     startup_preparer: StartupPreparer | None = None
     migration_notifier: MigrationNotifier | None = None
     main_window_factory: MainWindowFactory | None = None
@@ -264,6 +278,8 @@ class MeterReadingRuntime(ApplicationRuntime):
         self._backup_service: BackupRestoreService | None = None
         self._connection: sqlite3.Connection | None = None
         self._connection_closed = False
+        self._common_connection: sqlite3.Connection | None = None
+        self._common_connection_closed = False
         self._window_closed = False
         self._closed = False
 
@@ -288,6 +304,16 @@ class MeterReadingRuntime(ApplicationRuntime):
         resources = ExitStack()
         try:
             migration_completed = self._migrate_legacy_database(databases)
+            common_connection = self.dependencies.common_database_opener(self.paths.common_db_path)
+            self._common_connection = common_connection
+            resources.callback(self._close_common_connection_once)
+            query_only = common_connection.execute("PRAGMA query_only").fetchone()
+            if query_only != (1,):
+                raise RuntimeError("共通 DB の接続が読取専用ではありません。")
+            common_settings_repository = SQLiteSettingsRepository(common_connection)
+            staff_repository = CommonStaffRepositoryAdapter(common_settings_repository)
+            timezone_provider = build_common_timezone_provider(common_settings_repository)
+
             connection = self.dependencies.database_opener(
                 self.paths.db_path,
                 self.paths.backup_dir,
@@ -311,7 +337,11 @@ class MeterReadingRuntime(ApplicationRuntime):
                         "以後、旧版で入力した内容は新しい DB には反映されません。",
                     )
 
-            context = create_app_context(connection)
+            context = create_app_context(
+                connection,
+                staff_repository=staff_repository,
+                timezone_provider=timezone_provider,
+            )
             if self.dependencies.startup_preparer is not None:
                 self.dependencies.startup_preparer(connection)
             else:
@@ -332,9 +362,15 @@ class MeterReadingRuntime(ApplicationRuntime):
                 window = self.dependencies.main_window_factory(context)
             else:
                 backup_service = self.dependencies.backup_service_factory(
-                    SQLiteBackupRestoreRepository(connection, self.paths.db_path),
+                    SQLiteBackupRestoreRepository(
+                        connection,
+                        self.paths.db_path,
+                        staff_exists=lambda staff_id: (
+                            staff_repository.get_staff(staff_id) is not None
+                        ),
+                    ),
                     self.paths.backup_dir,
-                    timezone_provider=context.timezone_settings.get_timezone,
+                    timezone_provider=context.timezone_provider,
                 )
                 resources.callback(backup_service.discard_preview)
                 window = MainWindow(
@@ -354,6 +390,7 @@ class MeterReadingRuntime(ApplicationRuntime):
         except BaseException:
             resources.close()
             self._connection = None
+            self._common_connection = None
             raise
 
     def can_leave(self, page: object) -> bool:
@@ -400,6 +437,12 @@ class MeterReadingRuntime(ApplicationRuntime):
             return
         self._connection_closed = True
         self._connection.close()
+
+    def _close_common_connection_once(self) -> None:
+        if self._common_connection_closed or self._common_connection is None:
+            return
+        self._common_connection_closed = True
+        self._common_connection.close()
 
     def _migrate_legacy_database(
         self,

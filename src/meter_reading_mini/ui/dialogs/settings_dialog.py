@@ -83,7 +83,7 @@ class SettingsDialog(QDialog):
         self.cutoff_edit = QTimeEdit(QTime(cutoff.hour, cutoff.minute))
         self.cutoff_edit.setDisplayFormat("HH:mm")
         self.cutoff_edit.setObjectName("cutoffTime")
-        self.timezone_label = QLabel(self._services.timezone_settings.get_timezone().key)
+        self.timezone_label = QLabel(self._services.timezone_provider().key)
         form.addRow("締め時刻", self.cutoff_edit)
         form.addRow("業務タイムゾーン（表示のみ）", self.timezone_label)
         layout.addLayout(form)

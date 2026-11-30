@@ -6,6 +6,7 @@ import runpy
 import sqlite3
 import subprocess
 import sys
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, closing
 from functools import partial
@@ -16,6 +17,7 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
 from building_manager_mini import entrypoint as common_entrypoint
+from building_manager_mini.db.migrations import open_database as open_common_database
 from building_manager_mini.db.recovery import prepare_operation
 from building_manager_mini.paths import (
     DATA_DIR_ENV,
@@ -90,6 +92,15 @@ def _tracked_database(events: list[str]) -> sqlite3.Connection:
     return sqlite3.connect(":memory:", factory=Connection)
 
 
+def _write_meter_marker(connection: sqlite3.Connection, value: str) -> None:
+    connection.execute(
+        "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES ('test.app.marker', ?, '2026-01-01 00:00:00') "
+        "ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value",
+        (value,),
+    )
+
+
 def test_pending_recovery_blocks_before_ui_and_database_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -135,20 +146,23 @@ def test_pending_recovery_restores_database_before_startup(
 ) -> None:
     paths = AppPaths.from_root(tmp_path / "data")
     paths.db_path.parent.mkdir(parents=True)
+    paths.common_db_path.parent.mkdir(parents=True)
     paths.backup_dir.mkdir(parents=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
     connection = open_database(
         paths.db_path,
         paths.backup_dir,
         backup_timestamp=local_timestamp_for_filename,
     )
-    connection.execute("INSERT INTO staff (name) VALUES ('保全時点')")
+    _write_meter_marker(connection, "保全時点")
     connection.close()
 
     def create_backup(snapshots: Mapping[str, Path]) -> Path:
-        backup_path = paths.backup_root / "automatic.db"
-        with closing(sqlite3.connect(snapshots["meter-reading"], autocommit=True)) as snapshot:
-            copy_database(snapshot, backup_path)
-        app_module._validate_meter_reading_database(backup_path)
+        backup_path = paths.backup_root / "automatic.zip"
+        with zipfile.ZipFile(backup_path, "w") as archive:
+            for database_id, snapshot_path in snapshots.items():
+                archive.write(snapshot_path, f"{database_id}.db")
         return backup_path
 
     recovery_databases = register_recovery_databases(
@@ -163,14 +177,14 @@ def test_pending_recovery_restores_database_before_startup(
         paths.recovery_pending_path,
         paths.safety_backup_root,
         recovery_databases,
-        ["meter-reading"],
+        ["meter-reading", "common"],
         operation_id="a" * 32,
-        operation_kind="initial_migration",
+        operation_kind="restore_bundle",
         copy_database=copy_database,
         create_and_verify_backup=create_backup,
     )
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as changed:
-        changed.execute("UPDATE staff SET name = '変更後'")
+        _write_meter_marker(changed, "変更後")
 
     result = run_meter_host(
         paths,
@@ -183,9 +197,11 @@ def test_pending_recovery_restores_database_before_startup(
 
     assert result == app_module.STARTUP_SUCCESS
     with closing(connect_readonly(paths.db_path)) as restored:
-        assert restored.execute("SELECT name FROM staff").fetchone() == ("保全時点",)
+        assert restored.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchone() == ("保全時点",)
     assert not paths.recovery_pending_path.exists()
-    assert (paths.backup_root / "automatic.db").exists()
+    assert (paths.backup_root / "automatic.zip").exists()
 
 
 def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
@@ -866,7 +882,7 @@ def test_run_app_migrates_legacy_database_after_lock_and_notifies_user(
             backup_timestamp=lambda: "test",
         )
     ) as old_connection:
-        old_connection.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
+        _write_meter_marker(old_connection, "旧版担当者")
     old_ui_settings = old_database_path.parent / "ui_settings.json"
     old_ui_settings.write_bytes(b"old display settings")
 
@@ -930,7 +946,9 @@ def test_run_app_migrates_legacy_database_after_lock_and_notifies_user(
     assert not paths.recovery_pending_path.exists()
     assert not list(paths.safety_backup_root.iterdir())
     with closing(connect_readonly(paths.db_path)) as migrated:
-        assert migrated.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+        assert migrated.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchall() == [("旧版担当者",)]
 
 
 def test_cancelling_application_selection_does_not_inspect_or_open_databases(
@@ -1122,6 +1140,10 @@ def test_application_registration_is_created_without_opening_database(tmp_path: 
 
 def test_real_event_loop_and_environment_data_directory(tmp_path: Path) -> None:
     data_dir = tmp_path / "temporary-data"
+    paths = AppPaths.from_root(data_dir)
+    paths.common_db_path.parent.mkdir(parents=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
     environment = os.environ.copy()
     environment[DATA_DIR_ENV] = str(data_dir)
     script = """
@@ -1183,7 +1205,7 @@ def test_common_entry_point_recovers_interrupted_initial_migration_before_select
             backup_timestamp=lambda: "test",
         )
     ) as connection:
-        connection.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
+        _write_meter_marker(connection, "旧版担当者")
 
     environment = os.environ.copy()
     environment[DATA_DIR_ENV] = str(data_dir)
@@ -1326,7 +1348,9 @@ runpy.run_module("building_manager_mini", run_name="__main__")
     assert resumed.returncode == 0, resumed.stderr
     assert not new_database_path.exists()
     with closing(sqlite3.connect(legacy_database_path)) as connection:
-        assert connection.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+        assert connection.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchall() == [("旧版担当者",)]
 
 
 @pytest.mark.parametrize(

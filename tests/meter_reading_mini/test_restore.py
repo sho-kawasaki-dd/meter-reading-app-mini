@@ -56,8 +56,8 @@ def harness(tmp_path: Path) -> Iterator[RestoreHarness]:
     conn = connect(path)
     conn.execute("PRAGMA wal_autocheckpoint = 0")
     create_schema(conn)
-    conn.execute("INSERT INTO staff (name) VALUES ('現行担当')")
-    repository = SQLiteBackupRestoreRepository(conn, path)
+    _write_restore_marker(conn, "現行担当")
+    repository = SQLiteBackupRestoreRepository(conn, path, staff_exists=lambda staff_id: False)
     service = BackupRestoreService(
         repository,
         tmp_path / "backups",
@@ -84,7 +84,7 @@ def _create_source(path: Path, version: int = SCHEMA_VERSION) -> None:
                 migrate_schema(conn, 1, version)
         else:
             create_schema(conn)
-            conn.execute("INSERT INTO staff (name) VALUES ('候補担当')")
+            _write_restore_marker(conn, "候補担当")
 
 
 def _seed_formula(conn: sqlite3.Connection) -> None:
@@ -173,7 +173,24 @@ def _add_unassigned_route_definition(conn: sqlite3.Connection, location_id: str)
 def _read_staff(path: Path) -> list[str]:
     immutable = not Path(f"{path}-wal").exists()
     with closing(connect_readonly(path, immutable=immutable)) as conn:
-        return [str(row[0]) for row in conn.execute("SELECT name FROM staff ORDER BY id")]
+        return [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT setting_value FROM meter_app_settings "
+                "WHERE setting_key LIKE 'test.restore.marker.%' ORDER BY setting_key"
+            )
+        ]
+
+
+def _write_restore_marker(conn: sqlite3.Connection, value: str) -> None:
+    count = conn.execute(
+        "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key LIKE 'test.restore.marker.%'"
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES (?, ?, '2026-01-01 00:00:00')",
+        (f"test.restore.marker.{count:04d}", value),
+    )
 
 
 def _workspace(harness: RestoreHarness) -> Path:
@@ -232,41 +249,19 @@ def test_legacy_negative_zero_settings_survive_use_and_restore(
     check_settings(harness.path)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
-def test_preview_migrates_all_supported_versions_without_changing_source(
+@pytest.mark.parametrize("version", range(1, SCHEMA_VERSION))
+def test_preview_rejects_non_v7_sources_without_changing_source(
     harness: RestoreHarness, tmp_path: Path, version: int
 ) -> None:
     source = tmp_path / f"source-v{version}.db"
     _create_source(source, version)
     original = hashlib.sha256(source.read_bytes()).digest()
 
-    preview = harness.service.preview_restore(source)
-
-    assert preview.source_path == source
-    assert preview.source_schema_version == version
-    assert preview.warnings == ()
-    assert preview.summary == RestoreSummary(1, 0, 0, 0, 0, 0, 0)
-    candidate = _workspace(harness) / "candidate.db"
-    with closing(connect_readonly(candidate, immutable=True)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert conn.execute("SELECT name FROM staff").fetchall() == [("候補担当",)]
-    assert not Path(f"{candidate}-wal").exists()
-    assert not Path(f"{candidate}-shm").exists()
+    with pytest.raises(InvalidBackupError, match="暫定の単体復元"):
+        harness.service.preview_restore(source)
     assert hashlib.sha256(source.read_bytes()).digest() == original
     assert not Path(f"{source}-wal").exists()
     assert not Path(f"{source}-shm").exists()
-    with closing(connect_readonly(source, immutable=True)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (version,)
-    result = harness.service.restore_after_shutdown(harness.close)
-    assert _read_staff(result.backup_path) == ["現行担当"]
-    assert _read_staff(harness.path) == ["候補担当"]
-    with closing(connect_readonly(harness.path, immutable=True)) as conn:
-        repository = SQLiteRepository(conn)
-        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert repository.list_reading_route_locations() == []
-        assert repository.list_reading_route_categories() == []
-        assert repository.list_reading_route_definitions() == []
-    assert hashlib.sha256(source.read_bytes()).digest() == original
     _assert_no_workspace(harness)
 
 
@@ -304,7 +299,7 @@ def test_restore_preserves_route_order_with_gaps_and_missing_parent_rows(
     preview = harness.service.preview_restore(backup)
     harness.service.restore_after_shutdown(harness.close)
 
-    assert preview.source_schema_version == 6
+    assert preview.source_schema_version == SCHEMA_VERSION
     assert preview.warnings == ()
     with closing(connect_readonly(harness.path, immutable=True)) as conn:
         repository = SQLiteRepository(conn)
@@ -330,7 +325,7 @@ def test_restore_preserves_v4_formula_and_wal_backup(
     result = harness.service.restore_after_shutdown(harness.close)
 
     assert preview.warnings == ()
-    assert preview.summary == RestoreSummary(1, 1, 1, 0, 0, 0, 1)
+    assert preview.summary == RestoreSummary(0, 1, 1, 0, 0, 0, 1)
     assert result.backup_path == _backup_path(harness)
     assert harness.close_calls == 1
     assert _read_staff(result.backup_path) == ["現行担当"]
@@ -351,7 +346,7 @@ def test_live_wal_source_is_copied_without_changing_it(
     _create_source(source)
     with closing(connect(source)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute("INSERT INTO staff (name) VALUES ('WAL 内の担当')")
+        _write_restore_marker(writer, "WAL 内の担当")
         wal = Path(f"{source}-wal")
         shm = Path(f"{source}-shm")
         before = (source.read_bytes(), wal.read_bytes(), shm.read_bytes())
@@ -371,7 +366,7 @@ def test_source_wal_without_shared_memory_is_read_without_modifying_source(
     _create_source(original)
     with closing(connect(original)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute("INSERT INTO staff (name) VALUES ('WAL 内の担当')")
+        _write_restore_marker(writer, "WAL 内の担当")
         shutil.copyfile(original, source)
         shutil.copyfile(Path(f"{original}-wal"), Path(f"{source}-wal"))
     wal = Path(f"{source}-wal")
@@ -406,7 +401,7 @@ def test_source_snapshot_copy_failure_preserves_source(
     _create_source(original)
     with closing(connect(original)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute("INSERT INTO staff (name) VALUES ('WAL 内の担当')")
+        _write_restore_marker(writer, "WAL 内の担当")
         shutil.copyfile(original, source)
         shutil.copyfile(Path(f"{original}-wal"), Path(f"{source}-wal"))
     wal = Path(f"{source}-wal")
@@ -450,25 +445,43 @@ def test_restore_warnings_are_separate_from_invalid_data(
     assert result.backup_path.exists()
 
 
-def test_v1_migration_surfaces_review_warning_without_changing_original(
+def test_v1_single_restore_is_rejected_without_changing_original(
     harness: RestoreHarness, tmp_path: Path
 ) -> None:
     source = tmp_path / "legacy.db"
     _create_source(source, version=1)
-    with closing(sqlite3.connect(source, autocommit=True)) as conn:
-        _seed_legacy_history(conn)
     before = source.read_bytes()
 
-    preview = harness.service.preview_restore(source)
-
-    assert preview.source_schema_version == 1
-    assert any("ロールオーバー" in warning for warning in preview.warnings)
-    result = harness.service.restore_after_shutdown(harness.close)
-    assert result.backup_path.exists()
-    with closing(connect_readonly(harness.path, immutable=True)) as conn:
-        assert conn.execute("SELECT raw_reading FROM reading_transactions").fetchone() == ("20",)
-        assert conn.execute("SELECT COUNT(*) FROM assignment_review_flags").fetchone() == (1,)
+    with pytest.raises(InvalidBackupError, match="暫定の単体復元"):
+        harness.service.preview_restore(source)
     assert source.read_bytes() == before
+    assert _read_staff(harness.path) == ["現行担当"]
+    _assert_no_workspace(harness)
+
+
+def test_restore_rejects_correction_with_unregistered_common_staff(
+    harness: RestoreHarness, tmp_path: Path
+) -> None:
+    source = tmp_path / "unknown-staff.db"
+    _create_source(source)
+    with closing(connect(source)) as conn:
+        _seed_formula(conn)
+        conn.execute(
+            "INSERT INTO assignment_calculation_corrections "
+            "(correction_id, measurement_definition_id, meter_id, assignment_effective_from, "
+            "old_multiplier, new_multiplier, staff_id, staff_name, corrected_at, reason) "
+            "VALUES ('correction', 'definition', 'meter', '2026-01-01 00:00:00', "
+            "'1', '2', '11111111-1111-4111-8111-111111111111', '旧担当', "
+            "'2026-01-02 00:00:00', '訂正理由')"
+        )
+    before = source.read_bytes()
+
+    with pytest.raises(InvalidBackupError, match="担当者 ID が共通 DB にありません"):
+        harness.service.preview_restore(source)
+
+    assert source.read_bytes() == before
+    assert _read_staff(harness.path) == ["現行担当"]
+    _assert_no_workspace(harness)
 
 
 def test_default_backup_filename_uses_business_timezone(harness: RestoreHarness) -> None:
@@ -822,7 +835,7 @@ def test_changed_source_invalidates_preview_before_backup(
     _create_source(source)
     harness.service.preview_restore(source)
     with closing(connect(source)) as conn:
-        conn.execute("INSERT INTO staff (name) VALUES ('変更後')")
+        _write_restore_marker(conn, "変更後")
     with pytest.raises(InvalidBackupError, match="変更"):
         harness.service.restore_after_shutdown(harness.close)
     assert not harness.closed
@@ -856,7 +869,7 @@ def test_source_changed_during_copy_is_rejected(
 
         def copy_then_change(conn: sqlite3.Connection, destination: Path) -> None:
             original_copy(conn, destination)
-            writer.execute("INSERT INTO staff (name) VALUES ('同時変更')")
+            _write_restore_marker(writer, "同時変更")
 
         monkeypatch.setattr(restore, "copy_database", copy_then_change)
         with pytest.raises(InvalidBackupError, match="変更"):
@@ -874,7 +887,7 @@ def test_changed_candidate_invalidates_preview_before_backup(
     harness.service.preview_restore(source)
     candidate = _workspace(harness) / "candidate.db"
     with closing(connect(candidate)) as conn:
-        conn.execute("INSERT INTO staff (name) VALUES ('改変')")
+        _write_restore_marker(conn, "改変")
     with pytest.raises(InvalidBackupError, match="一時候補が変更"):
         harness.service.restore_after_shutdown(harness.close)
     assert not _backup_path(harness).exists()
@@ -975,8 +988,11 @@ def test_checkpoint_busy_keeps_current_and_backup(harness: RestoreHarness, tmp_p
     harness.service.preview_restore(source)
     with closing(connect_readonly(harness.path)) as reader:
         reader.execute("BEGIN")
-        reader.execute("SELECT * FROM staff").fetchall()
-        harness.conn.execute("INSERT INTO staff (name) VALUES ('追加担当')")
+        reader.execute(
+            "SELECT setting_value FROM meter_app_settings "
+            "WHERE setting_key LIKE 'test.restore.marker.%'"
+        ).fetchall()
+        _write_restore_marker(harness.conn, "追加担当")
         harness.conn.execute("PRAGMA busy_timeout = 0")
         with pytest.raises(RestoreError, match="チェックポイント") as failure:
             harness.service.restore_after_shutdown(harness.close)
@@ -996,12 +1012,18 @@ def test_open_reader_sidecars_block_replacement_without_being_deleted(
     _create_source(source)
     harness.service.preview_restore(source)
     with closing(connect_readonly(harness.path)) as reader:
-        assert reader.execute("SELECT name FROM staff").fetchall() == [("現行担当",)]
+        assert reader.execute(
+            "SELECT setting_value FROM meter_app_settings "
+            "WHERE setting_key LIKE 'test.restore.marker.%' ORDER BY setting_key"
+        ).fetchall() == [("現行担当",)]
         with pytest.raises(RestoreError, match="関連ファイル") as failure:
             harness.service.restore_after_shutdown(harness.close)
         assert failure.value.backup_path == _backup_path(harness)
         assert Path(f"{harness.path}-shm").exists()
-        assert reader.execute("SELECT name FROM staff").fetchall() == [("現行担当",)]
+        assert reader.execute(
+            "SELECT setting_value FROM meter_app_settings "
+            "WHERE setting_key LIKE 'test.restore.marker.%' ORDER BY setting_key"
+        ).fetchall() == [("現行担当",)]
     assert _read_staff(harness.path) == ["現行担当"]
     assert _read_staff(_backup_path(harness)) == ["現行担当"]
     _assert_no_workspace(harness)
@@ -1058,7 +1080,7 @@ def test_modified_pre_restore_backup_blocks_replacement(
     def close_and_change_backup() -> None:
         harness.close()
         with closing(sqlite3.connect(_backup_path(harness), autocommit=True)) as conn:
-            conn.execute("INSERT INTO staff (name) VALUES ('保全後の改変')")
+            _write_restore_marker(conn, "保全後の改変")
 
     with pytest.raises(RestoreError, match="バックアップが変更") as failure:
         harness.service.restore_after_shutdown(close_and_change_backup)
@@ -1098,7 +1120,7 @@ def test_changes_after_backup_abort_restore_but_keep_the_backup(
     def close_and_change() -> None:
         harness.close()
         with closing(connect(source if target == "source" else candidate)) as conn:
-            conn.execute("INSERT INTO staff (name) VALUES ('確認後の変更')")
+            _write_restore_marker(conn, "確認後の変更")
 
     with pytest.raises(RestoreError, match="変更") as failure:
         harness.service.restore_after_shutdown(close_and_change)
@@ -1118,7 +1140,7 @@ def test_current_change_after_backup_blocks_replacement(
     def close_and_change() -> None:
         harness.close()
         with closing(connect(harness.path)) as conn:
-            conn.execute("INSERT INTO staff (name) VALUES ('保全後の変更')")
+            _write_restore_marker(conn, "保全後の変更")
 
     with pytest.raises(RestoreError, match="一致しません") as failure:
         harness.service.restore_after_shutdown(close_and_change)
@@ -1191,7 +1213,7 @@ def test_copy_failure_keeps_current_and_does_not_leave_partial_candidate(
     _assert_no_workspace(harness)
 
 
-def test_invalid_legacy_migration_precheck_keeps_original(
+def test_invalid_legacy_source_is_rejected_without_changing_original(
     harness: RestoreHarness, tmp_path: Path
 ) -> None:
     source = tmp_path / "legacy-invalid.db"
@@ -1199,45 +1221,10 @@ def test_invalid_legacy_migration_precheck_keeps_original(
     with closing(sqlite3.connect(source, autocommit=True)) as conn:
         _seed_legacy_history(conn, multiplier="NaN")
     before = source.read_bytes()
-    with pytest.raises(InvalidBackupError, match="移行前検査"):
+    with pytest.raises(InvalidBackupError, match="暫定の単体復元"):
         harness.service.preview_restore(source)
     assert source.read_bytes() == before
     assert not harness.closed
-    _assert_no_workspace(harness)
-
-
-def test_migration_commit_failure_rolls_back_and_keeps_original(
-    harness: RestoreHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = tmp_path / "legacy.db"
-    _create_source(source, version=1)
-    before = source.read_bytes()
-    statements: list[str] = []
-
-    class CommitFailureConnection(sqlite3.Connection):
-        fail_commit = False
-
-        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
-            if self.fail_commit and sql == "COMMIT":
-                raise sqlite3.OperationalError("移行 COMMIT 失敗")
-            if self.fail_commit and sql == "ROLLBACK":
-                statements.append(sql)
-            return super().execute(sql, parameters)  # type: ignore[arg-type]
-
-    def connect_with_commit_failure(path: Path) -> sqlite3.Connection:
-        conn = sqlite3.connect(path, autocommit=True, factory=CommitFailureConnection)
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.fail_commit = True
-        return conn
-
-    monkeypatch.setattr(restore, "connect", connect_with_commit_failure)
-    with pytest.raises(RestoreError, match="COMMIT"):
-        harness.service.preview_restore(source)
-    assert statements == ["ROLLBACK"]
-    assert source.read_bytes() == before
-    assert not harness.closed
-    assert not _backup_path(harness).exists()
     _assert_no_workspace(harness)
 
 

@@ -54,6 +54,7 @@ from meter_reading_mini.ui.main_window import MainWindow
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.aggregation_formula_page import AggregationFormulaPage
 
+from .conftest import TEST_STAFF_ID, TestStaffRepository, build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -69,6 +70,7 @@ from .test_assignment_calculation_settings import _setup_replacement
 class MasterData:
     connection: sqlite3.Connection
     repository: SQLiteRepository
+    staff_repository: TestStaffRepository
     services: AppContext
     dialog: MasterDialog
     messages: list[str]
@@ -82,8 +84,11 @@ def master_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[MasterData]:
     connection, repository = file_database_repository
-    build_services(connection, repository)
-    services = create_app_context(connection, clock=lambda: fixed_clock)
+    staff_repository = build_test_staff_repository()
+    build_services(connection, repository, staff_repository=staff_repository)
+    services = create_app_context(
+        connection, clock=lambda: fixed_clock, staff_repository=staff_repository
+    )
     messages: list[str] = []
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
     monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: messages.append(text))
@@ -91,7 +96,7 @@ def master_data(
     dialog = MasterDialog(services, StaffSelectionMemory())
     qtbot.addWidget(dialog)
     dialog.show()
-    yield MasterData(connection, repository, services, dialog, messages)
+    yield MasterData(connection, repository, staff_repository, services, dialog, messages)
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
     dialog.close()
 
@@ -202,28 +207,15 @@ def test_conflicting_location_candidates_must_be_unified(master_data: MasterData
     assert _meter(master_data, METER_ID).location_name == "統一名称"
 
 
-def test_staff_create_rename_duplicate_and_reactivation(master_data: MasterData) -> None:
+def test_staff_page_only_reads_common_staff(master_data: MasterData) -> None:
     page = master_data.dialog.staff_page
-    page.name_edit.setText("新担当")
-    page.save_button.click()
-    created = next(
-        item for item in master_data.services.staff.list_staff() if item.display_name == "新担当"
-    )
-    page.name_edit.setText("変更後")
-    page.save_button.click()
-    assert _staff(master_data, created.staff_id).display_name == "変更後"
-    page.new_button.click()
-    page.name_edit.setText("変更後")
-    page.save_button.click()
-    assert "既に登録" in master_data.messages[-1]
-    _select_row(page.table, created.staff_id)
-    page.active_button.click()
-    assert not _staff(master_data, created.staff_id).is_active
-    page.show_inactive.setChecked(True)
-    _select_row(page.table, created.staff_id)
-    page.active_button.click()
-    assert _staff(master_data, created.staff_id).is_active
-    assert master_data.dialog.correction_page.staff_combo.findData(created.staff_id) >= 0
+    assert page.table.rowCount() == 1
+    name = page.table.item(0, 0)
+    staff_id = page.table.item(0, 2)
+    assert name is not None and name.text() == "試験担当"
+    assert staff_id is not None and staff_id.text() == TEST_STAFF_ID
+    assert not hasattr(page, "save_button")
+    assert master_data.dialog.correction_page.staff_combo.findData(TEST_STAFF_ID) >= 0
 
 
 def test_formula_reference_blocks_definition_change_with_visible_error(
@@ -669,7 +661,11 @@ def _correction_dialog(
 ) -> tuple[sqlite3.Connection, AppContext, MasterDialog, str, list[str]]:
     connection, repository = file_database_repository
     _, _, successor = _setup_replacement(connection, repository)
-    services = create_app_context(connection, clock=lambda: fixed_clock)
+    services = create_app_context(
+        connection,
+        clock=lambda: fixed_clock,
+        staff_repository=build_test_staff_repository(),
+    )
     messages: list[str] = []
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
     monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: messages.append(text))
@@ -1125,7 +1121,6 @@ def test_dialog_controls_fit_and_are_reachable_at_150_percent(
         (0, master.meter_page.rename_button),
         (2, master.formula_page.save_version_button),
         (3, master.correction_page.apply_button),
-        (4, master.staff_page.save_button),
     ):
         master.tabs.setCurrentIndex(index)
         area = master.tabs.widget(index)

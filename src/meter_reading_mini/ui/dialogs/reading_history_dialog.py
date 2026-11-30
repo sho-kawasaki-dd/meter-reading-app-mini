@@ -237,7 +237,7 @@ class ReadingHistoryDialog(QDialog):
             self.superseded_check.isChecked(),
         )
         history = self._services.reading_history.get_history(query)
-        timezone = self._services.timezone_settings.get_timezone()
+        timezone = self._services.timezone_provider()
         self.table_model.set_rows(history.rows, timezone)
         self._history, self._timezone = history, timezone
         definition = history.definition

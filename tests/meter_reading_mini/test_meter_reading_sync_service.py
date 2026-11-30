@@ -31,6 +31,7 @@ from .reading_service_helpers import (
     LOCATION_ID,
     METER_ID,
     SHEET_ID,
+    STAFF_ID,
     build_services,
     confirmation_context,
     create_plan,
@@ -413,7 +414,7 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
             Decimal("90"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     with transaction(conn):
         _seed_delayed_reading(repository, "plan-new-late", 7, "7")
@@ -469,7 +470,7 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
             Decimal("95"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     assert conn.execute(
         "SELECT previous_measured_reading, old_meter_usage_delta "
@@ -491,7 +492,7 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
             None,
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     assert conn.execute(
         "SELECT last_reading, usage_delta FROM reading_transactions "
@@ -537,7 +538,7 @@ def test_replacement_resend_updates_boundary_readings_without_reapplying_exchang
             Decimal("90"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     with transaction(conn):
         _seed_delayed_reading(repository, "resend-new-late", 7, "7")
@@ -666,7 +667,7 @@ def test_missing_replacement_initial_value_starts_new_meter_usage_at_zero(
             Decimal("90"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     with transaction(conn):
         _seed_delayed_reading(repository, "plan-new-first-no-initial", 7, "7")
@@ -723,7 +724,7 @@ def test_assignment_conditions_are_used_for_both_sides_of_replacement(
         ManualReadingInput(
             "assignment-old", ResultStatus.MEASURED, _scheduled(4), Decimal("100"), None
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     replacement = MeterReplacementSubmission.model_validate(
         {
@@ -760,7 +761,7 @@ def test_assignment_conditions_are_used_for_both_sides_of_replacement(
         )
     writer.save_manual_reading(
         ManualReadingInput(successor, ResultStatus.MEASURED, _scheduled(6), Decimal("8"), None),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     assert conn.execute(
         "SELECT old_meter_usage_delta FROM replacement_boundaries WHERE replacement_event_id = ?",
@@ -775,7 +776,7 @@ def test_assignment_conditions_are_used_for_both_sides_of_replacement(
         ManualReadingInput(
             "assignment-old", ResultStatus.MEASURED, _scheduled(4), Decimal("110"), None
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     assert conn.execute(
         "SELECT old_meter_usage_delta FROM replacement_boundaries WHERE replacement_event_id = ?",
@@ -813,7 +814,7 @@ def test_unassigned_meter_readings_are_rejected_by_manual_and_mobile(
             ManualReadingInput(
                 "unassigned-plan", ResultStatus.MEASURED, _scheduled(4), Decimal("10"), None
             ),
-            staff_id="1",
+            staff_id=STAFF_ID,
         )
     response = sync.sync(
         sync_request(mobile_submission("unassigned-plan", "10")), confirmation_context()
@@ -848,7 +849,7 @@ def test_invalid_replacement_boundary_rolls_back_exchange_side_effects(
             Decimal("90"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     replacement = MeterReplacementSubmission.model_validate(
         {
@@ -961,7 +962,7 @@ def test_unexpected_boundary_update_error_rolls_back_whole_exchange_batch(
             Decimal("90"),
             None,
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     replacement = MeterReplacementSubmission.model_validate(
         {

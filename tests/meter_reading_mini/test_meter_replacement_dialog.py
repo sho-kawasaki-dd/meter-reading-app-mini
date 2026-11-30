@@ -36,6 +36,7 @@ from meter_reading_mini.ui.dialogs.meter_replacement_dialog import MeterReplacem
 from meter_reading_mini.ui.display_settings import DisplaySettings, apply_display_settings
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -113,7 +114,9 @@ def replacement_data(
         staff_id=STAFF_ID,
     )
     _meter(repository, "new-meter")
-    services = create_app_context(connection, clock=lambda: NOW)
+    services = create_app_context(
+        connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
     memory = StaffSelectionMemory()
     dialog = MeterReplacementDialog(
         services, memory, location_id=LOCATION_ID, old_meter_id=METER_ID

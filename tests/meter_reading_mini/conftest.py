@@ -29,6 +29,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeterMasterCreateRequest,
     PlannedReadingCloseReason,
     PlannedReadingCreateRequest,
+    StaffRecord,
 )
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
 from meter_reading_mini.db.connection import connect, connect_memory, transaction
@@ -38,6 +39,61 @@ from meter_reading_mini.ui import display_settings
 
 WORK_AREA_WIDTH = 1366
 WORK_AREA_HEIGHT = 768 - 40
+TEST_STAFF_ID = "11111111-1111-4111-8111-111111111111"
+
+
+class TestStaffRepository:
+    __test__ = False
+
+    def __init__(self) -> None:
+        self._staff: dict[str, StaffRecord] = {}
+
+    def add_staff(
+        self,
+        display_name: str,
+        *,
+        staff_id: str = TEST_STAFF_ID,
+        is_active: bool = True,
+    ) -> StaffRecord:
+        staff = StaffRecord(staff_id, display_name, is_active)
+        self._staff[staff_id] = staff
+        return staff
+
+    def set_active(self, staff_id: str, is_active: bool) -> None:
+        staff = self._staff[staff_id]
+        self._staff[staff_id] = StaffRecord(staff.staff_id, staff.display_name, is_active)
+
+    def set_display_name(self, staff_id: str, display_name: str) -> None:
+        staff = self._staff[staff_id]
+        self._staff[staff_id] = StaffRecord(staff.staff_id, display_name, staff.is_active)
+
+    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+        return sorted(
+            (staff for staff in self._staff.values() if include_inactive or staff.is_active),
+            key=lambda staff: (staff.display_name, staff.staff_id),
+        )
+
+    def get_staff(self, staff_id: str) -> StaffRecord | None:
+        return self._staff.get(staff_id)
+
+
+def build_test_staff_repository() -> TestStaffRepository:
+    repository = TestStaffRepository()
+    repository.add_staff("試験担当")
+    return repository
+
+
+class TestTimezoneProvider:
+    __test__ = False
+
+    def __init__(self, timezone_name: str = "Asia/Tokyo") -> None:
+        self.timezone_name = timezone_name
+        self.error: Exception | None = None
+
+    def __call__(self) -> ZoneInfo:
+        if self.error is not None:
+            raise self.error
+        return ZoneInfo(self.timezone_name)
 
 
 @pytest.fixture(scope="session")

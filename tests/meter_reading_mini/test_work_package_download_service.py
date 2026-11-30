@@ -185,6 +185,45 @@ def test_backfill_completes_in_fourteen_day_chunks_and_is_idempotent(
     assert batch_sizes == []
 
 
+def test_backfill_uses_one_timezone_snapshot_for_the_whole_operation(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _create_definition(
+        conn,
+        repository,
+        definition_id="definition-timezone-snapshot",
+        generation_start_date=date(2026, 2, 5),
+    )
+    release_offsets = ReleaseOffsetSettingsService(
+        repository,
+        recomposition_repository=repository,
+        transaction_factory=lambda: transaction(conn),
+        current_business_date_provider=lambda: _CURRENT_BUSINESS_DATE,
+        clock=lambda: _FIXED_CLOCK,
+    )
+    calls = 0
+
+    def changing_timezone() -> ZoneInfo:
+        nonlocal calls
+        calls += 1
+        return ZoneInfo("Asia/Tokyo" if calls == 1 else "UTC")
+
+    generator = PlannedReadingGeneratorService(
+        repository,
+        release_date_calculator=release_offsets,
+        scheduled_timezone_provider=changing_timezone,
+    )
+    generator.ensure_generated_through(date(2026, 2, 6))
+
+    assert calls == 1
+    assert conn.execute(
+        "SELECT scheduled_at FROM planned_readings "
+        "WHERE measurement_definition_id = ? ORDER BY business_date",
+        ("definition-timezone-snapshot",),
+    ).fetchall() == [("2026-02-04 23:00:00",), ("2026-02-05 23:00:00",)]
+
+
 def test_backfill_does_not_treat_a_superseded_slot_as_an_existing_active_slot(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
 ) -> None:
@@ -513,8 +552,11 @@ def test_past_custom_schedule_backfills_across_dst_and_cutoff(
     previous_day_state: str,
 ) -> None:
     conn, repository = file_database_repository
-    context = create_app_context(conn, clock=lambda: current_datetime.astimezone(UTC))
-    context.timezone_settings.save_timezone("America/New_York")
+    context = create_app_context(
+        conn,
+        clock=lambda: current_datetime.astimezone(UTC),
+        timezone_provider=lambda: ZoneInfo("America/New_York"),
+    )
     _create_definition(
         conn,
         repository,
