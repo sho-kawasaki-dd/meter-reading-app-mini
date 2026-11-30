@@ -26,7 +26,7 @@
 
 | PR | ブランチ | 範囲 (3 章の分割) | 主な受入条件 (2 章) | 状況 |
 | --- | --- | --- | --- | --- |
-| ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 実装中 (残務 C 完了) |
+| ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (マージ待ち) |
 | ②a | 未作成 | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面 | ①-4・①-6、③-3〜③-5 | 未着手 |
 | ②b | 未作成 | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表 | ①-5、③-1・③-2、② の初回移行経路 | 未着手 (旧保存先複製の中断記録接続のみ #83 で先行) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動 | ②-2 の ZIP 部分、④ | 未着手 |
@@ -46,9 +46,9 @@
 - [x] 共通基盤の層境界テスト (`core`/`db`/`ui` の依存方向・壁時計直呼び出し禁止)、CI の 90% カバレッジゲート (`settings.py`・`core/*`・`db/*`)。
 - [x] 配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` への共通 DB スキーマと新規モジュールの追加、収録一覧の照合テスト。
 
-### PR #83 の残務
+### PR #83 の受入確認
 
-起動ホストの共通オーケストレーションは `building_manager_mini` 側へ移し、検針固有の起動処理は [runtime.py](../../src/meter_reading_mini/runtime.py) に分離した。以下の B は実装と対象テストで確認済み。C の配布・全体品質ゲート・Windows 手動確認も 2026-11-30 に完了した。#83 の受入条件は「既存入口を壊さず、後続機能を未接続の状態で安全に起動できる」こととする。
+アプリ登録契約と起動ホストの共通オーケストレーションを `building_manager_mini` 側へ移し、検針固有の起動処理は [runtime.py](../../src/meter_reading_mini/runtime.py) に分離した。以下の A〜C は実装・対象テスト・配布検証を完了した。#83 の受入条件「既存入口を壊さず、後続機能を未接続の状態で安全に起動できる」を満たしている。②a・②b・③・④の機能は後続 PR の範囲であり、#83 の未完了項目ではない。
 
 #### A. アプリ登録契約を定義する
 
@@ -75,9 +75,9 @@
 
 - [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) で `_internal/building_manager_mini/db/schema.sql` の同梱とソースとの SHA-256 一致を確認した。`common.db` の作成確認は共通 DB を実際に作る②a で追加する。
 - [x] 起動ホスト移行後に Ruff 検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通 `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針 `core/*`・`db/*`) を確認した。全テスト 1,974 件成功・1 件スキップ、総合カバレッジ 94%。
-- [x] コード変更 head `26d4264` で `test (windows-latest)`・`test (ubuntu-latest)` が成功した ([CI run 46374787193](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/46374787193))。
+- [x] head `6872914` で `test (windows-latest)`・`test (ubuntu-latest)` が成功した ([CI run 46375674835](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/46375674835))。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で直接起動した。アプリ選択 → 検針画面 → 終了・再起動、二重起動拒否、旧保存先からの初回複製のほか、集計・PNG、スマホシート、復元後再起動、タイムゾーン、空 DB、起動エラー通知を手動確認した。
-- [x] PR #83 の本文を更新し、CI 結果と手動確認を区別して記録した (マージは未実施)。
+- [x] PR #83 の Overview を更新し、本 PR の完了範囲・後続 PR へ分割した未実装機能・CI と手動確認の結果を明確にした。
 
 ## 2. 実施順と受入条件
 
