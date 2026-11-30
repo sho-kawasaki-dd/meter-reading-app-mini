@@ -27,7 +27,7 @@
 | PR | ブランチ | 範囲 (3 章の分割) | 主な受入条件 (2 章) | 状況 |
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
-| ②a | `feature/bm-phase2-meter-v7common-settings` (作成済み) | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | 実装中 (A〜D 完了、E は品質ゲート・exe 検証まで完了。PR 作成・必須 CI 確認待ち) |
+| ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (#84 の必須 CI 成功。マージ待ち) |
 | ②b | 未作成 | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | 未着手 (②a マージ後に着手。タスクは「PR ②b のタスク」の A〜E。旧保存先複製の中断記録接続のみ #83 で先行) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
@@ -142,10 +142,10 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 - [x] 層境界テストを更新する。検針 `core` が `building_manager_mini` に依存しないこと、共通基盤が検針を import しないこと、共通の `ui → core → db` と Qt 非依存を確認する。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新規環境での `common.db` と v7 DB の作成、共通設定の両入口、担当者の追加・改名・無効化の検針画面への反映、依存データ作成後のタイムゾーン変更拒否、v1〜v6 DB と異常状態での中止 (DB が変わらないこと)、暫定の v7 単体復元と再起動。
-- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview には、0 の暫定動作と②b・③への引継ぎを明記する。
+- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview には、0 の暫定動作と②b・③への引継ぎを明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ①-4・①-6・③-3〜③-5 を受入条件と照合し、満たした項目にチェックを入れる。
 
-E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が共通 DB・共通設定 Service・共通設定画面を直接 import せずホストのコールバック経由で開くことの検査を追加した。Ruff の検査・整形確認と Pyright (0 件) が成功し、`uv run pytest --cov` は 2,040 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。各カバレッジゲートは検針 `core` 96%・`db` 91%、共通 `paths.py` 95%・`entrypoint.py` 97%・`launcher.py` 100%・`settings.py` 95%・`core` 99%・`db` 91% で 90% 以上。Windows exe は新しい出力先 (`dist/pyinstaller/meter-reading-mini-ae78203f…`) へ再ビルドし、`scripts/verify_windows_exe.ps1` が全項目成功した (共通 DB DDL 収録、新規環境での検針 v7・共通 v1 作成、v7 単体バックアップ・復元・再起動、タイムゾーン切替等)。この際、月初は集計画面の既定期間に過去の実測が含まれない日付依存の失敗と、v7 で削除した `staff` 表を参照する復元確認を修正した (集計開始日に `aggregationStartDate` を付与し、復元確認は `meter_app_settings` の印で判定)。一時保存先での手動確認では、アプリ選択画面からの共通設定で `common.db` のみが作成されること、担当者の追加・改名・無効化がマスタ管理・選択欄へ即時反映されること、設定ダイアログからのタイムゾーン変更 (依存データなしで保存・表示更新、依存データ作成後は拒否し共通 DB 不変)、共通 DB なし＋新ルート v6・共通 DB なし＋v7・共通 DB あり＋v6・共通 DB あり＋旧保存先・移行記録ありで検針 DB 欠損の各状態でエラー表示して選択画面に留まり DB が変わらないことを確認した。2 章 ③-1 は移行 2 行が②b で置換されるため未チェックとする。
+E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が共通 DB・共通設定 Service・共通設定画面を直接 import せずホストのコールバック経由で開くことの検査を追加した。Ruff の検査・整形確認と Pyright (0 件) が成功し、`uv run pytest --cov` は 2,040 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。各カバレッジゲートは検針 `core` 96%・`db` 91%、共通 `paths.py` 95%・`entrypoint.py` 97%・`launcher.py` 100%・`settings.py` 95%・`core` 99%・`db` 91% で 90% 以上。Windows exe は新しい出力先 (`dist/pyinstaller/meter-reading-mini-ae78203f…`) へ再ビルドし、`scripts/verify_windows_exe.ps1` が全項目成功した (共通 DB DDL 収録、新規環境での検針 v7・共通 v1 作成、v7 単体バックアップ・復元・再起動、タイムゾーン切替等)。この際、月初は集計画面の既定期間に過去の実測が含まれない日付依存の失敗と、v7 で削除した `staff` 表を参照する復元確認を修正した (集計開始日に `aggregationStartDate` を付与し、復元確認は `meter_app_settings` の印で判定)。#84 の必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) も成功した。一時保存先での手動確認では、アプリ選択画面からの共通設定で `common.db` のみが作成されること、担当者の追加・改名・無効化がマスタ管理・選択欄へ即時反映されること、設定ダイアログからのタイムゾーン変更 (依存データなしで保存・表示更新、依存データ作成後は拒否し共通 DB 不変)、共通 DB なし＋新ルート v6・共通 DB なし＋v7・共通 DB あり＋v6・共通 DB あり＋旧保存先・移行記録ありで検針 DB 欠損の各状態でエラー表示して選択画面に留まり DB が変わらないことを確認した。2 章 ③-1 は移行 2 行が②b で置換されるため未チェックとする。
 
 ### PR ②b のタスク
 
@@ -192,7 +192,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 - [ ] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新ルート v6 DB と旧保存先 v1〜v6 DB からの移行 (検針選択・共通設定の両入口から)、移行後の担当者一覧 (無効者を含む)・過去記録の表示名・タイムゾーン、自動保全 `.db` の作成、旧 DB と旧バックアップの不変、再起動時に再移行されないこと、異常状態での中止。
-- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
+- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
 
 ### PR ③ のタスク
@@ -259,7 +259,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
 - [ ] [README](../../README.md) のバックアップ・復元の操作説明と保存先を ZIP に合わせて更新する (正本への統合は 3 章の Phase 完了時に行う)。
-- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
+- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ②-2 (ZIP 部分)・②-3 の復元後再起動・④ を受入条件と照合し、満たした項目にチェックを入れる。
 
 ### PR ④ のタスク
@@ -338,7 +338,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 旧 v1〜v6 単体 (旧運用 DB・旧単体バックアップ・初回移行の自動保全 `.db`) の復元 (同じ系統・別系統)、担当者の対応付け・新規追加・改名要求、タイムゾーンの採用と拒否、アプリ選択画面への再起動と完了通知、v7 単体の拒否、原本が変わらないこと。
 - [ ] [README](../../README.md) のバックアップ・復元の説明に旧単体復元の操作を追加する (正本への統合は 3 章の Phase 完了時に行う)。
-- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた③の暫定拒否と、Phase 2 の最終 PR であること (利用者向けリリースは 3 章の完了確認後) を明記する。
+- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた③の暫定拒否と、Phase 2 の最終 PR であること (利用者向けリリースは 3 章の完了確認後) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ②-1 (旧単体復元経路)・④-3 (旧単体の区別表示)・⑤ を受入条件と照合し、満たした項目にチェックを入れたうえで、3 章の完了確認へ進む。
 
 ## 2. 実施順と受入条件
