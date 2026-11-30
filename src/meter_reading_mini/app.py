@@ -15,6 +15,12 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
+from building_manager_mini.core.application_contracts import (
+    ApplicationRegistration,
+    confirm_registered_leave,
+    open_registered_screen,
+    shutdown_registered_application,
+)
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
@@ -685,3 +691,24 @@ def run_app(
             f"アプリケーションの起動に失敗しました: {error}", gui_message=gui_message
         )
         return STARTUP_FAILURE
+
+
+def register_application() -> ApplicationRegistration:
+    def recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
+        paths = AppPaths.from_root(data_root)
+        return {
+            METER_READING_APPLICATION_ID: RegisteredDatabase(
+                paths.db_path,
+                _validate_meter_reading_database,
+            )
+        }
+
+    return ApplicationRegistration(
+        application_id=METER_READING_APPLICATION_ID,
+        display_name="検針",
+        recovery_databases=recovery_databases,
+        screen_opener=open_registered_screen,
+        leave_confirmation=confirm_registered_leave,
+        shutdown=shutdown_registered_application,
+        legacy_entrypoint=run_app,
+    )

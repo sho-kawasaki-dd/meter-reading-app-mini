@@ -1105,6 +1105,19 @@ def test_common_module_entry_point_exits_with_run_app_result(
     assert exc.value.code == 23
 
 
+def test_application_registration_is_created_without_opening_database(tmp_path: Path) -> None:
+    registration = app_module.register_application()
+
+    assert registration.application_id == app_module.METER_READING_APPLICATION_ID
+    assert registration.display_name == "検針"
+    databases = registration.recovery_databases(tmp_path)
+    assert set(databases) == {app_module.METER_READING_APPLICATION_ID}
+    assert databases[app_module.METER_READING_APPLICATION_ID].path == (
+        tmp_path / "meter_reading" / "meter_reading.db"
+    )
+    assert not databases[app_module.METER_READING_APPLICATION_ID].path.exists()
+
+
 def test_real_event_loop_and_environment_data_directory(tmp_path: Path) -> None:
     data_dir = tmp_path / "temporary-data"
     environment = os.environ.copy()

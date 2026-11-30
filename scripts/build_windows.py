@@ -24,7 +24,7 @@ PACKAGE = ROOT / "src" / "meter_reading_mini"
 COMMON_PACKAGE = ROOT / "src" / "building_manager_mini"
 INTERNAL = Path("_internal")
 APP_ENTRY_POINTS = INTERNAL / f"building_manager_mini-{APP_VERSION}.dist-info" / "entry_points.txt"
-METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:run_app"
+METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
     *(

@@ -165,6 +165,14 @@ def test_shared_package_does_not_import_meter_reading_or_qt() -> None:
                 assert not _is_module_or_submodule(module, "shiboken6"), path
 
 
+def test_application_registration_contract_does_not_import_qt_or_meter_reading() -> None:
+    path = BUILDING_MANAGER_ROOT / "core" / "application_contracts.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for module in _absolute_imported_modules(tree):
+        assert not _is_module_or_submodule(module, "PySide6")
+        assert not _is_module_or_submodule(module, "meter_reading_mini")
+
+
 def test_shared_layers_preserve_dependencies_and_wall_clock_boundary() -> None:
     for layer in ("core", "db", "ui"):
         for path in _python_files(BUILDING_MANAGER_ROOT / layer):
