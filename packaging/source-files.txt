@@ -261,6 +261,7 @@ tests/meter_reading_mini/test_distribution_build.py
 tests/meter_reading_mini/test_error_handling.py
 tests/meter_reading_mini/test_errors.py
 tests/meter_reading_mini/test_initial_migration.py
+tests/meter_reading_mini/test_initial_migration_process.py
 tests/meter_reading_mini/test_installation_guard.py
 tests/meter_reading_mini/test_legacy_migration.py
 tests/meter_reading_mini/test_logging_config.py

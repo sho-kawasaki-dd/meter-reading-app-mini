@@ -28,7 +28,7 @@
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ②b | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A・B・C・D 完了 (候補作成・検査、保全・反映・完了の復旧基盤への接続、起動経路・共通設定入口への接続と通知、子プロセス強制終了の実入口試験。配布検証・PR は未実施) |
+| ②b | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (配布検証まで完了。PR 作成・必須 CI は E の末尾に記録) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
@@ -197,11 +197,13 @@ D の検証記録 (Windows ローカル): [test_initial_migration_process.py](..
 
 #### E. 品質ゲート・配布検証・PR
 
-- [ ] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
+- [x] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新ルート v6 DB と旧保存先 v1〜v6 DB からの移行 (検針選択・共通設定の両入口から)、移行後の担当者一覧 (無効者を含む)・過去記録の表示名・タイムゾーン、自動保全 `.db` の作成、旧 DB と旧バックアップの不変、再起動時に再移行されないこと、異常状態での中止。
-- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
-- [x] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
+- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
+- [ ] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
+
+E の検証記録 (Windows ローカル): 層境界テスト ([test_contract_boundaries.py](../../tests/meter_reading_mini/test_contract_boundaries.py)) に、組み立て層の [initial_migration.py](../../src/meter_reading_mini/initial_migration.py) が `ui`・PySide6 を import しないことと、壁時計を直接呼ばないことを追加した (検針 `core`・`db` → 共通基盤の import 禁止、共通基盤 → 検針・Qt の import 禁止は既存の検査で維持)。配布許可リスト `packaging/source-files.txt` に未登録だった `test_initial_migration_process.py` を追加し、`test_distribution_build.py` が成功した (新規ソースは src 配下で、spec・`bundle-files.txt` の追加は不要)。Ruff の検査・整形確認と Pyright (0 件) が成功し、`uv run pytest --cov` は 2,118 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。各カバレッジゲートは検針 `core` 96%・`db` 91%、共通 `paths.py` 95%・`entrypoint.py` 97%・`launcher.py` 100%・`settings.py` 95%・`core` 98%・`db` 91% で 90% 以上。Windows exe は新しい出力先 (`dist/pyinstaller/meter-reading-mini-5f39dff3…`) へ再ビルドし、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の旧「未移行で中止」の検証を次の内容へ置き換えて全項目成功した。(1) 旧保存先 v6 DB (担当者 2 名 [無効者を含む]・タイムゾーン `America/New_York`) を、アプリ選択画面の「開く」から確認ダイアログ → 移行 → 完了通知で移行し、検針 v7・共通 v1・担当者・対応表と系統 UUID の一致・タイムゾーン・旧 DB の SHA-256 不変・旧保存先の副ファイルなし・自動保全 `.db` なしを確認した。(2) 再起動で担当者 UUID・対応表・系統 UUID が変化せず、確認ダイアログも出ないことを確認した。(3) 新ルート v6 DB を、アプリ選択画面の「共通設定」から移行し (確認なし)、移行前の v6 DB が `backups/initial-migration-*.db` に 1 件保全されること、共通設定画面が開くこと、再起動後の検針画面でタイムゾーンが継承されることを確認した。(4) 共通 DB なし＋v7 は共通 DB を作成せず通知して中止することを確認した。既存の新規環境・バックアップ・復元・タイムゾーン等の検証も引き続き成功した。
 
 ### PR ③ のタスク
 
