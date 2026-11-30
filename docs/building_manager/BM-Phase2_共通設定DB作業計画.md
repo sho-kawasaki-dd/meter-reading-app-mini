@@ -75,7 +75,7 @@
 
 - [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) で `_internal/building_manager_mini/db/schema.sql` の同梱とソースとの SHA-256 一致を確認した。`common.db` の作成確認は共通 DB を実際に作る②a で追加する。
 - [x] 起動ホスト移行後に Ruff 検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通 `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針 `core/*`・`db/*`) を確認した。全テスト 1,974 件成功・1 件スキップ、総合カバレッジ 94%。
-- [x] 最新 head `26d4264` で `test (windows-latest)`・`test (ubuntu-latest)` が成功した ([CI run 46374787193](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/46374787193))。
+- [x] コード変更 head `26d4264` で `test (windows-latest)`・`test (ubuntu-latest)` が成功した ([CI run 46374787193](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/46374787193))。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で直接起動した。アプリ選択 → 検針画面 → 終了・再起動、二重起動拒否、旧保存先からの初回複製のほか、集計・PNG、スマホシート、復元後再起動、タイムゾーン、空 DB、起動エラー通知を手動確認した。
 - [x] PR #83 の本文を更新し、CI 結果と手動確認を区別して記録した (マージは未実施)。
 
