@@ -31,6 +31,7 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
     RecoveryHandler,
+    StartupDatabaseState,
     prepare_common_database,
     recover_pending_at_startup,
     register_recovery_databases,
@@ -52,6 +53,7 @@ from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.backup import check_sqlite_integrity
 from meter_reading_mini.db.connection import connect_readonly
 from meter_reading_mini.db.integrity import check_business_integrity
+from meter_reading_mini.db.legacy_migration import LEGACY_SCHEMA_VERSION, LockFactory
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
     SCHEMA_VERSION,
@@ -62,14 +64,22 @@ from meter_reading_mini.db.migrations import (
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
+from meter_reading_mini.initial_migration import APPLICATION_ID, run_initial_migration
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
     apply_display_settings,
     load_display_settings,
 )
+from meter_reading_mini.ui.initial_migration_dialogs import (
+    confirm_legacy_copy,
+    notify_migration_completed,
+)
 from meter_reading_mini.ui.main_window import MainWindow
+from meter_reading_mini.ui.single_instance import SingleInstanceLock
 
 logger = logging.getLogger(__name__)
+
+_APPLICATION_ID = APPLICATION_ID
 
 
 class DatabaseOpener(Protocol):
@@ -146,9 +156,11 @@ def validate_meter_reading_database(path: Path) -> None:
         integrity_reasons = check_sqlite_integrity(connection)
         if integrity_reasons:
             raise ValueError("検針 DB の整合性が不正です: " + "、".join(integrity_reasons))
+        target_version = LEGACY_SCHEMA_VERSION if version < SCHEMA_VERSION else SCHEMA_VERSION
         try:
-            check_migration_path(version, SCHEMA_VERSION)
-            check_migration_prechecks(connection, version, SCHEMA_VERSION)
+            # v1〜v6 は共通設定を伴う専用手順で v7 へ移行するため、v6 までの経路だけを確認する。
+            check_migration_path(version, target_version)
+            check_migration_prechecks(connection, version, target_version)
         except DomainError as error:
             raise ValueError(f"検針 DB の移行前検査に失敗しました: {error}") from error
         if version == SCHEMA_VERSION:
@@ -169,11 +181,41 @@ class MeterRuntimeDependencies:
     display_settings_applier: Callable[[DisplaySettings], None] = apply_display_settings
     backup_service_factory: Callable[..., BackupRestoreService] = BackupRestoreService
     startup_error_notifier: StartupErrorNotifier | None = None
+    legacy_lock_factory: LockFactory = SingleInstanceLock
+    legacy_copy_confirmer: Callable[[Path], bool] = confirm_legacy_copy
+    migration_notifier: Callable[[Path | None, Path | None], None] = notify_migration_completed
 
 
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
-    return {"meter-reading": RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+    return {_APPLICATION_ID: RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+
+
+def prepare_meter_common_database(
+    paths: AppPaths,
+    legacy_database_path: Path | None,
+    dependencies: MeterRuntimeDependencies,
+) -> None:
+    """共通 DB の準備を行い、未移行の検針 DB があれば初回移行を完了してから戻る。"""
+
+    def migrate(state: StartupDatabaseState) -> None:
+        run_initial_migration(
+            state,
+            paths,
+            legacy_database_path,
+            register_recovery_databases(paths, meter_recovery_databases(paths.data_dir)),
+            validate_meter_database=validate_meter_reading_database,
+            lock_factory=dependencies.legacy_lock_factory,
+            confirm_legacy_copy=dependencies.legacy_copy_confirmer,
+            notify_completed=dependencies.migration_notifier,
+        )
+
+    prepare_common_database(
+        paths,
+        legacy_database_path,
+        meter_requires_migration=dependencies.meter_requires_migration,
+        initial_migration=migrate,
+    )
 
 
 def _restore_backup_path(error: BaseException) -> Path | None:
@@ -255,9 +297,7 @@ def register_application(
         )
 
     def prepare_settings(paths: AppPaths, legacy_path: Path | None) -> None:
-        prepare_common_database(
-            paths, legacy_path, meter_requires_migration=dependencies.meter_requires_migration
-        )
+        prepare_meter_common_database(paths, legacy_path, dependencies)
 
     def reload_settings(runtime: ApplicationRuntime) -> None:
         if not isinstance(runtime, MeterReadingRuntime):
@@ -280,7 +320,7 @@ def register_application(
         dependencies.display_settings_applier(settings)
 
     return ApplicationRegistration(
-        application_id="meter-reading",
+        application_id=_APPLICATION_ID,
         display_name="検針",
         recovery_databases=meter_recovery_databases,
         create_runtime=create_runtime,
@@ -339,11 +379,7 @@ class MeterReadingRuntime(ApplicationRuntime):
             databases,
             recovery_handler=self.dependencies.recovery_handler,
         )
-        prepare_common_database(
-            self.paths,
-            self.legacy_database_path,
-            meter_requires_migration=self.dependencies.meter_requires_migration,
-        )
+        prepare_meter_common_database(self.paths, self.legacy_database_path, self.dependencies)
         resources = ExitStack()
         try:
             common_connection = self.dependencies.common_database_opener(self.paths.common_db_path)

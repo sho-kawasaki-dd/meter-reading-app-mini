@@ -684,6 +684,13 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         return reasons
 
 
+def list_correction_staff_ids(conn: sqlite3.Connection) -> list[str]:
+    return [
+        str(row[0])
+        for row in conn.execute("SELECT DISTINCT staff_id FROM assignment_calculation_corrections")
+    ]
+
+
 def list_assignment_review_warnings(conn: sqlite3.Connection) -> list[str]:
     """移行時に旧条件との矛盾が見つかった割当を、利用者へ示す警告として返す。"""
 

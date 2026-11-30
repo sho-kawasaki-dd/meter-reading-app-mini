@@ -140,6 +140,66 @@ def test_commit_failure_rolls_back_every_change(conn: sqlite3.Connection) -> Non
     assert not conn.in_transaction
 
 
+def test_legacy_mappings_are_scoped_by_application_and_database(conn: sqlite3.Connection) -> None:
+    repo = SQLiteSettingsRepository(conn)
+    service = _service(conn)
+    first, second = str(uuid4()), str(uuid4())
+    assert not repo.has_staff_migration("meter-reading")
+    for application, database, name in (
+        ("other", first, "別アプリ"),
+        ("meter-reading", first, "旧担当"),
+        ("meter-reading", second, "別系統"),
+    ):
+        staff = Staff(str(uuid4()), name, False, "")
+        service.register_legacy_settings(
+            source_application=application,
+            source_database_id=database,
+            staff_by_legacy_id={1: staff},
+            timezone="UTC",
+        )
+        assert repo.list_legacy_staff_id_map(application, database) == {1: staff.staff_id}
+        assert repo.has_staff_migration("meter-reading") == (application == "meter-reading")
+    assert repo.list_legacy_staff_id_map("other", second) == {}
+    assert service.get_timezone().key == "UTC"
+    assert not service.list_staff()
+
+
+@pytest.mark.parametrize("fail_at_commit", [False, True])
+def test_legacy_registration_failure_rolls_back_staff_mapping_and_timezone(
+    conn: sqlite3.Connection, fail_at_commit: bool
+) -> None:
+    def authorize(
+        action: int, arg1: str | None, _arg2: str | None, _db: str | None, _source: str | None
+    ) -> int:
+        if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    service = _service(conn)
+    repo = SQLiteSettingsRepository(conn)
+    database_id = str(uuid4())
+    if fail_at_commit:
+        conn.set_authorizer(authorize)
+    try:
+        with pytest.raises(CommonSettingsError, match="共通 DB の操作|対応表を登録できません"):
+            service.register_legacy_settings(
+                source_application="meter-reading",
+                source_database_id=database_id,
+                staff_by_legacy_id={
+                    1: Staff(str(uuid4()), "先に登録", True, ""),
+                    (2 if fail_at_commit else 0): Staff(str(uuid4()), "後で登録", False, ""),
+                },
+                timezone="America/New_York",
+            )
+    finally:
+        conn.set_authorizer(None)
+    assert not conn.in_transaction
+    assert service.get_timezone().key == "Asia/Tokyo"
+    assert service.list_staff(include_inactive=True) == []
+    assert repo.list_legacy_staff_id_map("meter-reading", database_id) == {}
+    assert not repo.has_staff_migration("meter-reading")
+
+
 def test_repository_translates_database_error(conn: sqlite3.Connection) -> None:
     repo = SQLiteSettingsRepository(conn)
     conn.execute("DROP TABLE staff")

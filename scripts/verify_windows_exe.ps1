@@ -308,6 +308,115 @@ function Register-Process([int]$ProcessId) {
     throw "プロセス $ProcessId の実行ファイルを確認できませんでした: $observedPath (指定: $exePath)"
 }
 
+function Invoke-InitialMigration(
+    [int]$ProcessId,
+    [bool]$ExpectConfirmation,
+    [switch]$ThroughCommonSettings
+) {
+    $selection = Wait-Window $ProcessId '建物管理 mini'
+    $buttonName = if ($ThroughCommonSettings) { '共通設定' } else { '開く' }
+    $button = Find-Name $selection $buttonName ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
+    if ($ExpectConfirmation) {
+        $confirmation = Wait-Window $ProcessId '旧データの移行'
+        $yes = Find-Name $confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
+        Send-Click ([IntPtr]$confirmation.Current.NativeWindowHandle) $yes
+    }
+    $notice = Wait-Window $ProcessId '初回移行が完了しました' 90
+    $expectedText = if ($ExpectConfirmation) { '*旧 DB と旧バックアップは変更していません*' } else { '*移行前の検針 DB を次の場所へ保全しています*' }
+    $items = $notice.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+    if (-not ($items | Where-Object { $_.Current.Name -like $expectedText })) {
+        throw '初回移行の完了通知に期待する内容がありません。'
+    }
+    Close-Notice $notice
+    if ($ThroughCommonSettings) {
+        $settings = Wait-Window $ProcessId '共通設定'
+        $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+        return
+    }
+    $hostWindow = Wait-Window $ProcessId '建物管理 mini'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (
+        -not (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button))) {
+        throw '初回移行後に検針画面が表示されませんでした。'
+    }
+}
+
+function Assert-MigratedState([string]$DataDirectory, [string]$ExpectedTimezone, [bool]$ExpectBackup) {
+    $check = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+timezone = sys.argv[2]
+expect_backup = sys.argv[3] == "1"
+
+def read(path):
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+
+with read(root / "meter_reading" / "meter_reading.db") as meter:
+    if meter.execute("PRAGMA user_version").fetchone()[0] != 7:
+        raise RuntimeError("検針 DB のスキーマ版が 7 ではありません。")
+    series = meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
+with read(root / "common" / "common.db") as common:
+    if common.execute("PRAGMA user_version").fetchone()[0] != 1:
+        raise RuntimeError("共通 DB のスキーマ版が 1 ではありません。")
+    staff = dict(common.execute("SELECT display_name, is_active FROM staff").fetchall())
+    if staff != {"山田": 1, "佐藤": 0}:
+        raise RuntimeError(f"移行後の担当者が不正です: {staff}")
+    maps = common.execute(
+        "SELECT source_application, source_database_id FROM staff_legacy_id_map"
+    ).fetchall()
+    if len(maps) != 2 or {row[0] for row in maps} != {"meter-reading"} or {row[1] for row in maps} != {series}:
+        raise RuntimeError(f"担当者対応表が不正です: {maps}")
+    actual_timezone = common.execute("SELECT timezone FROM common_settings").fetchone()[0]
+    if actual_timezone != timezone:
+        raise RuntimeError(f"タイムゾーンが不正です: {actual_timezone}")
+backups = sorted((root / "backups").glob("initial-migration-*.db"))
+if expect_backup:
+    if len(backups) != 1:
+        raise RuntimeError(f"自動保全 DB の数が不正です: {len(backups)}")
+    with read(backups[0]) as backup:
+        if backup.execute("PRAGMA user_version").fetchone()[0] != 6:
+            raise RuntimeError("自動保全 DB が移行前の v6 ではありません。")
+        if backup.execute("SELECT COUNT(*) FROM staff").fetchone()[0] != 2:
+            raise RuntimeError("自動保全 DB の担当者が移行前と一致しません。")
+elif backups:
+    raise RuntimeError("旧保存先からの複製で自動保全 DB が作成されました。")
+'@
+    Invoke-ProjectPython @('-c', $check, $DataDirectory, $ExpectedTimezone, $(if ($ExpectBackup) { '1' } else { '0' }))
+}
+
+function Get-StaffIdentity([string]$DataDirectory) {
+    $identity = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+with sqlite3.connect((root / "common" / "common.db").as_uri() + "?mode=ro", uri=True) as common:
+    rows = common.execute("SELECT staff_id, display_name FROM staff ORDER BY staff_id").fetchall()
+    maps = common.execute("SELECT * FROM staff_legacy_id_map ORDER BY legacy_staff_id").fetchall()
+with sqlite3.connect((root / "meter_reading" / "meter_reading.db").as_uri() + "?mode=ro", uri=True) as meter:
+    series = meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
+print(repr((rows, maps, series)))
+'@
+    $output = & uv run --locked --no-sync python -c $identity $DataDirectory
+    if ($LASTEXITCODE -ne 0) {
+        throw '担当者の識別情報を取得できませんでした。'
+    }
+    return ($output -join "`n")
+}
+
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $exePath = (Resolve-Path -LiteralPath $Executable).Path
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
@@ -369,47 +478,118 @@ from meter_reading_mini.db.migrations import create_schema
 schema = files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
 with closing(connect(Path(sys.argv[1]))) as conn:
     create_schema(conn, schema, version=6)
+    conn.execute("INSERT INTO staff (id, name, is_active) VALUES (1, '山田', 1), (2, '佐藤', 0)")
+    conn.execute(
+        "INSERT OR REPLACE INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES ('app.timezone.v1', 'America/New_York', '2026-01-01 00:00:00')"
+    )
 '@
     Invoke-ProjectPython @('-c', $prepareLegacy, $legacyDatabase)
     $legacyDatabaseHash = (Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash
+
+    # 旧保存先からの複製経路: 確認 → 移行 → 完了通知を共通入口から実行し、検針選択時に 1 回だけ移行する。
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $migrationDataDirectory
     $env:METER_READING_MINI_DATA_DIR = $legacyDataDirectory
     $migration = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $migration.Id
     $migrationId = Wait-LockProcess $migrationDataDirectory
     Register-Process $migrationId
-    $selection = Wait-Window $migrationId '建物管理 mini'
-    $openButton = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $openButton
-    $notice = Wait-Window $migrationId '入力内容を確認してください'
-    $details = $notice.FindAll(
-        [System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.Condition]::TrueCondition
-    )
-    if (-not ($details | Where-Object { $_.Current.Name -like '*初回移行は PR ②b で対応予定*' })) {
-        throw '旧保存先の未移行 DB に対する案内を確認できませんでした。'
-    }
-    Close-Notice $notice
-    $selection.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    Invoke-InitialMigration $migrationId $true
+    $main = Wait-Window $migrationId '建物管理 mini'
+    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
     if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
-        throw '未移行の旧保存先 DB を検出した exe が終了しませんでした。'
+        throw '移行後の exe が終了しませんでした。'
     }
+    Assert-MigratedState $migrationDataDirectory 'America/New_York' $false
     if ((Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash -ne $legacyDatabaseHash) {
-        throw '未移行 DB の検査で旧保存先が変更されました。'
-    }
-    $migratedDatabase = Join-Path $migrationDataDirectory 'meter_reading\meter_reading.db'
-    if (Test-Path -LiteralPath $migratedDatabase) {
-        throw '未移行 DB の検出時に新しい検針 DB が作成されました。'
-    }
-    if (Test-Path -LiteralPath (Join-Path $migrationDataDirectory 'common\common.db')) {
-        throw '未移行 DB の検出時に共通 DB が作成されました。'
+        throw '旧保存先からの移行で旧 DB が変更されました。'
     }
     if (Get-ChildItem -LiteralPath $legacyDataDirectory -Filter 'meter_reading.db-*') {
-        throw '未移行 DB の検出時に旧保存先に副ファイルが残りました。'
+        throw '旧保存先からの移行で旧保存先に副ファイルが残りました。'
     }
-    Write-Output '旧保存先の未移行 DB で起動を中止し、旧 DB 不変・新規 DB 未作成を確認しました。'
+    $migrationIdentity = Get-StaffIdentity $migrationDataDirectory
+    $migration = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $migration.Id
+    $migrationId = Wait-LockProcess $migrationDataDirectory
+    Register-Process $migrationId
+    Check-Timezone $migrationId 'America/New_York'
+    if ((Get-StaffIdentity $migrationDataDirectory) -ne $migrationIdentity) {
+        throw '再起動で担当者 UUID・対応表・系統 UUID が変化しました。'
+    }
+    $main = Wait-Window $migrationId '建物管理 mini'
+    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
+    if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
+        throw '再起動した exe が終了しませんでした。'
+    }
+    Write-Output '旧保存先の v6 DB を確認後に移行し、旧 DB 不変・再起動で再移行しないことを確認しました。'
     $env:METER_READING_MINI_DATA_DIR = $null
+
+    # 新ルート v6 経路: 共通設定の入口から移行し、移行前の検針 DB を自動保全する。
+    $currentRootDirectory = Join-Path $runDirectory 'current-root-data'
+    $currentRootDatabase = Join-Path $currentRootDirectory 'meter_reading\meter_reading.db'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $currentRootDatabase) -Force | Out-Null
+    Invoke-ProjectPython @('-c', $prepareLegacy, $currentRootDatabase)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $currentRootDirectory
+    $current = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $current.Id
+    $currentId = Wait-LockProcess $currentRootDirectory
+    Register-Process $currentId
+    Invoke-InitialMigration $currentId $false -ThroughCommonSettings
+    $main = Wait-Window $currentId '建物管理 mini'
+    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $currentProcess = Get-Process -Id $currentId -ErrorAction SilentlyContinue
+    if ($null -ne $currentProcess -and -not $currentProcess.WaitForExit(30000)) {
+        throw '新ルート v6 を移行した exe が終了しませんでした。'
+    }
+    Assert-MigratedState $currentRootDirectory 'America/New_York' $true
+    $current = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $current.Id
+    $currentId = Wait-LockProcess $currentRootDirectory
+    Register-Process $currentId
+    Check-Timezone $currentId 'America/New_York'
+    $main = Wait-Window $currentId '建物管理 mini'
+    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $currentProcess = Get-Process -Id $currentId -ErrorAction SilentlyContinue
+    if ($null -ne $currentProcess -and -not $currentProcess.WaitForExit(30000)) {
+        throw '新ルート v6 を移行した exe の再起動後に終了しませんでした。'
+    }
+    Write-Output '新ルート v6 DB を共通設定の入口から移行し、自動保全 DB の作成を確認しました。'
+
+    # 異常状態: 共通 DB のない v7 は DB を変更せず中止する。
+    $abnormalDirectory = Join-Path $runDirectory 'abnormal-data'
+    $abnormalDatabase = Join-Path $abnormalDirectory 'meter_reading\meter_reading.db'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $abnormalDatabase) -Force | Out-Null
+    $createCurrentSchema = @'
+import sys
+from pathlib import Path
+from meter_reading_mini.core.timeutil import local_timestamp_for_filename
+from meter_reading_mini.db.migrations import open_database
+
+path = Path(sys.argv[1])
+open_database(path, path.parent, backup_timestamp=local_timestamp_for_filename).close()
+'@
+    Invoke-ProjectPython @('-c', $createCurrentSchema, $abnormalDatabase)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $abnormalDirectory
+    $abnormal = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $abnormal.Id
+    $abnormalId = Wait-LockProcess $abnormalDirectory
+    Register-Process $abnormalId
+    $selection = Wait-Window $abnormalId '建物管理 mini'
+    $openButton = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $openButton
+    $notice = Wait-Window $abnormalId '入力内容を確認してください'
+    Close-Notice $notice
+    $selection.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $abnormalProcess = Get-Process -Id $abnormalId -ErrorAction SilentlyContinue
+    if ($null -ne $abnormalProcess -and -not $abnormalProcess.WaitForExit(30000)) {
+        throw '異常状態を検出した exe が終了しませんでした。'
+    }
+    if (Test-Path -LiteralPath (Join-Path $abnormalDirectory 'common\common.db')) {
+        throw '共通 DB のない v7 の検出時に共通 DB が作成されました。'
+    }
+    Write-Output '共通 DB のない v7 の異常状態で中止し、共通 DB を作成しないことを確認しました。'
 
     Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $dataDirectory
@@ -765,6 +945,8 @@ catch {
     foreach ($directory in @(
         $dataDirectory,
         $migrationDataDirectory,
+        (Join-Path $runDirectory 'current-root-data'),
+        (Join-Path $runDirectory 'abnormal-data'),
         (Join-Path $runDirectory 'new-york'),
         $emptyDataDirectory
     )) {

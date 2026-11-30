@@ -224,6 +224,39 @@ def _unexpected_meter_inspection(path: Path) -> bool:
     pytest.fail(f"存在しない検針 DB を参照しました: {path}")
 
 
+def test_prepare_common_database_stops_unmigrated_states_without_initial_migration(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.db_path.parent.mkdir(parents=True)
+    paths.db_path.write_bytes(b"old meter")
+
+    with pytest.raises(StartupDatabaseError, match="初回移行が登録されていません"):
+        prepare_common_database(paths, None, meter_requires_migration=lambda _path: True)
+
+    assert paths.db_path.read_bytes() == b"old meter"
+    assert not paths.common_db_path.exists()
+
+
+def test_prepare_common_database_requires_ready_state_after_initial_migration(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.db_path.parent.mkdir(parents=True)
+    paths.db_path.write_bytes(b"old meter")
+    states: list[StartupDatabaseState] = []
+
+    with pytest.raises(StartupDatabaseError, match="通常起動になりませんでした"):
+        prepare_common_database(
+            paths,
+            None,
+            meter_requires_migration=lambda _path: True,
+            initial_migration=states.append,
+        )
+
+    assert states == [StartupDatabaseState.LEGACY_AT_CURRENT_PATH]
+
+
 def test_prepare_common_database_creates_only_common(tmp_path: Path) -> None:
     paths = AppPaths.from_root(tmp_path)
     prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)

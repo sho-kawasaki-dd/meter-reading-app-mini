@@ -28,6 +28,7 @@ from meter_reading_mini.db.connection import connect, connect_readonly
 from meter_reading_mini.db.integrity import (
     check_business_integrity,
     list_business_integrity_warnings,
+    list_correction_staff_ids,
 )
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
@@ -259,11 +260,7 @@ class SQLiteBackupRestoreRepository:
     def _validate_common_staff_references(self, connection: sqlite3.Connection) -> None:
         if self._staff_exists is None:
             return
-        rows = connection.execute(
-            "SELECT DISTINCT staff_id FROM assignment_calculation_corrections"
-        )
-        for row in rows:
-            staff_id = str(row[0])
+        for staff_id in list_correction_staff_ids(connection):
             if not self._staff_exists(staff_id):
                 raise InvalidBackupError(
                     (f"復元候補の担当者 ID が共通 DB にありません: {staff_id}",)

@@ -255,6 +255,15 @@ def test_app_context_does_not_import_ui() -> None:
         assert not _is_module_or_submodule(module, "PySide6")
 
 
+def test_initial_migration_assembly_does_not_import_ui_or_qt() -> None:
+    path = PACKAGE_ROOT / "initial_migration.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for module in _imported_modules(tree, path):
+        assert not _is_module_or_submodule(module, "meter_reading_mini.ui"), path
+        assert not _is_module_or_submodule(module, "PySide6"), path
+        assert not _is_module_or_submodule(module, "building_manager_mini.ui"), path
+
+
 def test_direct_wall_clock_access_is_limited_to_timeutil() -> None:
     allowed_path = CORE_ROOT / "timeutil.py"
     for path in (
@@ -263,6 +272,7 @@ def test_direct_wall_clock_access_is_limited_to_timeutil() -> None:
         *_python_files(UI_ROOT),
         PACKAGE_ROOT / "app.py",
         PACKAGE_ROOT / "app_context.py",
+        PACKAGE_ROOT / "initial_migration.py",
     ):
         if path == allowed_path:
             continue

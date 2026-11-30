@@ -157,13 +157,20 @@ def inspect_startup_databases(
         ) from error
 
 
+class InitialMigrationHandler(Protocol):
+    """未移行の検針 DB に対する初回移行をアプリ側で実行する。移行行の状態だけで呼び出される。"""
+
+    def __call__(self, state: StartupDatabaseState, /) -> None: ...
+
+
 def prepare_common_database(
     paths: AppPaths,
     legacy_database_path: Path | None,
     *,
     meter_requires_migration: Callable[[Path], bool],
+    initial_migration: InitialMigrationHandler | None = None,
 ) -> None:
-    """全体ロック取得・中断復旧後に、状態に応じて共通 DB だけを準備する。"""
+    """全体ロック取得・中断復旧後に、状態に応じて共通 DB の準備と初回移行を行う。"""
     state = inspect_startup_databases(
         paths, legacy_database_path, meter_requires_migration=meter_requires_migration
     )
@@ -176,11 +183,23 @@ def prepare_common_database(
             if state == StartupDatabaseState.LEGACY_AT_CURRENT_PATH
             else legacy_database_path
         )
-        raise StartupDatabaseError(
-            f"未移行の検針 DB が見つかりました: {source}\n"
-            "初回移行は PR ②b で対応予定です。DB は変更・複製していません。"
-            "どちらの保存先も変更せず、移行対応版をお待ちください。"
-        )
+        if initial_migration is None:
+            raise StartupDatabaseError(
+                f"未移行の検針 DB が見つかりましたが、初回移行が登録されていません: {source}\n"
+                "DB は変更・複製していません。"
+            )
+        initial_migration(state)
+        if (
+            inspect_startup_databases(
+                paths, legacy_database_path, meter_requires_migration=meter_requires_migration
+            )
+            != StartupDatabaseState.READY
+        ):
+            raise StartupDatabaseError(
+                f"初回移行後の DB の状態が通常起動になりませんでした: {source}\n"
+                + _RECOVERY_GUIDANCE
+            )
+        return
     if state == StartupDatabaseState.NEW:
         try:
             create_database(paths.common_db_path)

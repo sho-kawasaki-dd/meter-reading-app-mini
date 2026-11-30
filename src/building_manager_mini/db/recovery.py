@@ -462,7 +462,10 @@ def cancel_unpublished_initial_migration(
     safety_root: Path,
     databases: Mapping[str, RegisteredDatabase],
 ) -> bool:
-    """公開競合で中止した初回移行の記録を解除し、競合先の DB には触れない。"""
+    """旧保存先からの初回複製が公開競合で中止した記録を解除し、競合先の DB には触れない。
+
+    共通 DB・検針 DB がともに元々不存在だった記録だけを対象とする。
+    """
     try:
         pending_path.lstat()
     except FileNotFoundError:
@@ -476,28 +479,13 @@ def cancel_unpublished_initial_migration(
         if (
             record.operation_kind != "initial_migration"
             or record.stage not in {"prepared", "applying"}
-            or {target.database_id for target in record.targets if target.modified}
-            != {"meter-reading"}
+            or {target.database_id for target in record.targets} != {"common", "meter-reading"}
+            or any(target.existed for target in record.targets)
         ):
-            raise ValueError("公開前の新規検針移行以外は取り消せません。")
-        expected_snapshots = {
-            f"{target.database_id}.db" for target in record.targets if target.existed
-        }
-        if {path.name for path in safety_directory.iterdir()} != expected_snapshots:
+            raise ValueError("両 DB が不存在の旧保存先からの初回複製以外は取り消せません。")
+        if any(safety_directory.iterdir()):
             raise ValueError("公開前移行の保全先に不明なファイルがあります。")
-        if record.automatic_backup_path is not None:
-            _regular_file(Path(record.automatic_backup_path))
         pending_path.unlink()
-        for target in record.targets:
-            if target.safety_path is not None:
-                try:
-                    _remove_regular_if_present(Path(target.safety_path))
-                except (OSError, ValueError):
-                    logger.warning(
-                        "中止した移行の保全ファイルを削除できません: %s",
-                        target.safety_path,
-                        exc_info=True,
-                    )
         try:
             safety_directory.rmdir()
         except OSError:

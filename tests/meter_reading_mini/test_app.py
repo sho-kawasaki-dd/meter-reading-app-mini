@@ -27,18 +27,20 @@ from building_manager_mini.paths import (
     LEGACY_DATA_DIR_ENV,
     AppPaths,
     StartupPaths,
+    ensure_dirs,
     resolve_paths,
 )
 from building_manager_mini.settings import load_ui_settings
 from building_manager_mini.startup import register_recovery_databases
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from meter_reading_mini import app as app_module
-from meter_reading_mini.core.errors import ValidationError
+from meter_reading_mini.core.errors import MigrationError, ValidationError
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db import migrations
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, open_database
+from meter_reading_mini.runtime import MeterRuntimeDependencies
 from meter_reading_mini.ui.display_settings import DisplaySettings
 from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
@@ -897,8 +899,6 @@ def test_legacy_environment_error_is_explained_without_stderr(
 @pytest.mark.parametrize(
     ("source_application", "current_version", "legacy_version", "expected_detail"),
     [
-        (None, None, 6, "PR ②b"),
-        (None, 1, None, "PR ②b"),
         (None, 7, None, "共通 DB がありません"),
         ("other-app", None, 6, "旧単体復元"),
         ("other-app", 6, None, "共通 DB があるのに"),
@@ -948,6 +948,152 @@ def test_meter_selection_rejects_states_without_touching_databases(
     assert len(errors) == 1 and expected_detail in errors[0]
     assert database_files() == before
     assert not (old_database_path.parent / "meter_reading.lock").exists()
+    assert not paths.recovery_pending_path.exists()
+
+
+def _create_v6_database_with_staff(path: Path) -> None:
+    _create_meter_database(path, 6)
+    with closing(connect(path)) as connection:
+        connection.executemany(
+            "INSERT INTO staff (id, name, is_active) VALUES (?, ?, ?)",
+            [(1, "担当A", 1), (5, "無効担当", 0)],
+        )
+
+
+def _common_staff_state(
+    paths: AppPaths,
+) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
+    with closing(connect_readonly(paths.common_db_path)) as common:
+        staff = common.execute(
+            "SELECT display_name, is_active FROM staff ORDER BY display_name"
+        ).fetchall()
+        mapping = common.execute(
+            "SELECT source_application, legacy_staff_id FROM staff_legacy_id_map ORDER BY 2"
+        ).fetchall()
+    return staff, mapping
+
+
+@pytest.mark.parametrize("from_legacy_path", [False, True])
+def test_meter_selection_migrates_unmigrated_database_once(
+    tmp_path: Path, qapp: QApplication, monkeypatch: pytest.MonkeyPatch, from_legacy_path: bool
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "new")
+    old_database_path = tmp_path / "old" / "meter_reading.db"
+    source = old_database_path if from_legacy_path else paths.db_path
+    _create_v6_database_with_staff(source)
+    monkeypatch.setattr(
+        app_module,
+        "resolve_startup_paths",
+        lambda env: StartupPaths(paths, old_database_path),
+    )
+    source_files = {path: path.read_bytes() for path in source.parent.rglob("*") if path.is_file()}
+    completed: list[tuple[Path | None, Path | None]] = []
+
+    def run() -> int:
+        return run_meter_host(
+            lock_factory=lambda _path: FakeLock([]),
+            install_guard_factory=lambda: None,
+            logging_configurator=lambda *, log_dir: None,
+            event_loop_runner=lambda _application: 0,
+            startup_error_notifier=lambda error: pytest.fail(str(error)),
+            migration_notifier=lambda legacy, backup: completed.append((legacy, backup)),
+            legacy_lock_factory=lambda _path: FakeLock([]),
+        )
+
+    assert run() == app_module.STARTUP_SUCCESS
+
+    expected_state = (
+        [("担当A", 1), ("無効担当", 0)],
+        [("meter-reading", 1), ("meter-reading", 5)],
+    )
+    assert _common_staff_state(paths) == expected_state
+    with closing(connect_readonly(paths.db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    if from_legacy_path:
+        assert completed == [(old_database_path, None)]
+        assert {
+            path: path.read_bytes() for path in source.parent.rglob("*") if path.is_file()
+        } == source_files
+        assert not list(paths.backup_root.glob("initial-migration-*"))
+    else:
+        [(legacy_source, backup)] = completed
+        assert legacy_source is None
+        assert backup is not None and backup.parent == paths.backup_root
+        assert backup.is_file()
+    common_after_first_run = paths.common_db_path.read_bytes()
+
+    assert run() == app_module.STARTUP_SUCCESS
+    assert len(completed) == 1
+    assert _common_staff_state(paths) == expected_state
+    assert paths.common_db_path.read_bytes() == common_after_first_run
+    assert not paths.recovery_pending_path.exists()
+
+
+def test_meter_selection_stops_without_changes_when_legacy_copy_is_declined(
+    tmp_path: Path, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "new")
+    old_database_path = tmp_path / "old" / "meter_reading.db"
+    _create_v6_database_with_staff(old_database_path)
+    monkeypatch.setattr(
+        app_module,
+        "resolve_startup_paths",
+        lambda env: StartupPaths(paths, old_database_path),
+    )
+    errors: list[str] = []
+
+    result = run_meter_host(
+        lock_factory=lambda _path: FakeLock([]),
+        install_guard_factory=lambda: None,
+        logging_configurator=lambda *, log_dir: None,
+        startup_error_notifier=lambda error: errors.append(str(error)),
+        legacy_copy_confirmer=lambda _source: False,
+        legacy_lock_factory=lambda _path: FakeLock([]),
+        database_opener=lambda *args, **kwargs: pytest.fail("取消後に検針 DB を開きました"),
+    )
+
+    assert result == app_module.STARTUP_FAILURE
+    assert len(errors) == 1 and "初回移行を取り消しました" in errors[0]
+    assert not paths.db_path.exists()
+    assert not paths.common_db_path.exists()
+    assert not paths.recovery_pending_path.exists()
+
+
+def test_common_settings_entry_runs_the_same_initial_migration(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "new")
+    ensure_dirs(paths)
+    _create_v6_database_with_staff(paths.db_path)
+    completed: list[tuple[Path | None, Path | None]] = []
+    dependencies = MeterRuntimeDependencies(
+        migration_notifier=lambda legacy, backup: completed.append((legacy, backup)),
+        legacy_lock_factory=lambda _path: FakeLock([]),
+    )
+    registration = app_module.register_application(dependencies)
+
+    registration.prepare_common_settings(paths, None)
+
+    assert len(completed) == 1
+    assert _common_staff_state(paths)[0] == [("担当A", 1), ("無効担当", 0)]
+    with closing(connect_readonly(paths.db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+
+
+def test_common_settings_entry_does_not_create_common_database_when_migration_fails(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "new")
+    ensure_dirs(paths)
+    _create_v6_database_with_staff(paths.db_path)
+    with closing(connect(paths.db_path)) as connection:
+        connection.execute("UPDATE staff SET name = '担当A ' WHERE id = 5")
+    registration = app_module.register_application(
+        MeterRuntimeDependencies(legacy_lock_factory=lambda _path: FakeLock([]))
+    )
+
+    with pytest.raises(MigrationError, match="重複"):
+        registration.prepare_common_settings(paths, None)
+
+    assert not paths.common_db_path.exists()
     assert not paths.recovery_pending_path.exists()
 
 

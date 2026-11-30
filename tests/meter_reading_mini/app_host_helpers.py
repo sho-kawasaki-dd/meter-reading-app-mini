@@ -26,7 +26,11 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
         display_settings_loader=app.load_display_settings,
         display_settings_applier=app.apply_display_settings,
         backup_service_factory=app.BackupRestoreService,
+        legacy_copy_confirmer=overrides.get("legacy_copy_confirmer", lambda _source: True),
+        migration_notifier=overrides.get("migration_notifier", lambda _legacy, _backup: None),
     )
+    if "legacy_lock_factory" in overrides:
+        runtime_dependencies.legacy_lock_factory = overrides["legacy_lock_factory"]
     dependencies = HostDependencies(
         environment=os.environ,
         path_resolver=app.resolve_startup_paths,

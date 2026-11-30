@@ -27,8 +27,8 @@
 | PR | ブランチ | 範囲 (3 章の分割) | 主な受入条件 (2 章) | 状況 |
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
-| ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (#84 の必須 CI 成功。マージ待ち) |
-| ②b | 未作成 | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | 未着手 (②a マージ後に着手。タスクは「PR ②b のタスク」の A〜E。旧保存先複製の中断記録接続のみ #83 で先行) |
+| ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
+| ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功。マージ待ち) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
@@ -149,7 +149,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 
 ### PR ②b のタスク
 
-範囲は 2 章の ①-5、③-1 の移行 2 行 (②a の暫定中止の置換)・③-2、② の初回移行経路とする。ブランチは `feature/bm-phase2-initial-migration` (予定)。各タスクは実装と対象テストの成功を確認してからチェックする。
+範囲は 2 章の ①-5、③-1 の移行 2 行 (②a の暫定中止の置換)・③-2、② の初回移行経路とする。ブランチは `feature/bm-phase2-initial-migration`。各タスクは実装と対象テストの成功を確認してからチェックする。
 
 #### 0. 着手条件と方針
 
@@ -161,39 +161,49 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 
 #### A. 移行候補を作る (DB 非公開の純粋な処理)
 
-- [ ] 検針 `db` に、旧 DB (v1〜v6) を読取専用で開き、版・スキーマ・SQLite 整合性を検査してから一時ディレクトリへ backup API で複製し、`migrate_schema` で v6 まで段階移行する関数を作る。v7 以上・未対応版・スキーマ不正は既存の例外で拒否する。原本と一時候補以外に書き込まないことをテストする。
-- [ ] v6 候補から旧 `staff` 全件 (無効者・未参照者を含む: ID・氏名・有効状態) と `meter_app_settings` の `app.timezone.v1` を読み出す関数を作る。タイムゾーンは未設定なら `Asia/Tokyo` とし、不正な値は移行失敗とする。旧氏名の前後空白除去後の空・重複を、この段階で検出して理由付きで拒否する。
-- [ ] 共通 `db` の [settings_repository.py](../../src/building_manager_mini/db/settings_repository.py) に、旧 ID 対応表の追加・参照 (`source_application`・`source_database_id` 単位の一覧と `meter-reading` の移行記録有無) を追加する。共通 Service / Repository は担当者・対応表・タイムゾーンを 1 トランザクションで登録できるようにし、失敗時はロールバックする。
-- [ ] 組み立て層で、系統 UUID と旧 ID ごとの担当者 UUID を発行し、一時ディレクトリに共通 DB 候補 (v1 スキーマ・担当者・`staff_legacy_id_map`・タイムゾーン) を作る。続けて v6 候補に [migrate_v6_to_v7](../../src/meter_reading_mini/db/migrations.py) を同じ系統 UUID と対応表で適用する。
-- [ ] 両候補を再オープンして検査する: 各 DB の版別スキーマ・業務整合性、訂正記録の `staff_id` がすべて共通担当者に存在すること、対応表が旧 `staff` 全件と 1 対 1 で一致すること、`meter_app_metadata.source_series_id` と対応表の `source_database_id` が一致すること。この DB 間参照検査は完了時の `validate_set` でも再利用する。
-- [ ] 候補作成のテストを追加する: v1〜v6 の各版から作った候補が、新規作成した v7・共通 v1 と同じスキーマになること。業務行・`staff_name`・`updated_by`・監査署名が変わらないこと。無効者・未参照者も移行されること。タイムゾーンの継承・未設定時の既定・不正値の拒否。氏名の空・重複の拒否。どの失敗でも原本が変わらず一時ディレクトリが残らないこと。
+- [x] 検針 `db` に、旧 DB (v1〜v6) を読取専用で開き、版・スキーマ・SQLite 整合性を検査してから一時ディレクトリへ backup API で複製し、`migrate_schema` で v6 まで段階移行する関数を作る。v7 以上・未対応版・スキーマ不正は既存の例外で拒否する。原本と一時候補以外に書き込まないことをテストする。
+- [x] v6 候補から旧 `staff` 全件 (無効者・未参照者を含む: ID・氏名・有効状態) と `meter_app_settings` の `app.timezone.v1` を読み出す関数を作る。タイムゾーンは未設定なら `Asia/Tokyo` とし、不正な値は移行失敗とする。旧氏名の前後空白除去後の空・重複を、この段階で検出して理由付きで拒否する。
+- [x] 共通 `db` の [settings_repository.py](../../src/building_manager_mini/db/settings_repository.py) に、旧 ID 対応表の追加・参照 (`source_application`・`source_database_id` 単位の一覧と `meter-reading` の移行記録有無) を追加する。共通 Service / Repository は担当者・対応表・タイムゾーンを 1 トランザクションで登録できるようにし、失敗時はロールバックする。
+- [x] 組み立て層で、系統 UUID と旧 ID ごとの担当者 UUID を発行し、一時ディレクトリに共通 DB 候補 (v1 スキーマ・担当者・`staff_legacy_id_map`・タイムゾーン) を作る。続けて v6 候補に [migrate_v6_to_v7](../../src/meter_reading_mini/db/migrations.py) を同じ系統 UUID と対応表で適用する。
+- [x] 両候補を再オープンして検査する: 各 DB の版別スキーマ・業務整合性、訂正記録の `staff_id` がすべて共通担当者に存在すること、対応表が旧 `staff` 全件と 1 対 1 で一致すること、`meter_app_metadata.source_series_id` と対応表の `source_database_id` が一致すること。この DB 間参照検査は完了時の `validate_set` でも再利用する。
+- [x] 候補作成のテストを追加する: v1〜v6 の各版から作った候補が、新規作成した v7・共通 v1 と同じスキーマになること。業務行・`staff_name`・`updated_by`・監査署名が変わらないこと。無効者・未参照者も移行されること。タイムゾーンの継承・未設定時の既定・不正値の拒否。氏名の空・重複の拒否。どの失敗でも原本が変わらず一時ディレクトリが残らないこと。
+
+A の検証記録 (Windows ローカル): [候補作成](../../src/meter_reading_mini/initial_migration.py) は、[旧 DB の複製・設定読取](../../src/meter_reading_mini/db/legacy_migration.py) と共通設定登録を組み合わせ、検査済みの候補を一時領域の寿命内だけ返す。候補と反映後の DB に同じ `validate_set` を使用できる。v1〜v6・確定済み WAL の移行、原本・旧バックアップの不変、一時領域の清掃、参照切れ・業務値不正の拒否、担当者対応表とタイムゾーンのロールバックを含む対象 269 件が成功した。現行 DB への公開・復旧および起動への接続は B・C で実施する。
 
 #### B. 保全・反映・完了を復旧基盤へ接続する
 
-- [ ] [recovery.py](../../src/building_manager_mini/db/recovery.py) の初回移行を、変更対象 `common`・`meter-reading` の 2 DB に対応させる。`cancel_unpublished_initial_migration` は、旧保存先からの複製で両 DB とも元々不存在の記録だけを取消対象に広げる。それ以外の記録・段階での取消は従来どおり拒否する。記録の検査・取消・巻き戻しの各テストを 2 DB 版に更新する。
-- [ ] Phase 1 新ルート v1〜v6 の経路: 候補の作成・検査後に、全体ロック下で検針・共通 DB の接続がないことを確認し、`prepare_operation` (`initial_migration`) で旧検針単体 DB を自動保全する (共通 DB は不存在と記録)。`mark_operation_applying` の後、共通 DB を公開 → 検針 DB を置換する。置換の前に現行検針 DB のチェックポイントを取り、`-wal`・`-shm`・`-journal` の除去を確認する。`complete_operation` で両 DB と DB 間参照を検査してから記録を解除する。
-- [ ] 旧保存先からの複製経路: [legacy_migration.py](../../src/meter_reading_mini/db/legacy_migration.py) の `_copy_and_validate` における v1〜v6 の `UnmigratedDatabaseError` 中止を、A の候補作成へ置き換える。旧ロック取得・探索条件・原本非変更の Phase 1 契約は維持する。両 DB とも不存在のため自動保全は作らない。公開は 2 DB とも `os.link` で行い、どちらかが公開時に既存なら取消して両方を元の状態に戻す。旧保存先の DB が v7 以上の場合は、共通 DB のない v7 (判定表の異常行) を作らないよう、複製せずに中止する。
-- [ ] 自動保全・反映・完了のいずれかで失敗した場合、反映済みの DB を含めて全対象を保全時点へ戻すことを確認する。巻き戻しができない場合は通常起動を禁止し、対象・保全先・手順を表示する。
+- [x] [recovery.py](../../src/building_manager_mini/db/recovery.py) の初回移行を、変更対象 `common`・`meter-reading` の 2 DB に対応させる。`cancel_unpublished_initial_migration` は、旧保存先からの複製で両 DB とも元々不存在の記録だけを取消対象に広げる。それ以外の記録・段階での取消は従来どおり拒否する。記録の検査・取消・巻き戻しの各テストを 2 DB 版に更新する。
+- [x] Phase 1 新ルート v1〜v6 の経路: 候補の作成・検査後に、全体ロック下で検針・共通 DB の接続がないことを確認し、`prepare_operation` (`initial_migration`) で旧検針単体 DB を自動保全する (共通 DB は不存在と記録)。`mark_operation_applying` の後、共通 DB を公開 → 検針 DB を置換する。置換の前に現行検針 DB のチェックポイントを取り、`-wal`・`-shm`・`-journal` の除去を確認する。`complete_operation` で両 DB と DB 間参照を検査してから記録を解除する。
+- [x] 旧保存先からの複製経路: [legacy_migration.py](../../src/meter_reading_mini/db/legacy_migration.py) の `_copy_and_validate` における v1〜v6 の `UnmigratedDatabaseError` 中止を、A の候補作成へ置き換える。旧ロック取得・探索条件・原本非変更の Phase 1 契約は維持する。両 DB とも不存在のため自動保全は作らない。公開は 2 DB とも `os.link` で行い、どちらかが公開時に既存なら取消して両方を元の状態に戻す。旧保存先の DB が v7 以上の場合は、共通 DB のない v7 (判定表の異常行) を作らないよう、複製せずに中止する。
+- [x] 自動保全・反映・完了のいずれかで失敗した場合、反映済みの DB を含めて全対象を保全時点へ戻すことを確認する。巻き戻しができない場合は通常起動を禁止し、対象・保全先・手順を表示する。
+
+B の検証記録 (Windows ローカル): 候補作成と反映手順を、検針の組み立て層 [initial_migration.py](../../src/meter_reading_mini/initial_migration.py) に集約した (A の候補作成もここへ移動し、`runtime.py` の公開名は変えず参照だけを置き換えた)。`migrate_current_root_database` は新ルート経路、`migrate_legacy_root_database` は旧保存先経路で、どちらも `prepare_operation` → `mark_operation_applying` → 公開 → `complete_operation` の順に進み、いずれかの段階の失敗で `recover_pending` により全対象を保全時点へ戻す。戻せない場合は `PendingRecoveryError` を送出し、記録と保全を残す。旧保存先経路の公開は `os.link` で共通 DB → 検針 DB の順とし、候補側の名前を除いて単独ファイルにする (リンク数 1 を要求する完了検査のため)。競合時は公開済みの側を除去してから記録を取り消す。移行前の v1〜v6 DB を保全・巻き戻し・復旧後に検査できるよう、[validate_meter_reading_database](../../src/meter_reading_mini/runtime.py) は v7 未満では v6 までの経路・事前検査だけを確認する。新ルート経路の失敗 5 箇所 (進行中更新・チェックポイント・共通 DB 公開・検針 DB 置換・完了検査)、旧保存先経路の失敗 3 箇所 (進行中更新・公開・完了検査)、巻き戻し不能、旧 DB が v7 以上の拒否、競合の取消、保全準備の失敗を `tests/meter_reading_mini/test_initial_migration.py`・`test_legacy_migration.py`・`tests/building_manager_mini/test_recovery.py` で検証した。起動経路・共通設定の入口への接続と通知は C、子プロセス強制終了の実入口試験は D に残す。`uv run pytest --cov` は 2,091 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合 94%、検針 `core` 96%・`db` 91%、共通 `core` 98%・`db` 91% で、Ruff・Pyright も成功した。
 
 #### C. 起動経路と DB 状態判定へ接続する
 
-- [ ] ②a で暫定中止にした移行 2 行 (共通なし＋新ルート v1〜v6、共通なし＋新ルートなし＋旧保存先あり) を、B の移行手順へ置き換える。異常 4 行 (共通なし＋v7、共通あり＋検針なし＋移行記録あり、共通あり＋旧保存先あり、共通あり＋v1〜v6) の中止は維持する。
-- [ ] ②a D で追加した登録契約の `prepare_common_settings` を、共通入口からも初回移行を要求する処理へ接続する (共通基盤は検針の実装を import しない)。共通設定を開く前に状態判定を行い、移行行なら検針の登録経由で同じ移行手順を実行してから画面を開く。移行に失敗した場合は共通設定画面を開かず、共通 DB を作成しない。
-- [ ] 移行の前後を利用者に知らせる。旧保存先からの複製では開始前に確認を表示し、取消時は DB を作成・変更せずに中止する。完了時は、旧 DB と旧バックアップを変更していないこと、以後の旧版入力が反映されないこと、(新ルート経路では) 自動保全先を通知する。失敗時は理由・原本が変わっていないこと・再試行手順を表示する。
-- [ ] 移行完了後の再起動で、状態判定が通常起動になり、UUID・対応表・系統 UUID が増えないことを確認する。②a で中止に変えた旧保存先複製・起動のテストを、移行成功の期待へ戻して更新する。
+- [x] ②a で暫定中止にした移行 2 行 (共通なし＋新ルート v1〜v6、共通なし＋新ルートなし＋旧保存先あり) を、B の移行手順へ置き換える。異常 4 行 (共通なし＋v7、共通あり＋検針なし＋移行記録あり、共通あり＋旧保存先あり、共通あり＋v1〜v6) の中止は維持する。
+- [x] ②a D で追加した登録契約の `prepare_common_settings` を、共通入口からも初回移行を要求する処理へ接続する (共通基盤は検針の実装を import しない)。共通設定を開く前に状態判定を行い、移行行なら検針の登録経由で同じ移行手順を実行してから画面を開く。移行に失敗した場合は共通設定画面を開かず、共通 DB を作成しない。
+- [x] 移行の前後を利用者に知らせる。旧保存先からの複製では開始前に確認を表示し、取消時は DB を作成・変更せずに中止する。完了時は、旧 DB と旧バックアップを変更していないこと、以後の旧版入力が反映されないこと、(新ルート経路では) 自動保全先を通知する。失敗時は理由・原本が変わっていないこと・再試行手順を表示する。
+- [x] 移行完了後の再起動で、状態判定が通常起動になり、UUID・対応表・系統 UUID が増えないことを確認する。②a で中止に変えた旧保存先複製・起動のテストを、移行成功の期待へ戻して更新する。
+
+C の検証記録 (Windows ローカル): 共通起動層の [prepare_common_database](../../src/building_manager_mini/startup.py) は、移行行 (新ルート v1〜v6・旧保存先 v1〜v6) の状態だけを `initial_migration` コールバックへ渡し、完了後に状態を再判定して通常起動でなければ中止する。コールバック未登録の場合は従来どおり DB を変更せず中止する。検針側は [run_initial_migration](../../src/meter_reading_mini/initial_migration.py) で B の `migrate_current_root_database`・`migrate_legacy_root_database` を呼び、[runtime.py](../../src/meter_reading_mini/runtime.py) の `prepare_meter_common_database` を検針選択 (`open_screen`) と登録契約の `prepare_common_settings` (共通設定の入口) の両方へ接続した。確認・完了通知は [initial_migration_dialogs.py](../../src/meter_reading_mini/ui/initial_migration_dialogs.py) に置き、`MeterRuntimeDependencies` から差し替えられる。旧保存先の複製は開始前に確認し、取消時は DB・記録を作らない。失敗時は理由に「原本の状態」と再試行手順を付けて通知し、共通設定画面を開かず共通 DB も作らない。移行行の起動・共通設定入口・取消・失敗・再起動後の不変を `tests/meter_reading_mini/test_app.py`・`test_initial_migration.py`・`test_common_settings_integration.py`・`tests/building_manager_mini/test_startup.py` で検証した。`uv run pytest --cov` は 2,102 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合 94%、Ruff・Pyright も成功した。子プロセスの強制終了試験は D、exe 検証と PR は E に残す。
 
 #### D. 中断・失敗時の実入口試験
 
-- [ ] 子プロセスを強制終了する試験を、新ルート経路と旧保存先経路の両方で追加する。終了させる時点: 自動保全確定前 (新ルート経路)、進行中記録確定直後、共通 DB 公開直後 (1 DB 反映直後)、検針 DB 反映後の最終検査前、起動時の復旧途中。いずれも共通入口からの再起動で、両 DB の内容・存在状態・残存 WAL 除去が操作前と一致すること、復旧完了前に業務画面と共通設定画面が開かないことを確認する。
-- [ ] 保全の破損 (SHA-256・サイズの不一致)・記録の破損では通常起動せず、記録と保全が残ることを確認する。公開時の競合と、候補作成・検査の各失敗では原本が変わらないことを確認する。
+- [x] 子プロセスを強制終了する試験を、新ルート経路と旧保存先経路の両方で追加する。終了させる時点: 自動保全確定前 (新ルート経路)、進行中記録確定直後、共通 DB 公開直後 (1 DB 反映直後)、検針 DB 反映後の最終検査前、起動時の復旧途中。いずれも共通入口からの再起動で、両 DB の内容・存在状態・残存 WAL 除去が操作前と一致すること、復旧完了前に業務画面と共通設定画面が開かないことを確認する。
+- [x] 保全の破損 (SHA-256・サイズの不一致)・記録の破損では通常起動せず、記録と保全が残ることを確認する。公開時の競合と、候補作成・検査の各失敗では原本が変わらないことを確認する。
+
+D の検証記録 (Windows ローカル): [test_initial_migration_process.py](../../tests/meter_reading_mini/test_initial_migration_process.py) が、共通入口 (`building_manager_mini` の `__main__`) を子プロセスで起動し、移行の各段階で `os._exit` により強制終了する。新ルート経路は自動保全確定直後・進行中記録確定直後・共通 DB 公開直後・完了検査直前、旧保存先経路は後ろ 3 点で終了し、各時点で記録・両 DB の存在状態が狙った段階であることを確認した上で、アプリ選択画面だけの再起動で操作前の内容 (`iterdump` 一致)・副ファイルなし・記録と保全の清掃・旧 DB の不変を確認する。続けて検針を選択して移行が完了することも確認した。起動時の復旧途中 (共通 DB の除去直後) の強制終了は両経路で行い、QApplication 生成前 (画面を開く前) に終了すること、再々起動で復旧が完了することを確認した。保全の 1 バイト改変・1 バイト切詰め・中断記録の破損は、起動を禁止して (終了コード 1、QApplication 未生成) 記録・保全・両 DB を変更せず、元の内容へ戻すと次の起動で復旧できることを確認した。候補作成の失敗 (旧氏名の重複) は両経路で原本が変わらず DB・記録・一時領域が作られないこと、旧保存先経路の公開競合は競合先の DB を保持し旧 DB が変わらないことを確認した。対象 15 件が成功し、Ruff・Pyright も成功した。自動保全確定直後 (中断記録の確定前) の強制終了では、記録のない保全ディレクトリと自動保全 `.db` が残るが、復旧対象ではなく再実行は成功する。
 
 #### E. 品質ゲート・配布検証・PR
 
-- [ ] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
+- [x] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新ルート v6 DB と旧保存先 v1〜v6 DB からの移行 (検針選択・共通設定の両入口から)、移行後の担当者一覧 (無効者を含む)・過去記録の表示名・タイムゾーン、自動保全 `.db` の作成、旧 DB と旧バックアップの不変、再起動時に再移行されないこと、異常状態での中止。
 - [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
+
+E の検証記録 (Windows ローカル): 層境界テスト ([test_contract_boundaries.py](../../tests/meter_reading_mini/test_contract_boundaries.py)) に、組み立て層の [initial_migration.py](../../src/meter_reading_mini/initial_migration.py) が `ui`・PySide6 を import しないことと、壁時計を直接呼ばないことを追加した (検針 `core`・`db` → 共通基盤の import 禁止、共通基盤 → 検針・Qt の import 禁止は既存の検査で維持)。配布許可リスト `packaging/source-files.txt` に未登録だった `test_initial_migration_process.py` を追加し、`test_distribution_build.py` が成功した (新規ソースは src 配下で、spec・`bundle-files.txt` の追加は不要)。Ruff の検査・整形確認と Pyright (0 件) が成功し、`uv run pytest --cov` は 2,118 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。各カバレッジゲートは検針 `core` 96%・`db` 91%、共通 `paths.py` 95%・`entrypoint.py` 97%・`launcher.py` 100%・`settings.py` 95%・`core` 98%・`db` 91% で 90% 以上。Windows exe は新しい出力先 (`dist/pyinstaller/meter-reading-mini-5f39dff3…`) へ再ビルドし、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の旧「未移行で中止」の検証を次の内容へ置き換えて全項目成功した。(1) 旧保存先 v6 DB (担当者 2 名 [無効者を含む]・タイムゾーン `America/New_York`) を、アプリ選択画面の「開く」から確認ダイアログ → 移行 → 完了通知で移行し、検針 v7・共通 v1・担当者・対応表と系統 UUID の一致・タイムゾーン・旧 DB の SHA-256 不変・旧保存先の副ファイルなし・自動保全 `.db` なしを確認した。(2) 再起動で担当者 UUID・対応表・系統 UUID が変化せず、確認ダイアログも出ないことを確認した。(3) 新ルート v6 DB を、アプリ選択画面の「共通設定」から移行し (確認なし)、移行前の v6 DB が `backups/initial-migration-*.db` に 1 件保全されること、共通設定画面が開くこと、再起動後の検針画面でタイムゾーンが継承されることを確認した。(4) 共通 DB なし＋v7 は共通 DB を作成せず通知して中止することを確認した。既存の新規環境・バックアップ・復元・タイムゾーン等の検証も引き続き成功した。PR #85 の必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) も成功した。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎを記載した。2 章の ①-5・③-1・③-2 を受入条件と照合してチェックした。② の初回移行経路は本 PR で満たしたが、②-2 の ZIP 部分と組復元は③・④に残るため、② の各項目は未チェックとする。
 
 ### PR ③ のタスク
 
@@ -351,7 +361,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 - [x] 共通 DB 初版に UUID 主キーの担当者 (一意な氏名・有効状態・任意の差出人)、旧 ID 対応表、業務タイムゾーンを設ける。対応表は `(取得元アプリ, 取得元 DB の UUID, 旧整数 ID)` を一意にし、共通担当者への外部キーを検査する。差出人は前後空白を除去し、空欄または 254 文字以下で `@` が 1 つの ASCII アドレスに限る (大文字・小文字は正規化せず保持)。ローカル部は 1〜64 文字とし、ローカル部・ドメインとも先頭・末尾・連続する `.` を拒否する。ドメインには `.` を含め、空白・制御文字・`, ; < > " ' ( ) [ ] \` を含む値、表示名形式、日本語ドメインは拒否する。同一アドレスの複数担当者への登録は許可する。DB ごとにスキーマ版を独立管理する。
 - [ ] 共通 DB の DDL と版別検査定義を作り、配布用 spec・`bundle-files.txt`・`source-files.txt`・ビルド・exe 検証にも追加する。収録一覧と実パッケージの一致をテストする。また `building_manager_mini/core`・`db` の層境界検査 (`ui → core → db`・Qt 非依存・壁時計直呼び出し禁止) と CI の 90% カバレッジゲート (`settings.py`・`core/*`・`db/*`) を追加する。
 - [x] 検針の [v6 スキーマ](../../src/meter_reading_mini/db/schema_v6.sql) を凍結し、[移行・版別検査](../../src/meter_reading_mini/db/migrations.py) に v7 を追加する。新規作成と段階移行の到達スキーマを一致させる。検針 DB v7 の系統 UUID は専用 1 行メタ表 `meter_app_metadata(singleton=1, source_series_id)` に保持し、純粋な新規 v7 DB では行を作らず、v6 以前からの初回移行または旧単体復元時にのみ記録する。DB 上の UUID 化対象列は `assignment_calculation_corrections.staff_id` (`TEXT NOT NULL` + UUID 形式検査) とする。v6 → v7 移行は系統 UUID と旧 ID→UUID 対応表を外部注入する専用手順とし、既存の単体 `open_database()` による v6 以前の自動 `pre-migrate` 移行は無効化する。旧担当者表とタイムゾーン設定を現行マスタとして残さず、`meter_app_settings` から `app.timezone.v1` を削除し、`bootstrap_default_settings` の初期投入対象からも外す。`db/restore.py` の旧 `staff` 件数参照を置換する。配布用 spec・DDL 収録一覧・ビルド・exe 検証にも新旧スキーマを反映する。
-- [ ] 初回移行は一時候補で全担当者 (無効者を含む) と全参照を照合する。新規環境では旧担当者ごとに UUID を割り当て、氏名・有効状態を保って共通 DB へ登録し、対応表を作る。氏名で統合せず、記録時の `staff_name`・`updated_by`、検針結果・監査署名は書き換えない。タイムゾーンは旧設定を継承し、未設定時だけ `Asia/Tokyo` とする。不正な設定や参照切れは移行失敗として通知する。
+- [x] 初回移行は一時候補で全担当者 (無効者を含む) と全参照を照合する。新規環境では旧担当者ごとに UUID を割り当て、氏名・有効状態を保って共通 DB へ登録し、対応表を作る。氏名で統合せず、記録時の `staff_name`・`updated_by`、検針結果・監査署名は書き換えない。タイムゾーンは旧設定を継承し、未設定時だけ `Asia/Tokyo` とする。不正な設定や参照切れは移行失敗として通知する。
 - [x] 検針 `core` は自身の `StaffRepository` Protocol を維持して `building_manager_mini` への依存を増やさず (`test_contract_boundaries.py` の境界を維持)、[app_context.py](../../src/meter_reading_mini/app_context.py) の組み立て層で共通 DB の読取専用接続 (`mode=ro` / `PRAGMA query_only = ON`) を使う Repository 実装を注入する。担当者・タイムゾーンの共通 Service / Repository は共通基盤へ置き、検針側の担当者マスタ画面・更新処理は共通設定への案内に置き換える。検針 Service は業務操作で共通 DB に書き込まない。
 
 ### ② 中断しても戻せる反映処理を先に作る
@@ -363,7 +373,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 
 ### ③ 初回起動と共通設定に接続する
 
-- [ ] 起動時の DB 状態判定を次の表で統一し、存在確認失敗や移行済み DB の片側欠損を新規導入とみなさない。
+- [x] 起動時の DB 状態判定を次の表で統一し、存在確認失敗や移行済み DB の片側欠損を新規導入とみなさない。
 
 | `common.db` | 新ルート `meter_reading.db` | 旧保存先 `meter_reading.db` | 扱い |
 | --- | --- | --- | --- |
@@ -376,7 +386,7 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 | あり | あり (v1〜v6) | 不問 | 未移行不整合 (異常)。自動移行せずエラーを表示して中止。 |
 | あり | あり (v7) | 不問 | 通常起動。再起動で UUID や対応表が増えないことを保証する。 |
 
-- [ ] 初期化／移行の完了まで編集を許可せず、旧 DB の探索条件・ロック・非破壊の複製は Phase 1 の契約を維持する。
+- [x] 初期化／移行の完了まで編集を許可せず、旧 DB の探索条件・ロック・非破壊の複製は Phase 1 の契約を維持する。
 - [x] 共通設定画面を共通入口と検針の既存入口 (マスタ管理の担当者タブ、設定ダイアログの業務タイムゾーン欄) から開けるようにする。担当者の追加・改名・有効化／無効化・差出人の編集は共通 DB だけに保存し、保存完了時は開いている検針画面 (担当者コンボ・タイムゾーン表示等) へ即時再読込を通知する。氏名は一意に保ち、選択欄 (`StaffComboBox` 等) は氏名のみ表示 (旧 `[ID: ...]` 表記を削除)、マスタ詳細にはコピー可能な UUID を表示する。過去記録の表示名は変えず、無効者は新規記録の選択肢に出さない。
 - [x] 検針の担当者参照と保存直前検査を共通 DB へ切り替える。直接入力・スマホ取込確定・計算設定の訂正・交換登録・交換履歴の編集・直前選択の記憶まで UUID を一貫して扱い、整数変換を残さない。担当者の編集画面は共通設定へ案内する。
 - [x] 検針の予定生成・締め・集計・画面表示を共通の業務タイムゾーン参照へ接続する。Repository / Service には提供関数で注入し、業務操作の開始時に読んだ値をその操作中は固定する。検針 DB では `planned_readings`・`reading_transactions`・`measurement_definitions`・`meter_assignments`・`replacement_events`・`replacement_boundaries`・`aggregation_formula_versions` のいずれかに行がある、または `reading_cycle_schedule_defaults`・`reading_session_release_offsets` に初期既定 (`0001-01-01`) 以外の行がある場合に「依存データあり」と判定する。登録アプリのいずれかに依存データがあれば変更を拒否する。未作成以外の検査不能・未移行は変更拒否とし、DB がない場合だけ「データなし」と判定する。通常の業務操作は検針 DB のみ、共通設定編集は共通 DB のみを書き込む。
