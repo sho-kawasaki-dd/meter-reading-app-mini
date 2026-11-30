@@ -89,6 +89,23 @@ function Find-Name(
     throw "操作部品「$Name」が見つかりません。"
 }
 
+function Has-Name(
+    [System.Windows.Automation.AutomationElement]$Parent,
+    [string]$Name,
+    [System.Windows.Automation.ControlType]$Type
+) {
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $Name
+    )
+    $items = $Parent.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    foreach ($item in $items) {
+        if ($item.Current.ControlType -eq $Type) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Find-IdSuffix(
     [System.Windows.Automation.AutomationElement]$Parent,
     [string]$Suffix
@@ -223,7 +240,7 @@ function Wait-LockProcess([string]$DataDirectory, [int]$PreviousProcessId = 0) {
 
 function Check-DatabasePath([int]$ProcessId, [string]$Expected) {
     Open-MeterReading $ProcessId
-    $main = Wait-Window $ProcessId '検針管理 mini'
+    $main = Wait-Window $ProcessId '建物管理 mini'
     Open-FileAction $main 'データベースの保存先'
     $notice = Wait-Window $ProcessId 'データベースの保存先'
     $null = Find-Name $notice $Expected ([System.Windows.Automation.ControlType]::Text)
@@ -231,18 +248,30 @@ function Check-DatabasePath([int]$ProcessId, [string]$Expected) {
 }
 
 function Open-MeterReading([int]$ProcessId) {
-    if ([MeterSmokeNative]::FindWindow($ProcessId, '検針管理 mini') -ne [IntPtr]::Zero) {
+    $hostWindow = Wait-Window $ProcessId '建物管理 mini'
+    $hostWindow.GetCurrentPattern(
+        [System.Windows.Automation.WindowPattern]::Pattern
+    ).SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+    if (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
         return
     }
-    $selection = Wait-Window $ProcessId '建物管理 mini'
-    $button = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
-    $null = Wait-Window $ProcessId '検針管理 mini'
+    $button = Find-Name $hostWindow '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$hostWindow.Current.NativeWindowHandle) $button
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (
+        -not (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button))) {
+        throw 'アプリ選択後に検針画面が表示されませんでした。'
+    }
 }
 
 function Check-Timezone([int]$ProcessId, [string]$Expected) {
     Open-MeterReading $ProcessId
-    $main = Wait-Window $ProcessId '検針管理 mini'
+    $main = Wait-Window $ProcessId '建物管理 mini'
     $button = Find-Name $main '設定' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$main.Current.NativeWindowHandle) $button
     $dialog = Wait-Window $ProcessId '設定'
@@ -283,9 +312,23 @@ $exePath = (Resolve-Path -LiteralPath $Executable).Path
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
     throw '検証する exe が見つかりません。'
 }
+$commonSchema = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema.sql'
+$sourceCommonSchema = Join-Path $projectRoot 'src\building_manager_mini\db\schema.sql'
+if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
+    throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
+}
+$bundledCommonSchemaHash = (Get-FileHash -LiteralPath $commonSchema -Algorithm SHA256).Hash
+$sourceCommonSchemaHash = (Get-FileHash -LiteralPath $sourceCommonSchema -Algorithm SHA256).Hash
+if ($bundledCommonSchemaHash -ne $sourceCommonSchemaHash) {
+    throw "exe に同梱された共通 DB スキーマがソースと一致しません: $commonSchema"
+}
+Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
+$legacyFixtureDirectory = Join-Path $runDirectory 'legacy-fixture'
+$legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
+$migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.db'
@@ -309,11 +352,74 @@ foreach ($name in $environmentNames) {
 Push-Location $projectRoot
 try {
     $env:PYTHONUTF8 = '1'
-    [Environment]::SetEnvironmentVariable('METER_READING_MINI_DATA_DIR', $null, 'Process')
+    $env:METER_READING_MINI_DATA_DIR = $null
     New-Item -ItemType Directory -Path $emptyTimezoneDirectory | Out-Null
     $env:PYTHONTZPATH = $emptyTimezoneDirectory
     [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $null, 'Process')
-    Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '14', '--measured-percent', '100')
+    Invoke-ProjectPython @(
+        'scripts\create_manual_test_data.py',
+        '--data-dir',
+        $legacyFixtureDirectory,
+        '--days-back',
+        '30',
+        '--measured-percent',
+        '100'
+    )
+    $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
+    New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
+    Copy-Item -LiteralPath (
+        Join-Path $legacyFixtureDirectory 'meter_reading\meter_reading.db'
+    ) -Destination $legacyDatabase
+    $legacyDatabaseHash = (Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $migrationDataDirectory
+    $env:METER_READING_MINI_DATA_DIR = $legacyDataDirectory
+    $migration = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $migration.Id
+    $migrationId = Wait-LockProcess $migrationDataDirectory
+    Register-Process $migrationId
+    $selection = Wait-Window $migrationId '建物管理 mini'
+    $button = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
+    $notice = Wait-Window $migrationId '検針 DB の移行が完了しました'
+    $noticeItems = $notice.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+    if (-not ($noticeItems | Where-Object { $_.Current.Name -like '*旧 DB と旧バックアップは変更していません*' })) {
+        throw '旧保存先からの移行通知が期待値と一致しません。'
+    }
+    Close-Notice $notice
+    Open-MeterReading $migrationId
+    $main = Wait-Window $migrationId '建物管理 mini'
+    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
+    if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
+        throw '旧保存先から移行後の exe が終了しませんでした。'
+    }
+    if ((Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash -ne $legacyDatabaseHash) {
+        throw '初回複製で旧保存先の DB が変更されました。'
+    }
+    $migratedDatabase = Join-Path $migrationDataDirectory 'meter_reading\meter_reading.db'
+    $migrationCheck = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+for database in sys.argv[1:]:
+    with sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True) as connection:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
+            raise RuntimeError(f"移行 DB のスキーマ版が不正: {database}")
+        staff_count = connection.execute(
+            "SELECT COUNT(*) FROM staff WHERE name = ?", ("確認担当",)
+        ).fetchone()[0]
+        if staff_count != 1:
+            raise RuntimeError(f"旧担当者が複製されていません: {database}")
+'@
+    Invoke-ProjectPython @('-c', $migrationCheck, $legacyDatabase, $migratedDatabase)
+    Write-Output '旧保存先からの初回複製・移行通知・旧 DB 不変を確認しました。'
+    $env:METER_READING_MINI_DATA_DIR = $null
+
+    Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $dataDirectory
     $initial = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $initial.Id
@@ -333,7 +439,7 @@ try {
     }
     Write-Output '二重起動の拒否と GUI 通知を確認しました。'
 
-    $main = Wait-Window $processId '検針管理 mini'
+    $main = Wait-Window $processId '建物管理 mini'
     $button = Find-Name $main '使用量集計' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$main.Current.NativeWindowHandle) $button
     $dashboard = Wait-Window $processId '使用量の集計'
@@ -406,7 +512,7 @@ if len(colors) < 2:
     $dashboard.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Write-Output '実測値の集計結果と Qt Charts の PNG 出力を確認しました。'
 
-    $main = Wait-Window $processId '検針管理 mini'
+    $main = Wait-Window $processId '建物管理 mini'
     $button = Find-Name $main 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$main.Current.NativeWindowHandle) $button
     $mobile = Wait-Window $processId 'スマホ検針'
@@ -441,7 +547,7 @@ with sync_playwright() as playwright:
     Invoke-ProjectPython @('-c', $browserCheck, $sheetPath)
     Write-Output 'exe が出力したシートを file: URL の Chromium で確認しました。'
 
-    $main = Wait-Window $processId '検針管理 mini'
+    $main = Wait-Window $processId '建物管理 mini'
     Open-FileAction $main 'バックアップ・復元'
     $backup = Wait-Window $processId 'バックアップ・復元'
     $button = Find-Name $backup 'バックアップを保存' ([System.Windows.Automation.ControlType]::Button)
@@ -514,7 +620,8 @@ for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
             raise RuntimeError(f"復元後または保全バックアップの内容が不正: {path}")
 '@
     Invoke-ProjectPython @('-c', $checkRestore, (Join-Path $dataDirectory 'meter_reading\meter_reading.db'), $preserved[0].FullName)
-    $main = Wait-Window $restartedId '検針管理 mini'
+    Open-MeterReading $restartedId
+    $main = Wait-Window $restartedId '建物管理 mini'
     $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Write-Output 'バックアップ・DB 置換・旧 DB 保全・exe の再起動と保存先引継ぎを確認しました。'
 
@@ -545,7 +652,7 @@ finally:
     $otherId = Wait-LockProcess $otherData
     Register-Process $otherId
     Check-Timezone $otherId 'America/New_York'
-    $main = Wait-Window $otherId '検針管理 mini'
+    $main = Wait-Window $otherId '建物管理 mini'
     $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Write-Output 'OS 標準のタイムゾーン検索先を除外して America/New_York を確認しました。'
 
@@ -555,7 +662,7 @@ finally:
     $emptyId = Wait-LockProcess $emptyDataDirectory
     Register-Process $emptyId
     Check-DatabasePath $emptyId (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db')
-    $main = Wait-Window $emptyId '検針管理 mini'
+    $main = Wait-Window $emptyId '建物管理 mini'
     $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     $emptyProcess = Get-Process -Id $emptyId -ErrorAction SilentlyContinue
     if ($null -ne $emptyProcess -and -not $emptyProcess.WaitForExit(30000)) {
@@ -592,7 +699,23 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as conne
 }
 catch {
     Write-Output "検証エラー: $($_.Exception.Message)"
-    foreach ($directory in @($dataDirectory, (Join-Path $runDirectory 'new-york'), $emptyDataDirectory)) {
+    foreach ($processIdToInspect in $processes.Keys) {
+        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        foreach ($window in $windows) {
+            if ($window.Current.ProcessId -eq $processIdToInspect -and $window.Current.Name) {
+                Write-Output "検証中プロセスの画面: $($window.Current.Name)"
+            }
+        }
+    }
+    foreach ($directory in @(
+        $dataDirectory,
+        $migrationDataDirectory,
+        (Join-Path $runDirectory 'new-york'),
+        $emptyDataDirectory
+    )) {
         $log = Join-Path $directory 'logs\app.log'
         if (Test-Path -LiteralPath $log -PathType Leaf) {
             Write-Output "一時データのアプリログ: $log"

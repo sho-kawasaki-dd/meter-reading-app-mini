@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.entry-points."building_manager_mini.application"]
-meter-reading = "meter_reading_mini.app:run_app"
+meter-reading = "meter_reading_mini.app:register_application"
 
 [dependency-groups]
 dev = [

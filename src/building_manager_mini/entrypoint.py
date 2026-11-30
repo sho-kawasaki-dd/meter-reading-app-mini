@@ -1,28 +1,43 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from importlib.metadata import entry_points
 
-from building_manager_mini.launcher import ApplicationLauncher
+from building_manager_mini.core.application_contracts import ApplicationRegistration
+from building_manager_mini.ui.host_runner import HostDependencies, run_host
 
 _APPLICATION_ENTRY_POINT_GROUP = "building_manager_mini.application"
 
 
-def main() -> int:
-    registered_applications = tuple(entry_points(group=_APPLICATION_ENTRY_POINT_GROUP))
-    if len(registered_applications) != 1:
-        raise RuntimeError("起動するアプリの登録を一つに特定できません。")
+def load_registered_applications() -> tuple[ApplicationRegistration, ...]:
+    registrations: list[ApplicationRegistration] = []
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
+    for application_entry in entry_points(group=_APPLICATION_ENTRY_POINT_GROUP):
+        registration_factory = application_entry.load()
+        if not callable(registration_factory):
+            raise TypeError(f"アプリ登録関数が呼び出し可能ではありません: {application_entry.name}")
+        registration = registration_factory()
+        if not isinstance(registration, ApplicationRegistration):
+            raise TypeError(f"アプリ登録の型が不正です: {application_entry.name}")
+        if registration.application_id in seen_ids:
+            raise ValueError(f"アプリ識別子が重複しています: {registration.application_id}")
+        if registration.display_name in seen_names:
+            raise ValueError(f"アプリ表示名が重複しています: {registration.display_name}")
+        seen_ids.add(registration.application_id)
+        seen_names.add(registration.display_name)
+        registrations.append(registration)
+    if not registrations:
+        raise RuntimeError("起動するアプリの登録がありません。")
+    return tuple(registrations)
 
-    application = registered_applications[0]
-    loaded_opener = application.load()
-    if not callable(loaded_opener):
-        raise TypeError(f"アプリの起動処理が呼び出し可能ではありません: {application.name}")
 
-    def open_application() -> int:
-        result = loaded_opener()
-        if not isinstance(result, int):
-            raise TypeError(f"アプリの終了コードが整数ではありません: {application.name}")
-        return result
-
-    launcher = ApplicationLauncher()
-    launcher.register(application.name, open_application)
-    return launcher.open(application.name)
+def main(
+    registrations: Sequence[ApplicationRegistration] | None = None,
+    *,
+    dependencies: HostDependencies | None = None,
+) -> int:
+    return run_host(
+        tuple(registrations) if registrations is not None else load_registered_applications(),
+        dependencies=dependencies,
+    )

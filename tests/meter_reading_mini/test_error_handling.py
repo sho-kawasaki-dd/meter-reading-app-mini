@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QMessageBox
 
+from building_manager_mini.ui.error_handling import install_excepthook, register_excepthook
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.ui import error_handling
 from meter_reading_mini.ui.error_handling import (
-    install_excepthook,
     run_guarded,
     show_unexpected_error,
 )
@@ -101,7 +102,7 @@ def test_install_excepthook_does_not_create_dialog_without_qapplication(
 {setup}
 import sys
 from pathlib import Path
-from meter_reading_mini.ui.error_handling import install_excepthook
+from building_manager_mini.ui.error_handling import install_excepthook
 install_excepthook(Path({str(tmp_path / "app.log")!r}))
 error = RuntimeError("uncaught failure")
 sys.excepthook(type(error), error, None)
@@ -116,3 +117,15 @@ sys.excepthook(type(error), error, None)
 
     assert completed.returncode == 0, completed.stderr
     assert "uncaught failure" in completed.stderr
+
+
+def test_register_excepthook_restores_previous_hook_when_resources_close(
+    tmp_path: Path,
+) -> None:
+    previous_excepthook = sys.excepthook
+
+    with ExitStack() as resources:
+        register_excepthook(resources, tmp_path / "app.log")
+        assert sys.excepthook is not previous_excepthook
+
+    assert sys.excepthook is previous_excepthook

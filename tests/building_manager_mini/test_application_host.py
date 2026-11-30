@@ -1,12 +1,36 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 import pytest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from building_manager_mini.ui.application_host import (
     ApplicationHostWindow,
     confirm_leave_application,
+    initialize_qapplication,
 )
+
+
+def test_initialize_qapplication_reuses_existing_instance(qapp) -> None:
+    with ExitStack() as resources:
+        assert initialize_qapplication(resources, lambda: pytest.fail("factory was called")) is qapp
+
+    assert QApplication.instance() is qapp
+
+
+def test_initialize_qapplication_rejects_factory_without_created_instance(
+    qapp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(QApplication, "instance", lambda: None)
+
+    with (
+        ExitStack() as resources,
+        pytest.raises(
+            RuntimeError, match="QApplication ファクトリがアプリケーションを作成しませんでした"
+        ),
+    ):
+        initialize_qapplication(resources, lambda: qapp)
 
 
 def test_host_opens_and_reuses_application_page_in_one_window(qapp) -> None:
