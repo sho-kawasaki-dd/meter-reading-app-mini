@@ -12,10 +12,65 @@ from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
     StartupLockUnavailable,
     acquire_startup_locks,
+    initialize_shared_startup,
     recover_pending_at_startup,
     register_recovery_databases,
     validate_recovery_databases,
 )
+
+
+def test_initialize_shared_startup_orders_directories_logging_and_recovery(
+    tmp_path: Path,
+) -> None:
+    expected_paths = AppPaths.from_root(tmp_path / "data")
+    events: list[str] = []
+
+    def ensure_directories(paths: AppPaths) -> None:
+        assert paths is expected_paths
+        events.append("directories")
+
+    def configure_logging(*, log_dir: Path) -> None:
+        assert log_dir == expected_paths.log_dir
+        events.append("logging")
+
+    def mark_logging_initialized() -> None:
+        assert events[-1] == "logging"
+        events.append("logging.initialized")
+
+    def recover() -> None:
+        assert events[-1] == "logging.initialized"
+        events.append("recovery")
+
+    initialize_shared_startup(
+        expected_paths,
+        directory_ensurer=ensure_directories,
+        logging_configurator=configure_logging,
+        on_logging_initialized=mark_logging_initialized,
+        recovery=recover,
+    )
+
+    assert events == ["directories", "logging", "logging.initialized", "recovery"]
+
+
+def test_initialize_shared_startup_does_not_recover_when_logging_fails(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    def fail_logging(*, log_dir: Path) -> None:
+        events.append("logging")
+        raise OSError("ログを初期化できません")
+
+    with pytest.raises(OSError, match="ログを初期化できません"):
+        initialize_shared_startup(
+            AppPaths.from_root(tmp_path / "data"),
+            directory_ensurer=lambda paths: events.append("directories"),
+            logging_configurator=fail_logging,
+            on_logging_initialized=lambda: events.append("logging.initialized"),
+            recovery=lambda: events.append("recovery"),
+        )
+
+    assert events == ["directories", "logging"]
 
 
 def test_acquire_startup_locks_acquires_application_lock_before_guard(

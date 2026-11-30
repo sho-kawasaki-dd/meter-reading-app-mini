@@ -25,6 +25,14 @@ class RecoveryHandler(Protocol):
     ) -> bool: ...
 
 
+class DirectoryEnsurer(Protocol):
+    def __call__(self, paths: AppPaths) -> None: ...
+
+
+class LoggingConfigurator(Protocol):
+    def __call__(self, *, log_dir: Path) -> None: ...
+
+
 class InstanceLock(Protocol):
     def try_acquire(self, timeout_ms: int = 100) -> bool: ...
 
@@ -101,6 +109,20 @@ def recover_pending_at_startup(
         databases,
         validate_set=lambda: validate_recovery_databases(databases),
     )
+
+
+def initialize_shared_startup(
+    paths: AppPaths,
+    *,
+    directory_ensurer: DirectoryEnsurer,
+    logging_configurator: LoggingConfigurator,
+    on_logging_initialized: Callable[[], None],
+    recovery: Callable[[], None],
+) -> None:
+    directory_ensurer(paths)
+    logging_configurator(log_dir=paths.log_dir)
+    on_logging_initialized()
+    recovery()
 
 
 def _validate_common_database(path: Path) -> None:

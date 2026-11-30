@@ -35,8 +35,10 @@ from building_manager_mini.settings import load_ui_settings, set_last_applicatio
 from building_manager_mini.startup import (
     InstallationGuardFactory,
     InstanceLockFactory,
+    LoggingConfigurator,
     StartupLockUnavailable,
     acquire_startup_locks,
+    initialize_shared_startup,
     recover_pending_at_startup,
     register_recovery_databases,
     validate_recovery_databases,
@@ -99,10 +101,6 @@ class DatabaseOpener(Protocol):
         *,
         backup_timestamp: Callable[[], str],
     ) -> sqlite3.Connection: ...
-
-
-class LoggingConfigurator(Protocol):
-    def __call__(self, *, log_dir: Path) -> None: ...
 
 
 class StartupPreparer(Protocol):
@@ -349,9 +347,6 @@ def run_app(
                 with ExitStack() as resources:
                     resources.callback(lock.release)
 
-                    ensure_dirs(resolved_paths)
-                    (logging_configurator or configure_logging)(log_dir=resolved_paths.log_dir)
-                    logging_initialized = True
                     recovery_databases = register_recovery_databases(
                         resolved_paths,
                         {
@@ -368,7 +363,17 @@ def run_app(
                             recovery_handler=recover_pending,
                         )
 
-                    recover_interrupted_operation()
+                    def mark_logging_initialized() -> None:
+                        nonlocal logging_initialized
+                        logging_initialized = True
+
+                    initialize_shared_startup(
+                        resolved_paths,
+                        directory_ensurer=ensure_dirs,
+                        logging_configurator=logging_configurator or configure_logging,
+                        on_logging_initialized=mark_logging_initialized,
+                        recovery=recover_interrupted_operation,
+                    )
                     previous_excepthook = sys.excepthook
                     install_excepthook(resolved_paths.log_path)
                     resources.callback(setattr, sys, "excepthook", previous_excepthook)
