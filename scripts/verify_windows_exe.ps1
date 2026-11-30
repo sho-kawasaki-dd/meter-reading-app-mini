@@ -124,7 +124,8 @@ function Find-IdSuffix(
 
 function Send-Click(
     [IntPtr]$Window,
-    [System.Windows.Automation.AutomationElement]$Element
+    [System.Windows.Automation.AutomationElement]$Element,
+    [int]$OffsetX = -1
 ) {
     if (-not $Element.Current.IsEnabled) {
         throw "操作部品「$($Element.Current.Name)」が無効です。"
@@ -137,7 +138,7 @@ function Send-Click(
         throw "操作部品「$($Element.Current.Name)」の位置を取得できません。"
     }
     $point = [MeterSmokeNative+Point]::new()
-    $point.x = [int]($rectangle.Left + $rectangle.Width / 2)
+    $point.x = if ($OffsetX -ge 0) { [int]($rectangle.Left + $OffsetX) } else { [int]($rectangle.Left + $rectangle.Width / 2) }
     $point.y = [int]($rectangle.Top + $rectangle.Height / 2)
     if (-not [MeterSmokeNative]::ScreenToClient($Window, [ref]$point)) {
         throw 'クリック位置を変換できません。'
@@ -434,6 +435,27 @@ with closing(connect(Path(sys.argv[1]))) as conn:
     $button = Find-Name $main '使用量集計' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$main.Current.NativeWindowHandle) $button
     $dashboard = Wait-Window $processId '使用量の集計'
+    # 既定の開始日 (当月 1 日) では月初に過去の実測が期間外になるため、年の欄を 1 年前へ戻す。
+    # QDateEdit は UI Automation の値設定に対応しないため、年の欄を選んで下矢印キーを送る。
+    $startDate = Find-IdSuffix $dashboard 'aggregationStartDate'
+    $dashboardHandle = [IntPtr]$dashboard.Current.NativeWindowHandle
+    $startValue = $startDate.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $initialStart = $startValue.Current.Value
+    Send-Click $dashboardHandle $startDate 6
+    Start-Sleep -Milliseconds 200
+    if (
+        -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0100, [UIntPtr]0x28, [IntPtr]1) -or
+        -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0101, [UIntPtr]0x28, [IntPtr]0xC0000001L)
+    ) {
+        throw '集計の開始日を変更できません。'
+    }
+    Start-Sleep -Milliseconds 300
+    if ($startValue.Current.Value -eq $initialStart) {
+        throw "集計の開始日を変更できませんでした: $initialStart"
+    }
+    $refresh = Find-Name $dashboard '集計を取得' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click $dashboardHandle $refresh
+    Start-Sleep -Milliseconds 500
     $combo = Find-IdSuffix $dashboard 'aggregationTarget'
     $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     Start-Sleep -Milliseconds 150
@@ -448,6 +470,28 @@ with closing(connect(Path(sys.argv[1]))) as conn:
     Send-PopupClick $target
     Start-Sleep -Milliseconds 500
     $table = Find-IdSuffix $dashboard 'aggregationPeriodTable'
+    # Qt は表示中の行だけを UI Automation へ公開するため、PageDown で直近の期間がある末尾へ移動する。
+    $firstCell = $table.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::DataItem
+        )
+    ) | Select-Object -First 1
+    if ($null -eq $firstCell) {
+        throw '集計期間表の行が見つかりません。'
+    }
+    Send-Click $dashboardHandle $firstCell
+    Start-Sleep -Milliseconds 300
+    for ($page = 0; $page -lt 200; $page++) {
+        if (
+            -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0100, [UIntPtr]0x22, [IntPtr]1) -or
+            -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0101, [UIntPtr]0x22, [IntPtr]0xC0000001L)
+        ) {
+            throw '集計期間表を移動できません。'
+        }
+    }
+    Start-Sleep -Milliseconds 800
     $null = Find-Name $table '1.25' ([System.Windows.Automation.ControlType]::DataItem)
     $png = Find-Name $dashboard 'グラフを PNG 出力' ([System.Windows.Automation.ControlType]::Button)
     if (-not $png.Current.IsEnabled) {
@@ -607,7 +651,10 @@ import sys
 
 for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
     with sqlite3.connect(path) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM staff WHERE name = ?", ("復元前変更",)).fetchone()[0]
+        count = connection.execute(
+            "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = ? AND setting_value = ?",
+            ("verify.restore.marker", "復元前変更"),
+        ).fetchone()[0]
         if count != expected:
             raise RuntimeError(f"復元後または保全バックアップの内容が不正: {path}")
 '@

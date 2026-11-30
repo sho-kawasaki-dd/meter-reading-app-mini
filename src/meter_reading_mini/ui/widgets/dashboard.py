@@ -109,6 +109,7 @@ class DashboardWindow(QDialog):
         today = services.current_datetime().date()
         self.start_date = QDateEdit(qdate(today.replace(day=1)))
         self.end_date = QDateEdit(qdate(today))
+        self.start_date.setObjectName("aggregationStartDate")
         for edit in (self.start_date, self.end_date):
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("yyyy/MM/dd")
