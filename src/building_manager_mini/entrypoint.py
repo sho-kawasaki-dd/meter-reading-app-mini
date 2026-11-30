@@ -20,8 +20,6 @@ def load_registered_applications() -> tuple[ApplicationRegistration, ...]:
         registration = registration_factory()
         if not isinstance(registration, ApplicationRegistration):
             raise TypeError(f"アプリ登録の型が不正です: {application_entry.name}")
-        if not registration.application_id or not registration.display_name:
-            raise ValueError(f"アプリ登録の識別子または表示名が空です: {application_entry.name}")
         if registration.application_id in seen_ids:
             raise ValueError(f"アプリ識別子が重複しています: {registration.application_id}")
         if registration.display_name in seen_names:

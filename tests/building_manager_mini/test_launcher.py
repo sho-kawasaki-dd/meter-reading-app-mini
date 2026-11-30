@@ -12,6 +12,7 @@ from building_manager_mini.launcher import ApplicationLauncher
 
 def _registration(
     application_id: str,
+    display_name: str | None = None,
 ) -> ApplicationRegistration:
     class Runtime:
         def open_screen(self) -> object:
@@ -28,7 +29,7 @@ def _registration(
     runtime = Runtime()
     return ApplicationRegistration(
         application_id=application_id,
-        display_name=application_id,
+        display_name=application_id if display_name is None else display_name,
         recovery_databases=lambda _root: {},
         create_runtime=lambda _paths, _legacy_path: runtime,
         initialize_application=lambda _paths, _application: None,
@@ -105,6 +106,32 @@ def test_module_entry_point_rejects_invalid_registration(monkeypatch: pytest.Mon
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: [entry])
 
     with pytest.raises(TypeError, match="登録の型"):
+        entrypoint.load_registered_applications()
+
+
+@pytest.mark.parametrize(
+    ("application_data", "message"),
+    [
+        ([("same-id", "first"), ("same-id", "second")], "アプリ識別子が重複"),
+        ([("first", "same-name"), ("second", "same-name")], "アプリ表示名が重複"),
+    ],
+)
+def test_module_entry_point_rejects_duplicate_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    application_data: list[tuple[str, str]],
+    message: str,
+) -> None:
+    registrations = [
+        _registration(application_id, display_name)
+        for application_id, display_name in application_data
+    ]
+    entries = [
+        SimpleNamespace(name=f"entry-{index}", load=lambda value=value: lambda: value)
+        for index, value in enumerate(registrations)
+    ]
+    monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: entries)
+
+    with pytest.raises(ValueError, match=message):
         entrypoint.load_registered_applications()
 
 
