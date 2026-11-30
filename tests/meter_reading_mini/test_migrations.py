@@ -35,7 +35,7 @@ from meter_reading_mini.db.migrations import (
     open_database,
 )
 from meter_reading_mini.db.restore import _restore_summary
-from meter_reading_mini.runtime import prepare_initial_migration_candidates
+from meter_reading_mini.initial_migration import prepare_initial_migration_candidates
 
 
 def _schema_sql() -> str:

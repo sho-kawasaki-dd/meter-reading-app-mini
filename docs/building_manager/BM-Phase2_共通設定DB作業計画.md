@@ -28,7 +28,7 @@
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ②b | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A 完了 (候補作成・検査とローカル対象テスト。現行 DB への反映・起動経路は未接続) |
+| ②b | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A・B 完了 (候補作成・検査、保全・反映・完了の復旧基盤への接続とローカル対象テスト。起動経路・共通設定入口への接続は未実施) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
@@ -168,14 +168,16 @@ E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が�
 - [x] 両候補を再オープンして検査する: 各 DB の版別スキーマ・業務整合性、訂正記録の `staff_id` がすべて共通担当者に存在すること、対応表が旧 `staff` 全件と 1 対 1 で一致すること、`meter_app_metadata.source_series_id` と対応表の `source_database_id` が一致すること。この DB 間参照検査は完了時の `validate_set` でも再利用する。
 - [x] 候補作成のテストを追加する: v1〜v6 の各版から作った候補が、新規作成した v7・共通 v1 と同じスキーマになること。業務行・`staff_name`・`updated_by`・監査署名が変わらないこと。無効者・未参照者も移行されること。タイムゾーンの継承・未設定時の既定・不正値の拒否。氏名の空・重複の拒否。どの失敗でも原本が変わらず一時ディレクトリが残らないこと。
 
-A の検証記録 (Windows ローカル): [候補作成](../../src/meter_reading_mini/runtime.py) は、[旧 DB の複製・設定読取](../../src/meter_reading_mini/db/legacy_migration.py) と共通設定登録を組み合わせ、検査済みの候補を一時領域の寿命内だけ返す。候補と反映後の DB に同じ `validate_set` を使用できる。v1〜v6・確定済み WAL の移行、原本・旧バックアップの不変、一時領域の清掃、参照切れ・業務値不正の拒否、担当者対応表とタイムゾーンのロールバックを含む対象 269 件が成功した。現行 DB への公開・復旧および起動への接続は B・C で実施する。
+A の検証記録 (Windows ローカル): [候補作成](../../src/meter_reading_mini/initial_migration.py) は、[旧 DB の複製・設定読取](../../src/meter_reading_mini/db/legacy_migration.py) と共通設定登録を組み合わせ、検査済みの候補を一時領域の寿命内だけ返す。候補と反映後の DB に同じ `validate_set` を使用できる。v1〜v6・確定済み WAL の移行、原本・旧バックアップの不変、一時領域の清掃、参照切れ・業務値不正の拒否、担当者対応表とタイムゾーンのロールバックを含む対象 269 件が成功した。現行 DB への公開・復旧および起動への接続は B・C で実施する。
 
 #### B. 保全・反映・完了を復旧基盤へ接続する
 
-- [ ] [recovery.py](../../src/building_manager_mini/db/recovery.py) の初回移行を、変更対象 `common`・`meter-reading` の 2 DB に対応させる。`cancel_unpublished_initial_migration` は、旧保存先からの複製で両 DB とも元々不存在の記録だけを取消対象に広げる。それ以外の記録・段階での取消は従来どおり拒否する。記録の検査・取消・巻き戻しの各テストを 2 DB 版に更新する。
-- [ ] Phase 1 新ルート v1〜v6 の経路: 候補の作成・検査後に、全体ロック下で検針・共通 DB の接続がないことを確認し、`prepare_operation` (`initial_migration`) で旧検針単体 DB を自動保全する (共通 DB は不存在と記録)。`mark_operation_applying` の後、共通 DB を公開 → 検針 DB を置換する。置換の前に現行検針 DB のチェックポイントを取り、`-wal`・`-shm`・`-journal` の除去を確認する。`complete_operation` で両 DB と DB 間参照を検査してから記録を解除する。
-- [ ] 旧保存先からの複製経路: [legacy_migration.py](../../src/meter_reading_mini/db/legacy_migration.py) の `_copy_and_validate` における v1〜v6 の `UnmigratedDatabaseError` 中止を、A の候補作成へ置き換える。旧ロック取得・探索条件・原本非変更の Phase 1 契約は維持する。両 DB とも不存在のため自動保全は作らない。公開は 2 DB とも `os.link` で行い、どちらかが公開時に既存なら取消して両方を元の状態に戻す。旧保存先の DB が v7 以上の場合は、共通 DB のない v7 (判定表の異常行) を作らないよう、複製せずに中止する。
-- [ ] 自動保全・反映・完了のいずれかで失敗した場合、反映済みの DB を含めて全対象を保全時点へ戻すことを確認する。巻き戻しができない場合は通常起動を禁止し、対象・保全先・手順を表示する。
+- [x] [recovery.py](../../src/building_manager_mini/db/recovery.py) の初回移行を、変更対象 `common`・`meter-reading` の 2 DB に対応させる。`cancel_unpublished_initial_migration` は、旧保存先からの複製で両 DB とも元々不存在の記録だけを取消対象に広げる。それ以外の記録・段階での取消は従来どおり拒否する。記録の検査・取消・巻き戻しの各テストを 2 DB 版に更新する。
+- [x] Phase 1 新ルート v1〜v6 の経路: 候補の作成・検査後に、全体ロック下で検針・共通 DB の接続がないことを確認し、`prepare_operation` (`initial_migration`) で旧検針単体 DB を自動保全する (共通 DB は不存在と記録)。`mark_operation_applying` の後、共通 DB を公開 → 検針 DB を置換する。置換の前に現行検針 DB のチェックポイントを取り、`-wal`・`-shm`・`-journal` の除去を確認する。`complete_operation` で両 DB と DB 間参照を検査してから記録を解除する。
+- [x] 旧保存先からの複製経路: [legacy_migration.py](../../src/meter_reading_mini/db/legacy_migration.py) の `_copy_and_validate` における v1〜v6 の `UnmigratedDatabaseError` 中止を、A の候補作成へ置き換える。旧ロック取得・探索条件・原本非変更の Phase 1 契約は維持する。両 DB とも不存在のため自動保全は作らない。公開は 2 DB とも `os.link` で行い、どちらかが公開時に既存なら取消して両方を元の状態に戻す。旧保存先の DB が v7 以上の場合は、共通 DB のない v7 (判定表の異常行) を作らないよう、複製せずに中止する。
+- [x] 自動保全・反映・完了のいずれかで失敗した場合、反映済みの DB を含めて全対象を保全時点へ戻すことを確認する。巻き戻しができない場合は通常起動を禁止し、対象・保全先・手順を表示する。
+
+B の検証記録 (Windows ローカル): 候補作成と反映手順を、検針の組み立て層 [initial_migration.py](../../src/meter_reading_mini/initial_migration.py) に集約した (A の候補作成もここへ移動し、`runtime.py` の公開名は変えず参照だけを置き換えた)。`migrate_current_root_database` は新ルート経路、`migrate_legacy_root_database` は旧保存先経路で、どちらも `prepare_operation` → `mark_operation_applying` → 公開 → `complete_operation` の順に進み、いずれかの段階の失敗で `recover_pending` により全対象を保全時点へ戻す。戻せない場合は `PendingRecoveryError` を送出し、記録と保全を残す。旧保存先経路の公開は `os.link` で共通 DB → 検針 DB の順とし、候補側の名前を除いて単独ファイルにする (リンク数 1 を要求する完了検査のため)。競合時は公開済みの側を除去してから記録を取り消す。移行前の v1〜v6 DB を保全・巻き戻し・復旧後に検査できるよう、[validate_meter_reading_database](../../src/meter_reading_mini/runtime.py) は v7 未満では v6 までの経路・事前検査だけを確認する。新ルート経路の失敗 5 箇所 (進行中更新・チェックポイント・共通 DB 公開・検針 DB 置換・完了検査)、旧保存先経路の失敗 3 箇所 (進行中更新・公開・完了検査)、巻き戻し不能、旧 DB が v7 以上の拒否、競合の取消、保全準備の失敗を `tests/meter_reading_mini/test_initial_migration.py`・`test_legacy_migration.py`・`tests/building_manager_mini/test_recovery.py` で検証した。起動経路・共通設定の入口への接続と通知は C、子プロセス強制終了の実入口試験は D に残す。`uv run pytest --cov` は 2,091 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合 94%、検針 `core` 96%・`db` 91%、共通 `core` 98%・`db` 91% で、Ruff・Pyright も成功した。
 
 #### C. 起動経路と DB 状態判定へ接続する
 

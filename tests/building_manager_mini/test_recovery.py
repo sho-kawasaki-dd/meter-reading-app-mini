@@ -431,28 +431,42 @@ def test_mark_operation_rejects_recovering_record(tmp_path: Path) -> None:
     assert pending.read_text(encoding="utf-8") == record.model_dump_json()
 
 
-def test_cancel_unpublished_initial_migration_keeps_competing_database(tmp_path: Path) -> None:
-    database = tmp_path / "meter.db"
-    pending = tmp_path / "recovery" / "pending.json"
-    safety = tmp_path / "backups" / "safety"
-    databases = {"meter-reading": RegisteredDatabase(database, _validate_database)}
-    record = prepare_operation(
-        pending,
-        safety,
+def _initial_copy_databases(root: Path) -> dict[str, RegisteredDatabase]:
+    return {
+        "common": RegisteredDatabase(root / "common" / "common.db", _validate_database),
+        "meter-reading": RegisteredDatabase(root / "meter" / "meter.db", _validate_database),
+    }
+
+
+def _prepare_initial_copy(root: Path, databases: Mapping[str, RegisteredDatabase]) -> Path:
+    prepare_operation(
+        root / "recovery" / "pending.json",
+        root / "backups" / "safety",
         databases,
-        ["meter-reading"],
+        ["common", "meter-reading"],
         operation_id="5" * 32,
         operation_kind="initial_migration",
         copy_database=copy_database,
         create_and_verify_backup=lambda _snapshots: pytest.fail("新規作成で自動保全を実行しました"),
     )
-    mark_operation_applying(pending, safety, databases)
-    _create_database(database, "別プロセスの DB")
+    mark_operation_applying(
+        root / "recovery" / "pending.json", root / "backups" / "safety", databases
+    )
+    return root / "recovery" / "pending.json"
+
+
+def test_cancel_unpublished_initial_migration_keeps_competing_databases(tmp_path: Path) -> None:
+    databases = _initial_copy_databases(tmp_path)
+    pending = _prepare_initial_copy(tmp_path, databases)
+    safety = tmp_path / "backups" / "safety"
+    _create_database(databases["common"].path, "別プロセスの共通 DB")
+    _create_database(databases["meter-reading"].path, "別プロセスの検針 DB")
 
     assert cancel_unpublished_initial_migration(pending, safety, databases)
     assert not pending.exists()
-    assert not (safety / record.operation_id).exists()
-    assert _read_database(database) == "別プロセスの DB"
+    assert not (safety / ("5" * 32)).exists()
+    assert _read_database(databases["common"].path) == "別プロセスの共通 DB"
+    assert _read_database(databases["meter-reading"].path) == "別プロセスの検針 DB"
 
 
 def test_cancel_without_pending_record_is_a_noop(tmp_path: Path) -> None:
@@ -463,101 +477,82 @@ def test_cancel_without_pending_record_is_a_noop(tmp_path: Path) -> None:
     assert not safety.exists()
 
 
-def test_cancel_unpublished_migration_preserves_unchanged_database_snapshot(
+def test_cancel_refuses_records_that_are_not_a_two_database_initial_copy(
     tmp_path: Path,
 ) -> None:
-    database = tmp_path / "meter.db"
-    _create_database(database, "existing")
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute("PRAGMA user_version = 6")
-        connection.commit()
-    pending = tmp_path / "recovery" / "pending.json"
-    safety = tmp_path / "backups" / "safety"
-    backup_root = safety.parent
-    databases = {"meter-reading": RegisteredDatabase(database, _validate_database)}
-
-    def create_backup(snapshots: Mapping[str, Path]) -> Path:
-        destination = backup_root / "automatic.db"
-        shutil.copyfile(snapshots["meter-reading"], destination)
-        _validate_database(destination)
-        return destination
-
-    record = prepare_operation(
-        pending,
-        safety,
-        databases,
+    # 検針 DB だけが対象の記録 (単独の新規作成)
+    single_root = tmp_path / "single"
+    single = {"meter-reading": _initial_copy_databases(single_root)["meter-reading"]}
+    single_pending = single_root / "recovery" / "pending.json"
+    prepare_operation(
+        single_pending,
+        single_root / "backups" / "safety",
+        single,
         ["meter-reading"],
         operation_id="6" * 32,
         operation_kind="initial_migration",
         copy_database=copy_database,
-        create_and_verify_backup=create_backup,
+        create_and_verify_backup=lambda _snapshots: pytest.fail("新規作成で自動保全を実行しました"),
     )
-    mark_operation_applying(pending, safety, databases)
+    with pytest.raises(PendingRecoveryError, match="取り消せません"):
+        cancel_unpublished_initial_migration(
+            single_pending, single_root / "backups" / "safety", single
+        )
+    assert single_pending.exists()
 
-    assert cancel_unpublished_initial_migration(pending, safety, databases)
-    assert not pending.exists()
-    assert not (safety / record.operation_id).exists()
-    assert _read_database(database) == "existing"
-    assert (backup_root / "automatic.db").exists()
-
-
-def test_cancel_preserves_database_changes_and_refuses_unknown_safety_file(tmp_path: Path) -> None:
-    database = tmp_path / "meter.db"
-    _create_database(database, "before")
-    with closing(sqlite3.connect(database)) as connection:
+    # 検針 DB が元々存在していた Phase 1 新ルート経路の記録
+    existing_root = tmp_path / "existing"
+    existing = _initial_copy_databases(existing_root)
+    _create_database(existing["meter-reading"].path, "before")
+    with closing(sqlite3.connect(existing["meter-reading"].path)) as connection:
         connection.execute("PRAGMA user_version = 6")
         connection.commit()
-    pending = tmp_path / "recovery" / "pending.json"
-    safety = tmp_path / "backups" / "safety"
-    backup_root = safety.parent
-    databases = {"meter-reading": RegisteredDatabase(database, _validate_database)}
+    existing_safety = existing_root / "backups" / "safety"
+    existing_pending = existing_root / "recovery" / "pending.json"
 
     def create_backup(snapshots: Mapping[str, Path]) -> Path:
-        destination = backup_root / "automatic.db"
+        destination = existing_root / "backups" / "automatic.db"
         shutil.copyfile(snapshots["meter-reading"], destination)
-        _validate_database(destination)
         return destination
 
-    record = prepare_operation(
-        pending,
-        safety,
-        databases,
-        ["meter-reading"],
-        operation_id="8" * 32,
-        operation_kind="initial_migration",
-        copy_database=copy_database,
-        create_and_verify_backup=create_backup,
-    )
-    mark_operation_applying(pending, safety, databases)
-    with closing(sqlite3.connect(databases["meter-reading"].path)) as connection:
-        connection.execute("UPDATE item SET value = 'changed'")
-        connection.commit()
-    assert cancel_unpublished_initial_migration(pending, safety, databases)
-    assert not pending.exists()
-    assert _read_database(database) == "changed"
-    assert record.targets[0].safety_path is not None
-    assert not Path(record.targets[0].safety_path).exists()
-    assert (backup_root / "automatic.db").exists()
-
-    empty_pending = tmp_path / "unknown" / "pending.json"
-    empty_safety = tmp_path / "unknown" / "safety"
-    new_database = tmp_path / "unknown" / "meter.db"
-    new_databases = {"meter-reading": RegisteredDatabase(new_database, _validate_database)}
-    new_record = prepare_operation(
-        empty_pending,
-        empty_safety,
-        new_databases,
-        ["meter-reading"],
+    prepare_operation(
+        existing_pending,
+        existing_safety,
+        existing,
+        ["common", "meter-reading"],
         operation_id="7" * 32,
         operation_kind="initial_migration",
         copy_database=copy_database,
-        create_and_verify_backup=lambda _snapshots: pytest.fail("新規作成で自動保全を実行しました"),
+        create_and_verify_backup=create_backup,
     )
-    (empty_safety / new_record.operation_id / "unexpected").write_bytes(b"keep")
+    mark_operation_applying(existing_pending, existing_safety, existing)
     with pytest.raises(PendingRecoveryError, match="取り消せません"):
-        cancel_unpublished_initial_migration(empty_pending, empty_safety, new_databases)
-    assert empty_pending.exists()
-    assert (empty_safety / new_record.operation_id / "unexpected").read_bytes() == b"keep"
+        cancel_unpublished_initial_migration(existing_pending, existing_safety, existing)
+    assert existing_pending.exists()
+    assert _read_database(existing["meter-reading"].path) == "before"
+
+
+def test_cancel_refuses_non_initial_migration_and_unknown_safety_file(tmp_path: Path) -> None:
+    databases = _initial_copy_databases(tmp_path)
+    pending = _prepare_initial_copy(tmp_path, databases)
+    safety = tmp_path / "backups" / "safety"
+    unexpected = safety / ("5" * 32) / "unexpected"
+    unexpected.write_bytes(b"keep")
+
+    with pytest.raises(PendingRecoveryError, match="取り消せません"):
+        cancel_unpublished_initial_migration(pending, safety, databases)
+    assert pending.exists()
+    assert unexpected.read_bytes() == b"keep"
+
+    unexpected.unlink()
+    record = RecoveryRecord.model_validate_json(pending.read_text(encoding="utf-8"))
+    pending.write_text(
+        record.model_copy(update={"operation_kind": "restore_bundle"}).model_dump_json(),
+        encoding="utf-8",
+    )
+    with pytest.raises(PendingRecoveryError, match="取り消せません"):
+        cancel_unpublished_initial_migration(pending, safety, databases)
+    assert pending.exists()
 
 
 def test_process_exit_immediately_after_publishing_record_allows_retry(tmp_path: Path) -> None:
