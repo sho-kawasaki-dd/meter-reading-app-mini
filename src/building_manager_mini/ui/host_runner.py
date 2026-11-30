@@ -38,6 +38,7 @@ from building_manager_mini.restart import (
     take_restart_notice,
 )
 from building_manager_mini.settings import load_ui_settings, set_last_application
+from building_manager_mini.settings_context import notify_settings_saved, open_settings_service
 from building_manager_mini.startup import (
     InstallationGuardFactory,
     InstanceLockFactory,
@@ -54,6 +55,7 @@ from building_manager_mini.ui.application_host import (
     initialize_qapplication,
 )
 from building_manager_mini.ui.application_selection import ApplicationChoice
+from building_manager_mini.ui.common_settings_dialog import CommonSettingsDialog
 from building_manager_mini.ui.error_handling import register_excepthook
 from building_manager_mini.ui.single_instance import SingleInstanceLock
 
@@ -369,6 +371,33 @@ def run_host(
                         else:
                             raise error
 
+                    def settings_saved() -> None:
+                        notify_settings_saved(
+                            [
+                                lambda item=item, runtime=runtime: item.reload_common_settings(
+                                    runtime
+                                )
+                                for app_id, runtime in runtimes.items()
+                                for item in (registrations_by_id[app_id],)
+                            ]
+                        )
+
+                    def open_common_settings() -> None:
+                        try:
+                            with open_settings_service(
+                                resolved_paths, legacy_database_path, registrations
+                            ) as service:
+                                parent = QApplication.activeModalWidget() or host_ref[0]
+                                dialog = CommonSettingsDialog(
+                                    service, on_saved=settings_saved, parent=parent
+                                )
+                                try:
+                                    dialog.exec()
+                                finally:
+                                    dialog.deleteLater()
+                        except Exception as error:
+                            report_error(error)
+
                     def open_application(application_id: str) -> QWidget:
                         nonlocal restore_backup
                         try:
@@ -381,6 +410,7 @@ def run_host(
                             runtime = registration.create_runtime(
                                 resolved_paths,
                                 legacy_database_path,
+                                open_common_settings=open_common_settings,
                             )
                             runtimes[application_id] = runtime
                             runtime_shutdown = False
@@ -457,6 +487,7 @@ def run_host(
                         last_application=settings.last_application,
                     )
                     host_ref.append(host)
+                    host.common_settings_requested.connect(open_common_settings)
                     host_closed = False
 
                     def close_host_once() -> None:

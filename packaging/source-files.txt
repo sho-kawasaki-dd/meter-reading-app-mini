@@ -80,6 +80,8 @@ src/building_manager_mini/core/recovery.py
 src/building_manager_mini/core/sender_address.py
 src/building_manager_mini/core/settings_contracts.py
 src/building_manager_mini/core/settings_service.py
+src/building_manager_mini/settings_context.py
+src/building_manager_mini/ui/common_settings_dialog.py
 src/building_manager_mini/db/__init__.py
 src/building_manager_mini/db/migrations.py
 src/building_manager_mini/db/recovery.py

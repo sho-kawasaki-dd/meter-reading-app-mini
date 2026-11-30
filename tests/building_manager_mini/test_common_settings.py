@@ -6,11 +6,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from PySide6.QtWidgets import QMessageBox
+from pytestqt.qtbot import QtBot
 
-from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.core.settings_contracts import CommonSettingsError, Staff
 from building_manager_mini.core.settings_service import SettingsService
 from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
+from building_manager_mini.settings_context import notify_settings_saved
+from building_manager_mini.ui.common_settings_dialog import CommonSettingsDialog
 
 
 @pytest.fixture
@@ -141,3 +145,97 @@ def test_repository_translates_database_error(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE staff")
     with pytest.raises(CommonSettingsError, match="共通 DB の操作"):
         repo.list_staff(include_inactive=True)
+
+
+def test_repository_still_translates_unique_constraint_after_precheck(
+    conn: sqlite3.Connection,
+) -> None:
+    _service(conn).create_staff("同名")
+    with pytest.raises(CommonSettingsError, match="重複"):
+        SQLiteSettingsRepository(conn).insert_staff(Staff(str(uuid4()), "同名", True, ""))
+
+
+def test_common_settings_dialog_staff_lifecycle(conn: sqlite3.Connection, qtbot: QtBot) -> None:
+    service = _service(conn)
+    notifications: list[str] = []
+    dialog = CommonSettingsDialog(service, on_saved=lambda: notifications.append("saved"))
+    qtbot.addWidget(dialog)
+    dialog.name_edit.setText(" 担当者 ")
+    dialog.sender_edit.setText(" user@example.com ")
+    dialog.save_staff_button.click()
+    staff = service.list_staff()[0]
+    dialog.table.selectRow(0)
+    assert dialog.staff_id.text() == staff.staff_id
+    assert dialog.staff_id.isReadOnly()
+    dialog.name_edit.setText("改名")
+    dialog.sender_edit.clear()
+    dialog.active_check.setChecked(False)
+    dialog.save_staff_button.click()
+    assert dialog.table.rowCount() == 0
+    assert not service.list_staff()
+    assert service.get_staff(staff.staff_id) == Staff(staff.staff_id, "改名", False, "")
+    dialog.show_inactive.setChecked(True)
+    dialog.table.selectRow(0)
+    dialog.active_check.setChecked(True)
+    dialog.sender_edit.setText("new@example.com")
+    dialog.save_staff_button.click()
+    assert service.list_staff()[0] == Staff(staff.staff_id, "改名", True, "new@example.com")
+    assert notifications == ["saved"] * 3
+
+
+def test_common_settings_dialog_rejects_bad_input_without_notification(
+    conn: sqlite3.Connection, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(conn, dependencies=True)
+    staff = service.create_staff("既存")
+    messages: list[str] = []
+    notifications: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: messages.append(text))
+    dialog = CommonSettingsDialog(service, on_saved=lambda: notifications.append("saved"))
+    qtbot.addWidget(dialog)
+    dialog.name_edit.setText(" 既存 ")
+    dialog.save_staff_button.click()
+    dialog.name_edit.setText("新規")
+    dialog.sender_edit.setText("invalid")
+    dialog.save_staff_button.click()
+    dialog.timezone_edit.setText("UTC")
+    dialog.save_timezone_button.click()
+    assert len(messages) == 3
+    assert "重複" in messages[0]
+    assert "メールアドレス" in messages[1]
+    assert "変更できません" in messages[2]
+    assert service.list_staff() == [staff]
+    assert service.get_timezone().key == "Asia/Tokyo"
+    assert not notifications
+    assert dialog.name_edit.text() == "新規"
+    assert dialog.sender_edit.text() == "invalid"
+
+
+def test_common_settings_dialog_timezone_and_reload_failure_are_explicit(
+    conn: sqlite3.Connection, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _p, _t, text: messages.append(text))
+
+    def fail() -> None:
+        raise RuntimeError("再読込失敗")
+
+    dialog = CommonSettingsDialog(_service(conn), on_saved=fail)
+    qtbot.addWidget(dialog)
+    dialog.timezone_edit.setText(" UTC ")
+    dialog.save_timezone_button.click()
+    assert _service(conn).get_timezone().key == "UTC"
+    assert dialog.timezone_edit.text() == "UTC"
+    assert len(messages) == 1 and "設定は保存されました" in messages[0]
+
+
+def test_reload_notification_reaches_other_applications_after_one_failure() -> None:
+    events: list[str] = []
+
+    def fail() -> None:
+        events.append("failed")
+        raise RuntimeError("再読込失敗")
+
+    with pytest.raises(ExceptionGroup, match="再読込に失敗"):
+        notify_settings_saved((fail, lambda: events.append("reloaded")))
+    assert events == ["failed", "reloaded"]

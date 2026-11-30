@@ -36,6 +36,7 @@ class SettingsService:
             str(uuid4()), _validate_name(display_name), True, _validate_address(sender_address)
         )
         with self._transaction_factory():
+            self._check_unique_name(staff)
             self._repository.insert_staff(staff)
         return staff
 
@@ -49,8 +50,16 @@ class SettingsService:
             _validate_address(sender_address),
         )
         with self._transaction_factory():
+            self._check_unique_name(staff)
             self._repository.update_staff(staff)
         return staff
+
+    def _check_unique_name(self, staff: Staff) -> None:
+        if any(
+            item.display_name == staff.display_name and item.staff_id != staff.staff_id
+            for item in self._repository.list_staff(include_inactive=True)
+        ):
+            raise CommonSettingsError("担当者名が重複しています。別の氏名を指定してください。")
 
     def get_timezone(self) -> ZoneInfo:
         return _validate_timezone(self._repository.get_timezone())

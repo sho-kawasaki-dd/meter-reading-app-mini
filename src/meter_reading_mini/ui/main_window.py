@@ -61,7 +61,10 @@ from meter_reading_mini.ui.models.reading_overview_model import (
 )
 from meter_reading_mini.ui.sheet_save_directory_memory import SheetSaveDirectoryMemory
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
+from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentCorrectionPage
 from meter_reading_mini.ui.widgets.dashboard import DashboardWindow
+from meter_reading_mini.ui.widgets.staff_combo import StaffComboBox
+from meter_reading_mini.ui.widgets.staff_master_page import StaffMasterPage
 
 _CYCLE_TABS: tuple[tuple[str, frozenset[ReadingCycle]], ...] = (
     ("すべて", frozenset()),
@@ -117,6 +120,7 @@ class MainWindow(QMainWindow):
         backup_restore_service: BackupRestoreService | None = None,
         backup_directory: Path | None = None,
         request_restore: Callable[[], None] | None = None,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._services = services
@@ -125,6 +129,7 @@ class MainWindow(QMainWindow):
         self._backup_restore_service = backup_restore_service
         self._backup_directory = backup_directory
         self._request_restore = request_restore
+        self._open_common_settings = open_common_settings
         self._restore_pending = False
         self._staff_memory = StaffSelectionMemory()
         self._sheet_save_directory_memory = SheetSaveDirectoryMemory()
@@ -372,6 +377,17 @@ class MainWindow(QMainWindow):
     def reload_for_activation(self) -> None:
         self._refresh_and_reload(self._clock_boundary())
 
+    def reload_common_settings(self) -> None:
+        for combo in self.findChildren(StaffComboBox):
+            combo.reload()
+        for page in self.findChildren(AssignmentCorrectionPage):
+            page.refresh_staff()
+        for page in self.findChildren(StaffMasterPage):
+            page.reload()
+        for dialog in self.findChildren(SettingsDialog):
+            dialog.reload_common_settings()
+        self.reload_for_activation()
+
     def notify_dialog_saved(self) -> None:
         self.refresh_planned_readings()
 
@@ -600,7 +616,12 @@ class MainWindow(QMainWindow):
         self._open_master(selected.flag)
 
     def _open_master(self, flag: AssignmentReviewFlagRecord | None = None) -> None:
-        dialog = MasterDialog(self._services, self._staff_memory, self)
+        dialog = MasterDialog(
+            self._services,
+            self._staff_memory,
+            self,
+            open_common_settings=self._open_common_settings,
+        )
         dialog.saved.connect(self.notify_dialog_saved)
         if flag is not None:
             dialog.show_assignment_correction(flag)
@@ -609,7 +630,12 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         if self._display_settings_path is None:
             raise ValidationError("表示設定の保存先が設定されていません。")
-        dialog = SettingsDialog(self._services, self._display_settings_path, self)
+        dialog = SettingsDialog(
+            self._services,
+            self._display_settings_path,
+            self,
+            open_common_settings=self._open_common_settings,
+        )
         dialog.saved.connect(self.notify_dialog_saved)
         dialog.exec()
 
@@ -631,7 +657,12 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _open_dashboard(self) -> None:
-        dialog = DashboardWindow(self._services, self._staff_memory, self)
+        dialog = DashboardWindow(
+            self._services,
+            self._staff_memory,
+            self,
+            open_common_settings=self._open_common_settings,
+        )
         self._dashboard = dialog
         dialog.data_changed.connect(self.notify_dialog_saved)
         try:
@@ -646,6 +677,7 @@ class MainWindow(QMainWindow):
             self._staff_memory,
             self,
             definition_id=reading.measurement_definition_id if reading is not None else None,
+            open_common_settings=self._open_common_settings,
         )
         self._reading_history = dialog
         dialog.data_changed.connect(self.notify_dialog_saved)

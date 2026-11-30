@@ -25,7 +25,11 @@ from meter_reading_mini.core.contract_models import (
     ResultStatus,
     ValueSchema,
 )
-from meter_reading_mini.core.errors import InvalidTimezoneError, ValidationError
+from meter_reading_mini.core.errors import (
+    InactiveMasterError,
+    InvalidTimezoneError,
+    ValidationError,
+)
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
@@ -47,6 +51,7 @@ from meter_reading_mini.ui.display_settings import DisplaySettings, apply_displa
 from meter_reading_mini.ui.main_window import MainWindow, _ReviewAssignment
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.dashboard import DashboardWindow
+from meter_reading_mini.ui.widgets.staff_combo import StaffComboBox
 
 from .conftest import TestStaffRepository, build_test_staff_repository
 from .reading_service_helpers import (
@@ -77,6 +82,77 @@ class OverviewData:
     clock: Clock
     staff_repository: TestStaffRepository
     services: AppContext
+
+
+def test_dashboard_and_history_pass_common_settings_entry_to_master(
+    overview_data: OverviewData, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def open_common_settings() -> None:
+        pass
+
+    window = MainWindow(overview_data.services, open_common_settings=open_common_settings)
+    qtbot.addWidget(window)
+    received: list[object] = []
+
+    def capture(dialog: DashboardWindow | ReadingHistoryDialog) -> int:
+        received.append(dialog._open_common_settings)
+        return 0
+
+    monkeypatch.setattr(DashboardWindow, "exec", capture)
+    monkeypatch.setattr(ReadingHistoryDialog, "exec", capture)
+    window.dashboard_action.trigger()
+    window.reading_history_action.trigger()
+    assert received == [open_common_settings, open_common_settings]
+
+
+def test_common_settings_notification_updates_all_open_staff_selectors_and_keeps_history(
+    overview_data: OverviewData, qtbot: QtBot
+) -> None:
+    data = overview_data
+    window = MainWindow(data.services)
+    qtbot.addWidget(window)
+    reading = next(item for item in window._all_readings if item.planned_reading_id == "plan-2")
+    direct = DirectReadingDialog(data.services, reading, window._staff_memory, window)
+    mobile = MobileReadingDialog(
+        data.services, window._sheet_save_directory_memory, window._staff_memory, window
+    )
+    replacement = MeterReplacementDialog(data.services, window._staff_memory, window)
+    master = MasterDialog(data.services, window._staff_memory, window)
+    for dialog in (direct, mobile, replacement, master):
+        qtbot.addWidget(dialog)
+    combos = window.findChildren(StaffComboBox)
+    assert len(combos) == 3
+    for combo in combos:
+        combo.setCurrentIndex(combo.findData(STAFF_ID))
+    correction = master.correction_page.staff_combo
+    correction.setCurrentIndex(correction.findData(STAFF_ID))
+    before = data.connection.execute(
+        "SELECT * FROM reading_transactions ORDER BY planned_reading_id"
+    ).fetchall()
+    data.staff_repository.set_display_name(STAFF_ID, "改名後")
+    window.reload_common_settings()
+    for combo in (*combos, correction):
+        assert combo.currentData() == STAFF_ID
+        assert combo.currentText() == "改名後"
+    assert (
+        data.connection.execute(
+            "SELECT * FROM reading_transactions ORDER BY planned_reading_id"
+        ).fetchall()
+        == before
+    )
+    assert data.connection.execute(
+        "SELECT updated_by FROM reading_transactions WHERE planned_reading_id = 'plan-2'"
+    ).fetchone() == ("試験担当",)
+    data.staff_repository.set_active(STAFF_ID, False)
+    window.reload_common_settings()
+    for combo in (*combos, correction):
+        assert combo.findData(STAFF_ID) == -1
+        assert combo.currentData() == ""
+    with pytest.raises(InactiveMasterError, match="有効な担当者"):
+        data.services.reading_writer.save_manual_reading(
+            ManualReadingInput("plan-2", ResultStatus.MEASURED, _at(2), Decimal("131"), None),
+            staff_id=STAFF_ID,
+        )
 
 
 def _at(hour: int) -> datetime:

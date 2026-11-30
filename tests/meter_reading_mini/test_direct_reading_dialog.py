@@ -219,6 +219,27 @@ def test_direct_save_rejects_changed_database_and_discards_old_preview(
     assert dialog.save_button.isEnabled()
 
 
+def test_direct_save_rejects_staff_deactivated_while_dialog_is_open(
+    direct_data: DirectData, qtbot: QtBot, confirmed_messages: list[str]
+) -> None:
+    staff_repository = build_test_staff_repository()
+    services = create_app_context(
+        direct_data.connection, clock=lambda: NOW, staff_repository=staff_repository
+    )
+    data = DirectData(direct_data.connection, direct_data.repository, direct_data.writer, services)
+    dialog = _dialog(data, qtbot)
+    dialog.value_edit.setText("110")
+    assert dialog.save_button.isEnabled()
+    staff_repository.set_active(STAFF_ID, False)
+    before = tuple(direct_data.connection.iterdump())
+
+    dialog.save_button.click()
+
+    assert "有効な担当者" in confirmed_messages[-1]
+    assert tuple(direct_data.connection.iterdump()) == before
+    assert dialog.staff_combo.currentData() == STAFF_ID
+
+
 def test_direct_input_rejects_future_dates_and_downstream_errors_without_writes(
     direct_data: DirectData, qtbot: QtBot
 ) -> None:

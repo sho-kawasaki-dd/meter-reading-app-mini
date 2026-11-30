@@ -18,6 +18,7 @@ from building_manager_mini.core.application_contracts import (
     open_registered_screen,
     shutdown_registered_application,
 )
+from building_manager_mini.core.settings_contracts import CommonSettingsError
 from building_manager_mini.db.migrations import inspect_database_readonly
 from building_manager_mini.db.migrations import (
     open_database_readonly as open_common_database_readonly,
@@ -59,6 +60,7 @@ from meter_reading_mini.db.migrations import (
     inspect_schema,
     open_database,
 )
+from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
@@ -115,6 +117,27 @@ def meter_database_requires_migration(path: Path) -> bool:
             return _inspect_meter_schema(connection) < SCHEMA_VERSION
     except (OSError, sqlite3.Error, ValueError) as error:
         raise ValueError(f"検針 DB を検査できません: {path} ({error})") from error
+
+
+def has_business_date_dependencies(paths: AppPaths) -> bool:
+    try:
+        try:
+            paths.db_path.lstat()
+        except FileNotFoundError as error:
+            for suffix in ("-wal", "-shm", "-journal"):
+                if Path(f"{paths.db_path}{suffix}").exists():
+                    raise CommonSettingsError(
+                        "検針 DB の関連ファイルだけが残っているため変更できません。"
+                    ) from error
+            return False
+        with inspect_database_readonly(paths.db_path) as connection:
+            if _inspect_meter_schema(connection) != SCHEMA_VERSION:
+                raise CommonSettingsError("検針 DB が未移行のためタイムゾーンを変更できません。")
+            return SQLiteRepository(connection).has_business_date_dependencies()
+    except (OSError, sqlite3.Error, ValueError, DomainError) as error:
+        raise CommonSettingsError(
+            f"検針の業務日依存データを検査できないため変更できません: {error}"
+        ) from error
 
 
 def validate_meter_reading_database(path: Path) -> None:
@@ -219,10 +242,27 @@ def register_application(
         backup_service_factory=BackupRestoreService,
     )
 
-    def create_runtime(paths: AppPaths, legacy_path: Path | None) -> MeterReadingRuntime:
+    def create_runtime(
+        paths: AppPaths,
+        legacy_path: Path | None,
+        *,
+        open_common_settings: Callable[[], None],
+    ) -> MeterReadingRuntime:
         if not isinstance(paths, AppPaths):
             raise TypeError("検針アプリの保存先が不正です。")
-        return MeterReadingRuntime(paths, legacy_path, dependencies=dependencies)
+        return MeterReadingRuntime(
+            paths, legacy_path, dependencies=dependencies, open_common_settings=open_common_settings
+        )
+
+    def prepare_settings(paths: AppPaths, legacy_path: Path | None) -> None:
+        prepare_common_database(
+            paths, legacy_path, meter_requires_migration=dependencies.meter_requires_migration
+        )
+
+    def reload_settings(runtime: ApplicationRuntime) -> None:
+        if not isinstance(runtime, MeterReadingRuntime):
+            raise TypeError("検針アプリの実行時情報が不正です。")
+        runtime.reload_common_settings()
 
     def initialize_application(paths: AppPaths, application: object) -> None:
         if not initialize_ui:
@@ -251,6 +291,9 @@ def register_application(
         restore_failure_reporter=report_restore_failure,
         restart_failure_reporter=report_restart_failure,
         restart_target=True,
+        has_business_date_dependencies=has_business_date_dependencies,
+        reload_common_settings=reload_settings,
+        prepare_common_settings=prepare_settings,
     )
 
 
@@ -261,10 +304,12 @@ class MeterReadingRuntime(ApplicationRuntime):
         legacy_database_path: Path | None,
         *,
         dependencies: MeterRuntimeDependencies | None = None,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         self.paths = paths
         self.legacy_database_path = legacy_database_path
         self.dependencies = dependencies or MeterRuntimeDependencies()
+        self._open_common_settings = open_common_settings
         self.restore_requested = False
         self._resources: ExitStack | None = None
         self._window: QMainWindow | None = None
@@ -362,6 +407,7 @@ class MeterReadingRuntime(ApplicationRuntime):
                     backup_restore_service=backup_service,
                     backup_directory=self.paths.backup_dir,
                     request_restore=request_restore,
+                    open_common_settings=self._open_common_settings,
                 )
 
             resources.callback(self._close_window_once)
@@ -378,6 +424,10 @@ class MeterReadingRuntime(ApplicationRuntime):
     def can_leave(self, page: object) -> bool:
         del page
         return True
+
+    def reload_common_settings(self) -> None:
+        if isinstance(self._window, MainWindow):
+            self._window.reload_common_settings()
 
     def shutdown(self, *, allow_restart: bool = True) -> Path | None:
         if self._closed:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -50,11 +51,17 @@ class SettingsDialog(QDialog):
     saved = Signal()
 
     def __init__(
-        self, services: AppContext, display_settings_path: Path, parent: QWidget | None = None
+        self,
+        services: AppContext,
+        display_settings_path: Path,
+        parent: QWidget | None = None,
+        *,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._services = services
         self._display_settings_path = display_settings_path
+        self._open_common_settings = open_common_settings
         self._offset_loaded_session: ReadingSession | None = None
         self._offset_loaded_date: date | None = None
         self._offset_dirty = False
@@ -87,11 +94,19 @@ class SettingsDialog(QDialog):
         form.addRow("締め時刻", self.cutoff_edit)
         form.addRow("業務タイムゾーン（表示のみ）", self.timezone_label)
         layout.addLayout(form)
+        self.common_settings_button = QPushButton("共通設定でタイムゾーンを変更")
+        self.common_settings_button.setEnabled(self._open_common_settings is not None)
+        if self._open_common_settings is not None:
+            self.common_settings_button.clicked.connect(self._open_common_settings)
+        layout.addWidget(self.common_settings_button)
         self.cutoff_save_button = QPushButton("締め時刻を保存")
         self.cutoff_save_button.clicked.connect(lambda: run_guarded(self, self._save_cutoff))
         layout.addWidget(self.cutoff_save_button)
         layout.addStretch()
         return page
+
+    def reload_common_settings(self) -> None:
+        self.timezone_label.setText(self._services.timezone_provider().key)
 
     def _save_cutoff(self) -> None:
         self._services.cutoff_settings.save_cutoff_time(self.cutoff_edit.time().toString("HH:mm"))
