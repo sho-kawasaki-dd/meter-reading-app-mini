@@ -4,9 +4,13 @@ import sqlite3
 from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
+from building_manager_mini.core.settings_contracts import Staff
+from building_manager_mini.db.migrations import open_database_readonly as open_common_readonly
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from meter_reading_mini.core.errors import (
     MigrationError,
     SchemaTooNewError,
@@ -31,6 +35,7 @@ from meter_reading_mini.db.migrations import (
     open_database,
 )
 from meter_reading_mini.db.restore import _restore_summary
+from meter_reading_mini.runtime import prepare_initial_migration_candidates
 
 
 def _schema_sql() -> str:
@@ -449,6 +454,217 @@ def _create_v6_database_with_correction(path: Path) -> sqlite3.Connection:
         "VALUES ('app.timezone.v1', 'America/Los_Angeles', '2026-02-04 03:00:00')"
     )
     return conn
+
+
+@pytest.mark.parametrize("old_version", range(1, 7))
+def test_initial_migration_builds_unpublished_candidates_for_every_legacy_version(
+    tmp_path: Path, old_version: int
+) -> None:
+    source = tmp_path / "source.db"
+    _create_schema_version(source, 1)
+    with closing(migrations.connect(source)) as conn:
+        _insert_v1_assignment_history(conn)
+        migrations.migrate_schema(conn, 1, old_version)
+        conn.executemany(
+            "INSERT INTO staff (id, name, is_active) VALUES (?, ?, ?)",
+            [(1, " \t訂正担当 ", 1), (12, "無効担当", 0), (43, "未参照担当", 1)],
+        )
+        if old_version >= 2:
+            conn.execute(
+                "INSERT INTO assignment_calculation_corrections "
+                "VALUES ('correction', 'definition', 'old-meter', '2026-02-01 00:00:00', "
+                "'10', '1000', '11', '1000', 1, '記録時担当名', "
+                "'2026-02-04 04:00:00', '確認')"
+            )
+            conn.execute(
+                "INSERT INTO meter_app_settings VALUES "
+                "('app.timezone.v1', 'America/Los_Angeles', '2026-02-04 03:00:00')"
+            )
+        business_rows = {
+            query: conn.execute(query).fetchall()
+            for query in (
+                "SELECT * FROM physical_meters ORDER BY meter_id",
+                "SELECT * FROM measurement_definitions",
+                "SELECT * FROM planned_readings",
+                "SELECT * FROM reading_transactions",
+                "SELECT replacement_event_id, measurement_definition_id, location_id, "
+                "business_date, old_meter_id, new_meter_id, replaced_at, "
+                "previous_measured_reading, previous_measured_planned_reading_id, "
+                "old_final_reading, old_meter_usage_delta, "
+                "new_initial_reading, created_at, updated_at FROM replacement_boundaries",
+                # v3 で廃止された交換ヘッダーの重複値は交換境界の行で照合する。
+                "SELECT replacement_event_id, location_id, old_meter_id, new_meter_id, "
+                "replaced_at, client_updated_at, updated_by FROM replacement_events",
+            )
+        }
+    original = source.read_bytes()
+
+    with (
+        prepare_initial_migration_candidates(source, tmp_path) as candidate,
+        closing(open_common_readonly(candidate.common_path)) as common,
+        closing(connect_readonly(candidate.meter_path, immutable=True)) as meter,
+    ):
+        assert set(tmp_path.iterdir()) == {source, candidate.common_path.parent}
+        assert common.execute("PRAGMA user_version").fetchone() == (1,)
+        assert meter.execute("PRAGMA user_version").fetchone() == (7,)
+        assert inspect_schema(meter, 7) == []
+        assert check_business_integrity(meter) == []
+        assert source.read_bytes() == original
+        series_id = candidate.source_series_id
+        mapping = candidate.staff_id_map
+        repo = SQLiteSettingsRepository(common)
+        assert str(UUID(series_id)) == series_id
+        assert set(mapping) == {1, 12, 43}
+        assert len({UUID(value) for value in mapping.values()}) == 3
+        assert repo.list_legacy_staff_id_map("meter-reading", series_id) == mapping
+        assert repo.has_staff_migration("meter-reading")
+        assert repo.get_staff(mapping[1]) == Staff(mapping[1], "訂正担当", True, "")
+        assert repo.get_staff(mapping[12]) == Staff(mapping[12], "無効担当", False, "")
+        assert repo.get_staff(mapping[43]) == Staff(mapping[43], "未参照担当", True, "")
+        assert repo.get_timezone() == ("Asia/Tokyo" if old_version == 1 else "America/Los_Angeles")
+        assert meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchall() == [
+            (series_id,)
+        ]
+        assert meter.execute(
+            "SELECT staff_id, staff_name, reason FROM assignment_calculation_corrections"
+        ).fetchall() == ([(mapping[1], "記録時担当名", "確認")] if old_version >= 2 else [])
+        assert (
+            meter.execute(
+                "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
+            ).fetchall()
+            == []
+        )
+        for query, rows in business_rows.items():
+            assert meter.execute(query).fetchall() == rows
+    assert set(tmp_path.iterdir()) == {source}
+    assert source.read_bytes() == original
+
+
+def test_initial_migration_reads_committed_wal_without_changing_original_files(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.db"
+    _create_schema_version(source, 6)
+    backup = tmp_path / "old-backup.db"
+    backup.write_bytes(b"old backup")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with closing(migrations.connect(source)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("INSERT INTO staff (id, name, is_active) VALUES (19, '旧担当', 0)")
+        before = {item: item.read_bytes() for item in tmp_path.iterdir() if item.is_file()}
+        assert before[Path(f"{source}-wal")]
+        with (
+            prepare_initial_migration_candidates(source, workspace) as candidate,
+            closing(open_common_readonly(candidate.common_path)) as common,
+        ):
+            assert SQLiteSettingsRepository(common).get_staff(candidate.staff_id_map[19]) == Staff(
+                candidate.staff_id_map[19], "旧担当", False, ""
+            )
+        assert {item: item.read_bytes() for item in tmp_path.iterdir() if item.is_file()} == before
+        assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "error_type", "message"),
+    [
+        ("PRAGMA user_version = 0", UnsupportedSchemaError, "サポート"),
+        ("PRAGMA user_version = 7", SchemaTooNewError, "より新しい"),
+        ("CREATE TABLE extra (id INTEGER)", UnsupportedSchemaError, "スキーマが不正"),
+        ("INSERT INTO staff (id, name) VALUES (1, char(9))", MigrationError, "氏名が空"),
+        (
+            "INSERT INTO staff (id, name) VALUES (1, '同名'), (2, ' 同名 ')",
+            MigrationError,
+            "旧担当者 ID 1 と 2.*重複",
+        ),
+        (
+            "INSERT INTO meter_app_settings VALUES ('app.timezone.v1', 'Invalid/Zone', '旧設定')",
+            MigrationError,
+            "タイムゾーンが不正",
+        ),
+        (
+            "INSERT INTO meter_app_settings VALUES ('app.timezone.v1', '', '旧設定')",
+            MigrationError,
+            "タイムゾーンが不正",
+        ),
+    ],
+)
+def test_invalid_legacy_source_leaves_no_candidates(
+    tmp_path: Path, sql: str, error_type: type[Exception], message: str
+) -> None:
+    source = tmp_path / "source.db"
+    _create_schema_version(source, 6)
+    with closing(sqlite3.connect(source, autocommit=True)) as conn:
+        conn.execute(sql)
+    original = source.read_bytes()
+    with (
+        pytest.raises(error_type, match=message),
+        prepare_initial_migration_candidates(source, tmp_path),
+    ):
+        pytest.fail("不正な原本から候補が作成されました。")
+    assert set(tmp_path.iterdir()) == {source}
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("UPDATE assignment_calculation_corrections SET staff_id = 999", "外部キー制約に違反"),
+        ("UPDATE reading_transactions SET raw_reading = 'not-decimal'", "業務整合性が不正"),
+    ],
+)
+def test_initial_migration_rejects_inconsistent_data_without_publishing(
+    tmp_path: Path, sql: str, message: str
+) -> None:
+    source = tmp_path / "source.db"
+    with closing(_create_v6_database_with_correction(source)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(sql)
+    original = source.read_bytes()
+    with (
+        pytest.raises(MigrationError, match=message),
+        prepare_initial_migration_candidates(source, tmp_path),
+    ):
+        pytest.fail("整合性のない原本から候補が作成されました。")
+    assert set(tmp_path.iterdir()) == {source}
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("target", "sql", "message"),
+    [
+        (
+            "meter",
+            "UPDATE assignment_calculation_corrections SET "
+            "staff_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'",
+            "訂正記録の担当者 ID",
+        ),
+        (
+            "meter",
+            "UPDATE meter_app_metadata "
+            "SET source_series_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'",
+            "移行元系統 UUID",
+        ),
+        ("common", "DELETE FROM staff_legacy_id_map WHERE legacy_staff_id = 2", "担当者対応表"),
+        ("common", "UPDATE common_settings SET timezone = 'UTC'", "業務タイムゾーン"),
+    ],
+)
+def test_initial_migration_pair_validation_rejects_mismatched_data(
+    tmp_path: Path, target: str, sql: str, message: str
+) -> None:
+    source = tmp_path / "source.db"
+    _create_v6_database_with_correction(source).close()
+    original = source.read_bytes()
+    with (
+        pytest.raises(MigrationError, match=message),
+        prepare_initial_migration_candidates(source, tmp_path) as candidate,
+    ):
+        modified = candidate.common_path if target == "common" else candidate.meter_path
+        with closing(sqlite3.connect(modified, autocommit=True)) as conn:
+            conn.execute(sql)
+        candidate.validate_set(candidate.common_path, candidate.meter_path)
+    assert set(tmp_path.iterdir()) == {source}
+    assert source.read_bytes() == original
 
 
 def test_v6_to_v7_migration_preserves_business_data_and_uses_supplied_uuids(

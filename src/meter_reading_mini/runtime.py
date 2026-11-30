@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
+from uuid import uuid4
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
@@ -18,16 +20,24 @@ from building_manager_mini.core.application_contracts import (
     open_registered_screen,
     shutdown_registered_application,
 )
-from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.core.settings_contracts import CommonSettingsError, Staff
+from building_manager_mini.core.settings_service import SettingsService
 from building_manager_mini.db.migrations import inspect_database_readonly
 from building_manager_mini.db.migrations import (
+    open_database as open_common_database,
+)
+from building_manager_mini.db.migrations import (
     open_database_readonly as open_common_database_readonly,
+)
+from building_manager_mini.db.migrations import (
+    validate_schema as validate_common_schema,
 )
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
     recover_pending,
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
+from building_manager_mini.db.settings_repository import transaction as common_transaction
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
     RecoveryHandler,
@@ -46,18 +56,25 @@ from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.errors import (
     DomainError,
     InvalidBackupError,
+    MigrationError,
     RestoreError,
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.backup import check_sqlite_integrity
-from meter_reading_mini.db.connection import connect_readonly
-from meter_reading_mini.db.integrity import check_business_integrity
+from meter_reading_mini.db.connection import connect, connect_readonly
+from meter_reading_mini.db.integrity import check_business_integrity, list_correction_staff_ids
+from meter_reading_mini.db.legacy_migration import (
+    ensure_standalone_database,
+    prepare_v6_candidate,
+    read_legacy_settings,
+)
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
     SCHEMA_VERSION,
     check_migration_path,
     check_migration_prechecks,
     inspect_schema,
+    migrate_v6_to_v7,
     open_database,
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
@@ -70,6 +87,8 @@ from meter_reading_mini.ui.display_settings import (
 from meter_reading_mini.ui.main_window import MainWindow
 
 logger = logging.getLogger(__name__)
+
+_APPLICATION_ID = "meter-reading"
 
 
 class DatabaseOpener(Protocol):
@@ -157,6 +176,95 @@ def validate_meter_reading_database(path: Path) -> None:
                 raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(business_reasons))
 
 
+@dataclass(frozen=True, slots=True)
+class InitialMigrationCandidates:
+    common_path: Path
+    meter_path: Path
+    source_series_id: str
+    staff_id_map: Mapping[int, str]
+    timezone: str
+
+    def validate_set(self, common_path: Path, meter_path: Path) -> None:
+        """候補と反映後の DB に同じ整合性検査を適用する。"""
+        with (
+            inspect_database_readonly(common_path.absolute()) as common,
+            inspect_database_readonly(meter_path.absolute()) as meter,
+        ):
+            validate_common_schema(common)
+            reasons = check_business_integrity(meter)
+            if reasons:
+                raise MigrationError("検針 DB の業務整合性が不正です: " + "、".join(reasons))
+            repo = SQLiteSettingsRepository(common)
+            for staff_id in list_correction_staff_ids(meter):
+                if repo.get_staff(staff_id) is None:
+                    raise MigrationError(f"訂正記録の担当者 ID が共通 DB にありません: {staff_id}")
+            series_row = meter.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()
+            if series_row != (self.source_series_id,):
+                raise MigrationError("検針 DB の移行元系統 UUID が一致しません。")
+            actual_map = repo.list_legacy_staff_id_map(_APPLICATION_ID, self.source_series_id)
+            if actual_map != self.staff_id_map or len(set(actual_map.values())) != len(actual_map):
+                raise MigrationError(
+                    "共通 DB の担当者対応表が旧担当者全件と 1 対 1 で一致しません。"
+                )
+            if repo.get_timezone() != self.timezone:
+                raise MigrationError("共通 DB の業務タイムゾーンが旧設定と一致しません。")
+
+
+@contextmanager
+def prepare_initial_migration_candidates(
+    source_path: Path, workspace_parent: Path
+) -> Generator[InitialMigrationCandidates]:
+    """正式パスを変更せず、検査済みの候補を一時領域の寿命内だけ貸し出す。"""
+    with TemporaryDirectory(
+        prefix=".meter-reading-initial-migration-", dir=workspace_parent
+    ) as directory:
+        workspace = Path(directory)
+        meter_path = workspace / "meter_reading.db"
+        common_path = workspace / "common.db"
+        try:
+            prepare_v6_candidate(
+                source_path.absolute(),
+                meter_path,
+                inspect_source=lambda path: inspect_database_readonly(
+                    path, workspace_parent=workspace
+                ),
+            )
+            with closing(connect_readonly(meter_path, immutable=True)) as meter:
+                legacy = read_legacy_settings(meter)
+            source_series_id = str(uuid4())
+            staff = {
+                row.staff_id: Staff(str(uuid4()), row.name, row.is_active, "")
+                for row in legacy.staff
+            }
+            with closing(open_common_database(common_path)) as common:
+                SettingsService(
+                    SQLiteSettingsRepository(common),
+                    transaction_factory=lambda: common_transaction(common),
+                    has_business_date_dependencies=lambda: False,
+                ).register_legacy_settings(
+                    source_application=_APPLICATION_ID,
+                    source_database_id=source_series_id,
+                    staff_by_legacy_id=staff,
+                    timezone=legacy.timezone,
+                )
+            staff_id_map = {old_id: row.staff_id for old_id, row in staff.items()}
+            with closing(connect(meter_path)) as meter:
+                migrate_v6_to_v7(
+                    meter, source_series_id=source_series_id, staff_id_map=staff_id_map
+                )
+            for path in (common_path, meter_path):
+                ensure_standalone_database(path)
+            candidates = InitialMigrationCandidates(
+                common_path, meter_path, source_series_id, staff_id_map, legacy.timezone
+            )
+            candidates.validate_set(common_path, meter_path)
+        except (CommonSettingsError, OSError, sqlite3.Error) as error:
+            raise MigrationError(f"初回移行の候補を作成・検査できません: {error}") from error
+        yield candidates
+
+
 @dataclass(slots=True)
 class MeterRuntimeDependencies:
     database_opener: DatabaseOpener = open_database
@@ -173,7 +281,7 @@ class MeterRuntimeDependencies:
 
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
-    return {"meter-reading": RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+    return {_APPLICATION_ID: RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
 
 
 def _restore_backup_path(error: BaseException) -> Path | None:
@@ -280,7 +388,7 @@ def register_application(
         dependencies.display_settings_applier(settings)
 
     return ApplicationRegistration(
-        application_id="meter-reading",
+        application_id=_APPLICATION_ID,
         display_name="検針",
         recovery_databases=meter_recovery_databases,
         create_runtime=create_runtime,

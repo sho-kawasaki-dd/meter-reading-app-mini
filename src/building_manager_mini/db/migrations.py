@@ -155,7 +155,9 @@ def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
 
 
 @contextmanager
-def inspect_database_readonly(path: Path) -> Generator[sqlite3.Connection]:
+def inspect_database_readonly(
+    path: Path, *, workspace_parent: Path | None = None
+) -> Generator[sqlite3.Connection]:
     """起動判定で元 DB の WAL・共有メモリを変更せずに確定済みデータを読む。"""
     wal_path = Path(f"{path}-wal")
     journal_path = Path(f"{path}-journal")
@@ -168,7 +170,9 @@ def inspect_database_readonly(path: Path) -> Generator[sqlite3.Connection]:
         raise OSError(f"未処理のロールバックジャーナルがあるため検査できません: {journal_path}")
 
     workspace = (
-        TemporaryDirectory(prefix="building-manager-db-check-") if wal and wal[2] else nullcontext()
+        TemporaryDirectory(prefix="building-manager-db-check-", dir=workspace_parent)
+        if wal and wal[2]
+        else nullcontext()
     )
     with workspace as directory:
         if directory is None:

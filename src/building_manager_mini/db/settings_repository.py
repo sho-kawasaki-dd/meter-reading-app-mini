@@ -8,14 +8,16 @@ from building_manager_mini.core.settings_contracts import CommonSettingsError, S
 
 
 def _execute(
-    conn: sqlite3.Connection, sql: str, values: tuple[str | int, ...] = ()
+    conn: sqlite3.Connection,
+    sql: str,
+    values: tuple[str | int, ...] = (),
+    *,
+    integrity_message: str = "設定を保存できません。氏名の重複等を確認してください。",
 ) -> sqlite3.Cursor:
     try:
         return conn.execute(sql, values)
     except sqlite3.IntegrityError as error:
-        raise CommonSettingsError(
-            "設定を保存できません。氏名の重複等を確認してください。"
-        ) from error
+        raise CommonSettingsError(integrity_message) from error
     except sqlite3.DatabaseError as error:
         raise CommonSettingsError("共通 DB の操作に失敗しました。") from error
 
@@ -93,6 +95,29 @@ class SQLiteSettingsRepository:
         )
         if cursor.rowcount != 1:
             raise CommonSettingsError("業務タイムゾーン設定が見つかりません。")
+
+    def insert_legacy_staff_mapping(
+        self, source_application: str, source_database_id: str, legacy_staff_id: int, staff_id: str
+    ) -> None:
+        _execute(
+            self._conn,
+            "INSERT INTO staff_legacy_id_map "
+            "(source_application, source_database_id, legacy_staff_id, staff_id) "
+            "VALUES (?, ?, ?, ?)",
+            (source_application, source_database_id, legacy_staff_id, staff_id),
+            integrity_message=f"旧担当者 ID {legacy_staff_id} の対応表を登録できません。",
+        )
+
+    def list_legacy_staff_id_map(
+        self, source_application: str, source_database_id: str
+    ) -> dict[int, str]:
+        rows = _execute(
+            self._conn,
+            "SELECT legacy_staff_id, staff_id FROM staff_legacy_id_map "
+            "WHERE source_application = ? AND source_database_id = ?",
+            (source_application, source_database_id),
+        )
+        return {int(row[0]): str(row[1]) for row in rows}
 
     def has_staff_migration(self, source_application: str) -> bool:
         return (
