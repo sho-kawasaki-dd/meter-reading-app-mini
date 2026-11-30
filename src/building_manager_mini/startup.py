@@ -25,6 +25,47 @@ class RecoveryHandler(Protocol):
     ) -> bool: ...
 
 
+class InstanceLock(Protocol):
+    def try_acquire(self, timeout_ms: int = 100) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+class InstallationGuard(Protocol):
+    def try_acquire(self) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+type InstanceLockFactory = Callable[[Path], InstanceLock]
+type InstallationGuardFactory = Callable[[], InstallationGuard | None]
+
+
+class StartupLockUnavailable(RuntimeError):
+    pass
+
+
+def acquire_startup_locks(
+    lock_path: Path,
+    *,
+    lock_factory: InstanceLockFactory,
+    installation_guard_factory: InstallationGuardFactory,
+) -> tuple[InstanceLock, InstallationGuard | None]:
+    lock = lock_factory(lock_path)
+    if not lock.try_acquire():
+        raise StartupLockUnavailable("アプリケーションは既に起動しています。")
+    try:
+        installation_guard = installation_guard_factory()
+        if installation_guard is not None and not installation_guard.try_acquire():
+            raise StartupLockUnavailable(
+                "アプリケーションの更新または削除が進行中です。完了後に起動してください。"
+            )
+    except BaseException:
+        lock.release()
+        raise
+    return lock, installation_guard
+
+
 def register_recovery_databases(
     paths: AppPaths,
     application_databases: Mapping[str, RegisteredDatabase],

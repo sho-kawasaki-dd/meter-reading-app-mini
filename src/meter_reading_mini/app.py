@@ -33,6 +33,10 @@ from building_manager_mini.paths import (
 )
 from building_manager_mini.settings import load_ui_settings, set_last_application
 from building_manager_mini.startup import (
+    InstallationGuardFactory,
+    InstanceLockFactory,
+    StartupLockUnavailable,
+    acquire_startup_locks,
     recover_pending_at_startup,
     register_recovery_databases,
     validate_recovery_databases,
@@ -120,18 +124,6 @@ class StartupErrorNotifier(Protocol):
 
 class MigrationNotifier(Protocol):
     def __call__(self, legacy_database_path: Path, new_database_path: Path) -> None: ...
-
-
-class InstanceLock(Protocol):
-    def try_acquire(self, timeout_ms: int = 100) -> bool: ...
-
-    def release(self) -> None: ...
-
-
-class InstallGuard(Protocol):
-    def try_acquire(self) -> bool: ...
-
-    def release(self) -> None: ...
 
 
 METER_READING_APPLICATION_ID = "meter-reading"
@@ -313,8 +305,8 @@ def run_app(
     *,
     application_factory: Callable[[], QApplication] | None = None,
     database_opener: DatabaseOpener | None = None,
-    lock_factory: Callable[[Path], InstanceLock] | None = None,
-    install_guard_factory: Callable[[], InstallGuard | None] | None = None,
+    lock_factory: InstanceLockFactory | None = None,
+    install_guard_factory: InstallationGuardFactory | None = None,
     logging_configurator: LoggingConfigurator | None = None,
     startup_preparer: StartupPreparer | None = None,
     startup_error_notifier: StartupErrorNotifier | None = None,
@@ -339,22 +331,15 @@ def run_app(
             raise RuntimeError("復元後の再起動情報に含まれるログ保存先が不正です。")
         resolved_paths.data_dir.mkdir(parents=True, exist_ok=True)
 
-        lock = (lock_factory or SingleInstanceLock)(resolved_paths.lock_path)
-        if not lock.try_acquire():
-            _report_startup_error("アプリケーションは既に起動しています。")
+        try:
+            lock, install_guard = acquire_startup_locks(
+                resolved_paths.lock_path,
+                lock_factory=lock_factory or SingleInstanceLock,
+                installation_guard_factory=install_guard_factory or create_installation_guard,
+            )
+        except StartupLockUnavailable as error:
+            _report_startup_error(str(error))
             return STARTUP_LOCKED
-
-        with ExitStack() as startup_resources:
-            startup_resources.callback(lock.release)
-            install_guard = (install_guard_factory or create_installation_guard)()
-            if install_guard is not None:
-                if not install_guard.try_acquire():
-                    _report_startup_error(
-                        "アプリケーションの更新または削除が進行中です。完了後に起動してください。"
-                    )
-                    return STARTUP_LOCKED
-                startup_resources.callback(install_guard.release)
-            startup_resources.pop_all()
 
         restore_result: RestoreResult | None = None
         with ExitStack() as ui_resources:

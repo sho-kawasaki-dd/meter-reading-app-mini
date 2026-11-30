@@ -10,10 +10,77 @@ from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
+    StartupLockUnavailable,
+    acquire_startup_locks,
     recover_pending_at_startup,
     register_recovery_databases,
     validate_recovery_databases,
 )
+
+
+def test_acquire_startup_locks_acquires_application_lock_before_guard(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    class Lock:
+        def try_acquire(self, timeout_ms: int = 100) -> bool:
+            events.append(f"lock.acquire:{timeout_ms}")
+            return True
+
+        def release(self) -> None:
+            events.append("lock.release")
+
+    class Guard:
+        def try_acquire(self) -> bool:
+            events.append("guard.acquire")
+            return True
+
+        def release(self) -> None:
+            events.append("guard.release")
+
+    lock = Lock()
+    guard = Guard()
+    acquired_lock, acquired_guard = acquire_startup_locks(
+        tmp_path / "app.lock",
+        lock_factory=lambda _path: lock,
+        installation_guard_factory=lambda: guard,
+    )
+
+    assert acquired_lock is lock
+    assert acquired_guard is guard
+    assert events == ["lock.acquire:100", "guard.acquire"]
+
+
+def test_acquire_startup_locks_releases_app_lock_when_guard_is_busy(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    class Lock:
+        def try_acquire(self, timeout_ms: int = 100) -> bool:
+            events.append("lock.acquire")
+            return True
+
+        def release(self) -> None:
+            events.append("lock.release")
+
+    class Guard:
+        def try_acquire(self) -> bool:
+            events.append("guard.acquire")
+            return False
+
+        def release(self) -> None:
+            pytest.fail("取得できなかったガードを解放しました")
+
+    with pytest.raises(StartupLockUnavailable, match="更新または削除"):
+        acquire_startup_locks(
+            tmp_path / "app.lock",
+            lock_factory=lambda _path: Lock(),
+            installation_guard_factory=Guard,
+        )
+
+    assert events == ["lock.acquire", "guard.acquire", "lock.release"]
 
 
 def test_register_recovery_databases_includes_common_and_application_databases(
