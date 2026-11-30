@@ -124,7 +124,8 @@ function Find-IdSuffix(
 
 function Send-Click(
     [IntPtr]$Window,
-    [System.Windows.Automation.AutomationElement]$Element
+    [System.Windows.Automation.AutomationElement]$Element,
+    [int]$OffsetX = -1
 ) {
     if (-not $Element.Current.IsEnabled) {
         throw "操作部品「$($Element.Current.Name)」が無効です。"
@@ -137,7 +138,7 @@ function Send-Click(
         throw "操作部品「$($Element.Current.Name)」の位置を取得できません。"
     }
     $point = [MeterSmokeNative+Point]::new()
-    $point.x = [int]($rectangle.Left + $rectangle.Width / 2)
+    $point.x = if ($OffsetX -ge 0) { [int]($rectangle.Left + $OffsetX) } else { [int]($rectangle.Left + $rectangle.Width / 2) }
     $point.y = [int]($rectangle.Top + $rectangle.Height / 2)
     if (-not [MeterSmokeNative]::ScreenToClient($Window, [ref]$point)) {
         throw 'クリック位置を変換できません。'
@@ -326,7 +327,6 @@ Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認し
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
-$legacyFixtureDirectory = Join-Path $runDirectory 'legacy-fixture'
 $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
@@ -356,20 +356,21 @@ try {
     New-Item -ItemType Directory -Path $emptyTimezoneDirectory | Out-Null
     $env:PYTHONTZPATH = $emptyTimezoneDirectory
     [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $null, 'Process')
-    Invoke-ProjectPython @(
-        'scripts\create_manual_test_data.py',
-        '--data-dir',
-        $legacyFixtureDirectory,
-        '--days-back',
-        '30',
-        '--measured-percent',
-        '100'
-    )
     $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
     New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
-    Copy-Item -LiteralPath (
-        Join-Path $legacyFixtureDirectory 'meter_reading\meter_reading.db'
-    ) -Destination $legacyDatabase
+    $prepareLegacy = @'
+import sys
+from contextlib import closing
+from importlib.resources import files
+from pathlib import Path
+from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import create_schema
+
+schema = files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+with closing(connect(Path(sys.argv[1]))) as conn:
+    create_schema(conn, schema, version=6)
+'@
+    Invoke-ProjectPython @('-c', $prepareLegacy, $legacyDatabase)
     $legacyDatabaseHash = (Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $migrationDataDirectory
     $env:METER_READING_MINI_DATA_DIR = $legacyDataDirectory
@@ -378,45 +379,36 @@ try {
     $migrationId = Wait-LockProcess $migrationDataDirectory
     Register-Process $migrationId
     $selection = Wait-Window $migrationId '建物管理 mini'
-    $button = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
-    $notice = Wait-Window $migrationId '検針 DB の移行が完了しました'
-    $noticeItems = $notice.FindAll(
+    $openButton = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $openButton
+    $notice = Wait-Window $migrationId '入力内容を確認してください'
+    $details = $notice.FindAll(
         [System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition
     )
-    if (-not ($noticeItems | Where-Object { $_.Current.Name -like '*旧 DB と旧バックアップは変更していません*' })) {
-        throw '旧保存先からの移行通知が期待値と一致しません。'
+    if (-not ($details | Where-Object { $_.Current.Name -like '*初回移行は PR ②b で対応予定*' })) {
+        throw '旧保存先の未移行 DB に対する案内を確認できませんでした。'
     }
     Close-Notice $notice
-    Open-MeterReading $migrationId
-    $main = Wait-Window $migrationId '建物管理 mini'
-    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $selection.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
     if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
-        throw '旧保存先から移行後の exe が終了しませんでした。'
+        throw '未移行の旧保存先 DB を検出した exe が終了しませんでした。'
     }
     if ((Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash -ne $legacyDatabaseHash) {
-        throw '初回複製で旧保存先の DB が変更されました。'
+        throw '未移行 DB の検査で旧保存先が変更されました。'
     }
     $migratedDatabase = Join-Path $migrationDataDirectory 'meter_reading\meter_reading.db'
-    $migrationCheck = @'
-import sqlite3
-import sys
-from pathlib import Path
-
-for database in sys.argv[1:]:
-    with sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True) as connection:
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
-            raise RuntimeError(f"移行 DB のスキーマ版が不正: {database}")
-        staff_count = connection.execute(
-            "SELECT COUNT(*) FROM staff WHERE name = ?", ("確認担当",)
-        ).fetchone()[0]
-        if staff_count != 1:
-            raise RuntimeError(f"旧担当者が複製されていません: {database}")
-'@
-    Invoke-ProjectPython @('-c', $migrationCheck, $legacyDatabase, $migratedDatabase)
-    Write-Output '旧保存先からの初回複製・移行通知・旧 DB 不変を確認しました。'
+    if (Test-Path -LiteralPath $migratedDatabase) {
+        throw '未移行 DB の検出時に新しい検針 DB が作成されました。'
+    }
+    if (Test-Path -LiteralPath (Join-Path $migrationDataDirectory 'common\common.db')) {
+        throw '未移行 DB の検出時に共通 DB が作成されました。'
+    }
+    if (Get-ChildItem -LiteralPath $legacyDataDirectory -Filter 'meter_reading.db-*') {
+        throw '未移行 DB の検出時に旧保存先に副ファイルが残りました。'
+    }
+    Write-Output '旧保存先の未移行 DB で起動を中止し、旧 DB 不変・新規 DB 未作成を確認しました。'
     $env:METER_READING_MINI_DATA_DIR = $null
 
     Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
@@ -443,6 +435,27 @@ for database in sys.argv[1:]:
     $button = Find-Name $main '使用量集計' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$main.Current.NativeWindowHandle) $button
     $dashboard = Wait-Window $processId '使用量の集計'
+    # 既定の開始日 (当月 1 日) では月初に過去の実測が期間外になるため、年の欄を 1 年前へ戻す。
+    # QDateEdit は UI Automation の値設定に対応しないため、年の欄を選んで下矢印キーを送る。
+    $startDate = Find-IdSuffix $dashboard 'aggregationStartDate'
+    $dashboardHandle = [IntPtr]$dashboard.Current.NativeWindowHandle
+    $startValue = $startDate.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $initialStart = $startValue.Current.Value
+    Send-Click $dashboardHandle $startDate 6
+    Start-Sleep -Milliseconds 200
+    if (
+        -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0100, [UIntPtr]0x28, [IntPtr]1) -or
+        -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0101, [UIntPtr]0x28, [IntPtr]0xC0000001L)
+    ) {
+        throw '集計の開始日を変更できません。'
+    }
+    Start-Sleep -Milliseconds 300
+    if ($startValue.Current.Value -eq $initialStart) {
+        throw "集計の開始日を変更できませんでした: $initialStart"
+    }
+    $refresh = Find-Name $dashboard '集計を取得' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click $dashboardHandle $refresh
+    Start-Sleep -Milliseconds 500
     $combo = Find-IdSuffix $dashboard 'aggregationTarget'
     $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     Start-Sleep -Milliseconds 150
@@ -457,6 +470,28 @@ for database in sys.argv[1:]:
     Send-PopupClick $target
     Start-Sleep -Milliseconds 500
     $table = Find-IdSuffix $dashboard 'aggregationPeriodTable'
+    # Qt は表示中の行だけを UI Automation へ公開するため、PageDown で直近の期間がある末尾へ移動する。
+    $firstCell = $table.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::DataItem
+        )
+    ) | Select-Object -First 1
+    if ($null -eq $firstCell) {
+        throw '集計期間表の行が見つかりません。'
+    }
+    Send-Click $dashboardHandle $firstCell
+    Start-Sleep -Milliseconds 300
+    for ($page = 0; $page -lt 200; $page++) {
+        if (
+            -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0100, [UIntPtr]0x22, [IntPtr]1) -or
+            -not [MeterSmokeNative]::PostMessage($dashboardHandle, 0x0101, [UIntPtr]0x22, [IntPtr]0xC0000001L)
+        ) {
+            throw '集計期間表を移動できません。'
+        }
+    }
+    Start-Sleep -Milliseconds 800
     $null = Find-Name $table '1.25' ([System.Windows.Automation.ControlType]::DataItem)
     $png = Find-Name $dashboard 'グラフを PNG 出力' ([System.Windows.Automation.ControlType]::Button)
     if (-not $png.Current.IsEnabled) {
@@ -562,13 +597,14 @@ with sync_playwright() as playwright:
     $marker = @'
 import sys
 from pathlib import Path
-from meter_reading_mini.app_context import create_app_context
-from meter_reading_mini.core.meter_reading_sync_repositories import StaffCreateRequest
 from meter_reading_mini.db.connection import connect
 
 connection = connect(Path(sys.argv[1]))
 try:
-    create_app_context(connection).staff.create_staff(StaffCreateRequest(display_name="復元前変更"))
+    connection.execute(
+        "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES ('verify.restore.marker', '復元前変更', '2026-01-01 00:00:00')"
+    )
 finally:
     connection.close()
 '@
@@ -587,7 +623,7 @@ finally:
     }
     $preview = Find-IdSuffix $backup 'restorePreview'
     $previewText = $preview.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    if ($previewText -notmatch '元のスキーマ版: 6' -or $previewText -notmatch '担当者: 1 件') {
+    if ($previewText -notmatch '元のスキーマ版: 7' -or $previewText -notmatch '訂正記録の担当者参照: 0 件') {
         throw '復元候補の内容が期待値と一致しません。'
     }
     Send-Click ([IntPtr]$backup.Current.NativeWindowHandle) $button
@@ -615,7 +651,10 @@ import sys
 
 for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
     with sqlite3.connect(path) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM staff WHERE name = ?", ("復元前変更",)).fetchone()[0]
+        count = connection.execute(
+            "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = ? AND setting_value = ?",
+            ("verify.restore.marker", "復元前変更"),
+        ).fetchone()[0]
         if count != expected:
             raise RuntimeError(f"復元後または保全バックアップの内容が不正: {path}")
 '@
@@ -629,21 +668,25 @@ for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
     $prepareTimezone = @'
 import sys
 from pathlib import Path
-from meter_reading_mini.app_context import create_app_context
 from building_manager_mini.paths import AppPaths, ensure_dirs
+from building_manager_mini.db.migrations import open_database as open_common_database
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.migrations import open_database
 
 data = Path(sys.argv[1])
 paths = AppPaths.from_root(data)
 ensure_dirs(paths)
-connection = open_database(paths.db_path, paths.backup_dir, backup_timestamp=local_timestamp_for_filename)
+paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+common = open_common_database(paths.common_db_path)
 try:
-    context = create_app_context(connection)
-    context.startup_preparation.prepare()
-    context.timezone_settings.save_timezone("America/New_York")
+    settings = SQLiteSettingsRepository(common)
+    with transaction(common):
+        settings.set_timezone("America/New_York")
 finally:
-    connection.close()
+    common.close()
+connection = open_database(paths.db_path, paths.backup_dir, backup_timestamp=local_timestamp_for_filename)
+connection.close()
 '@
     Invoke-ProjectPython @('-c', $prepareTimezone, $otherData)
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $otherData
@@ -674,11 +717,20 @@ import sys
 from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
-    if actual != 6:
+    if actual != 7:
         raise RuntimeError(f"空の保存先から作成した DB のスキーマ版が不正: {actual}")
+with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as connection:
+    actual = connection.execute("PRAGMA user_version").fetchone()[0]
+    if actual != 1:
+        raise RuntimeError(f"共通 DB のスキーマ版が不正: {actual}")
 '@
-    Invoke-ProjectPython @('-c', $schemaCheck, (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'))
-    Write-Output '空の保存先で exe がスキーマ v6 の DB を作成したことを確認しました。'
+    Invoke-ProjectPython @(
+        '-c',
+        $schemaCheck,
+        (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'),
+        (Join-Path $emptyDataDirectory 'common\common.db')
+    )
+    Write-Output '空の保存先で exe が検針 DB v7 と共通 DB v1 を作成したことを確認しました。'
 
     $invalidDataPath = Join-Path $runDirectory 'not-a-directory'
     Set-Content -LiteralPath $invalidDataPath -Value 'invalid' -NoNewline

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
@@ -61,10 +62,12 @@ class ReadingHistoryDialog(QDialog):
         parent: QWidget | None = None,
         *,
         definition_id: str | None = None,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._services = services
         self._staff_memory = staff_memory
+        self._open_common_settings = open_common_settings
         self._history: ReadingHistory | None = None
         self._timezone: tzinfo = UTC
         self._definitions: tuple[ReadingHistoryDefinitionOption, ...] = ()
@@ -237,7 +240,7 @@ class ReadingHistoryDialog(QDialog):
             self.superseded_check.isChecked(),
         )
         history = self._services.reading_history.get_history(query)
-        timezone = self._services.timezone_settings.get_timezone()
+        timezone = self._services.timezone_provider()
         self.table_model.set_rows(history.rows, timezone)
         self._history, self._timezone = history, timezone
         definition = history.definition
@@ -282,7 +285,12 @@ class ReadingHistoryDialog(QDialog):
         if issue.meter_id is None or issue.assignment_effective_from is None:
             raise ValidationError("確認待ちの割当を特定できません。")
         definition_id = self._history.definition.measurement_definition_id
-        dialog = MasterDialog(self._services, self._staff_memory, self)
+        dialog = MasterDialog(
+            self._services,
+            self._staff_memory,
+            self,
+            open_common_settings=self._open_common_settings,
+        )
         dialog.show_assignment_correction()
         dialog.correction_page.select_assignment(
             definition_id, issue.meter_id, issue.assignment_effective_from

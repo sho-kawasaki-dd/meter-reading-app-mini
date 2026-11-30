@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
+import stat
+from collections.abc import Generator
+from contextlib import closing, contextmanager, nullcontext
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from building_manager_mini.core.sender_address import normalize_sender_address
@@ -10,6 +16,7 @@ from building_manager_mini.core.settings_contracts import CommonSettingsError
 
 SCHEMA_VERSION = 1
 DEFAULT_TIMEZONE = "Asia/Tokyo"
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
 class CommonSchemaError(CommonSettingsError):
@@ -121,6 +128,63 @@ def open_database(path: Path) -> sqlite3.Connection:
     except BaseException:
         conn.close()
         raise
+
+
+def create_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".common-db-", dir=path.parent) as directory:
+        candidate = Path(directory) / path.name
+        with closing(open_database(candidate)):
+            pass
+        for suffix in SQLITE_SIDECARS:
+            if _file_signature(Path(f"{candidate}{suffix}")) is not None:
+                raise CommonSchemaError("新規共通 DB に関連ファイルが残っています。")
+        if _file_signature(path) is not None:
+            raise FileExistsError(f"共通 DB は既に存在します: {path}")
+        os.replace(candidate, path)
+
+
+def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"DB または関連ファイルが通常の単独ファイルではありません: {path}")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@contextmanager
+def inspect_database_readonly(path: Path) -> Generator[sqlite3.Connection]:
+    """起動判定で元 DB の WAL・共有メモリを変更せずに確定済みデータを読む。"""
+    wal_path = Path(f"{path}-wal")
+    journal_path = Path(f"{path}-journal")
+    sources = (path, wal_path, journal_path)
+    before = tuple(_file_signature(source) for source in sources)
+    main, wal, journal = before
+    if main is None:
+        raise FileNotFoundError(path)
+    if journal is not None and journal[2] != 0:
+        raise OSError(f"未処理のロールバックジャーナルがあるため検査できません: {journal_path}")
+
+    workspace = (
+        TemporaryDirectory(prefix="building-manager-db-check-") if wal and wal[2] else nullcontext()
+    )
+    with workspace as directory:
+        if directory is None:
+            uri = f"{path.as_uri()}?mode=ro&immutable=1"
+        else:
+            # WAL を直接開くと元の -shm が変更・作成される。
+            snapshot = Path(directory) / path.name
+            shutil.copyfile(path, snapshot)
+            shutil.copyfile(wal_path, Path(f"{snapshot}-wal"))
+            uri = f"{snapshot.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        if tuple(_file_signature(source) for source in sources) != before:
+            raise OSError(f"検査中に DB または関連ファイルが変更されました: {path}")
 
 
 def open_database_readonly(path: Path) -> sqlite3.Connection:

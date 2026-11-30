@@ -15,6 +15,8 @@ import pytest
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 
+from building_manager_mini.db.migrations import open_database as open_common_database
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from building_manager_mini.paths import DATA_DIR_ENV, AppPaths
 from building_manager_mini.settings import set_last_application
 from building_manager_mini.ui.application_host import ApplicationHostWindow
@@ -83,12 +85,19 @@ def avoid_blocking_messages(monkeypatch: pytest.MonkeyPatch, restore_app_font: o
 def _create_database(path: Path, staff: str) -> None:
     with closing(connect(path)) as connection:
         create_schema(connection)
-        connection.execute("INSERT INTO staff (name) VALUES (?)", (staff,))
+        connection.execute(
+            "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+            "VALUES ('test.app.marker', ?, '2026-01-01 00:00:00')",
+            (staff,),
+        )
 
 
 def _staff(path: Path) -> list[str]:
     with closing(connect_readonly(path, immutable=True)) as connection:
-        return [str(row[0]) for row in connection.execute("SELECT name FROM staff ORDER BY id")]
+        row = connection.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchone()
+        return [] if row is None else [str(row[0])]
 
 
 def _visible_meter_window(application: QApplication) -> MainWindow:
@@ -105,9 +114,12 @@ def _visible_meter_window(application: QApplication) -> MainWindow:
 def _prepare_paths(tmp_path: Path) -> tuple[AppPaths, Path, bytes]:
     paths = AppPaths.from_root(tmp_path / "data")
     paths.data_dir.mkdir()
+    paths.common_db_path.parent.mkdir(parents=True)
     paths.meter_reading_dir.mkdir()
     paths.backup_dir.mkdir(parents=True)
     paths.log_dir.mkdir()
+    with closing(open_common_database(paths.common_db_path)):
+        pass
     _create_database(paths.db_path, "現行担当")
     source = tmp_path / "source.db"
     _create_database(source, "復元担当")
@@ -294,11 +306,10 @@ def test_app_uses_the_configured_business_timezone_for_both_backup_names(
     fixed_clock: datetime,
 ) -> None:
     paths, source, _ = _prepare_paths(tmp_path)
-    with closing(connect(paths.db_path)) as connection:
-        connection.execute(
-            "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
-            "VALUES ('app.timezone.v1', 'America/Los_Angeles', '2026-02-04 03:00:00')"
-        )
+    with closing(open_common_database(paths.common_db_path)) as connection:
+        settings = SQLiteSettingsRepository(connection)
+        with transaction(connection):
+            settings.set_timezone("America/Los_Angeles")
     events: list[str] = []
     _confirm_dialog(source, monkeypatch)
 

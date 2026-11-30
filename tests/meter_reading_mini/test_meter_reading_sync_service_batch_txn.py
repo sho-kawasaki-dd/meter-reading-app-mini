@@ -23,6 +23,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     build_services,
     confirmation_context,
@@ -47,7 +48,7 @@ def _build_sync_with_connection(
         repository,
         writer,
         repository,
-        repository,
+        build_test_staff_repository(),
         replacement_reflection_repository=repository,
         assignment_repository=repository,
     )

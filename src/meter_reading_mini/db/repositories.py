@@ -98,9 +98,6 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ScheduleItem,
     ScheduleSettings,
     SheetPlannedReadingRecord,
-    StaffCreateRequest,
-    StaffRecord,
-    StaffUpdateRequest,
     UpsertDisposition,
     UpsertOutcome,
     WeeklySchedule,
@@ -114,7 +111,6 @@ from meter_reading_mini.core.reading_comparison import (
 )
 from meter_reading_mini.core.timeutil import parse_utc, utc_now, utc_now_str
 
-_TIMEZONE_SETTING = "app.timezone.v1"
 _DEFAULT_TIMEZONE = "Asia/Tokyo"
 _AGGREGATION_FORMULA_COLUMNS = (
     "formula_id, display_name, unit, category, cycle_group, purpose, decimal_places"
@@ -371,10 +367,12 @@ class SQLiteRepository:
         *,
         clock: Callable[[], datetime] = utc_now,
         business_date_provider: Callable[[], date] | None = None,
+        business_timezone_provider: Callable[[], ZoneInfo] | None = None,
     ) -> None:
         self._conn = conn
         self._clock = clock
         self._business_date_provider = business_date_provider
+        self._business_timezone_provider = business_timezone_provider
 
     def _execute(self, sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
         try:
@@ -398,13 +396,13 @@ class SQLiteRepository:
         return utc_now_str(local_midnight)
 
     def _business_timezone(self) -> ZoneInfo:
-        timezone_name = self.get_setting(_TIMEZONE_SETTING) or _DEFAULT_TIMEZONE
         try:
+            if self._business_timezone_provider is not None:
+                return self._business_timezone_provider()
+            timezone_name = _DEFAULT_TIMEZONE
             return ZoneInfo(timezone_name)
         except ZoneInfoNotFoundError as exc:
-            raise InvalidTimezoneError(
-                f"DB に無効な業務タイムゾーンが保存されています: {timezone_name}"
-            ) from exc
+            raise InvalidTimezoneError("業務タイムゾーン設定が不正です。") from exc
 
     @staticmethod
     def _record_schedule(row: tuple[Any, ...]) -> MeasurementDefinitionScheduleRecord:
@@ -1343,6 +1341,36 @@ class SQLiteRepository:
         row = self._conn.execute("SELECT EXISTS(SELECT 1 FROM planned_readings)").fetchone()
         return bool(row and row[0])
 
+    def has_business_date_dependencies(self) -> bool:
+        """業務日・時刻の意味を持つ既存データがあるかを判定する。"""
+
+        dependent_tables = (
+            "planned_readings",
+            "reading_transactions",
+            "measurement_definitions",
+            "meter_assignments",
+            "replacement_events",
+            "replacement_boundaries",
+            "aggregation_formula_versions",
+        )
+        for table_name in dependent_tables:
+            row = self._conn.execute(f"SELECT EXISTS(SELECT 1 FROM {table_name})").fetchone()
+            if row is None:
+                raise ValidationError(f"{table_name} の依存データを確認できません。")
+            if bool(row[0]):
+                return True
+
+        for table_name in ("reading_cycle_schedule_defaults", "reading_session_release_offsets"):
+            row = self._conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM {table_name} WHERE effective_from_date != ?)",
+                ("0001-01-01",),
+            ).fetchone()
+            if row is None:
+                raise ValidationError(f"{table_name} の変更履歴を確認できません。")
+            if bool(row[0]):
+                return True
+        return False
+
     def get_meter_master(self, meter_id: str) -> MeterMasterRecord | None:
         row = self._conn.execute(
             "SELECT meter_id, location_id, location_name, meter_name, category, meter_serial, "
@@ -1989,62 +2017,6 @@ class SQLiteRepository:
             "UPDATE measurement_definitions SET meter_id = ? WHERE measurement_definition_id = ?",
             (meter_id, measurement_definition_id),
         )
-
-    @staticmethod
-    def _staff_numeric_id(staff_id: str) -> int:
-        try:
-            return int(staff_id)
-        except ValueError as exc:
-            raise ValidationError("担当者 ID は整数で指定してください。") from exc
-
-    @staticmethod
-    def _staff_record(row: tuple[Any, ...]) -> StaffRecord:
-        return StaffRecord(str(row[0]), str(row[1]), bool(row[2]))
-
-    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
-        sql = "SELECT id, name, is_active FROM staff"
-        if not include_inactive:
-            sql += " WHERE is_active = 1"
-        sql += " ORDER BY name, id"
-        return [self._staff_record(row) for row in self._conn.execute(sql).fetchall()]
-
-    def get_staff(self, staff_id: str) -> StaffRecord | None:
-        row = self._conn.execute(
-            "SELECT id, name, is_active FROM staff WHERE id = ?",
-            (self._staff_numeric_id(staff_id),),
-        ).fetchone()
-        return self._staff_record(row) if row is not None else None
-
-    def create_staff(self, request: StaffCreateRequest) -> StaffRecord:
-        cursor = self._execute(
-            "INSERT INTO staff (name, is_active) VALUES (?, 1)", (request.display_name,)
-        )
-        if cursor.lastrowid is None or cursor.lastrowid <= 0:
-            raise ValidationError("担当者 ID を採番できません。")
-        result = self.get_staff(str(cursor.lastrowid))
-        if result is None:
-            raise ValidationError("登録した担当者を取得できません。")
-        return result
-
-    def update_staff(self, staff_id: str, request: StaffUpdateRequest) -> StaffRecord:
-        cursor = self._execute(
-            "UPDATE staff SET name = ? WHERE id = ?",
-            (request.display_name, self._staff_numeric_id(staff_id)),
-        )
-        if cursor.rowcount == 0:
-            raise ValidationError(f"担当者が見つかりません: {staff_id}")
-        result = self.get_staff(staff_id)
-        if result is None:
-            raise ValidationError(f"更新した担当者を取得できません: {staff_id}")
-        return result
-
-    def set_staff_active(self, staff_id: str, is_active: bool) -> None:
-        cursor = self._execute(
-            "UPDATE staff SET is_active = ? WHERE id = ?",
-            (int(is_active), self._staff_numeric_id(staff_id)),
-        )
-        if cursor.rowcount == 0:
-            raise ValidationError(f"担当者が見つかりません: {staff_id}")
 
     def list_meter_master_data(self) -> list[MeterMasterData]:
         rows = self._conn.execute(

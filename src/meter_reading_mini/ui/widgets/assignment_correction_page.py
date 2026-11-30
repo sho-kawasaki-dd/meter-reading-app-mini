@@ -120,9 +120,7 @@ class AssignmentCorrectionPage(QWidget):
     def _local_datetime(self, value: datetime | None) -> str:
         if value is None:
             return "現在まで"
-        return value.astimezone(self._services.timezone_settings.get_timezone()).strftime(
-            "%Y/%m/%d %H:%M:%S"
-        )
+        return value.astimezone(self._services.timezone_provider()).strftime("%Y/%m/%d %H:%M:%S")
 
     def _period(self, assignment: MeterAssignmentRecord) -> str:
         return (
@@ -160,9 +158,7 @@ class AssignmentCorrectionPage(QWidget):
             self.staff_combo.clear()
             self.staff_combo.addItem("担当者を選択してください", "")
             for item in staff:
-                self.staff_combo.addItem(
-                    f"{item.display_name} [ID: {item.staff_id}]", item.staff_id
-                )
+                self.staff_combo.addItem(item.display_name, item.staff_id)
             self.staff_combo.setCurrentIndex(max(self.staff_combo.findData(selected), 0))
         self._invalidate_preview()
 

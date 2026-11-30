@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from typing import TypeGuard
 
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -85,6 +86,8 @@ def confirm_leave_application(
 
 
 class ApplicationHostWindow(QMainWindow):
+    common_settings_requested = Signal()
+
     def __init__(
         self,
         applications: Sequence[ApplicationChoice],
@@ -113,6 +116,7 @@ class ApplicationHostWindow(QMainWindow):
         self._stack.addWidget(self.selection)
         self.setCentralWidget(self._stack)
         self.selection.open_requested.connect(self._open_requested_application)
+        self.selection.common_settings_requested.connect(self.common_settings_requested.emit)
 
         self.switch_action = QAction("アプリ選択に戻る", self)
         self.switch_action.setVisible(False)

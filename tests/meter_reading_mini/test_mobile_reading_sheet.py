@@ -68,7 +68,7 @@ from meter_reading_mini.core.work_package_download import (
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
-from .conftest import SheetBrowser
+from .conftest import SheetBrowser, build_test_staff_repository
 from .mobile_draft_helpers import export_draft, import_text, open_sheet, reload_and_wait, wait_saved
 from .reading_service_helpers import (
     DEFINITION_ID,
@@ -283,7 +283,7 @@ def test_generated_sheet_round_trip_uses_each_assignment_and_revalidates_current
         ManualReadingInput(
             "old-previous", ResultStatus.MEASURED, previous_at, Decimal("100"), None
         ),
-        staff_id="1",
+        staff_id=STAFF_ID,
     )
     replacement = MeterReplacementSubmission.model_validate(
         {
@@ -355,7 +355,7 @@ def test_generated_sheet_round_trip_uses_each_assignment_and_revalidates_current
         repository,
         repository,
         repository,
-        repository,
+        build_test_staff_repository(),
         transaction_factory=partial(transaction, conn),
     )
     assignment = next(
@@ -369,13 +369,13 @@ def test_generated_sheet_round_trip_uses_each_assignment_and_revalidates_current
         assignment.effective_from,
         Decimal("25"),
         Decimal("7"),
-        "1",
+        STAFF_ID,
         "現場取込前に設定を訂正",
     )
     settings.correct_assignment(request)
     synced = sync_service.sync(
         result.to_sync_request(),
-        result.to_confirmation_context(staff_id="1", staff_name="試験担当"),
+        result.to_confirmation_context(staff_id=STAFF_ID, staff_name="試験担当"),
     )
     assert synced.accepted_reading_items == 1
     assert [item.planned_reading_id for item in synced.rejected_reading_items] == [successor]
@@ -397,13 +397,13 @@ def test_generated_sheet_round_trip_uses_each_assignment_and_revalidates_current
             assignment.effective_from,
             Decimal("25"),
             Decimal("50"),
-            "1",
+            STAFF_ID,
             "実測可能な値に再訂正",
         )
     )
     synced = sync_service.sync(
         result.to_sync_request(),
-        result.to_confirmation_context(staff_id="1", staff_name="試験担当"),
+        result.to_confirmation_context(staff_id=STAFF_ID, staff_name="試験担当"),
     )
     assert synced.accepted_reading_items == 1
     assert conn.execute(
@@ -434,7 +434,7 @@ def test_sheet_accepts_unlimited_decimal_places_and_round_trips_to_db(
     result = parse_mobile_reading_result(page.locator("#result-export-text").input_value())
     response = sync_service.sync(
         result.to_sync_request(),
-        result.to_confirmation_context(staff_id="1", staff_name="試験担当"),
+        result.to_confirmation_context(staff_id=STAFF_ID, staff_name="試験担当"),
     )
     assert response.accepted_reading_items == 1
     assert conn.execute(
@@ -521,7 +521,7 @@ def test_sheet_does_not_carry_values_between_assignments_of_reused_meter(
     result = parse_mobile_reading_result(page.locator("#result-export-text").input_value())
     response = sync_service.sync(
         result.to_sync_request(),
-        result.to_confirmation_context(staff_id="1", staff_name="試験担当"),
+        result.to_confirmation_context(staff_id=STAFF_ID, staff_name="試験担当"),
     )
     assert response.accepted_reading_items == 2
     assert conn.execute(
@@ -1164,7 +1164,7 @@ def test_mobile_result_round_trip_completes_auto_closed_slot_with_audit_data(
     result = parse_mobile_reading_result(f"お疲れさまです\n> {result_code}\n")
     response = sync_service.sync(
         result.to_sync_request(),
-        result.to_confirmation_context(staff_id="1", staff_name="入力側の名前"),
+        result.to_confirmation_context(staff_id=STAFF_ID, staff_name="入力側の名前"),
     )
 
     assert response.accepted_reading_items == 1
@@ -1320,7 +1320,7 @@ def test_replacement_boundary_sets_initial_previous_reading_and_supersedes_old_s
     with pytest.raises(SupersededPlannedReadingError):
         writer.save_manual_reading(
             ManualReadingInput("plan-old-slot", ResultStatus.MEASURED, NOW, Decimal("99"), None),
-            staff_id="1",
+            staff_id=STAFF_ID,
         )
 
 

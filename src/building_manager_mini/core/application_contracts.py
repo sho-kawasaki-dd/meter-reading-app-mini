@@ -22,7 +22,17 @@ class ApplicationRuntime(Protocol):
     def shutdown(self, *, allow_restart: bool = True) -> Path | None: ...
 
 
-type RuntimeFactory = Callable[[AppPaths, Path | None], ApplicationRuntime]
+class RuntimeFactory(Protocol):
+    def __call__(
+        self,
+        paths: AppPaths,
+        legacy_path: Path | None,
+        /,
+        *,
+        open_common_settings: Callable[[], None],
+    ) -> ApplicationRuntime: ...
+
+
 type ApplicationInitializer = Callable[[AppPaths, object], None]
 
 
@@ -56,6 +66,9 @@ class ApplicationRegistration:
     restore_failure_reporter: RestoreFailureReporter
     restart_failure_reporter: RestartFailureReporter
     restart_target: bool
+    has_business_date_dependencies: Callable[[AppPaths], bool]
+    reload_common_settings: Callable[[ApplicationRuntime], None]
+    prepare_common_settings: Callable[[AppPaths, Path | None], None]
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -71,6 +84,9 @@ class ApplicationRegistration:
                 self.shutdown,
                 self.restore_failure_reporter,
                 self.restart_failure_reporter,
+                self.has_business_date_dependencies,
+                self.reload_common_settings,
+                self.prepare_common_settings,
             )
         ):
             raise TypeError("アプリ登録の処理はすべて呼び出し可能である必要があります。")

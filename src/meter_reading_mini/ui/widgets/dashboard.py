@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
 from html import escape
@@ -81,10 +82,13 @@ class DashboardWindow(QDialog):
         services: AppContext,
         staff_memory: StaffSelectionMemory,
         parent: QWidget | None = None,
+        *,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._services = services
         self._staff_memory = staff_memory
+        self._open_common_settings = open_common_settings
         self._report: AggregationReport | None = None
         self._targets: dict[str, _Target] = {}
         self._rows: list[_PeriodResult] = []
@@ -105,6 +109,7 @@ class DashboardWindow(QDialog):
         today = services.current_datetime().date()
         self.start_date = QDateEdit(qdate(today.replace(day=1)))
         self.end_date = QDateEdit(qdate(today))
+        self.start_date.setObjectName("aggregationStartDate")
         for edit in (self.start_date, self.end_date):
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("yyyy/MM/dd")
@@ -658,9 +663,7 @@ class DashboardWindow(QDialog):
     def _local_datetime(self, value: datetime | None) -> str:
         if value is None or value.tzinfo is None or value.utcoffset() is None:
             raise ValidationError("確認待ち割当の開始日時が不正です。")
-        return value.astimezone(self._services.timezone_settings.get_timezone()).strftime(
-            "%Y/%m/%d %H:%M:%S %z"
-        )
+        return value.astimezone(self._services.timezone_provider()).strftime("%Y/%m/%d %H:%M:%S %z")
 
     def _open_correction(self) -> None:
         index = self.pending_combo.currentIndex()
@@ -680,7 +683,12 @@ class DashboardWindow(QDialog):
         self.invalidate()
         if flag is None:
             raise ValidationError("確認待ちの割当が変更されています。集計を再取得してください。")
-        dialog = MasterDialog(self._services, self._staff_memory, self)
+        dialog = MasterDialog(
+            self._services,
+            self._staff_memory,
+            self,
+            open_common_settings=self._open_common_settings,
+        )
         dialog.show_assignment_correction(flag)
         dialog.saved.connect(self._correction_saved)
         dialog.exec()

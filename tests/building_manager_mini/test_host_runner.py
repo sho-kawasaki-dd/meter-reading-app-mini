@@ -53,7 +53,9 @@ def _registration(
         recovery_databases=lambda root: {
             "example": RegisteredDatabase(root / "example.db", lambda _path: None)
         },
-        create_runtime=lambda _paths, _legacy_path: events.append("runtime.create") or Runtime(),
+        create_runtime=lambda _paths, _legacy_path, *, open_common_settings: (
+            events.append("runtime.create") or Runtime()
+        ),
         initialize_application=lambda _paths, _application: events.append("application.initialize"),
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, current_page: runtime.can_leave(current_page),
@@ -63,6 +65,9 @@ def _registration(
         restore_failure_reporter=lambda error: pytest.fail(str(error)),
         restart_failure_reporter=lambda error, backup_path: pytest.fail(f"{error}: {backup_path}"),
         restart_target=True,
+        has_business_date_dependencies=lambda _paths: False,
+        reload_common_settings=lambda _runtime: None,
+        prepare_common_settings=lambda _paths, _legacy: None,
     )
 
 

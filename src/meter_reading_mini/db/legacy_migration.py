@@ -13,6 +13,7 @@ from meter_reading_mini.core.errors import (
     DomainError,
     MigrationError,
     SchemaTooNewError,
+    UnmigratedDatabaseError,
     UnsupportedSchemaError,
 )
 from meter_reading_mini.db.backup import check_sqlite_integrity, copy_database
@@ -21,10 +22,7 @@ from meter_reading_mini.db.integrity import check_business_integrity
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
     SCHEMA_VERSION,
-    check_migration_path,
-    check_migration_prechecks,
     inspect_schema,
-    migrate_schema,
 )
 
 
@@ -129,12 +127,14 @@ def _copy_and_validate(
                     raise MigrationError(
                         "旧 DB の検査に失敗しました: " + "、".join(integrity_reasons)
                     )
+                if source_version < SCHEMA_VERSION:
+                    raise UnmigratedDatabaseError(
+                        f"旧 DB v{source_version} は共通設定への移行が必要です。"
+                        "初回複製は行わず、移行処理の完了後に再試行してください。"
+                    )
                 copy_database(source, candidate_path)
 
             with closing(connect(candidate_path)) as candidate:
-                check_migration_path(source_version, SCHEMA_VERSION)
-                check_migration_prechecks(candidate, source_version, SCHEMA_VERSION)
-                migrate_schema(candidate, source_version, SCHEMA_VERSION)
                 business_reasons = check_business_integrity(candidate)
                 if business_reasons:
                     raise MigrationError(

@@ -3,20 +3,25 @@ from __future__ import annotations
 import logging
 import os
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, closing
 from functools import partial
+from importlib.resources import files
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
 from building_manager_mini import entrypoint as common_entrypoint
-from building_manager_mini.db.recovery import prepare_operation
+from building_manager_mini.db.migrations import open_database as open_common_database
+from building_manager_mini.db.recovery import mark_operation_applying, prepare_operation
 from building_manager_mini.paths import (
     DATA_DIR_ENV,
     LEGACY_DATA_DIR_ENV,
@@ -30,9 +35,10 @@ from building_manager_mini.ui.application_host import ApplicationHostWindow
 from meter_reading_mini import app as app_module
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
+from meter_reading_mini.db import migrations
 from meter_reading_mini.db.backup import copy_database
-from meter_reading_mini.db.connection import connect_readonly, transaction
-from meter_reading_mini.db.migrations import SCHEMA_VERSION, open_database
+from meter_reading_mini.db.connection import connect, connect_readonly, transaction
+from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, open_database
 from meter_reading_mini.ui.display_settings import DisplaySettings
 from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
@@ -90,6 +96,35 @@ def _tracked_database(events: list[str]) -> sqlite3.Connection:
     return sqlite3.connect(":memory:", factory=Connection)
 
 
+def _write_meter_marker(connection: sqlite3.Connection, value: str) -> None:
+    connection.execute(
+        "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+        "VALUES ('test.app.marker', ?, '2026-01-01 00:00:00') "
+        "ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value",
+        (value,),
+    )
+
+
+def _create_meter_database(path: Path, version: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    schema_file = "schema.sql" if version == SCHEMA_VERSION else f"schema_v{version}.sql"
+    schema = files("meter_reading_mini.db").joinpath(schema_file).read_text(encoding="utf-8")
+    with closing(connect(path)) as connection:
+        create_schema(connection, schema, version=version)
+
+
+def _create_common_database(path: Path, *, source_application: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_database(path)) as connection:
+        if source_application is not None:
+            staff_id = str(uuid4())
+            connection.execute("INSERT INTO staff VALUES (?, '旧担当者', 1, '')", (staff_id,))
+            connection.execute(
+                "INSERT INTO staff_legacy_id_map VALUES (?, ?, ?, ?)",
+                (source_application, str(uuid4()), 42, staff_id),
+            )
+
+
 def test_pending_recovery_blocks_before_ui_and_database_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -135,20 +170,23 @@ def test_pending_recovery_restores_database_before_startup(
 ) -> None:
     paths = AppPaths.from_root(tmp_path / "data")
     paths.db_path.parent.mkdir(parents=True)
+    paths.common_db_path.parent.mkdir(parents=True)
     paths.backup_dir.mkdir(parents=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
     connection = open_database(
         paths.db_path,
         paths.backup_dir,
         backup_timestamp=local_timestamp_for_filename,
     )
-    connection.execute("INSERT INTO staff (name) VALUES ('保全時点')")
+    _write_meter_marker(connection, "保全時点")
     connection.close()
 
     def create_backup(snapshots: Mapping[str, Path]) -> Path:
-        backup_path = paths.backup_root / "automatic.db"
-        with closing(sqlite3.connect(snapshots["meter-reading"], autocommit=True)) as snapshot:
-            copy_database(snapshot, backup_path)
-        app_module._validate_meter_reading_database(backup_path)
+        backup_path = paths.backup_root / "automatic.zip"
+        with zipfile.ZipFile(backup_path, "w") as archive:
+            for database_id, snapshot_path in snapshots.items():
+                archive.write(snapshot_path, f"{database_id}.db")
         return backup_path
 
     recovery_databases = register_recovery_databases(
@@ -163,14 +201,14 @@ def test_pending_recovery_restores_database_before_startup(
         paths.recovery_pending_path,
         paths.safety_backup_root,
         recovery_databases,
-        ["meter-reading"],
+        ["meter-reading", "common"],
         operation_id="a" * 32,
-        operation_kind="initial_migration",
+        operation_kind="restore_bundle",
         copy_database=copy_database,
         create_and_verify_backup=create_backup,
     )
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as changed:
-        changed.execute("UPDATE staff SET name = '変更後'")
+        _write_meter_marker(changed, "変更後")
 
     result = run_meter_host(
         paths,
@@ -183,9 +221,11 @@ def test_pending_recovery_restores_database_before_startup(
 
     assert result == app_module.STARTUP_SUCCESS
     with closing(connect_readonly(paths.db_path)) as restored:
-        assert restored.execute("SELECT name FROM staff").fetchone() == ("保全時点",)
+        assert restored.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchone() == ("保全時点",)
     assert not paths.recovery_pending_path.exists()
-    assert (paths.backup_root / "automatic.db").exists()
+    assert (paths.backup_root / "automatic.zip").exists()
 
 
 def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
@@ -854,83 +894,129 @@ def test_legacy_environment_error_is_explained_without_stderr(
     assert messages[0][1].startswith(f"{LEGACY_DATA_DIR_ENV} は廃止されました")
 
 
-def test_run_app_migrates_legacy_database_after_lock_and_notifies_user(
-    tmp_path: Path, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("source_application", "current_version", "legacy_version", "expected_detail"),
+    [
+        (None, None, 6, "PR ②b"),
+        (None, 1, None, "PR ②b"),
+        (None, 7, None, "共通 DB がありません"),
+        ("other-app", None, 6, "旧単体復元"),
+        ("other-app", 6, None, "共通 DB があるのに"),
+        ("meter-reading", None, None, "担当者移行記録がありますが"),
+        (None, None, 7, "旧保存先に移行済みの検針 DB"),
+    ],
+)
+def test_meter_selection_rejects_states_without_touching_databases(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    source_application: str | None,
+    current_version: int | None,
+    legacy_version: int | None,
+    expected_detail: str,
 ) -> None:
-    old_database_path = tmp_path / "old" / "meter_reading.db"
-    old_database_path.parent.mkdir()
-    with closing(
-        open_database(
-            old_database_path,
-            old_database_path.parent / "backups",
-            backup_timestamp=lambda: "test",
-        )
-    ) as old_connection:
-        old_connection.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
-    old_ui_settings = old_database_path.parent / "ui_settings.json"
-    old_ui_settings.write_bytes(b"old display settings")
-
     paths = AppPaths.from_root(tmp_path / "new")
+    old_database_path = tmp_path / "old" / "meter_reading.db"
+    if source_application is not None:
+        _create_common_database(paths.common_db_path, source_application=source_application)
+    if current_version is not None:
+        _create_meter_database(paths.db_path, current_version)
+    if legacy_version is not None:
+        _create_meter_database(old_database_path, legacy_version)
     monkeypatch.setattr(
         app_module,
         "resolve_startup_paths",
         lambda env: StartupPaths(paths, old_database_path),
     )
-    monkeypatch.setattr(app_module, "load_display_settings", lambda path: DisplaySettings())
-    events: list[str] = []
-    notified: list[tuple[Path, Path]] = []
 
-    class OldDatabaseLock:
-        def __init__(self, path: Path) -> None:
-            assert path == old_database_path.parent / "meter_reading.lock"
-            events.append("legacy_lock.create")
+    def database_files() -> dict[Path, tuple[bytes, int]]:
+        return {
+            path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*.db*")
+        }
 
-        def try_acquire(self, timeout_ms: int = 100) -> bool:
-            events.append("legacy_lock.acquire")
-            return True
-
-        def release(self) -> None:
-            events.append("legacy_lock.release")
-
-    monkeypatch.setattr(app_module, "SingleInstanceLock", OldDatabaseLock)
-
-    def open_db(
-        path: Path, backup_dir: Path, *, backup_timestamp: Callable[[], str]
-    ) -> sqlite3.Connection:
-        events.append("database.open")
-        return open_database(path, backup_dir, backup_timestamp=backup_timestamp)
-
+    before = database_files()
+    errors: list[str] = []
     result = run_meter_host(
-        lock_factory=lambda path: events.append("app_lock.acquire") or FakeLock(events),
-        logging_configurator=lambda *, log_dir: events.append("logging"),
-        database_opener=open_db,
-        application_selector=lambda applications, *, last_application=None: (
-            events.append("application.select") or "meter-reading"
-        ),
-        startup_preparer=lambda conn: events.append("startup.prepare"),
-        migration_notifier=lambda legacy_database_path, new_database_path: (
-            notified.append((legacy_database_path, new_database_path))
-            or events.append("migration.notice")
-        ),
-        main_window_factory=lambda context: events.append("window.create") or QMainWindow(),
-        event_loop_runner=lambda application: events.append("event_loop") or 0,
+        lock_factory=lambda _path: FakeLock([]),
+        install_guard_factory=lambda: None,
+        logging_configurator=lambda *, log_dir: None,
+        database_opener=lambda *args, **kwargs: pytest.fail("拒否時に検針 DB を開きました"),
+        startup_error_notifier=lambda error: errors.append(str(error)),
     )
 
-    assert result == app_module.STARTUP_SUCCESS
-    assert notified == [(old_database_path, paths.db_path)]
-    assert events.index("app_lock.acquire") < events.index("legacy_lock.acquire")
-    assert events.index("logging") < events.index("legacy_lock.acquire")
-    assert events.index("application.select") < events.index("legacy_lock.acquire")
-    assert events.index("legacy_lock.release") < events.index("database.open")
-    assert events.index("database.open") < events.index("migration.notice")
-    assert old_ui_settings.read_bytes() == b"old display settings"
-    assert load_ui_settings(paths.ui_settings_path).last_application == (
-        app_module.METER_READING_APPLICATION_ID
-    )
+    assert result == app_module.STARTUP_FAILURE
+    assert len(errors) == 1 and expected_detail in errors[0]
+    assert database_files() == before
+    assert not (old_database_path.parent / "meter_reading.lock").exists()
     assert not paths.recovery_pending_path.exists()
-    assert not list(paths.safety_backup_root.iterdir())
-    with closing(connect_readonly(paths.db_path)) as migrated:
-        assert migrated.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+
+
+@pytest.mark.parametrize("with_current_database", [False, True])
+def test_meter_selection_preserves_common_staff_and_migration_records_on_reopen(
+    tmp_path: Path, qapp: QApplication, monkeypatch: pytest.MonkeyPatch, with_current_database: bool
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    old_database_path = tmp_path / "old" / "meter_reading.db"
+    monkeypatch.setattr(
+        app_module,
+        "resolve_startup_paths",
+        lambda env: StartupPaths(paths, old_database_path),
+    )
+    source = "meter-reading" if with_current_database else "other-app"
+    _create_common_database(paths.common_db_path, source_application=source)
+    if with_current_database:
+        _create_meter_database(paths.db_path, SCHEMA_VERSION)
+        old_database_path.parent.mkdir()
+        old_database_path.write_bytes(b"old database must not be inspected")
+    original_common = paths.common_db_path.read_bytes()
+
+    for _ in range(2):
+        assert (
+            run_meter_host(
+                lock_factory=lambda _path: FakeLock([]),
+                install_guard_factory=lambda: None,
+                logging_configurator=lambda *, log_dir: None,
+                event_loop_runner=lambda _application: 0,
+                startup_error_notifier=lambda error: pytest.fail(str(error)),
+            )
+            == app_module.STARTUP_SUCCESS
+        )
+
+    assert paths.common_db_path.read_bytes() == original_common
+    with closing(connect_readonly(paths.db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert conn.execute("SELECT * FROM meter_app_metadata").fetchall() == []
+
+
+def test_meter_creation_failure_keeps_only_valid_common_database_and_allows_retry(
+    tmp_path: Path, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    failures: list[str] = []
+
+    def run() -> int:
+        return run_meter_host(
+            paths,
+            lock_factory=lambda _path: FakeLock([]),
+            install_guard_factory=lambda: None,
+            logging_configurator=lambda *, log_dir: None,
+            startup_error_notifier=lambda error: failures.append(str(error)),
+            event_loop_runner=lambda _application: 0,
+        )
+
+    def fail_inspection(*args: object, **kwargs: object) -> list[str]:
+        return ["新規検針 DB の検査失敗"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "inspect_schema", fail_inspection)
+        assert run() == app_module.STARTUP_FAILURE
+    assert failures and "新規検針 DB の検査失敗" in failures[0]
+    assert not list(paths.db_path.parent.iterdir())
+    original_common = paths.common_db_path.read_bytes()
+
+    assert run() == app_module.STARTUP_SUCCESS
+    assert paths.db_path.is_file()
+    assert paths.common_db_path.read_bytes() == original_common
 
 
 def test_cancelling_application_selection_does_not_inspect_or_open_databases(
@@ -970,14 +1056,14 @@ def test_cancelling_application_selection_does_not_inspect_or_open_databases(
     assert result == app_module.STARTUP_SUCCESS
     assert events == ["lock.acquire", "logging", "selection.cancel", "lock.release"]
     assert not paths.db_path.exists()
+    assert not paths.common_db_path.exists()
     assert not paths.ui_settings_path.exists()
 
 
-def test_legacy_migration_failure_prevents_opening_meter_reading_database(
+def test_unreadable_legacy_database_prevents_opening_meter_reading_database(
     tmp_path: Path,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     old_database_path = tmp_path / "old" / "meter_reading.db"
     old_database_path.parent.mkdir()
@@ -1002,8 +1088,10 @@ def test_legacy_migration_failure_prevents_opening_meter_reading_database(
     )
 
     assert result == app_module.STARTUP_FAILURE
-    assert failures and "旧 DB" in failures[0]
+    assert failures and "DB の状態を確認できません" in failures[0]
     assert not paths.db_path.exists()
+    assert not paths.common_db_path.exists()
+    assert list(old_database_path.parent.iterdir()) == [old_database_path]
 
 
 def test_run_app_releases_resources_when_event_loop_fails(
@@ -1122,21 +1210,25 @@ def test_application_registration_is_created_without_opening_database(tmp_path: 
 
 def test_real_event_loop_and_environment_data_directory(tmp_path: Path) -> None:
     data_dir = tmp_path / "temporary-data"
+    paths = AppPaths.from_root(data_dir)
     environment = os.environ.copy()
     environment[DATA_DIR_ENV] = str(data_dir)
     script = """
 from pathlib import Path
 import os
 import runpy
+from contextlib import closing
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMainWindow
 from building_manager_mini import entrypoint
+from building_manager_mini.db.migrations import open_database_readonly
 from building_manager_mini.ui.host_runner import HostDependencies
-from meter_reading_mini import app as app_module
 
 def run_loop(application):
     data_dir = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"])
     assert (data_dir / "meter_reading" / "meter_reading.db").is_file()
+    with closing(open_database_readonly(data_dir / "common" / "common.db")) as common:
+        assert common.execute("SELECT * FROM staff_legacy_id_map").fetchall() == []
     assert (data_dir / "app.lock").is_file()
     assert any(isinstance(widget, QMainWindow) and widget.isVisible()
                for widget in application.topLevelWidgets())
@@ -1165,8 +1257,10 @@ runpy.run_module("building_manager_mini", run_name="__main__")
     assert completed.returncode == 0, completed.stderr
     assert (data_dir / "logs" / "app.log").is_file()
     assert not (data_dir / "app.lock").exists()
-    with closing(sqlite3.connect(data_dir / "meter_reading" / "meter_reading.db")) as connection:
+    assert paths.common_db_path.is_file()
+    with closing(sqlite3.connect(paths.db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("SELECT * FROM meter_app_metadata").fetchall() == []
 
 
 def test_common_entry_point_recovers_interrupted_initial_migration_before_selection(
@@ -1183,62 +1277,34 @@ def test_common_entry_point_recovers_interrupted_initial_migration_before_select
             backup_timestamp=lambda: "test",
         )
     ) as connection:
-        connection.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
+        _write_meter_marker(connection, "旧版担当者")
 
+    paths = AppPaths.from_root(data_dir)
+    paths.db_path.parent.mkdir(parents=True)
+    databases = register_recovery_databases(
+        paths, app_module.register_application().recovery_databases(data_dir)
+    )
+    prepare_operation(
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        databases,
+        ["meter-reading"],
+        operation_id="a" * 32,
+        operation_kind="initial_migration",
+        copy_database=copy_database,
+        create_and_verify_backup=lambda _snapshots: pytest.fail("新規 DB を自動保全しました"),
+    )
+    mark_operation_applying(paths.recovery_pending_path, paths.safety_backup_root, databases)
+    shutil.copyfile(legacy_database_path, paths.db_path)
     environment = os.environ.copy()
     environment[DATA_DIR_ENV] = str(data_dir)
     environment[LEGACY_DATA_DIR_ENV] = str(legacy_data_dir)
     environment["PYTHONIOENCODING"] = "utf-8"
-    interrupt_script = """
-import os
-import runpy
-from building_manager_mini import entrypoint
-from building_manager_mini.ui import host_runner
-from building_manager_mini.ui.host_runner import HostDependencies
-from meter_reading_mini import runtime as meter_runtime
-
-class Lock:
-    def try_acquire(self, timeout_ms=100):
-        return True
-    def release(self):
-        pass
-
-host_runner.SingleInstanceLock = lambda _path: Lock()
-meter_runtime.SingleInstanceLock = lambda _path: Lock()
-original_migrate = meter_runtime.migrate_legacy_database
-def interrupt_after_publish(*args, **kwargs):
-    kwargs["after_publish"] = lambda: os._exit(73)
-    return original_migrate(*args, **kwargs)
-meter_runtime.migrate_legacy_database = interrupt_after_publish
-entrypoint.main = lambda: entrypoint.run_host(
-    entrypoint.load_registered_applications(),
-    dependencies=HostDependencies(
-        application_selector=lambda applications, *, last_application=None: "meter-reading",
-    ),
-)
-runpy.run_module("building_manager_mini", run_name="__main__")
-"""
-    interrupted = subprocess.run(
-        [sys.executable, "-c", interrupt_script],
-        env=environment,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=30,
-        check=False,
-    )
-
-    assert interrupted.returncode == 73, interrupted.stderr
-    new_database_path = data_dir / "meter_reading" / "meter_reading.db"
-    pending_path = data_dir / "recovery" / "pending.json"
-    assert new_database_path.is_file()
-    assert pending_path.is_file()
-
     interrupt_recovery_script = """
 import os
 import runpy
 from pathlib import Path
 from building_manager_mini.ui import host_runner
-from meter_reading_mini import runtime as meter_runtime
 
 target = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"]) / "meter_reading" / "meter_reading.db"
 original_unlink = Path.unlink
@@ -1256,7 +1322,6 @@ class Lock:
         pass
 
 host_runner.SingleInstanceLock = lambda _path: Lock()
-meter_runtime.SingleInstanceLock = lambda _path: Lock()
 runpy.run_module("building_manager_mini", run_name="__main__")
 """
     interrupted_recovery = subprocess.run(
@@ -1269,8 +1334,8 @@ runpy.run_module("building_manager_mini", run_name="__main__")
     )
 
     assert interrupted_recovery.returncode == 74, interrupted_recovery.stderr
-    assert not new_database_path.exists()
-    assert pending_path.is_file()
+    assert not paths.db_path.exists()
+    assert paths.recovery_pending_path.is_file()
 
     resume_script = """
 import os
@@ -1281,7 +1346,6 @@ from building_manager_mini import entrypoint
 from building_manager_mini.ui import host_runner
 from building_manager_mini.ui.host_runner import HostDependencies
 from building_manager_mini.ui.application_host import ApplicationHostWindow
-from meter_reading_mini import runtime as meter_runtime
 
 class Lock:
     def try_acquire(self, timeout_ms=100):
@@ -1290,7 +1354,6 @@ class Lock:
         pass
 
 host_runner.SingleInstanceLock = lambda _path: Lock()
-meter_runtime.SingleInstanceLock = lambda _path: Lock()
 def inspect_recovered_startup(application):
     data_dir = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"])
     assert not (data_dir / "meter_reading" / "meter_reading.db").exists()
@@ -1324,9 +1387,11 @@ runpy.run_module("building_manager_mini", run_name="__main__")
     )
 
     assert resumed.returncode == 0, resumed.stderr
-    assert not new_database_path.exists()
+    assert not paths.db_path.exists()
     with closing(sqlite3.connect(legacy_database_path)) as connection:
-        assert connection.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+        assert connection.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'test.app.marker'"
+        ).fetchall() == [("旧版担当者",)]
 
 
 @pytest.mark.parametrize(

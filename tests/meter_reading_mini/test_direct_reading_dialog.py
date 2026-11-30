@@ -33,6 +33,7 @@ from meter_reading_mini.ui.dialogs.direct_reading_dialog import DirectReadingDia
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.wall_datetime_edit import WallDateTimeEdit
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -84,7 +85,9 @@ def direct_data(
         "UPDATE planned_readings SET task_state = 'auto_closed', close_reason = 'cutoff_elapsed' "
         "WHERE planned_reading_id = 'target'"
     )
-    services = create_app_context(connection, clock=lambda: NOW)
+    services = create_app_context(
+        connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
     return DirectData(connection, repository, writer, services)
 
 
@@ -139,7 +142,9 @@ def test_direct_input_displays_and_saves_definition_initial(
     conn, repository = file_database_repository
     writer, _ = build_services(conn, repository, multiplier=Decimal("2"))
     create_plan(repository, "first", _at(5))
-    services = create_app_context(conn, clock=lambda: NOW)
+    services = create_app_context(
+        conn, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
     services.measurement_definitions.set_initial_reading(DEFINITION_ID, Decimal("10"))
     data = DirectData(conn, repository, writer, services)
     dialog = _dialog(data, qtbot, "first")
@@ -212,6 +217,27 @@ def test_direct_save_rejects_changed_database_and_discards_old_preview(
     dialog.preview_button.click()
     assert "前回値: 105" in dialog.preview_text.toPlainText()
     assert dialog.save_button.isEnabled()
+
+
+def test_direct_save_rejects_staff_deactivated_while_dialog_is_open(
+    direct_data: DirectData, qtbot: QtBot, confirmed_messages: list[str]
+) -> None:
+    staff_repository = build_test_staff_repository()
+    services = create_app_context(
+        direct_data.connection, clock=lambda: NOW, staff_repository=staff_repository
+    )
+    data = DirectData(direct_data.connection, direct_data.repository, direct_data.writer, services)
+    dialog = _dialog(data, qtbot)
+    dialog.value_edit.setText("110")
+    assert dialog.save_button.isEnabled()
+    staff_repository.set_active(STAFF_ID, False)
+    before = tuple(direct_data.connection.iterdump())
+
+    dialog.save_button.click()
+
+    assert "有効な担当者" in confirmed_messages[-1]
+    assert tuple(direct_data.connection.iterdump()) == before
+    assert dialog.staff_combo.currentData() == STAFF_ID
 
 
 def test_direct_input_rejects_future_dates_and_downstream_errors_without_writes(

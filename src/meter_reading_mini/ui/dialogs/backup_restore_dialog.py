@@ -135,7 +135,7 @@ class BackupRestoreDialog(QDialog):
             f"復元元: {preview.source_path}\n"
             f"元のスキーマ版: {preview.source_schema_version} "
             "(必要な場合は最新版へ移行)\n"
-            f"担当者: {summary.staff_count} 件\n"
+            f"訂正記録の担当者参照: {summary.correction_staff_count} 件\n"
             f"メーター: {summary.meter_count} 件\n"
             f"測定定義: {summary.definition_count} 件\n"
             f"予定枠: {summary.planned_reading_count} 件\n"

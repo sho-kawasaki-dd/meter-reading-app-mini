@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QComboBox, QWidget
 
 from meter_reading_mini.core.staff_service import StaffService
@@ -17,11 +18,23 @@ class StaffComboBox(QComboBox):
     ) -> None:
         super().__init__(parent)
         self._memory = memory
-        self.addItem("担当者を選択してください", "")
-        for staff in service.list_staff():
-            self.addItem(f"{staff.display_name} [ID: {staff.staff_id}]", staff.staff_id)
-        self.setCurrentIndex(max(self.findData(memory.staff_id or ""), 0))
+        self._service = service
+        self.reload()
         self.currentIndexChanged.connect(self._remember_selection)
+
+    def reload(self) -> None:
+        selected = self.currentData()
+        if not isinstance(selected, str):
+            selected = self._memory.staff_id or ""
+        staff = self._service.list_staff()
+        with QSignalBlocker(self):
+            self.clear()
+            self.addItem("担当者を選択してください", "")
+            for item in staff:
+                self.addItem(item.display_name, item.staff_id)
+            self.setCurrentIndex(max(self.findData(selected), 0))
+        if selected != self.currentData():
+            self.currentIndexChanged.emit(self.currentIndex())
 
     def _remember_selection(self, *_args: object) -> None:
         value = self.currentData()

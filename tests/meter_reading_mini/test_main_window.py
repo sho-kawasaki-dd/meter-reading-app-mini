@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from PySide6.QtCore import QDate, Qt, QTime, QTimer
@@ -24,7 +25,11 @@ from meter_reading_mini.core.contract_models import (
     ResultStatus,
     ValueSchema,
 )
-from meter_reading_mini.core.errors import InvalidTimezoneError, ValidationError
+from meter_reading_mini.core.errors import (
+    InactiveMasterError,
+    InvalidTimezoneError,
+    ValidationError,
+)
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
@@ -33,7 +38,6 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingTaskState,
     ReadingOverviewRecord,
     ResultSource,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.mobile_reading import RESULT_KIND, encode_mr1_envelope
 from meter_reading_mini.db.repositories import SQLiteRepository
@@ -47,7 +51,9 @@ from meter_reading_mini.ui.display_settings import DisplaySettings, apply_displa
 from meter_reading_mini.ui.main_window import MainWindow, _ReviewAssignment
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.dashboard import DashboardWindow
+from meter_reading_mini.ui.widgets.staff_combo import StaffComboBox
 
+from .conftest import TestStaffRepository, build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -74,7 +80,79 @@ class OverviewData:
     connection: sqlite3.Connection
     repository: SQLiteRepository
     clock: Clock
+    staff_repository: TestStaffRepository
     services: AppContext
+
+
+def test_dashboard_and_history_pass_common_settings_entry_to_master(
+    overview_data: OverviewData, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def open_common_settings() -> None:
+        pass
+
+    window = MainWindow(overview_data.services, open_common_settings=open_common_settings)
+    qtbot.addWidget(window)
+    received: list[object] = []
+
+    def capture(dialog: DashboardWindow | ReadingHistoryDialog) -> int:
+        received.append(dialog._open_common_settings)
+        return 0
+
+    monkeypatch.setattr(DashboardWindow, "exec", capture)
+    monkeypatch.setattr(ReadingHistoryDialog, "exec", capture)
+    window.dashboard_action.trigger()
+    window.reading_history_action.trigger()
+    assert received == [open_common_settings, open_common_settings]
+
+
+def test_common_settings_notification_updates_all_open_staff_selectors_and_keeps_history(
+    overview_data: OverviewData, qtbot: QtBot
+) -> None:
+    data = overview_data
+    window = MainWindow(data.services)
+    qtbot.addWidget(window)
+    reading = next(item for item in window._all_readings if item.planned_reading_id == "plan-2")
+    direct = DirectReadingDialog(data.services, reading, window._staff_memory, window)
+    mobile = MobileReadingDialog(
+        data.services, window._sheet_save_directory_memory, window._staff_memory, window
+    )
+    replacement = MeterReplacementDialog(data.services, window._staff_memory, window)
+    master = MasterDialog(data.services, window._staff_memory, window)
+    for dialog in (direct, mobile, replacement, master):
+        qtbot.addWidget(dialog)
+    combos = window.findChildren(StaffComboBox)
+    assert len(combos) == 3
+    for combo in combos:
+        combo.setCurrentIndex(combo.findData(STAFF_ID))
+    correction = master.correction_page.staff_combo
+    correction.setCurrentIndex(correction.findData(STAFF_ID))
+    before = data.connection.execute(
+        "SELECT * FROM reading_transactions ORDER BY planned_reading_id"
+    ).fetchall()
+    data.staff_repository.set_display_name(STAFF_ID, "改名後")
+    window.reload_common_settings()
+    for combo in (*combos, correction):
+        assert combo.currentData() == STAFF_ID
+        assert combo.currentText() == "改名後"
+    assert (
+        data.connection.execute(
+            "SELECT * FROM reading_transactions ORDER BY planned_reading_id"
+        ).fetchall()
+        == before
+    )
+    assert data.connection.execute(
+        "SELECT updated_by FROM reading_transactions WHERE planned_reading_id = 'plan-2'"
+    ).fetchone() == ("試験担当",)
+    data.staff_repository.set_active(STAFF_ID, False)
+    window.reload_common_settings()
+    for combo in (*combos, correction):
+        assert combo.findData(STAFF_ID) == -1
+        assert combo.currentData() == ""
+    with pytest.raises(InactiveMasterError, match="有効な担当者"):
+        data.services.reading_writer.save_manual_reading(
+            ManualReadingInput("plan-2", ResultStatus.MEASURED, _at(2), Decimal("131"), None),
+            staff_id=STAFF_ID,
+        )
 
 
 def _at(hour: int) -> datetime:
@@ -86,7 +164,8 @@ def overview_data(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
 ) -> OverviewData:
     connection, repository = file_database_repository
-    writer, _ = build_services(connection, repository)
+    staff_repository = build_test_staff_repository()
+    writer, _ = build_services(connection, repository, staff_repository=staff_repository)
     connection.execute(
         "UPDATE measurement_definitions SET generation_start_date = ?, warning_threshold = '29.99' "
         "WHERE measurement_definition_id = ?",
@@ -187,7 +266,13 @@ def overview_data(
         )
     )
     clock = Clock(_at(3))
-    return OverviewData(connection, repository, clock, create_app_context(connection, clock=clock))
+    return OverviewData(
+        connection,
+        repository,
+        clock,
+        staff_repository,
+        create_app_context(connection, clock=clock, staff_repository=staff_repository),
+    )
 
 
 @pytest.fixture
@@ -475,8 +560,8 @@ def test_master_action_opens_dialog_and_refreshes_after_save(
 
     def interact(dialog: MasterDialog) -> int:
         assert dialog.parentWidget() is window
-        dialog.staff_page.name_edit.setText("画面から追加")
-        dialog.staff_page.save_button.click()
+        assert dialog.staff_page.table.rowCount() == 1
+        dialog.saved.emit()
         return 0
 
     monkeypatch.setattr(
@@ -485,9 +570,7 @@ def test_master_action_opens_dialog_and_refreshes_after_save(
     monkeypatch.setattr(MasterDialog, "exec", interact)
     window.master_action.trigger()
     assert calls == ["refresh"]
-    assert any(
-        item.display_name == "画面から追加" for item in overview_data.services.staff.list_staff()
-    )
+    assert overview_data.services.staff.list_staff()[0].display_name == "試験担当"
 
 
 def test_replacement_action_uses_selection_and_refreshes_after_save(
@@ -738,8 +821,7 @@ def test_dialog_save_reports_refresh_failure_without_losing_committed_change(
         raise ValidationError("予定枠の再更新に失敗しました")
 
     def interact(dialog: MasterDialog) -> int:
-        dialog.staff_page.name_edit.setText("保存された担当者")
-        dialog.staff_page.save_button.click()
+        dialog.staff_page.saved.emit()
         return 0
 
     monkeypatch.setattr(overview_data.services.planned_reading_maintenance, "refresh", fail_refresh)
@@ -747,10 +829,7 @@ def test_dialog_save_reports_refresh_failure_without_losing_committed_change(
     window.master_action.trigger()
     assert "再更新に失敗" in messages[-1][2]
     assert window.table_model.rowCount() == 0
-    assert any(
-        staff.display_name == "保存された担当者"
-        for staff in overview_data.services.staff.list_staff()
-    )
+    assert overview_data.services.staff.list_staff()[0].display_name == "試験担当"
 
 
 def test_settings_action_uses_configured_path_and_closes_previous_days(
@@ -978,8 +1057,8 @@ def test_timer_uses_business_timezone_through_dst_gap(
 ) -> None:
     connection, repository = file_database_repository
     clock = Clock(datetime(2026, 3, 8, 6, 59, tzinfo=UTC))
-    services = create_app_context(connection, clock=clock)
-    services.timezone_settings.save_timezone("America/New_York")
+    timezone = [ZoneInfo("America/New_York")]
+    services = create_app_context(connection, clock=clock, timezone_provider=lambda: timezone[0])
     services.cutoff_settings.save_cutoff_time("02:30")
     build_services(connection, repository)
     connection.execute(
@@ -1234,7 +1313,9 @@ def test_mobile_dialog_shares_staff_and_save_directory_during_the_session(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    other_staff = overview_data.services.staff.create_staff(StaffCreateRequest("別の担当者"))
+    other_staff = overview_data.staff_repository.add_staff(
+        "別の担当者", staff_id="22222222-2222-4222-8222-222222222222"
+    )
     target = tmp_path / "検針シート.html"
     defaults: list[Path] = []
     direct_selections: list[object] = []
@@ -1270,7 +1351,7 @@ def test_mobile_dialog_shares_staff_and_save_directory_during_the_session(
     window.mobile_reading_action.trigger()
     window.mobile_reading_action.trigger()
     window.manual_reading_action.trigger()
-    overview_data.services.staff.deactivate_staff(other_staff.staff_id)
+    overview_data.staff_repository.set_active(other_staff.staff_id, False)
     window.mobile_reading_action.trigger()
 
     assert direct_selections == [STAFF_ID, other_staff.staff_id]

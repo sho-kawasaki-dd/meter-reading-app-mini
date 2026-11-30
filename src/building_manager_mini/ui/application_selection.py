@@ -18,6 +18,7 @@ type ApplicationChoice = tuple[str, str]
 
 class ApplicationSelectionWidget(QWidget):
     open_requested = Signal(str)
+    common_settings_requested = Signal()
 
     def __init__(
         self,
@@ -51,6 +52,9 @@ class ApplicationSelectionWidget(QWidget):
         layout.addWidget(QLabel("起動するアプリを選択してください。", self))
         layout.addWidget(self.application_combo)
         layout.addWidget(self.open_button)
+        self.common_settings_button = QPushButton("共通設定", self)
+        self.common_settings_button.clicked.connect(self.common_settings_requested.emit)
+        layout.addWidget(self.common_settings_button)
 
     @property
     def selected_application(self) -> str:

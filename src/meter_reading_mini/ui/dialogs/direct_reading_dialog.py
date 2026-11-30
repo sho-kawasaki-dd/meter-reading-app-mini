@@ -91,9 +91,9 @@ class DirectReadingDialog(QDialog):
         layout = QVBoxLayout(self)
         content = QWidget()
         form = QFormLayout(content)
-        local_scheduled = reading.scheduled_at.astimezone(
-            services.timezone_settings.get_timezone()
-        ).strftime("%Y/%m/%d %H:%M:%S")
+        local_scheduled = reading.scheduled_at.astimezone(services.timezone_provider()).strftime(
+            "%Y/%m/%d %H:%M:%S"
+        )
         information = QLabel(
             f"{reading.location_name} / {reading.meter_name} / {reading.display_name}\n"
             f"予定: {local_scheduled} / 枠: {TASK_STATE_LABELS[reading.task_state]}\n"
@@ -138,7 +138,7 @@ class DirectReadingDialog(QDialog):
             self.phase_combo.setCurrentIndex(self.phase_combo.findData(payload.phase.value))
         else:
             self.value_edit.set_decimal_value(reading.raw_reading)
-        timezone = services.timezone_settings.get_timezone()
+        timezone = services.timezone_provider()
         initial = reading.recorded_at or min(reading.scheduled_at, services.current_datetime())
         self.recorded_at = WallDateTimeEdit(initial, timezone)
         self.staff_combo = StaffComboBox(services.staff, staff_memory)

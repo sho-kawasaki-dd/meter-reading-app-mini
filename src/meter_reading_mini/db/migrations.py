@@ -3,23 +3,26 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from importlib.resources import files
 from pathlib import Path
+from uuid import UUID
 
 from meter_reading_mini.core.contract_models import SIGNED_DECIMAL_STRING_PATTERN
 from meter_reading_mini.core.errors import (
     MigrationError,
     SchemaTooNewError,
+    UnmigratedDatabaseError,
     UnsupportedSchemaError,
 )
 from meter_reading_mini.core.timeutil import parse_utc, utc_now_str
 from meter_reading_mini.db.backup import copy_database
-from meter_reading_mini.db.connection import connect, transaction
+from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MIN_SUPPORTED_SCHEMA_VERSION = 1
 
 
@@ -449,6 +452,116 @@ def _migrate_reading_route(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
+def _validate_uuid(value: object, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise MigrationError(f"{label} は UUID 形式の文字列で指定してください。")
+    try:
+        if str(UUID(value)) != value:
+            raise ValueError("UUID の表記が正規形ではありません。")
+    except ValueError as error:
+        raise MigrationError(f"{label} が不正です: {value}") from error
+    return value
+
+
+def migrate_v6_to_v7(
+    conn: sqlite3.Connection,
+    *,
+    source_series_id: str,
+    staff_id_map: Mapping[int, str],
+) -> None:
+    """共通 DB で確定した UUID 対応を使い、検針 DB v6 を v7 へ移行する。"""
+
+    if conn.in_transaction:
+        raise MigrationError("v6 から v7 への移行はトランザクション外で開始してください。")
+    version_row = conn.execute("PRAGMA user_version").fetchone()
+    if version_row is None or version_row[0] != 6:
+        raise UnsupportedSchemaError("専用移行の対象は検針 DB v6 です。")
+    reasons = inspect_schema(conn, 6)
+    if reasons:
+        raise UnsupportedSchemaError("v6 のスキーマが不正です: " + "、".join(reasons))
+
+    series_id = _validate_uuid(source_series_id, label="移行元系統 UUID")
+    if any(type(staff_id) is not int for staff_id in staff_id_map):
+        raise MigrationError("旧担当者 ID の対応表が不正です。")
+    old_staff_ids = {int(row[0]) for row in conn.execute("SELECT id FROM staff")}
+    if set(staff_id_map) != old_staff_ids:
+        raise MigrationError("旧担当者 ID の対応表に欠落または余分な ID があります。")
+    mapped_ids = {
+        old_id: _validate_uuid(value, label=f"担当者 ID {old_id} の UUID")
+        for old_id, value in staff_id_map.items()
+    }
+    if len(set(mapped_ids.values())) != len(mapped_ids):
+        raise MigrationError("異なる旧担当者 ID に同じ UUID は指定できません。")
+
+    correction_rows = conn.execute(
+        "SELECT correction_id, measurement_definition_id, meter_id, "
+        "assignment_effective_from, old_multiplier, old_rollover_value, "
+        "new_multiplier, new_rollover_value, staff_id, staff_name, corrected_at, reason "
+        "FROM assignment_calculation_corrections"
+    ).fetchall()
+    referenced_staff_ids = {int(row[8]) for row in correction_rows}
+    if not referenced_staff_ids <= old_staff_ids:
+        raise MigrationError("訂正記録が存在しない旧担当者 ID を参照しています。")
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with transaction(conn):
+            correction_ddl = next(
+                table.sql
+                for table in SCHEMA_SPECS[7].tables
+                if table.name == "assignment_calculation_corrections"
+            )
+            conn.execute(
+                correction_ddl.replace(
+                    "CREATE TABLE assignment_calculation_corrections",
+                    "CREATE TABLE assignment_calculation_corrections_v7",
+                    1,
+                )
+            )
+            conn.executemany(
+                "INSERT INTO assignment_calculation_corrections_v7 "
+                "(correction_id, measurement_definition_id, meter_id, "
+                "assignment_effective_from, old_multiplier, old_rollover_value, "
+                "new_multiplier, new_rollover_value, staff_id, staff_name, corrected_at, reason) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(*row[:8], mapped_ids[int(row[8])], *row[9:]) for row in correction_rows],
+            )
+            conn.execute("DROP TABLE assignment_calculation_corrections")
+            conn.execute(
+                "ALTER TABLE assignment_calculation_corrections_v7 "
+                "RENAME TO assignment_calculation_corrections"
+            )
+            correction_index = next(
+                index.sql
+                for index in SCHEMA_SPECS[7].indexes
+                if index.name == "idx_assignment_calculation_corrections_assignment"
+            )
+            conn.execute(correction_index)
+            conn.execute("DROP TABLE staff")
+            conn.execute("DELETE FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'")
+            metadata_ddl = next(
+                table.sql for table in SCHEMA_SPECS[7].tables if table.name == "meter_app_metadata"
+            )
+            conn.execute(metadata_ddl)
+            conn.execute(
+                "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+                (series_id,),
+            )
+            _set_user_version(conn, 7)
+            foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if foreign_key_errors:
+                raise UnsupportedSchemaError(
+                    "移行後の外部キー検査に失敗しました: "
+                    + ", ".join(str(row) for row in foreign_key_errors[:20])
+                )
+            reasons = inspect_schema(conn, 7)
+            if reasons:
+                raise UnsupportedSchemaError(
+                    "スキーマ版 7 の検査に失敗しました: " + "、".join(reasons)
+                )
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 MIGRATIONS: dict[int, MigrationStep | str] = {
     2: MigrationStep(
         _migrate_assignment_calculation_settings,
@@ -494,6 +607,9 @@ SCHEMA_SPECS: dict[int, SchemaSpec] = {
         files("meter_reading_mini.db").joinpath("schema_v5.sql").read_text(encoding="utf-8")
     ),
     6: _schema_spec_from_ddl(
+        files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+    ),
+    7: _schema_spec_from_ddl(
         files("meter_reading_mini.db").joinpath("schema.sql").read_text(encoding="utf-8")
     ),
 }
@@ -771,6 +887,20 @@ def open_database(
     conn: sqlite3.Connection | None = None
 
     try:
+        if existed_before_connect and schema_version == SCHEMA_VERSION:
+            with closing(connect_readonly(path)) as current:
+                current_version = int(current.execute("PRAGMA user_version").fetchone()[0])
+                if current_version in SCHEMA_SPECS and current_version < SCHEMA_VERSION:
+                    reasons = inspect_schema(current, current_version, specs)
+                    if reasons:
+                        raise UnsupportedSchemaError(
+                            "スキーマが一致しません: " + "、".join(reasons)
+                        )
+                    raise UnmigratedDatabaseError(
+                        f"検針 DB v{current_version} は共通設定への移行が必要です。"
+                        "この起動経路では変更せず、移行処理の完了後に再試行してください。"
+                    )
+
         conn = connect(path)
         if not existed_before_connect:
             create_schema(conn, version=schema_version, specs=specs)

@@ -1,18 +1,27 @@
 from __future__ import annotations
 
+import os
+import shutil
+import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
+from building_manager_mini.db import migrations
 from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
+    StartupDatabaseError,
+    StartupDatabaseState,
     StartupLockUnavailable,
     acquire_startup_locks,
     initialize_shared_startup,
+    inspect_startup_databases,
+    prepare_common_database,
     recover_pending_at_startup,
     register_recovery_databases,
     validate_recovery_databases,
@@ -209,3 +218,95 @@ def test_recovery_validation_skips_missing_database(tmp_path: Path) -> None:
     )
 
     validate_recovery_databases({"missing": missing_database})
+
+
+def _unexpected_meter_inspection(path: Path) -> bool:
+    pytest.fail(f"存在しない検針 DB を参照しました: {path}")
+
+
+def test_prepare_common_database_creates_only_common(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
+
+    assert (
+        inspect_startup_databases(
+            paths, None, meter_requires_migration=_unexpected_meter_inspection
+        )
+        == StartupDatabaseState.COMMON_ONLY
+    )
+    with closing(migrations.open_database_readonly(paths.common_db_path)) as conn:
+        assert conn.execute("SELECT timezone FROM common_settings").fetchall() == [("Asia/Tokyo",)]
+    assert not paths.db_path.exists()
+
+
+def test_prepare_common_database_does_not_publish_incomplete_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+
+    def fail_initialization(_conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("ディスク書込失敗")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "initialize_schema", fail_initialization)
+        with pytest.raises(StartupDatabaseError, match="共通 DB を作成できません"):
+            prepare_common_database(
+                paths, None, meter_requires_migration=_unexpected_meter_inspection
+            )
+    assert not list(paths.common_db_path.parent.iterdir())
+    assert not paths.db_path.exists()
+    prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
+    assert paths.common_db_path.is_file()
+
+
+def test_prepare_common_database_does_not_treat_permission_failure_as_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    original_lstat = Path.lstat
+
+    def deny_meter_stat(path: Path) -> os.stat_result:
+        if path == paths.db_path:
+            raise PermissionError("アクセスを拒否されました")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", deny_meter_stat)
+    with pytest.raises(StartupDatabaseError, match="アクセスを拒否されました"):
+        prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_prepare_common_database_rejects_wal_without_main_file(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    paths.db_path.parent.mkdir()
+    wal = Path(f"{paths.db_path}-wal")
+    wal.write_bytes(b"orphan WAL")
+    with pytest.raises(StartupDatabaseError, match="関連ファイルだけが残っています"):
+        prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
+    assert not paths.common_db_path.exists()
+    assert list(paths.db_path.parent.iterdir()) == [wal]
+    assert wal.read_bytes() == b"orphan WAL"
+
+
+def test_startup_checks_migration_records_in_wal_without_creating_shm(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.common_db_path.parent.mkdir(parents=True)
+    wal = Path(f"{paths.common_db_path}-wal")
+    source = tmp_path / "source.db"
+    open_database(source).close()
+    with closing(open_database(source)) as conn:
+        staff_id = str(uuid4())
+        conn.execute("INSERT INTO staff VALUES (?, '旧担当者', 1, '')", (staff_id,))
+        conn.execute(
+            "INSERT INTO staff_legacy_id_map VALUES ('meter-reading', ?, 1, ?)",
+            (str(uuid4()), staff_id),
+        )
+        shutil.copyfile(source, paths.common_db_path)
+        shutil.copyfile(Path(f"{source}-wal"), wal)
+    before = {path: path.read_bytes() for path in paths.common_db_path.parent.iterdir()}
+    assert set(before) == {paths.common_db_path, wal}
+
+    with pytest.raises(StartupDatabaseError, match="担当者移行記録がありますが"):
+        prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
+    assert {path: path.read_bytes() for path in paths.common_db_path.parent.iterdir()} == before
+    assert not paths.db_path.exists()

@@ -232,6 +232,20 @@ def test_ui_does_not_import_database_or_sqlite() -> None:
             assert not _is_module_or_submodule(module, "meter_reading_mini.db"), path
 
 
+def test_meter_ui_opens_common_settings_only_through_host_callback() -> None:
+    forbidden = (
+        "building_manager_mini.db",
+        "building_manager_mini.core.settings_service",
+        "building_manager_mini.settings_context",
+        "building_manager_mini.ui.common_settings_dialog",
+    )
+    for path in _python_files(UI_ROOT):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for module in _imported_modules(tree, path):
+            for root in forbidden:
+                assert not _is_module_or_submodule(module, root), path
+
+
 def test_app_context_does_not_import_ui() -> None:
     path = PACKAGE_ROOT / "app_context.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))

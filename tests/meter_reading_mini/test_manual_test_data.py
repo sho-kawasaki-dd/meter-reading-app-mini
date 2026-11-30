@@ -64,7 +64,6 @@ def test_create_manual_test_data_builds_representative_database(tmp_path: Path) 
     assert "'auto_closed':" in result.stdout
 
     with closing(sqlite3.connect(database_path)) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 1
         assert (
             connection.execute(
                 "SELECT COUNT(DISTINCT location_id) FROM physical_meters"
@@ -91,6 +90,9 @@ def test_create_manual_test_data_builds_representative_database(tmp_path: Path) 
             ).fetchone()[0]
             == past_slots - measured_count
         )
+
+    with closing(sqlite3.connect(AppPaths.from_root(data_dir).common_db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 1
 
     with pytest.raises(sqlite3.ProgrammingError):
         connection.execute("SELECT 1")
@@ -158,7 +160,7 @@ def test_create_manual_test_data_respects_cutoff(
     monkeypatch.setattr(
         generator,
         "create_app_context",
-        lambda connection: create_app_context(connection, clock=lambda: now),
+        lambda connection, **kwargs: create_app_context(connection, clock=lambda: now, **kwargs),
     )
     generator.create_manual_test_data(tmp_path, days_back=7, measured_percent=measured_percent)
 

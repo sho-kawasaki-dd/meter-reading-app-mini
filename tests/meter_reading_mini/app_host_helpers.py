@@ -20,15 +20,11 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
     runtime_dependencies = MeterRuntimeDependencies(
         database_opener=overrides.get("database_opener", app.open_database),
         startup_preparer=overrides.get("startup_preparer"),
-        migration_notifier=overrides.get("migration_notifier"),
         main_window_factory=overrides.get("main_window_factory"),
         startup_error_notifier=startup_error_notifier,
         recovery_handler=app.recover_pending,
         display_settings_loader=app.load_display_settings,
         display_settings_applier=app.apply_display_settings,
-        legacy_lock_factory=app.SingleInstanceLock,
-        migration_runner=app.migrate_legacy_database,
-        database_validator=app._validate_meter_reading_database,
         backup_service_factory=app.BackupRestoreService,
     )
     dependencies = HostDependencies(

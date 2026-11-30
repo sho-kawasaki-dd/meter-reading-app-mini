@@ -24,6 +24,7 @@ datas = [
             "schema_v3.sql",
             "schema_v4.sql",
             "schema_v5.sql",
+            "schema_v6.sql",
         )
     ],
 ]

@@ -21,7 +21,6 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeterMasterCreateRequest,
     PlannedReadingCreateRequest,
     ReadingConfirmationContext,
-    StaffCreateRequest,
 )
 from meter_reading_mini.core.reading_write_orchestration import (
     ReadingWriteOrchestrationService,
@@ -29,11 +28,13 @@ from meter_reading_mini.core.reading_write_orchestration import (
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .conftest import TEST_STAFF_ID, TestStaffRepository
+
 TEST_NOW = datetime(2026, 2, 4, 3, 0, tzinfo=UTC)
 LOCATION_ID = "test-location"
 DEFINITION_ID = "test-definition"
 METER_ID = "test-meter"
-STAFF_ID = "1"
+STAFF_ID = TEST_STAFF_ID
 SHEET_ID = "a" * 32
 
 
@@ -41,11 +42,15 @@ def build_services(
     conn: sqlite3.Connection,
     repository: SQLiteRepository,
     *,
+    staff_repository: TestStaffRepository | None = None,
     multiplier: Decimal = Decimal("1"),
     decimal_places: int | None = 2,
     rollover_value: Decimal | None = None,
     calculation_method: CalculationMethod = CalculationMethod.DELTA,
 ) -> tuple[ReadingWriteOrchestrationService, MeterReadingSyncService]:
+    resolved_staff_repository = staff_repository or TestStaffRepository()
+    if not resolved_staff_repository.list_staff(include_inactive=True):
+        resolved_staff_repository.add_staff("試験担当")
     with transaction(conn):
         repository.create_meter_master(
             MeterMasterCreateRequest(
@@ -76,8 +81,6 @@ def build_services(
                 initial_meter_id=METER_ID,
             )
         )
-        repository.create_staff(StaffCreateRequest("試験担当"))
-
     transaction_factory = partial(transaction, conn)
     writer = ReadingWriteOrchestrationService(
         repository,
@@ -87,7 +90,7 @@ def build_services(
         assignment_repository=repository,
         boundary_repository=repository,
         boundary_maintenance_repository=repository,
-        staff_repository=repository,
+        staff_repository=resolved_staff_repository,
         transaction_factory=transaction_factory,
         now_provider=lambda: datetime(2026, 2, 5, 0, 0, tzinfo=UTC),
     )
@@ -97,7 +100,7 @@ def build_services(
         repository,
         writer,
         repository,
-        repository,
+        resolved_staff_repository,
         replacement_reflection_repository=repository,
         assignment_repository=repository,
     )

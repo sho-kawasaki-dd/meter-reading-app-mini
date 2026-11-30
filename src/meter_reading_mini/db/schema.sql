@@ -1,10 +1,17 @@
--- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 6)
+-- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 7)
 -- 将来の設備管理アプリ統合時にも備品在庫管理テーブルと衝突しない命名とする
 
-CREATE TABLE staff (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))
+CREATE TABLE meter_app_metadata (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  source_series_id TEXT NOT NULL CHECK (
+    length(source_series_id) = 36
+    AND substr(source_series_id, 9, 1) = '-'
+    AND substr(source_series_id, 14, 1) = '-'
+    AND substr(source_series_id, 19, 1) = '-'
+    AND substr(source_series_id, 24, 1) = '-'
+    AND length(replace(source_series_id, '-', '')) = 32
+    AND source_series_id NOT GLOB '*[^0-9a-f-]*'
+  )
 );
 
 CREATE TABLE physical_meters (
@@ -104,7 +111,15 @@ CREATE TABLE assignment_calculation_corrections (
   old_rollover_value TEXT,
   new_multiplier TEXT NOT NULL CHECK (length(new_multiplier) > 0),
   new_rollover_value TEXT,
-  staff_id INTEGER NOT NULL REFERENCES staff(id),
+  staff_id TEXT NOT NULL CHECK (
+    length(staff_id) = 36
+    AND substr(staff_id, 9, 1) = '-'
+    AND substr(staff_id, 14, 1) = '-'
+    AND substr(staff_id, 19, 1) = '-'
+    AND substr(staff_id, 24, 1) = '-'
+    AND length(replace(staff_id, '-', '')) = 32
+    AND staff_id NOT GLOB '*[^0-9a-f-]*'
+  ),
   staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0),
   corrected_at TEXT NOT NULL,
   reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),

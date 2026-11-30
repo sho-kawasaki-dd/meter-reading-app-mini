@@ -164,6 +164,10 @@ class UnsupportedSchemaError(DomainError):
     pass
 
 
+class UnmigratedDatabaseError(UnsupportedSchemaError):
+    """共通設定への移行が必要な検針 DB を表す。"""
+
+
 class MigrationError(DomainError):
     def __init__(self, message: str, backup_path: Path | None = None) -> None:
         self.backup_path = backup_path

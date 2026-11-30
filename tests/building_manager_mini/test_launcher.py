@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,7 +32,7 @@ def _registration(
         application_id=application_id,
         display_name=application_id if display_name is None else display_name,
         recovery_databases=lambda _root: {},
-        create_runtime=lambda _paths, _legacy_path: runtime,
+        create_runtime=lambda _paths, _legacy_path, *, open_common_settings: runtime,
         initialize_application=lambda _paths, _application: None,
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, page: runtime.can_leave(page),
@@ -39,6 +40,9 @@ def _registration(
         restore_failure_reporter=lambda error: None,
         restart_failure_reporter=lambda error, backup_path: None,
         restart_target=False,
+        has_business_date_dependencies=lambda _paths: False,
+        reload_common_settings=lambda _runtime: None,
+        prepare_common_settings=lambda _paths, _legacy: None,
     )
 
 
@@ -152,9 +156,21 @@ def test_registration_load_does_not_invoke_database_registrar(
         restore_failure_reporter=registration.restore_failure_reporter,
         restart_failure_reporter=registration.restart_failure_reporter,
         restart_target=False,
+        has_business_date_dependencies=registration.has_business_date_dependencies,
+        reload_common_settings=registration.reload_common_settings,
+        prepare_common_settings=registration.prepare_common_settings,
     )
     entry = SimpleNamespace(name="example", load=lambda: lambda: registration)
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: [entry])
 
     assert entrypoint.load_registered_applications() == (registration,)
     assert events == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["has_business_date_dependencies", "reload_common_settings", "prepare_common_settings"],
+)
+def test_registration_rejects_invalid_settings_callbacks(field: str) -> None:
+    with pytest.raises(TypeError, match="呼び出し可能"):
+        replace(_registration("example"), **{field: None})

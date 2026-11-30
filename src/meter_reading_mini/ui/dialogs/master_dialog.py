@@ -28,6 +28,8 @@ class MasterDialog(QDialog):
         services: AppContext,
         staff_memory: StaffSelectionMemory,
         parent: QWidget | None = None,
+        *,
+        open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.services = services
@@ -40,7 +42,7 @@ class MasterDialog(QDialog):
         self.definition_page = DefinitionMasterPage(services)
         self.formula_page = AggregationFormulaPage(services)
         self.correction_page = AssignmentCorrectionPage(services, staff_memory)
-        self.staff_page = StaffMasterPage(services)
+        self.staff_page = StaffMasterPage(services, open_common_settings=open_common_settings)
         self.reading_route_page = ReadingRoutePage(services)
         self.tabs.addTab(scroll_area(self.meter_page), "物理メーター")
         self.tabs.addTab(self.definition_page, "測定定義・スケジュール")

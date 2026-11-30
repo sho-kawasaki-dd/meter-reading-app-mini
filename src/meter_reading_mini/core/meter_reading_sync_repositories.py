@@ -368,16 +368,6 @@ class StaffRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class StaffCreateRequest:
-    display_name: str
-
-
-@dataclass(frozen=True, slots=True)
-class StaffUpdateRequest:
-    display_name: str
-
-
-@dataclass(frozen=True, slots=True)
 class ReadingConfirmationContext:
     sheet_id: str
     staff_id: str
@@ -926,14 +916,10 @@ class ScheduleSettingsRepository(Protocol):
     def upsert_setting(self, key: str, value: str) -> None: ...
 
 
-class TimezoneSettingsRepository(Protocol):
-    """業務タイムゾーン設定と予定枠の有無を照会する契約。"""
+class BusinessDateDependencyRepository(Protocol):
+    """業務日・時刻に依存するデータの有無を照会する契約。"""
 
-    def get_setting(self, key: str) -> str | None: ...
-
-    def upsert_setting(self, key: str, value: str) -> None: ...
-
-    def has_planned_readings(self) -> bool: ...
+    def has_business_date_dependencies(self) -> bool: ...
 
 
 class MeterMasterWriteRepository(Protocol):
@@ -1034,12 +1020,6 @@ class StaffRepository(Protocol):
     def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]: ...
 
     def get_staff(self, staff_id: str) -> StaffRecord | None: ...
-
-    def create_staff(self, request: StaffCreateRequest) -> StaffRecord: ...
-
-    def update_staff(self, staff_id: str, request: StaffUpdateRequest) -> StaffRecord: ...
-
-    def set_staff_active(self, staff_id: str, is_active: bool) -> None: ...
 
 
 class PlannedReadingLogicalSlotRepository(Protocol):
@@ -1551,11 +1531,9 @@ __all__ = [
     "ScheduleItem",
     "ScheduleSettings",
     "ScheduleSettingsRepository",
-    "StaffCreateRequest",
     "StaffRecord",
     "StaffRepository",
-    "StaffUpdateRequest",
-    "TimezoneSettingsRepository",
+    "BusinessDateDependencyRepository",
     "WeeklySchedule",
     "UpsertDisposition",
     "UpsertOutcome",

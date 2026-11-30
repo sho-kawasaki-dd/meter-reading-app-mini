@@ -22,10 +22,10 @@ from meter_reading_mini.core.reading_signature import verify_meter_reading_signa
 from meter_reading_mini.core.reading_write_orchestration import (
     ReadingWriteOrchestrationService,
 )
-from meter_reading_mini.core.staff_service import StaffService
 from meter_reading_mini.core.timeutil import parse_utc
 from meter_reading_mini.db.connection import transaction
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     METER_ID,
@@ -44,7 +44,8 @@ def test_common_write_path_recalculates_all_following_measured_values(
     file_database_repository: tuple,
 ) -> None:
     conn, repository = file_database_repository
-    writer, _ = build_services(conn, repository)
+    staff_repository = build_test_staff_repository()
+    writer, _ = build_services(conn, repository, staff_repository=staff_repository)
     for index, hour in enumerate((4, 5, 6), start=1):
         create_plan(repository, f"plan-{index}", _recorded_at(hour))
 
@@ -338,7 +339,8 @@ def test_manual_write_requires_configured_transaction_and_active_staff(
     file_database_repository: tuple,
 ) -> None:
     conn, repository = file_database_repository
-    writer, _ = build_services(conn, repository)
+    staff_repository = build_test_staff_repository()
+    writer, _ = build_services(conn, repository, staff_repository=staff_repository)
     create_plan(repository, "plan-staff-check", _recorded_at(4))
     unconfigured = ReadingWriteOrchestrationService(
         repository,
@@ -359,11 +361,7 @@ def test_manual_write_requires_configured_transaction_and_active_staff(
     with pytest.raises(RuntimeError, match="トランザクション"):
         unconfigured.save_manual_reading(reading, staff_id=STAFF_ID)
 
-    staff_service = StaffService(
-        repository,
-        transaction_factory=partial(transaction, conn),
-    )
-    staff_service.deactivate_staff(STAFF_ID)
+    staff_repository.set_active(STAFF_ID, False)
     with pytest.raises(InactiveMasterError):
         writer.save_manual_reading(reading, staff_id=STAFF_ID)
     assert conn.execute(

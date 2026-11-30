@@ -44,11 +44,9 @@ def harness(tmp_path: Path, fixed_clock: datetime, qtbot: QtBot) -> Iterator[Dia
     connection = connect(current)
     create_schema(connection)
     connection.execute("PRAGMA wal_autocheckpoint = 0")
-    connection.execute("INSERT INTO staff (name) VALUES ('現行担当')")
     source = tmp_path / "source.db"
     with closing(connect(source)) as candidate:
         create_schema(candidate)
-        candidate.execute("INSERT INTO staff (name) VALUES ('復元担当')")
         candidate.executemany(
             "INSERT INTO physical_meters "
             "(meter_id, location_id, location_name, meter_name, category) "
@@ -115,7 +113,8 @@ def test_backup_uses_business_timezone_includes_wal_and_never_overwrites(
     backup = selected.with_suffix(".db")
     assert Path(defaults[0]).name == "meter_reading_20260204_120000.db"
     with closing(connect_readonly(backup, immutable=True)) as connection:
-        assert connection.execute("SELECT name FROM staff").fetchall() == [("現行担当",)]
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("SELECT COUNT(*) FROM meter_app_metadata").fetchone() == (0,)
     assert messages[-1][0] == "information"
     original = backup.read_bytes()
 
@@ -156,7 +155,7 @@ def test_preview_shows_counts_and_warnings_and_edit_invalidates_it(
     text = harness.dialog.preview_text.toPlainText()
     assert str(harness.source) in text
     assert f"元のスキーマ版: {SCHEMA_VERSION}" in text
-    assert "担当者: 1 件" in text
+    assert "訂正記録の担当者参照: 0 件" in text
     assert "メーター: 2 件" in text
     assert "異なる場所名" in text
     assert list(harness.current.parent.glob(".meter-reading-restore-*"))
@@ -196,11 +195,12 @@ def test_cancelled_selection_and_confirmation_discard_preview(
 
 
 @pytest.mark.parametrize("version", range(1, 7))
-def test_legacy_backup_in_old_directory_can_be_selected_and_inspected(
+def test_legacy_backup_is_selected_but_refused_until_migrated(
     harness: DialogHarness,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     version: int,
+    messages: list[tuple[str, str, str]],
 ) -> None:
     old_backup = tmp_path / "old-meter-reading" / "backups" / "meter_reading_old.db"
     old_backup.parent.mkdir(parents=True)
@@ -221,8 +221,10 @@ def test_legacy_backup_in_old_directory_can_be_selected_and_inspected(
 
     assert Path(harness.dialog.source_edit.text()) == old_backup
     harness.dialog.inspect_button.click()
-    assert harness.dialog.restore_button.isEnabled()
-    assert f"元のスキーマ版: {version}" in harness.dialog.preview_text.toPlainText()
+    assert not harness.dialog.restore_button.isEnabled()
+    assert not harness.dialog.preview_text.toPlainText()
+    assert messages[-1][0] == "warning"
+    assert "暫定の単体復元" in messages[-1][2]
 
 
 def test_confirmed_candidate_is_kept_for_shutdown_and_replaces_current(
@@ -244,9 +246,15 @@ def test_confirmed_candidate_is_kept_for_shutdown_and_replaces_current(
     result = harness.service.restore_after_shutdown(harness.close)
     assert harness.closed
     with closing(connect_readonly(result.backup_path, immutable=True)) as backup:
-        assert backup.execute("SELECT name FROM staff").fetchall() == [("現行担当",)]
+        assert backup.execute("SELECT COUNT(*) FROM physical_meters").fetchone() == (0,)
     with closing(connect_readonly(harness.current, immutable=True)) as restored:
-        assert restored.execute("SELECT name FROM staff").fetchall() == [("復元担当",)]
+        meter_ids = restored.execute(
+            "SELECT meter_id FROM physical_meters ORDER BY meter_id"
+        ).fetchall()
+        assert meter_ids == [
+            ("meter-a",),
+            ("meter-b",),
+        ]
 
 
 def test_closing_dialog_discards_candidate(harness: DialogHarness) -> None:
