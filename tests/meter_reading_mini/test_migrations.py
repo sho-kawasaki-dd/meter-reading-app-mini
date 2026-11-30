@@ -10,6 +10,7 @@ import pytest
 from meter_reading_mini.core.errors import (
     MigrationError,
     SchemaTooNewError,
+    UnmigratedDatabaseError,
     UnsupportedSchemaError,
 )
 from meter_reading_mini.db import migrations
@@ -29,6 +30,7 @@ from meter_reading_mini.db.migrations import (
     normalize_sql,
     open_database,
 )
+from meter_reading_mini.db.restore import _restore_summary
 
 
 def _schema_sql() -> str:
@@ -51,12 +53,31 @@ def _schema_v5_sql() -> str:
     return files("meter_reading_mini.db").joinpath("schema_v5.sql").read_text(encoding="utf-8")
 
 
+def _schema_v6_sql() -> str:
+    return files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+
+
 def _create_database(
     path: Path, *, schema_sql: str | None = None, version: int = SCHEMA_VERSION
 ) -> None:
     conn = sqlite3.connect(path, autocommit=True)
     try:
         conn.executescript(_schema_sql() if schema_sql is None else schema_sql)
+        conn.execute(f"PRAGMA user_version = {version}")
+    finally:
+        conn.close()
+
+
+def _create_schema_version(path: Path, version: int) -> None:
+    conn = sqlite3.connect(path, autocommit=True)
+    try:
+        spec = SCHEMA_SPECS[version]
+        for table in spec.tables:
+            conn.execute(table.sql)
+        for index in spec.indexes:
+            conn.execute(index.sql)
+        for trigger in spec.triggers:
+            conn.execute(trigger.sql)
         conn.execute(f"PRAGMA user_version = {version}")
     finally:
         conn.close()
@@ -69,6 +90,13 @@ def test_new_database_is_created_and_persists_schema(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert inspect_schema(conn, SCHEMA_VERSION) == []
+        assert (
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'staff'"
+            ).fetchone()
+            is None
+        )
+        assert conn.execute("SELECT COUNT(*) FROM meter_app_metadata").fetchone() == (0,)
     finally:
         conn.close()
 
@@ -139,6 +167,24 @@ def test_existing_version_zero_is_rejected(tmp_path: Path) -> None:
     assert path.exists()
 
 
+@pytest.mark.parametrize("version", range(1, 7))
+def test_open_database_refuses_unmigrated_versions_without_writing(
+    tmp_path: Path, version: int
+) -> None:
+    path = tmp_path / f"v{version}.db"
+    backup_dir = tmp_path / "backups"
+    _create_schema_version(path, version)
+    original = path.read_bytes()
+
+    with pytest.raises(UnmigratedDatabaseError, match="共通設定への移行が必要"):
+        open_database(path, backup_dir, backup_timestamp=lambda: "unused")
+
+    assert path.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-shm").exists()
+
+
 def test_newer_schema_is_rejected(tmp_path: Path) -> None:
     path = tmp_path / "newer.db"
     _create_database(path, version=SCHEMA_VERSION + 1)
@@ -188,12 +234,12 @@ def test_invalid_version_configuration_is_rejected(
     ],
 )
 def test_inspect_schema_rejects_schema_changes(old: str, new: str) -> None:
-    modified_sql = _schema_sql().replace(old, new, 1)
-    assert modified_sql != _schema_sql()
+    modified_sql = _schema_v6_sql().replace(old, new, 1)
+    assert modified_sql != _schema_v6_sql()
     conn = connect_memory()
     try:
         conn.executescript(modified_sql)
-        reasons = inspect_schema(conn, SCHEMA_VERSION)
+        reasons = inspect_schema(conn, 6)
         assert reasons
     finally:
         conn.close()
@@ -379,6 +425,174 @@ def _insert_v1_assignment_history(conn: sqlite3.Connection) -> None:
     )
 
 
+def _create_v6_database_with_correction(path: Path) -> sqlite3.Connection:
+    _create_database(path, schema_sql=_schema_v1_sql(), version=1)
+    conn = migrations.connect(path)
+    _insert_v1_assignment_history(conn)
+    migrations.migrate_schema(conn, 1, 6)
+    conn.executemany(
+        "INSERT INTO staff (id, name) VALUES (?, ?)",
+        [(1, "訂正担当"), (2, "未参照担当")],
+    )
+    conn.execute(
+        "INSERT INTO assignment_calculation_corrections "
+        "(correction_id, measurement_definition_id, meter_id, assignment_effective_from, "
+        "old_multiplier, old_rollover_value, new_multiplier, new_rollover_value, "
+        "staff_id, staff_name, corrected_at, reason) "
+        "VALUES ('correction', 'definition', 'old-meter', '2026-02-01 00:00:00', "
+        "'10', '1000', '11', '1000', 1, '記録時担当名', "
+        "'2026-02-04 04:00:00', '確認')"
+    )
+    conn.execute(
+        "INSERT INTO meter_app_settings "
+        "(setting_key, setting_value, updated_at) "
+        "VALUES ('app.timezone.v1', 'America/Los_Angeles', '2026-02-04 03:00:00')"
+    )
+    return conn
+
+
+def test_v6_to_v7_migration_preserves_business_data_and_uses_supplied_uuids(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "v6-to-v7.db"
+    conn = _create_v6_database_with_correction(path)
+    series_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    staff_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    unused_staff_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    try:
+        reading_before = conn.execute("SELECT * FROM reading_transactions").fetchall()
+        corrections_before = conn.execute(
+            "SELECT correction_id, measurement_definition_id, meter_id, "
+            "assignment_effective_from, old_multiplier, old_rollover_value, "
+            "new_multiplier, new_rollover_value, staff_name, corrected_at, reason "
+            "FROM assignment_calculation_corrections"
+        ).fetchall()
+
+        migrations.migrate_v6_to_v7(
+            conn,
+            source_series_id=series_id,
+            staff_id_map={1: staff_id, 2: unused_staff_id},
+        )
+
+        assert conn.execute("PRAGMA user_version").fetchone() == (7,)
+        assert inspect_schema(conn, 7) == []
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT * FROM reading_transactions").fetchall() == reading_before
+        assert conn.execute(
+            "SELECT correction_id, measurement_definition_id, meter_id, "
+            "assignment_effective_from, old_multiplier, old_rollover_value, "
+            "new_multiplier, new_rollover_value, staff_id, staff_name, corrected_at, reason "
+            "FROM assignment_calculation_corrections"
+        ).fetchone() == (*corrections_before[0][:8], staff_id, *corrections_before[0][8:])
+        assert conn.execute(
+            "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+        ).fetchone() == (series_id,)
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staff'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
+            ).fetchone()
+            is None
+        )
+        assert _restore_summary(conn).correction_staff_count == 1
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute("UPDATE assignment_calculation_corrections SET staff_id = 'not-a-uuid'")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute("UPDATE meter_app_metadata SET source_series_id = 'not-a-uuid'")
+    finally:
+        conn.close()
+
+    with closing(connect_memory()) as new_database:
+        create_schema(new_database)
+        assert inspect_schema(new_database, 7) == []
+        assert migrations._read_schema_spec(new_database) == SCHEMA_SPECS[7]
+
+
+@pytest.mark.parametrize(
+    "staff_id_map",
+    [
+        {},
+        {
+            1: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            2: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            3: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        },
+        {1: "not-a-uuid", 2: "cccccccc-cccc-4ccc-8ccc-cccccccccccc"},
+        {
+            1: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            2: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        },
+    ],
+)
+def test_v6_to_v7_rejects_invalid_staff_mapping_without_changes(
+    tmp_path: Path, staff_id_map: dict[int, str]
+) -> None:
+    conn = _create_v6_database_with_correction(tmp_path / "invalid-map.db")
+    try:
+        before = conn.execute("SELECT * FROM assignment_calculation_corrections").fetchall()
+        with pytest.raises(MigrationError):
+            migrations.migrate_v6_to_v7(
+                conn,
+                source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                staff_id_map=staff_id_map,
+            )
+        assert conn.execute("PRAGMA user_version").fetchone() == (6,)
+        assert inspect_schema(conn, 6) == []
+        assert conn.execute("SELECT * FROM assignment_calculation_corrections").fetchall() == before
+        assert (
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'meter_app_metadata'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        conn.close()
+
+
+def test_v6_to_v7_schema_check_failure_rolls_back_all_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _create_v6_database_with_correction(tmp_path / "rollback-v7.db")
+    original_inspect_schema = migrations.inspect_schema
+
+    def fail_v7(connection, version, specs=SCHEMA_SPECS):
+        if version == 7:
+            return ["検査失敗"]
+        return original_inspect_schema(connection, version, specs)
+
+    monkeypatch.setattr(migrations, "inspect_schema", fail_v7)
+    try:
+        before = conn.execute("SELECT * FROM assignment_calculation_corrections").fetchall()
+        with pytest.raises(UnsupportedSchemaError, match="検査失敗"):
+            migrations.migrate_v6_to_v7(
+                conn,
+                source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                staff_id_map={
+                    1: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    2: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                },
+            )
+        assert conn.execute("PRAGMA user_version").fetchone() == (6,)
+        assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert inspect_schema(conn, 6) == []
+        assert conn.execute("SELECT * FROM assignment_calculation_corrections").fetchall() == before
+        assert conn.execute("SELECT * FROM staff").fetchall() == [
+            (1, "訂正担当", 1),
+            (2, "未参照担当", 1),
+        ]
+        assert conn.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
+        ).fetchone() == ("America/Los_Angeles",)
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+
 def test_v1_migration_initializes_assignment_conditions_without_recalculating(
     tmp_path: Path,
 ) -> None:
@@ -388,10 +602,12 @@ def test_v1_migration_initializes_assignment_conditions_without_recalculating(
         _insert_v1_assignment_history(original)
         old_reading = original.execute("SELECT * FROM reading_transactions").fetchone()
 
-    conn = open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test")
+    conn = open_database(
+        path, tmp_path / "backups", backup_timestamp=lambda: "test", schema_version=6
+    )
     try:
-        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert inspect_schema(conn, SCHEMA_VERSION) == []
+        assert conn.execute("PRAGMA user_version").fetchone() == (6,)
+        assert inspect_schema(conn, 6) == []
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute(
             "SELECT meter_id, multiplier, rollover_value FROM meter_assignments ORDER BY meter_id"
@@ -407,6 +623,11 @@ def test_v1_migration_initializes_assignment_conditions_without_recalculating(
         assert conn.execute(
             "SELECT COUNT(*) FROM assignment_calculation_corrections"
         ).fetchone() == (0,)
+        migrations.migrate_v6_to_v7(
+            conn,
+            source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            staff_id_map={},
+        )
         assert check_business_integrity(conn) == []
         assert (tmp_path / "backups" / "pre-migrate_v1_test.db").is_file()
     finally:
@@ -424,7 +645,9 @@ def test_v1_migration_flags_historical_values_conflicting_with_copied_terms(
             "UPDATE measurement_definitions SET rollover_value = '50', decimal_places = 0"
         )
 
-    conn = open_database(path, tmp_path / "backups", backup_timestamp=lambda: "review")
+    conn = open_database(
+        path, tmp_path / "backups", backup_timestamp=lambda: "review", schema_version=6
+    )
     try:
         flags = conn.execute(
             "SELECT measurement_definition_id, meter_id, reason FROM assignment_review_flags"
@@ -435,6 +658,11 @@ def test_v1_migration_flags_historical_values_conflicting_with_copied_terms(
             "過去実測値が現在のロールオーバー値以上です、"
             "交換境界の前回値が現在のロールオーバー値以上です、"
             "交換境界の旧最終値が現在のロールオーバー値以上です",
+        )
+        migrations.migrate_v6_to_v7(
+            conn,
+            source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            staff_id_map={},
         )
         assert check_business_integrity(conn) == []
         assert len(list_business_integrity_warnings(conn)) == 1
@@ -458,7 +686,9 @@ def test_v1_migration_keeps_historical_precision_without_review_flag(
         original.execute("UPDATE replacement_boundaries SET previous_measured_reading = '100.25'")
         original.execute("UPDATE replacement_boundaries SET old_meter_usage_delta = '197.5'")
 
-    conn = open_database(path, tmp_path / "backups", backup_timestamp=lambda: "precision")
+    conn = open_database(
+        path, tmp_path / "backups", backup_timestamp=lambda: "precision", schema_version=6
+    )
     try:
         assert conn.execute("SELECT raw_reading FROM reading_transactions").fetchone() == (
             "100.25",
@@ -467,6 +697,11 @@ def test_v1_migration_keeps_historical_precision_without_review_flag(
             "SELECT previous_measured_reading FROM replacement_boundaries"
         ).fetchone() == ("100.25",)
         assert conn.execute("SELECT COUNT(*) FROM assignment_review_flags").fetchone() == (0,)
+        migrations.migrate_v6_to_v7(
+            conn,
+            source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            staff_id_map={},
+        )
         assert check_business_integrity(conn) == []
     finally:
         conn.close()
@@ -482,7 +717,7 @@ def test_v1_migration_rejects_unresolvable_boundary_without_modifying_database(
         conn.execute("DELETE FROM meter_assignments WHERE meter_id = 'old-meter'")
 
     with pytest.raises(MigrationError, match="一意に対応付けられません"):
-        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test")
+        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test", schema_version=6)
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (1,)
         assert inspect_schema(conn, 1) == []
@@ -538,7 +773,7 @@ def test_v1_migration_rejects_invalid_calculation_terms(
         _insert_v1_assignment_history(conn)
         conn.execute(f"UPDATE measurement_definitions SET {column} = ?", (value,))
     with pytest.raises(MigrationError, match="不正"):
-        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test")
+        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test", schema_version=6)
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (1,)
         assert inspect_schema(conn, 1) == []
@@ -556,7 +791,7 @@ def test_v1_migration_rejects_overlapping_assignment_periods(tmp_path: Path) -> 
             "('definition', 'new-meter', '2026-02-02 00:00:00', '2026-02-04 03:00:00')"
         )
     with pytest.raises(MigrationError, match="割当期間が重複"):
-        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test")
+        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "test", schema_version=6)
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (1,)
         assert inspect_schema(conn, 1) == []
@@ -609,9 +844,17 @@ def test_v1_restore_candidate_is_copied_migrated_and_checked_without_altering_so
     finally:
         readonly.close()
     temporary = open_database(
-        temporary_path, tmp_path / "migration-backups", backup_timestamp=lambda: "test"
+        temporary_path,
+        tmp_path / "migration-backups",
+        backup_timestamp=lambda: "test",
+        schema_version=6,
     )
     try:
+        migrations.migrate_v6_to_v7(
+            temporary,
+            source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            staff_id_map={},
+        )
         assert check_business_integrity(temporary) == []
         assert temporary.execute("SELECT usage_delta FROM reading_transactions").fetchone() == (
             "200",
@@ -666,7 +909,9 @@ def test_v1_to_v5_files_migrate_to_v6_without_changing_existing_readings(
     finally:
         original.close()
 
-    conn = open_database(path, tmp_path / "backups", backup_timestamp=lambda: "v6")
+    conn = open_database(
+        path, tmp_path / "backups", backup_timestamp=lambda: "v6", schema_version=6
+    )
     try:
         assert conn.execute("PRAGMA user_version").fetchone() == (6,)
         assert inspect_schema(conn, 6) == []
@@ -700,6 +945,16 @@ def test_v1_to_v5_files_migrate_to_v6_without_changing_existing_readings(
         assert conn.execute("SELECT COUNT(*) FROM reading_route_locations").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM reading_route_categories").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM reading_route_definitions").fetchone() == (0,)
+        staff_id_map = {1: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"} if old_version >= 2 else {}
+        migrations.migrate_v6_to_v7(
+            conn,
+            source_series_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            staff_id_map=staff_id_map,
+        )
+        if old_version >= 2:
+            assert conn.execute(
+                "SELECT staff_id, staff_name FROM assignment_calculation_corrections"
+            ).fetchall() == [("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "試験担当")]
         assert check_business_integrity(conn) == []
     finally:
         conn.close()
@@ -733,6 +988,10 @@ def test_older_schema_specs_remain_frozen_after_v6() -> None:
         conn.executescript(_schema_v5_sql())
         assert inspect_schema(conn, 5) == []
         assert inspect_schema(conn, 6)
+    with closing(connect_memory()) as conn:
+        conn.executescript(_schema_v6_sql())
+        assert inspect_schema(conn, 6) == []
+        assert inspect_schema(conn, 7)
 
 
 @pytest.mark.parametrize("version", [4, 5])
@@ -748,7 +1007,7 @@ def test_rejects_database_whose_assignment_schema_differs_from_version(
             1,
         )
     else:
-        schema = _schema_sql().replace(
+        schema = _schema_v6_sql().replace(
             "  initial_reading TEXT CHECK "
             "(initial_reading IS NULL OR length(initial_reading) > 0),",
             "  initial_reading TEXT,",

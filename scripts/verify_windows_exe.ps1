@@ -377,46 +377,25 @@ try {
     Register-Process $migration.Id
     $migrationId = Wait-LockProcess $migrationDataDirectory
     Register-Process $migrationId
-    $selection = Wait-Window $migrationId '建物管理 mini'
-    $button = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
-    $notice = Wait-Window $migrationId '検針 DB の移行が完了しました'
-    $noticeItems = $notice.FindAll(
-        [System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.Condition]::TrueCondition
-    )
-    if (-not ($noticeItems | Where-Object { $_.Current.Name -like '*旧 DB と旧バックアップは変更していません*' })) {
-        throw '旧保存先からの移行通知が期待値と一致しません。'
-    }
+    $notice = Wait-Window $migrationId 'アプリケーションを起動できません'
+    $failureMessage = 'アプリケーションの起動に失敗しました。保存先と実行環境を確認してください。'
+    $null = Find-Name $notice $failureMessage ([System.Windows.Automation.ControlType]::Text)
     Close-Notice $notice
-    Open-MeterReading $migrationId
-    $main = Wait-Window $migrationId '建物管理 mini'
-    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
     if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
-        throw '旧保存先から移行後の exe が終了しませんでした。'
+        throw '未移行の旧保存先 DB を検出した exe が終了しませんでした。'
     }
     if ((Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash -ne $legacyDatabaseHash) {
-        throw '初回複製で旧保存先の DB が変更されました。'
+        throw '未移行 DB の検査で旧保存先が変更されました。'
     }
     $migratedDatabase = Join-Path $migrationDataDirectory 'meter_reading\meter_reading.db'
-    $migrationCheck = @'
-import sqlite3
-import sys
-from pathlib import Path
-
-for database in sys.argv[1:]:
-    with sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True) as connection:
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
-            raise RuntimeError(f"移行 DB のスキーマ版が不正: {database}")
-        staff_count = connection.execute(
-            "SELECT COUNT(*) FROM staff WHERE name = ?", ("確認担当",)
-        ).fetchone()[0]
-        if staff_count != 1:
-            raise RuntimeError(f"旧担当者が複製されていません: {database}")
-'@
-    Invoke-ProjectPython @('-c', $migrationCheck, $legacyDatabase, $migratedDatabase)
-    Write-Output '旧保存先からの初回複製・移行通知・旧 DB 不変を確認しました。'
+    if (Test-Path -LiteralPath $migratedDatabase) {
+        throw '未移行 DB の検出時に新しい検針 DB が作成されました。'
+    }
+    if (Test-Path -LiteralPath (Join-Path $migrationDataDirectory 'common\common.db')) {
+        throw '未移行 DB の検出時に共通 DB が作成されました。'
+    }
+    Write-Output '旧保存先の未移行 DB で起動を中止し、旧 DB 不変・新規 DB 未作成を確認しました。'
     $env:METER_READING_MINI_DATA_DIR = $null
 
     Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
@@ -674,11 +653,20 @@ import sys
 from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
-    if actual != 6:
+    if actual != 7:
         raise RuntimeError(f"空の保存先から作成した DB のスキーマ版が不正: {actual}")
+with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as connection:
+    actual = connection.execute("PRAGMA user_version").fetchone()[0]
+    if actual != 1:
+        raise RuntimeError(f"共通 DB のスキーマ版が不正: {actual}")
 '@
-    Invoke-ProjectPython @('-c', $schemaCheck, (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'))
-    Write-Output '空の保存先で exe がスキーマ v6 の DB を作成したことを確認しました。'
+    Invoke-ProjectPython @(
+        '-c',
+        $schemaCheck,
+        (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'),
+        (Join-Path $emptyDataDirectory 'common\common.db')
+    )
+    Write-Output '空の保存先で exe が検針 DB v7 と共通 DB v1 を作成したことを確認しました。'
 
     $invalidDataPath = Join-Path $runDirectory 'not-a-directory'
     Set-Content -LiteralPath $invalidDataPath -Value 'invalid' -NoNewline

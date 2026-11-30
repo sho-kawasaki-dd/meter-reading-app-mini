@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -297,7 +298,7 @@ def test_default_settings_are_idempotent_and_use_history_tables(
     create_result = bootstrap_default_settings(memory_conn, clock=lambda: fixed_clock)
     repeat_result = bootstrap_default_settings(memory_conn, clock=lambda: fixed_clock)
 
-    assert create_result.inserted_settings == 2
+    assert create_result.inserted_settings == 1
     assert create_result.inserted_schedule_defaults == len(ReadingCycle)
     assert create_result.inserted_release_offsets == len(ReadingSession)
     assert repeat_result == type(repeat_result)(0, 0, 0)
@@ -306,8 +307,8 @@ def test_default_settings_are_idempotent_and_use_history_tables(
         "WHERE setting_key = 'auto_close.cutoff_time.v1'"
     ).fetchone() == ("07:00",)
     assert memory_conn.execute(
-        "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
-    ).fetchone() == ("Asia/Tokyo",)
+        "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
+    ).fetchone() == (0,)
     assert memory_conn.execute(
         "SELECT COUNT(*) FROM reading_cycle_schedule_defaults "
         "WHERE effective_from_date = '0001-01-01'"
@@ -379,8 +380,8 @@ def test_repository_persists_file_database_with_wal(tmp_path: Path, fixed_clock:
         assert persisted is not None
         assert persisted.location_name == "架空の保存確認場所"
         assert readonly.execute(
-            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
-        ).fetchone() == ("Asia/Tokyo",)
+            "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"
+        ).fetchone() == (0,)
     finally:
         readonly.close()
 
@@ -788,12 +789,13 @@ def test_open_task_queries_and_recomposition(
 def test_repository_timezone_invalid_and_naive_clock_errors(
     memory_conn: sqlite3.Connection,
 ) -> None:
-    repository = SQLiteRepository(memory_conn)
     with pytest.raises(ValidationError, match="タイムゾーン付き"):
         SQLiteRepository(memory_conn, clock=lambda: datetime(2026, 2, 4))._now()
-    repository.upsert_setting("app.timezone.v1", "Invalid/Zone")
+    invalid_timezone_repository = SQLiteRepository(
+        memory_conn, business_timezone_provider=lambda: ZoneInfo("Invalid/Zone")
+    )
     with pytest.raises(InvalidTimezoneError):
-        repository._business_date()
+        invalid_timezone_repository._business_date()
 
 
 def test_timezone_change_uses_repository_planned_reading_guard(

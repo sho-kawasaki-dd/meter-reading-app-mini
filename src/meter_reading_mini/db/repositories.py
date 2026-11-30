@@ -114,7 +114,6 @@ from meter_reading_mini.core.reading_comparison import (
 )
 from meter_reading_mini.core.timeutil import parse_utc, utc_now, utc_now_str
 
-_TIMEZONE_SETTING = "app.timezone.v1"
 _DEFAULT_TIMEZONE = "Asia/Tokyo"
 _AGGREGATION_FORMULA_COLUMNS = (
     "formula_id, display_name, unit, category, cycle_group, purpose, decimal_places"
@@ -371,10 +370,12 @@ class SQLiteRepository:
         *,
         clock: Callable[[], datetime] = utc_now,
         business_date_provider: Callable[[], date] | None = None,
+        business_timezone_provider: Callable[[], ZoneInfo] | None = None,
     ) -> None:
         self._conn = conn
         self._clock = clock
         self._business_date_provider = business_date_provider
+        self._business_timezone_provider = business_timezone_provider
 
     def _execute(self, sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
         try:
@@ -398,13 +399,13 @@ class SQLiteRepository:
         return utc_now_str(local_midnight)
 
     def _business_timezone(self) -> ZoneInfo:
-        timezone_name = self.get_setting(_TIMEZONE_SETTING) or _DEFAULT_TIMEZONE
         try:
+            if self._business_timezone_provider is not None:
+                return self._business_timezone_provider()
+            timezone_name = _DEFAULT_TIMEZONE
             return ZoneInfo(timezone_name)
         except ZoneInfoNotFoundError as exc:
-            raise InvalidTimezoneError(
-                f"DB に無効な業務タイムゾーンが保存されています: {timezone_name}"
-            ) from exc
+            raise InvalidTimezoneError("業務タイムゾーン設定が不正です。") from exc
 
     @staticmethod
     def _record_schedule(row: tuple[Any, ...]) -> MeasurementDefinitionScheduleRecord:

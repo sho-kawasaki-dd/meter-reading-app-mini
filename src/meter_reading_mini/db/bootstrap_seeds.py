@@ -12,8 +12,6 @@ from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.timeutil import utc_now, utc_now_str
 
 _INITIAL_EFFECTIVE_DATE = date(1, 1, 1)
-_TIMEZONE_SETTING = "app.timezone.v1"
-_DEFAULT_TIMEZONE = "Asia/Tokyo"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,10 +54,7 @@ def bootstrap_default_settings(
 ) -> BootstrapSeedResult:
     """設定・適用履歴の初版だけを冪等に投入する。呼出側がトランザクションを所有する。"""
     created_at = utc_now_str(clock())
-    settings = (
-        ("auto_close.cutoff_time.v1", "07:00"),
-        (_TIMEZONE_SETTING, _DEFAULT_TIMEZONE),
-    )
+    settings = (("auto_close.cutoff_time.v1", "07:00"),)
     inserted_settings = 0
     for key, value in settings:
         try:

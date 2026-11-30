@@ -166,7 +166,8 @@ def _business_warnings(conn: sqlite3.Connection) -> tuple[str, ...]:
 
 def _restore_summary(conn: sqlite3.Connection) -> RestoreSummary:
     row = conn.execute(
-        "SELECT (SELECT COUNT(*) FROM staff), "
+        "SELECT (SELECT COUNT(DISTINCT staff_id) "
+        "FROM assignment_calculation_corrections), "
         "(SELECT COUNT(*) FROM physical_meters), "
         "(SELECT COUNT(*) FROM measurement_definitions), "
         "(SELECT COUNT(*) FROM planned_readings), "
@@ -177,7 +178,7 @@ def _restore_summary(conn: sqlite3.Connection) -> RestoreSummary:
     if row is None:
         raise sqlite3.DatabaseError("復元候補の件数を確認できません")
     return RestoreSummary(
-        staff_count=int(row[0]),
+        correction_staff_count=int(row[0]),
         meter_count=int(row[1]),
         definition_count=int(row[2]),
         planned_reading_count=int(row[3]),

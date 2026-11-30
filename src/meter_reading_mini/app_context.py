@@ -74,7 +74,12 @@ def create_app_context(
     connection: sqlite3.Connection, *, clock: Callable[[], datetime] = utc_now
 ) -> AppContext:
     transaction_factory = partial(transaction, connection)
-    repository = SQLiteRepository(connection, clock=clock)
+    timezone_settings: TimezoneSettingsService
+    repository = SQLiteRepository(
+        connection,
+        clock=clock,
+        business_timezone_provider=lambda: timezone_settings.get_timezone(),
+    )
     timezone_settings = TimezoneSettingsService(repository, transaction_factory=transaction_factory)
 
     def current_datetime() -> datetime:

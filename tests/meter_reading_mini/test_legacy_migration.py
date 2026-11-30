@@ -55,7 +55,11 @@ def test_migration_copies_wal_data_and_keeps_old_db_and_backups_unchanged(
     lock = FakeLock()
     with closing(connect(old_path)) as source:
         source.execute("PRAGMA wal_autocheckpoint = 0")
-        source.execute("INSERT INTO staff (name) VALUES (?)", ("旧版担当者",))
+        source.execute(
+            "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+            "VALUES (?, ?, ?)",
+            ("migration.test", "保持確認", "2026-02-04 03:00:00"),
+        )
         wal_path = Path(f"{old_path}-wal")
         assert wal_path.exists() and wal_path.stat().st_size > 0
 
@@ -68,10 +72,14 @@ def test_migration_copies_wal_data_and_keeps_old_db_and_backups_unchanged(
         assert copied
         assert lock.release_count == 1
         assert old_backup.read_bytes() == b"old backup"
-        assert source.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+        assert source.execute(
+            "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'migration.test'"
+        ).fetchall() == [("保持確認",)]
         with closing(connect_readonly(new_path)) as migrated:
             assert migrated.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-            assert migrated.execute("SELECT name FROM staff").fetchall() == [("旧版担当者",)]
+            assert migrated.execute(
+                "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'migration.test'"
+            ).fetchall() == [("保持確認",)]
         assert not migrate_legacy_database(
             new_path,
             old_path,
@@ -86,7 +94,7 @@ def test_migration_callbacks_bracket_database_publication(tmp_path: Path) -> Non
     new_path = tmp_path / "new" / "meter_reading.db"
     old_path.parent.mkdir()
     new_path.parent.mkdir()
-    _create_database(old_path, version=5)
+    _create_database(old_path)
     events: list[str] = []
 
     def before_publish() -> None:
@@ -126,29 +134,25 @@ def test_migration_refuses_old_database_when_old_lock_is_held(tmp_path: Path) ->
     assert lock.release_count == 0
 
 
-def test_older_supported_schema_is_migrated_without_pre_migration_backup(
+def test_older_schema_is_refused_without_copying_or_changing_source(
     tmp_path: Path,
 ) -> None:
     old_path = tmp_path / "old" / "meter_reading.db"
     new_path = tmp_path / "new" / "meter_reading" / "meter_reading.db"
-    backup_dir = tmp_path / "new" / "backups" / "meter_reading"
     old_path.parent.mkdir()
     new_path.parent.mkdir(parents=True)
-    backup_dir.mkdir(parents=True)
     _create_database(old_path, version=5)
 
-    copied = migrate_legacy_database(
-        new_path,
-        old_path,
-        lock_factory=lambda path: FakeLock(),
-    )
+    before = old_path.read_bytes()
 
-    assert copied
+    with pytest.raises(MigrationError, match="共通設定への移行が必要"):
+        migrate_legacy_database(new_path, old_path, lock_factory=lambda _path: FakeLock())
+
+    assert not new_path.exists()
     with closing(connect_readonly(old_path)) as old:
         assert old.execute("PRAGMA user_version").fetchone() == (5,)
-    with closing(connect_readonly(new_path)) as migrated:
-        assert migrated.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-    assert list(backup_dir.iterdir()) == []
+    assert old_path.read_bytes() == before
+    assert not list(new_path.parent.glob(".meter-reading-migration-*"))
 
 
 def test_failure_after_copy_keeps_old_database_and_allows_retry(
@@ -158,13 +162,13 @@ def test_failure_after_copy_keeps_old_database_and_allows_retry(
     new_path = tmp_path / "new" / "meter_reading.db"
     old_path.parent.mkdir()
     new_path.parent.mkdir()
-    _create_database(old_path, version=5)
+    _create_database(old_path)
 
-    def fail_migration(*args: object, **kwargs: object) -> None:
+    def fail_integrity(_conn: sqlite3.Connection) -> list[str]:
         raise MigrationError("テスト用の移行失敗")
 
-    original_migrate_schema = legacy_migration.migrate_schema
-    monkeypatch.setattr(legacy_migration, "migrate_schema", fail_migration)
+    original_integrity_check = legacy_migration.check_business_integrity
+    monkeypatch.setattr(legacy_migration, "check_business_integrity", fail_integrity)
 
     with pytest.raises(MigrationError, match="テスト用の移行失敗"):
         migrate_legacy_database(
@@ -176,9 +180,9 @@ def test_failure_after_copy_keeps_old_database_and_allows_retry(
     assert not new_path.exists()
     assert not list(new_path.parent.glob(".meter-reading-migration-*"))
     with closing(connect_readonly(old_path)) as old:
-        assert old.execute("PRAGMA user_version").fetchone() == (5,)
+        assert old.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
-    monkeypatch.setattr(legacy_migration, "migrate_schema", original_migrate_schema)
+    monkeypatch.setattr(legacy_migration, "check_business_integrity", original_integrity_check)
     assert migrate_legacy_database(
         new_path,
         old_path,
@@ -193,7 +197,7 @@ def test_interrupted_sqlite_copy_leaves_no_formal_database_and_allows_retry(
     new_path = tmp_path / "new" / "meter_reading.db"
     old_path.parent.mkdir()
     new_path.parent.mkdir()
-    _create_database(old_path, version=5)
+    _create_database(old_path)
 
     def interrupt_copy(source: sqlite3.Connection, destination: Path) -> None:
         destination.write_bytes(b"partial copy")
@@ -212,7 +216,7 @@ def test_interrupted_sqlite_copy_leaves_no_formal_database_and_allows_retry(
     assert not new_path.exists()
     assert not list(new_path.parent.glob(".meter-reading-migration-*"))
     with closing(connect_readonly(old_path)) as old:
-        assert old.execute("PRAGMA user_version").fetchone() == (5,)
+        assert old.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
     monkeypatch.setattr(legacy_migration, "copy_database", original_copy)
     assert migrate_legacy_database(

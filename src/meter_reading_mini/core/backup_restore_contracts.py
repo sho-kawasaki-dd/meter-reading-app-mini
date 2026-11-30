@@ -10,7 +10,7 @@ from typing import Protocol
 
 @dataclass(frozen=True, slots=True)
 class RestoreSummary:
-    staff_count: int
+    correction_staff_count: int
     meter_count: int
     definition_count: int
     planned_reading_count: int
