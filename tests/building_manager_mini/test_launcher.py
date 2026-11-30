@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,16 +12,32 @@ from building_manager_mini.launcher import ApplicationLauncher
 
 def _registration(
     application_id: str,
-    legacy_entrypoint: Callable[[], int],
 ) -> ApplicationRegistration:
+    class Runtime:
+        def open_screen(self) -> object:
+            return None
+
+        def can_leave(self, page: object) -> bool:
+            del page
+            return True
+
+        def shutdown(self, *, allow_restart: bool = True) -> Path | None:
+            del allow_restart
+            return None
+
+    runtime = Runtime()
     return ApplicationRegistration(
         application_id=application_id,
         display_name=application_id,
         recovery_databases=lambda _root: {},
+        create_runtime=lambda _paths, _legacy_path: runtime,
+        initialize_application=lambda _paths, _application: None,
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, page: runtime.can_leave(page),
-        shutdown=lambda runtime: runtime.shutdown(),
-        legacy_entrypoint=legacy_entrypoint,
+        shutdown=lambda runtime, **kwargs: runtime.shutdown(**kwargs),
+        restore_failure_reporter=lambda error: None,
+        restart_failure_reporter=lambda error, backup_path: None,
+        restart_target=False,
     )
 
 
@@ -52,11 +68,16 @@ def test_open_rejects_unregistered_application() -> None:
 def test_module_entry_point_loads_registered_application(monkeypatch: pytest.MonkeyPatch) -> None:
     entry = SimpleNamespace(
         name="meter-reading",
-        load=lambda: lambda: _registration("meter-reading", lambda: 23),
+        load=lambda: lambda: _registration("meter-reading"),
     )
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: [entry])
+    seen: list[ApplicationRegistration] = []
+    monkeypatch.setattr(
+        entrypoint, "run_host", lambda registrations, **kwargs: seen.extend(registrations) or 23
+    )
 
     assert entrypoint.main() == 23
+    assert [registration.application_id for registration in seen] == ["meter-reading"]
 
 
 def test_module_entry_point_rejects_missing_or_ambiguous_applications(
@@ -67,12 +88,16 @@ def test_module_entry_point_rejects_missing_or_ambiguous_applications(
         entrypoint.main()
 
     entries = [
-        SimpleNamespace(name="first", load=lambda: lambda: _registration("first", lambda: 0)),
-        SimpleNamespace(name="second", load=lambda: lambda: _registration("second", lambda: 0)),
+        SimpleNamespace(name="first", load=lambda: lambda: _registration("first")),
+        SimpleNamespace(name="second", load=lambda: lambda: _registration("second")),
     ]
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: entries)
-    with pytest.raises(RuntimeError, match="一つに特定"):
-        entrypoint.main()
+    seen: list[ApplicationRegistration] = []
+    monkeypatch.setattr(
+        entrypoint, "run_host", lambda registrations, **kwargs: seen.extend(registrations) or 0
+    )
+    assert entrypoint.main() == 0
+    assert [registration.application_id for registration in seen] == ["first", "second"]
 
 
 def test_module_entry_point_rejects_invalid_registration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,15 +112,19 @@ def test_registration_load_does_not_invoke_database_registrar(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
-    registration = _registration("example", lambda: 0)
+    registration = _registration("example")
     registration = ApplicationRegistration(
         application_id=registration.application_id,
         display_name=registration.display_name,
         recovery_databases=lambda _root: events.append("database-registrar") or {},
+        create_runtime=registration.create_runtime,
+        initialize_application=registration.initialize_application,
         screen_opener=registration.screen_opener,
         leave_confirmation=registration.leave_confirmation,
         shutdown=registration.shutdown,
-        legacy_entrypoint=registration.legacy_entrypoint,
+        restore_failure_reporter=registration.restore_failure_reporter,
+        restart_failure_reporter=registration.restart_failure_reporter,
+        restart_target=False,
     )
     entry = SimpleNamespace(name="example", load=lambda: lambda: registration)
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: [entry])

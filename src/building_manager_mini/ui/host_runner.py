@@ -1,0 +1,576 @@
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+
+from building_manager_mini.core.application_contracts import (
+    ApplicationRegistration,
+    ApplicationRuntime,
+    RegisteredDatabase,
+)
+from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.installation_guard import (
+    InstallationGuardError,
+    create_installation_guard,
+)
+from building_manager_mini.logging_config import configure_logging
+from building_manager_mini.paths import (
+    AppPaths,
+    PathConfigurationError,
+    StartupPaths,
+    ensure_dirs,
+    resolve_startup_paths,
+)
+from building_manager_mini.restart import (
+    RestartLauncher,
+    RestartNotice,
+    restart_application,
+    signal_restart_ready,
+    take_restart_notice,
+)
+from building_manager_mini.settings import load_ui_settings, set_last_application
+from building_manager_mini.startup import (
+    InstallationGuardFactory,
+    InstanceLockFactory,
+    LoggingConfigurator,
+    StartupLockUnavailable,
+    acquire_startup_locks,
+    initialize_shared_startup,
+    recover_pending_at_startup,
+    register_recovery_databases,
+)
+from building_manager_mini.ui.application_host import (
+    ApplicationHostWindow,
+    create_qapplication,
+    initialize_qapplication,
+)
+from building_manager_mini.ui.application_selection import ApplicationChoice
+from building_manager_mini.ui.error_handling import register_excepthook
+from building_manager_mini.ui.single_instance import SingleInstanceLock
+
+logger = logging.getLogger(__name__)
+
+STARTUP_SUCCESS = 0
+STARTUP_FAILURE = 1
+STARTUP_LOCKED = 2
+
+
+class DirectoryEnsurer(Protocol):
+    def __call__(self, paths: AppPaths) -> None: ...
+
+
+class RecoveryHandler(Protocol):
+    def __call__(
+        self,
+        pending_path: Path,
+        safety_root: Path,
+        databases: Mapping[str, RegisteredDatabase],
+        *,
+        validate_set: Callable[[], None],
+    ) -> bool: ...
+
+
+class ApplicationSelector(Protocol):
+    def __call__(
+        self,
+        applications: Sequence[ApplicationChoice],
+        *,
+        last_application: str | None = None,
+    ) -> str | None: ...
+
+
+class StartupErrorNotifier(Protocol):
+    def __call__(self, error: BaseException) -> None: ...
+
+
+class ApplicationErrorNotifier(Protocol):
+    def __call__(self, error: Exception) -> None: ...
+
+
+class ApplicationWindowFactory(Protocol):
+    def __call__(
+        self,
+        applications: Sequence[ApplicationChoice],
+        *,
+        opener: Callable[[str], QWidget],
+        on_selected: Callable[[str], None],
+        on_error: Callable[[Exception], None],
+        can_leave: Callable[[str, QWidget], bool],
+        last_application: str | None = None,
+    ) -> ApplicationHostWindow: ...
+
+
+class ApplicationInitializer(Protocol):
+    def __call__(
+        self,
+        resources: ExitStack,
+        application_factory: Callable[[], object],
+        paths: AppPaths,
+    ) -> QApplication: ...
+
+
+def _initialize_common_application(
+    resources: ExitStack,
+    application_factory: Callable[[], object],
+    paths: AppPaths,
+) -> QApplication:
+    del paths
+    return initialize_qapplication(resources, application_factory)
+
+
+@dataclass(slots=True)
+class HostDependencies:
+    environment: MutableMapping[str, str] | None = None
+    path_resolver: Callable[[Mapping[str, str]], StartupPaths] = resolve_startup_paths
+    lock_factory: InstanceLockFactory | None = None
+    installation_guard_factory: InstallationGuardFactory | None = None
+    directory_ensurer: DirectoryEnsurer = ensure_dirs
+    logging_configurator: LoggingConfigurator = configure_logging
+    recovery_handler: RecoveryHandler | None = None
+    excepthook_registrar: Callable[[ExitStack, Path], None] = register_excepthook
+    application_factory: Callable[[], object] = create_qapplication
+    application_initializer: ApplicationInitializer = _initialize_common_application
+    application_selector: ApplicationSelector | None = None
+    event_loop_runner: Callable[[QApplication], int] | None = None
+    startup_error_notifier: StartupErrorNotifier | None = None
+    application_error_notifier: ApplicationErrorNotifier | None = None
+    restart_launcher: RestartLauncher | None = None
+    restart_timeout: float = 30.0
+    restart_notice_reader: Callable[[MutableMapping[str, str], Path], RestartNotice | None] = (
+        take_restart_notice
+    )
+    restart_ready_notifier: Callable[[RestartNotice], None] | None = None
+    restart_runner: Callable[..., None] = restart_application
+    application_window_factory: ApplicationWindowFactory | None = None
+    startup_error_reporter: Callable[..., None] | None = None
+    restore_error_reporter: Callable[[Exception], None] | None = None
+    restart_error_reporter: Callable[[Exception, Path], None] | None = None
+
+
+def _report_startup_error(message: str, *, gui_message: str | None = None) -> None:
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+        return
+    application = QApplication.instance()
+    if application is None:
+        application = create_qapplication()
+    if not isinstance(application, QApplication):
+        raise RuntimeError("起動エラーを表示できません: QApplication が利用できません。")
+    QMessageBox.critical(
+        None,
+        "アプリケーションを起動できません",
+        gui_message if gui_message is not None else message,
+    )
+
+
+def announce_restart_ready(notice: RestartNotice) -> None:
+    try:
+        signal_restart_ready(notice)
+    except OSError as error:
+        logger.error(
+            "再起動の確認を送信できませんでした",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        QMessageBox.warning(
+            None,
+            "再起動の確認",
+            "アプリは起動しましたが、元のプロセスへ起動完了を通知できませんでした。\n"
+            f"保全バックアップ: {notice.backup_path}",
+        )
+        return
+    QMessageBox.information(
+        None,
+        "復元が完了しました",
+        f"DB を復元してアプリを再起動しました。\n保全バックアップ: {notice.backup_path}",
+    )
+
+
+def _show_restore_failure(error: Exception) -> None:
+    logger.error(
+        "復元処理で予期しないエラーが発生しました",
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    detail = str(getattr(error, "message", "予期しないエラーが発生しました。"))
+    QMessageBox.critical(
+        None,
+        "復元を完了できません",
+        f"DB の置換状態を確認してください。\n{detail}\n"
+        "アプリを手動で起動し、必要に応じて保全先を確認してください。",
+    )
+
+
+def _show_restart_failure(error: Exception, backup_path: Path) -> None:
+    logger.error(
+        "復元後の再起動を確認できませんでした",
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    QMessageBox.critical(
+        None,
+        "再起動を確認できません",
+        "DB は復元されましたが、アプリの再起動を確認できませんでした。\n"
+        f"保全バックアップ: {backup_path}\n"
+        "アプリが起動していなければ手動で起動してください。"
+        "問題がある場合は保全バックアップを確認してください。",
+    )
+
+
+def _report_application_error(
+    host: ApplicationHostWindow,
+    error: Exception,
+    notifier: ApplicationErrorNotifier | None,
+) -> None:
+    message = getattr(error, "message", None)
+    if isinstance(message, str):
+        logger.warning("アプリケーションを開けませんでした: %s", error)
+        if notifier is not None:
+            notifier(error)
+        else:
+            QMessageBox.warning(host, "入力内容を確認してください", message)
+    elif notifier is not None:
+        logger.error(
+            "アプリケーションを開けませんでした",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        notifier(error)
+    else:
+        logger.error(
+            "アプリケーションを開けませんでした",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        QMessageBox.critical(
+            host, "エラー", "予期しないエラーが発生しました。詳細はログを確認してください。"
+        )
+
+
+def run_host(
+    registrations: Sequence[ApplicationRegistration],
+    paths: AppPaths | None = None,
+    *,
+    dependencies: HostDependencies | None = None,
+) -> int:
+    deps = dependencies or HostDependencies()
+    environment = deps.environment if deps.environment is not None else os.environ
+    logging_initialized = False
+    restore_backup: Path | None = None
+    restore_failure: Exception | None = None
+    restore_failure_reporter: Callable[[Exception], None] | None = None
+    restart_failure_reporter: Callable[[Exception, Path], None] | None = None
+    allow_runtime_restart = False
+    try:
+        if not registrations:
+            raise RuntimeError("起動するアプリの登録がありません。")
+        choices = tuple((item.application_id, item.display_name) for item in registrations)
+        registrations_by_id = {item.application_id: item for item in registrations}
+        if len(registrations_by_id) != len(registrations):
+            raise ValueError("アプリ識別子が重複しています。")
+        names = [item.display_name for item in registrations]
+        if len(set(names)) != len(names):
+            raise ValueError("アプリ表示名が重複しています。")
+        startup_paths = deps.path_resolver(environment)
+        resolved_paths = paths if paths is not None else startup_paths.paths
+        legacy_database_path = startup_paths.legacy_meter_reading_db_path if paths is None else None
+        restart_notice = deps.restart_notice_reader(environment, resolved_paths.data_dir)
+        if (
+            restart_notice is not None
+            and restart_notice.log_dir.resolve() != resolved_paths.log_dir
+        ):
+            raise RuntimeError("復元後の再起動情報に含まれるログ保存先が不正です。")
+        resolved_paths.data_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            lock, install_guard = acquire_startup_locks(
+                resolved_paths.lock_path,
+                lock_factory=deps.lock_factory or SingleInstanceLock,
+                installation_guard_factory=(
+                    deps.installation_guard_factory or create_installation_guard
+                ),
+            )
+        except StartupLockUnavailable as error:
+            (deps.startup_error_reporter or _report_startup_error)(str(error))
+            return STARTUP_LOCKED
+
+        with ExitStack() as ui_resources:
+            if install_guard is not None:
+                ui_resources.callback(install_guard.release)
+            try:
+                with ExitStack() as resources:
+                    resources.callback(lock.release)
+                    application_databases: dict[str, Any] = {}
+                    for registration in registrations:
+                        for database_id, database in registration.recovery_databases(
+                            resolved_paths.data_dir
+                        ).items():
+                            if database_id in application_databases:
+                                raise ValueError(
+                                    f"復旧対象 DB の識別名が重複しています: {database_id}"
+                                )
+                            application_databases[database_id] = database
+                    recovery_databases = register_recovery_databases(
+                        resolved_paths, application_databases
+                    )
+
+                    def recover_interrupted_operation() -> None:
+                        if deps.recovery_handler is None:
+                            recover_pending_at_startup(resolved_paths, recovery_databases)
+                        else:
+                            recover_pending_at_startup(
+                                resolved_paths,
+                                recovery_databases,
+                                recovery_handler=deps.recovery_handler,
+                            )
+
+                    def mark_logging_initialized() -> None:
+                        nonlocal logging_initialized
+                        logging_initialized = True
+
+                    initialize_shared_startup(
+                        resolved_paths,
+                        directory_ensurer=deps.directory_ensurer,
+                        logging_configurator=deps.logging_configurator,
+                        on_logging_initialized=mark_logging_initialized,
+                        recovery=recover_interrupted_operation,
+                    )
+                    deps.excepthook_registrar(resources, resolved_paths.log_path)
+                    application = deps.application_initializer(
+                        ui_resources,
+                        deps.application_factory,
+                        resolved_paths,
+                    )
+                    for registration in registrations:
+                        registration.initialize_application(resolved_paths, application)
+                    settings = load_ui_settings(resolved_paths.ui_settings_path)
+
+                    runtimes: dict[str, ApplicationRuntime] = {}
+                    runtime_pages: dict[str, QWidget] = {}
+
+                    def on_selected(application_id: str) -> None:
+                        if application_id not in registrations_by_id:
+                            raise LookupError(f"未登録のアプリです: {application_id}")
+                        set_last_application(resolved_paths.ui_settings_path, application_id)
+
+                    host_ref: list[ApplicationHostWindow] = []
+
+                    def report_error(error: Exception) -> None:
+                        if host_ref:
+                            _report_application_error(
+                                host_ref[0], error, deps.application_error_notifier
+                            )
+                        elif deps.application_error_notifier is not None:
+                            deps.application_error_notifier(error)
+                        else:
+                            raise error
+
+                    def open_application(application_id: str) -> QWidget:
+                        nonlocal restore_backup
+                        try:
+                            registration = registrations_by_id[application_id]
+                        except KeyError as error:
+                            raise LookupError(f"未登録のアプリです: {application_id}") from error
+                        runtime = runtimes.get(application_id)
+                        shutdown_runtime_callback: Callable[[], None] | None = None
+                        if runtime is None:
+                            runtime = registration.create_runtime(
+                                resolved_paths,
+                                legacy_database_path,
+                            )
+                            runtimes[application_id] = runtime
+                            runtime_shutdown = False
+
+                            def shutdown_runtime(
+                                selected_registration: ApplicationRegistration = registration,
+                                selected_runtime: ApplicationRuntime = runtime,
+                            ) -> None:
+                                nonlocal runtime_shutdown
+                                nonlocal restore_backup, restore_failure
+                                nonlocal restore_failure_reporter, restart_failure_reporter
+                                if runtime_shutdown:
+                                    return
+                                runtime_shutdown = True
+                                try:
+                                    result = selected_registration.shutdown(
+                                        selected_runtime,
+                                        allow_restart=allow_runtime_restart,
+                                    )
+                                    if result is not None:
+                                        if restore_backup is not None:
+                                            raise RuntimeError("復元後再起動が複数要求されました。")
+                                        restore_backup = result
+                                        restore_failure_reporter = (
+                                            selected_registration.restore_failure_reporter
+                                        )
+                                        restart_failure_reporter = (
+                                            selected_registration.restart_failure_reporter
+                                        )
+                                except Exception as error:
+                                    if getattr(selected_runtime, "restore_requested", False):
+                                        restore_failure = error
+                                        restore_failure_reporter = (
+                                            selected_registration.restore_failure_reporter
+                                        )
+                                    else:
+                                        raise
+
+                            resources.callback(shutdown_runtime)
+                            shutdown_runtime_callback = shutdown_runtime
+                        try:
+                            page = registration.screen_opener(runtime)
+                            if not isinstance(page, QWidget):
+                                raise TypeError(
+                                    f"アプリ画面が QWidget ではありません: {application_id}"
+                                )
+                            current_page = runtime_pages.get(application_id)
+                            if current_page is not None and current_page is not page:
+                                raise RuntimeError(
+                                    f"アプリ画面が再利用されませんでした: {application_id}"
+                                )
+                        except Exception:
+                            if application_id not in runtime_pages:
+                                if shutdown_runtime_callback is not None:
+                                    shutdown_runtime_callback()
+                                runtimes.pop(application_id, None)
+                            raise
+                        runtime_pages[application_id] = page
+                        return page
+
+                    def can_leave(application_id: str, page: QWidget) -> bool:
+                        runtime = runtimes.get(application_id)
+                        if runtime is None:
+                            raise RuntimeError(f"アプリの実行時情報がありません: {application_id}")
+                        return registrations_by_id[application_id].leave_confirmation(runtime, page)
+
+                    host_factory = deps.application_window_factory or ApplicationHostWindow
+                    host = host_factory(
+                        choices,
+                        opener=open_application,
+                        on_selected=on_selected,
+                        on_error=report_error,
+                        can_leave=can_leave,
+                        last_application=settings.last_application,
+                    )
+                    host_ref.append(host)
+                    host_closed = False
+
+                    def close_host_once() -> None:
+                        nonlocal host_closed
+                        if not host_closed:
+                            host_closed = True
+                            if not host.close():
+                                raise RuntimeError("アプリ選択画面を終了できませんでした。")
+
+                    resources.callback(close_host_once)
+
+                    if restart_notice is not None:
+                        restart_targets = [item for item in registrations if item.restart_target]
+                        if len(restart_targets) != 1:
+                            raise RuntimeError("復元後に再起動するアプリを特定できません。")
+                        if not host.open_application(restart_targets[0].application_id):
+                            return STARTUP_FAILURE
+                    elif deps.application_selector is not None:
+                        selected_application = deps.application_selector(
+                            choices,
+                            last_application=settings.last_application,
+                        )
+                        if selected_application is None:
+                            return STARTUP_SUCCESS
+                        if selected_application not in registrations_by_id:
+                            raise LookupError(f"未登録のアプリです: {selected_application}")
+                        if not host.open_application(selected_application):
+                            return STARTUP_FAILURE
+
+                    host.show()
+                    if restart_notice is not None:
+                        QTimer.singleShot(
+                            0,
+                            lambda: (deps.restart_ready_notifier or announce_restart_ready)(
+                                restart_notice
+                            ),
+                        )
+                    try:
+                        if deps.event_loop_runner is None:
+                            loop_result = application.exec()
+                        else:
+                            loop_result = deps.event_loop_runner(application)
+                    except Exception as error:
+                        logger.exception("アプリケーションの実行に失敗しました")
+                        if deps.application_error_notifier is not None:
+                            deps.application_error_notifier(error)
+                        elif isinstance(QApplication.instance(), QApplication):
+                            _report_application_error(host, error, None)
+                        else:
+                            (deps.startup_error_reporter or _report_startup_error)(
+                                f"アプリケーションの起動に失敗しました: {error}",
+                                gui_message="予期しないエラーが発生しました。詳細はログを確認してください。",
+                            )
+                        return STARTUP_FAILURE
+                    if restore_backup is None and not any(
+                        getattr(runtime, "restore_requested", False)
+                        for runtime in runtimes.values()
+                    ):
+                        return loop_result
+                    if loop_result != STARTUP_SUCCESS:
+                        restore_failure = RuntimeError(
+                            "イベントループが正常終了しなかったため復元を中止しました。"
+                        )
+                        restore_failure_reporter = next(
+                            (
+                                registrations_by_id[application_id].restore_failure_reporter
+                                for application_id in runtimes
+                                if getattr(runtimes[application_id], "restore_requested", False)
+                            ),
+                            None,
+                        )
+                    else:
+                        allow_runtime_restart = True
+            except Exception:
+                raise
+
+            if restore_failure is not None:
+                (deps.restore_error_reporter or restore_failure_reporter or _show_restore_failure)(
+                    restore_failure
+                )
+                return STARTUP_FAILURE
+            if restore_backup is None:
+                return STARTUP_SUCCESS
+            try:
+                deps.restart_runner(
+                    resolved_paths,
+                    restore_backup,
+                    launcher=deps.restart_launcher,
+                    timeout=deps.restart_timeout,
+                )
+            except Exception as error:
+                (deps.restart_error_reporter or restart_failure_reporter or _show_restart_failure)(
+                    error, restore_backup
+                )
+                return STARTUP_FAILURE
+            return STARTUP_SUCCESS
+    except Exception as error:
+        if logging_initialized:
+            logger.exception("アプリケーションの起動に失敗しました")
+        message = getattr(error, "message", None)
+        if isinstance(message, str):
+            gui_message = f"アプリケーションの起動に失敗しました: {message}"
+        elif isinstance(
+            error, (InstallationGuardError, PathConfigurationError, PendingRecoveryError)
+        ):
+            gui_message = str(error)
+        elif logging_initialized:
+            gui_message = "予期しないエラーが発生しました。詳細はログを確認してください。"
+        else:
+            gui_message = (
+                "アプリケーションの起動に失敗しました。保存先と実行環境を確認してください。"
+            )
+        (deps.startup_error_reporter or _report_startup_error)(
+            f"アプリケーションの起動に失敗しました: {error}",
+            gui_message=gui_message,
+        )
+        return STARTUP_FAILURE

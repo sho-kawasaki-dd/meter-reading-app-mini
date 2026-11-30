@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from importlib.metadata import entry_points
 
 from building_manager_mini.core.application_contracts import ApplicationRegistration
-from building_manager_mini.launcher import ApplicationLauncher
+from building_manager_mini.ui.host_runner import HostDependencies, run_host
 
 _APPLICATION_ENTRY_POINT_GROUP = "building_manager_mini.application"
 
@@ -33,20 +34,12 @@ def load_registered_applications() -> tuple[ApplicationRegistration, ...]:
     return tuple(registrations)
 
 
-def main() -> int:
-    registrations = load_registered_applications()
-    if len(registrations) != 1:
-        raise RuntimeError("共通ホストが起動できるアプリ登録を一つに特定できません。")
-    registration = registrations[0]
-
-    def run_legacy_entrypoint() -> int:
-        result = registration.legacy_entrypoint()
-        if not isinstance(result, int):
-            raise TypeError(
-                f"アプリの終了コードが整数ではありません: {registration.application_id}"
-            )
-        return result
-
-    launcher = ApplicationLauncher()
-    launcher.register(registration.application_id, run_legacy_entrypoint)
-    return launcher.open(registration.application_id)
+def main(
+    registrations: Sequence[ApplicationRegistration] | None = None,
+    *,
+    dependencies: HostDependencies | None = None,
+) -> int:
+    return run_host(
+        tuple(registrations) if registrations is not None else load_registered_applications(),
+        dependencies=dependencies,
+    )

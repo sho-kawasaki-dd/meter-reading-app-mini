@@ -28,6 +28,7 @@ from meter_reading_mini.ui.dialogs.backup_restore_dialog import BackupRestoreDia
 from meter_reading_mini.ui.display_settings import DisplaySettings, save_display_settings
 from meter_reading_mini.ui.main_window import MainWindow
 from meter_reading_mini.ui.single_instance import SingleInstanceLock
+from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
 
 class RunningProcess:
@@ -67,7 +68,7 @@ def avoid_blocking_messages(monkeypatch: pytest.MonkeyPatch, restore_app_font: o
         app,
         "run_app",
         partial(
-            app.run_app,
+            run_meter_host,
             application_selector=lambda applications, *, last_application=None: (
                 app.METER_READING_APPLICATION_ID
             ),
@@ -225,7 +226,7 @@ def test_app_displays_the_opened_database_path(
         window.database_path_action.trigger()
         return 0
 
-    assert app.run_app(paths, event_loop_runner=inspect_window) == app.STARTUP_SUCCESS
+    assert run_meter_host(paths, event_loop_runner=inspect_window) == app.STARTUP_SUCCESS
     assert messages == [("データベースの保存先", str(paths.db_path.resolve()))]
 
 
@@ -259,7 +260,7 @@ def test_restore_shutdown_order_and_confirmed_restart(
         restart.signal_restart_ready(notice)
         return RunningProcess()
 
-    result = app.run_app(
+    result = run_meter_host(
         paths,
         database_opener=_tracked_opener(events),
         lock_factory=lambda path: TrackedLock(path, events),
@@ -329,7 +330,7 @@ def test_app_uses_the_configured_business_timezone_for_both_backup_names(
         restart.signal_restart_ready(notice)
         return RunningProcess()
 
-    result = app.run_app(
+    result = run_meter_host(
         paths,
         database_opener=_tracked_opener(events),
         lock_factory=lambda path: TrackedLock(path, events),
@@ -360,7 +361,7 @@ def test_abnormal_event_loop_exit_cancels_the_confirmed_restore(
         assert not window.boundary_timer.isActive()
         return 9
 
-    result = app.run_app(
+    result = run_meter_host(
         paths,
         database_opener=_tracked_opener(events),
         lock_factory=lambda path: TrackedLock(path, events),
@@ -446,7 +447,7 @@ def test_restore_and_restart_failures_preserve_data_and_notify(
         _assert_lock_released(paths.lock_path)
         raise OSError("再起動失敗")
 
-    result = app.run_app(
+    result = run_meter_host(
         paths,
         database_opener=_tracked_opener(events, fail_close=failure == "close"),
         lock_factory=lambda path: TrackedLock(path, events),
@@ -503,7 +504,8 @@ import os
 from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
-from meter_reading_mini.app import run_app
+from building_manager_mini.ui.host_runner import HostDependencies, run_host
+from meter_reading_mini.app import register_application
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from meter_reading_mini.db import restore
@@ -556,11 +558,14 @@ def loop(application):
 def fail_launch(command, *, env):
     raise OSError("再起動失敗")
 
-result = run_app(
+result = run_host(
+    (register_application(),),
     paths,
-    application_selector=lambda applications, *, last_application=None: "meter-reading",
-    event_loop_runner=loop,
-    restart_launcher=fail_launch,
+    dependencies=HostDependencies(
+        application_selector=lambda applications, *, last_application=None: "meter-reading",
+        event_loop_runner=loop,
+        restart_launcher=fail_launch,
+    ),
 )
 Path(os.environ["RESTORE_RESULT"]).write_text(
     json.dumps({"result": result, "messages": messages}, ensure_ascii=False), encoding="utf-8"
@@ -666,7 +671,8 @@ import subprocess
 from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
-from meter_reading_mini.app import run_app
+from building_manager_mini.ui.host_runner import HostDependencies, run_host
+from meter_reading_mini.app import register_application
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from meter_reading_mini.ui.dialogs.backup_restore_dialog import BackupRestoreDialog
@@ -729,12 +735,15 @@ def launch(command, *, env):
     )
     return subprocess.Popen(command, env=child_env)
 
-result = run_app(
+result = run_host(
+    (register_application(),),
     paths,
-    application_selector=lambda applications, *, last_application=None: "meter-reading",
-    event_loop_runner=loop,
-    restart_launcher=launch,
-    restart_timeout=20,
+    dependencies=HostDependencies(
+        application_selector=lambda applications, *, last_application=None: "meter-reading",
+        event_loop_runner=loop,
+        restart_launcher=launch,
+        restart_timeout=20,
+    ),
 )
 Path(os.environ["RESTORE_PARENT_RESULT"]).write_text(
     json.dumps({"result": result, "events": events, "errors": errors}, ensure_ascii=False),

@@ -15,6 +15,7 @@ import pytest
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
+from building_manager_mini import entrypoint as common_entrypoint
 from building_manager_mini.db.recovery import prepare_operation
 from building_manager_mini.paths import (
     DATA_DIR_ENV,
@@ -33,6 +34,7 @@ from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect_readonly, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, open_database
 from meter_reading_mini.ui.display_settings import DisplaySettings
+from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
 
 class FakeLock:
@@ -73,7 +75,7 @@ def choose_meter_reading_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
         app_module,
         "run_app",
         partial(
-            app_module.run_app,
+            run_meter_host,
             application_selector=lambda applications, *, last_application=None: "meter-reading",
         ),
     )
@@ -111,7 +113,7 @@ def test_pending_recovery_blocks_before_ui_and_database_open(
         "_report_startup_error",
         lambda message, *, gui_message=None: messages.append(str(gui_message)),
     )
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda _path: lock,
         install_guard_factory=lambda: None,
@@ -170,7 +172,7 @@ def test_pending_recovery_restores_database_before_startup(
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as changed:
         changed.execute("UPDATE staff SET name = '変更後'")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         application_selector=lambda applications, *, last_application=None: None,
         lock_factory=lambda _path: FakeLock([]),
@@ -263,7 +265,7 @@ def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
         app_module, "apply_display_settings", lambda settings: events.append("settings.apply")
     )
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         application_factory=lambda: factory_calls.append(True) or qapp,
         database_opener=open_database,
@@ -337,7 +339,7 @@ def test_selector_defers_database_and_reuses_prepared_application(
         events.append("database.open")
         return open_database(path, backup_dir, backup_timestamp=backup_timestamp)
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         database_opener=open_db,
         lock_factory=lambda path: FakeLock(events),
@@ -415,7 +417,7 @@ def test_failed_application_preparation_releases_only_its_resources_and_can_retr
         )
         return app_module.STARTUP_SUCCESS
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         database_opener=open_db,
         lock_factory=lambda path: FakeLock([]),
@@ -444,7 +446,7 @@ def test_run_app_lock_contention_stops_before_logging_database_and_ui(
     monkeypatch.setattr(
         app_module, "ensure_dirs", lambda actual_paths: events.append("directories")
     )
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         application_factory=lambda: events.append("application") or qapp,
         database_opener=lambda path, backup_dir, *, backup_timestamp: (
@@ -473,7 +475,7 @@ def test_install_guard_contention_stops_before_logging_and_releases_data_lock(
         def release(self) -> None:
             pytest.fail("取得できなかったガードを解放しました")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock(events),
         install_guard_factory=BusyGuard,
@@ -499,7 +501,7 @@ def test_install_guard_failure_notifies_and_releases_data_lock(
         def release(self) -> None:
             pytest.fail("取得できなかったガードを解放しました")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock(events),
         install_guard_factory=BrokenGuard,
@@ -523,7 +525,7 @@ def test_windowed_startup_reports_lock_contention_without_stderr(
         lambda parent, title, text: messages.append((title, text)) or QMessageBox.StandardButton.Ok,
     )
 
-    result = app_module.run_app(paths, lock_factory=lambda path: FakeLock([], acquired=False))
+    result = run_meter_host(paths, lock_factory=lambda path: FakeLock([], acquired=False))
 
     assert result == app_module.STARTUP_LOCKED
     assert messages == [
@@ -568,7 +570,7 @@ def test_windowed_startup_reports_database_failure_without_stderr(
     def fail_open(*args: object, **kwargs: object) -> sqlite3.Connection:
         raise OSError("DB を開けません")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock([]),
         logging_configurator=lambda **kwargs: None,
@@ -604,7 +606,7 @@ def test_windowed_startup_reports_domain_failure_without_stderr(
     def fail_open(*args: object, **kwargs: object) -> sqlite3.Connection:
         raise ValidationError("復元候補が不正です")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock([]),
         logging_configurator=lambda **kwargs: None,
@@ -630,7 +632,7 @@ def test_windowed_startup_reports_failure_before_logging_without_stderr(
     def fail_logging(*, log_dir: Path) -> None:
         raise OSError("ログを作成できません")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock([]),
         logging_configurator=fail_logging,
@@ -680,7 +682,7 @@ def test_windowed_startup_reports_failure_before_ui_without_stderr(
         raise failure
 
     monkeypatch.setattr(app_module, "_initialize_ui", fail_ui)
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         lock_factory=lambda path: FakeLock([]),
         logging_configurator=lambda **kwargs: None,
@@ -703,7 +705,7 @@ def test_run_app_reports_database_open_failure_and_releases_lock(
         raise OSError("DB を開けません")
 
     with caplog.at_level(logging.ERROR):
-        result = app_module.run_app(
+        result = run_meter_host(
             paths,
             database_opener=fail_open,
             lock_factory=lambda path: FakeLock(events),
@@ -734,7 +736,7 @@ def test_run_app_closes_database_before_releasing_lock_on_ui_failure(
         raise RuntimeError("UI failed")
 
     with caplog.at_level(logging.ERROR):
-        result = app_module.run_app(
+        result = run_meter_host(
             paths,
             database_opener=lambda *args, **kwargs: connection,
             lock_factory=lambda path: FakeLock(events),
@@ -778,7 +780,7 @@ def test_run_app_startup_failure_notifies_after_rollback(
     def notify_startup_error(error: BaseException) -> None:
         events.append("startup.error")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         database_opener=lambda *args, **kwargs: connection,
         lock_factory=lambda path: FakeLock(events),
@@ -802,7 +804,7 @@ def test_run_app_migrates_database_and_writes_log_to_app_paths(
     data_dir = tmp_path / "configured-data"
     paths = resolve_paths({DATA_DIR_ENV: str(data_dir)})
 
-    result = app_module.run_app(paths, event_loop_runner=lambda application: 0)
+    result = run_meter_host(paths, event_loop_runner=lambda application: 0)
 
     assert result == app_module.STARTUP_SUCCESS
     assert paths.db_path.is_file()
@@ -820,7 +822,7 @@ def test_legacy_environment_alone_stops_before_creating_paths_or_lock(
     monkeypatch.delenv(DATA_DIR_ENV, raising=False)
     calls: list[str] = []
 
-    result = app_module.run_app(
+    result = run_meter_host(
         lock_factory=lambda path: calls.append("lock") or FakeLock([]),
         database_opener=lambda *args, **kwargs: (
             calls.append("database") or sqlite3.connect(":memory:")
@@ -846,7 +848,7 @@ def test_legacy_environment_error_is_explained_without_stderr(
         lambda parent, title, text: messages.append((title, text)) or QMessageBox.StandardButton.Ok,
     )
 
-    result = app_module.run_app()
+    result = run_meter_host()
 
     assert result == app_module.STARTUP_FAILURE
     assert messages[0][1].startswith(f"{LEGACY_DATA_DIR_ENV} は廃止されました")
@@ -898,7 +900,7 @@ def test_run_app_migrates_legacy_database_after_lock_and_notifies_user(
         events.append("database.open")
         return open_database(path, backup_dir, backup_timestamp=backup_timestamp)
 
-    result = app_module.run_app(
+    result = run_meter_host(
         lock_factory=lambda path: events.append("app_lock.acquire") or FakeLock(events),
         logging_configurator=lambda *, log_dir: events.append("logging"),
         database_opener=open_db,
@@ -956,7 +958,7 @@ def test_cancelling_application_selection_does_not_inspect_or_open_databases(
     monkeypatch.setattr(app_module, "load_display_settings", lambda path: DisplaySettings())
     monkeypatch.setattr(app_module, "apply_display_settings", lambda settings: None)
     events: list[str] = []
-    result = app_module.run_app(
+    result = run_meter_host(
         lock_factory=lambda path: FakeLock(events),
         logging_configurator=lambda *, log_dir: events.append("logging"),
         application_selector=lambda applications, *, last_application=None: (
@@ -990,7 +992,7 @@ def test_legacy_migration_failure_prevents_opening_meter_reading_database(
     monkeypatch.setattr(app_module, "apply_display_settings", lambda settings: None)
     failures: list[str] = []
 
-    result = app_module.run_app(
+    result = run_meter_host(
         lock_factory=lambda path: FakeLock([]),
         logging_configurator=lambda *, log_dir: None,
         startup_error_notifier=lambda error: failures.append(str(error)),
@@ -1019,7 +1021,7 @@ def test_run_app_releases_resources_when_event_loop_fails(
         assert events == ["lock.acquire"]
         raise RuntimeError("event loop failed")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         database_opener=lambda *args, **kwargs: connection,
         lock_factory=lambda path: FakeLock(events),
@@ -1054,7 +1056,7 @@ def test_run_app_does_not_show_window_when_initial_refresh_has_domain_error(
     def fail_window(context: app_module.AppContext) -> QMainWindow:
         raise ValidationError("予定枠の初期更新に失敗しました")
 
-    result = app_module.run_app(
+    result = run_meter_host(
         paths,
         database_opener=lambda *args, **kwargs: connection,
         lock_factory=lambda path: FakeLock(events),
@@ -1097,7 +1099,7 @@ def test_legacy_module_entry_point_guides_to_new_command_without_creating_data(
 def test_common_module_entry_point_exits_with_run_app_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(app_module, "run_app", lambda: 23)
+    monkeypatch.setattr(common_entrypoint, "run_host", lambda registrations, **kwargs: 23)
 
     with pytest.raises(SystemExit) as exc:
         runpy.run_module("building_manager_mini", run_name="__main__")
@@ -1128,6 +1130,8 @@ import os
 import runpy
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMainWindow
+from building_manager_mini import entrypoint
+from building_manager_mini.ui.host_runner import HostDependencies
 from meter_reading_mini import app as app_module
 
 def run_loop(application):
@@ -1139,13 +1143,13 @@ def run_loop(application):
     QTimer.singleShot(0, application.quit)
     return application.exec()
 
-run_app = app_module.run_app
-def configured_run_app():
-    return run_app(
+entrypoint.main = lambda: entrypoint.run_host(
+    entrypoint.load_registered_applications(),
+    dependencies=HostDependencies(
         application_selector=lambda applications, *, last_application=None: "meter-reading",
         event_loop_runner=run_loop,
-    )
-app_module.run_app = configured_run_app
+    ),
+)
 runpy.run_module("building_manager_mini", run_name="__main__")
 """
 
@@ -1188,7 +1192,10 @@ def test_common_entry_point_recovers_interrupted_initial_migration_before_select
     interrupt_script = """
 import os
 import runpy
-from meter_reading_mini import app as app_module
+from building_manager_mini import entrypoint
+from building_manager_mini.ui import host_runner
+from building_manager_mini.ui.host_runner import HostDependencies
+from meter_reading_mini import runtime as meter_runtime
 
 class Lock:
     def try_acquire(self, timeout_ms=100):
@@ -1196,15 +1203,18 @@ class Lock:
     def release(self):
         pass
 
-app_module.SingleInstanceLock = lambda _path: Lock()
-original_migrate = app_module.migrate_legacy_database
+host_runner.SingleInstanceLock = lambda _path: Lock()
+meter_runtime.SingleInstanceLock = lambda _path: Lock()
+original_migrate = meter_runtime.migrate_legacy_database
 def interrupt_after_publish(*args, **kwargs):
     kwargs["after_publish"] = lambda: os._exit(73)
     return original_migrate(*args, **kwargs)
-app_module.migrate_legacy_database = interrupt_after_publish
-run_app = app_module.run_app
-app_module.run_app = lambda: run_app(
-    application_selector=lambda applications, *, last_application=None: "meter-reading",
+meter_runtime.migrate_legacy_database = interrupt_after_publish
+entrypoint.main = lambda: entrypoint.run_host(
+    entrypoint.load_registered_applications(),
+    dependencies=HostDependencies(
+        application_selector=lambda applications, *, last_application=None: "meter-reading",
+    ),
 )
 runpy.run_module("building_manager_mini", run_name="__main__")
 """
@@ -1227,6 +1237,8 @@ runpy.run_module("building_manager_mini", run_name="__main__")
 import os
 import runpy
 from pathlib import Path
+from building_manager_mini.ui import host_runner
+from meter_reading_mini import runtime as meter_runtime
 
 target = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"]) / "meter_reading" / "meter_reading.db"
 original_unlink = Path.unlink
@@ -1237,14 +1249,14 @@ def interrupt_after_rollback(path, *args, **kwargs):
     return result
 Path.unlink = interrupt_after_rollback
 
-from meter_reading_mini import app as app_module
 class Lock:
     def try_acquire(self, timeout_ms=100):
         return True
     def release(self):
         pass
 
-app_module.SingleInstanceLock = lambda _path: Lock()
+host_runner.SingleInstanceLock = lambda _path: Lock()
+meter_runtime.SingleInstanceLock = lambda _path: Lock()
 runpy.run_module("building_manager_mini", run_name="__main__")
 """
     interrupted_recovery = subprocess.run(
@@ -1265,8 +1277,11 @@ import os
 import runpy
 from pathlib import Path
 from PySide6.QtCore import QTimer
+from building_manager_mini import entrypoint
+from building_manager_mini.ui import host_runner
+from building_manager_mini.ui.host_runner import HostDependencies
 from building_manager_mini.ui.application_host import ApplicationHostWindow
-from meter_reading_mini import app as app_module
+from meter_reading_mini import runtime as meter_runtime
 
 class Lock:
     def try_acquire(self, timeout_ms=100):
@@ -1274,7 +1289,8 @@ class Lock:
     def release(self):
         pass
 
-app_module.SingleInstanceLock = lambda _path: Lock()
+host_runner.SingleInstanceLock = lambda _path: Lock()
+meter_runtime.SingleInstanceLock = lambda _path: Lock()
 def inspect_recovered_startup(application):
     data_dir = Path(os.environ["BUILDING_MANAGER_MINI_DATA_DIR"])
     assert not (data_dir / "meter_reading" / "meter_reading.db").exists()
@@ -1290,9 +1306,11 @@ def inspect_recovered_startup(application):
     QTimer.singleShot(0, application.quit)
     return application.exec()
 
-run_app = app_module.run_app
-app_module.run_app = lambda: run_app(
-    event_loop_runner=inspect_recovered_startup,
+entrypoint.main = lambda: entrypoint.run_host(
+    entrypoint.load_registered_applications(),
+    dependencies=HostDependencies(
+        event_loop_runner=inspect_recovered_startup,
+    ),
 )
 runpy.run_module("building_manager_mini", run_name="__main__")
 """
@@ -1312,26 +1330,31 @@ runpy.run_module("building_manager_mini", run_name="__main__")
 
 
 @pytest.mark.parametrize(
-    ("setup", "argument", "expected"),
+    ("setup", "expected"),
     [
         (
             "from PySide6.QtCore import QCoreApplication\napplication = QCoreApplication([])",
-            "",
             "QApplication 以外のアプリケーション",
         ),
-        ("", "application_factory=lambda: None", "QApplication ファクトリ"),
+        ("", "QApplication ファクトリ"),
     ],
 )
 def test_invalid_application_instance_fails_without_a_dialog(
-    tmp_path: Path, setup: str, argument: str, expected: str
+    tmp_path: Path, setup: str, expected: str
 ) -> None:
     environment = os.environ.copy()
     environment[DATA_DIR_ENV] = str(tmp_path / "temporary-data")
     environment["PYTHONIOENCODING"] = "utf-8"
     script = f"""
 {setup}
-from meter_reading_mini.app import run_app
-raise SystemExit(run_app({argument}))
+from building_manager_mini.ui.host_runner import HostDependencies, run_host
+from meter_reading_mini.app import register_application
+raise SystemExit(
+    run_host(
+        (register_application(),),
+        dependencies=HostDependencies(application_factory=lambda: None)
+    )
+)
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],

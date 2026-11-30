@@ -10,12 +10,12 @@ import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from building_manager_mini.core.application_contracts import RegisteredDatabase
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 
@@ -47,14 +47,6 @@ class RecoveryRecord(BaseModel):
     stage: Literal["prepared", "applying", "recovering"]
     automatic_backup_path: str | None
     targets: list[RecoveryTargetRecord]
-
-
-@dataclass(frozen=True, slots=True)
-class RegisteredDatabase:
-    """検査関数は読取専用で DB を開き、戻る前に接続を閉じる。"""
-
-    path: Path
-    validate: Callable[[Path], None]
 
 
 def _regular_file(path: Path) -> os.stat_result:
