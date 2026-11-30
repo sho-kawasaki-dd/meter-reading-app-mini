@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing
+from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
 
@@ -194,7 +194,7 @@ def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
     connection = _tracked_database(events)
     factory_calls: list[bool] = []
     original_excepthook = sys.excepthook
-    install_excepthook = app_module.install_excepthook
+    register_excepthook = app_module.register_excepthook
 
     class TrackedWindow(QMainWindow):
         def show(self) -> None:
@@ -205,10 +205,10 @@ def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
             events.append("window.close")
             super().closeEvent(event)
 
-    def install_hook(path: Path) -> None:
+    def install_hook(resources: ExitStack, path: Path) -> None:
         events.append("hook.install")
         assert path == paths.log_path
-        install_excepthook(path)
+        register_excepthook(resources, path)
 
     def recover_pending(
         pending_path: Path,
@@ -253,7 +253,7 @@ def test_run_app_initializes_in_order_and_reuses_existing_qapplication(
 
     monkeypatch.setattr(app_module, "ensure_dirs", ensure_dirs)
     monkeypatch.setattr(app_module, "recover_pending", recover_pending)
-    monkeypatch.setattr(app_module, "install_excepthook", install_hook)
+    monkeypatch.setattr(app_module, "register_excepthook", install_hook)
     monkeypatch.setattr(
         app_module,
         "load_display_settings",

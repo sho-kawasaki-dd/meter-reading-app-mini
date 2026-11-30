@@ -14,7 +14,6 @@ from uuid import uuid4
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
-from shiboken6 import delete as delete_qobject
 
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.db.recovery import (
@@ -43,8 +42,13 @@ from building_manager_mini.startup import (
     register_recovery_databases,
     validate_recovery_databases,
 )
-from building_manager_mini.ui.application_host import ApplicationHostWindow
+from building_manager_mini.ui.application_host import (
+    ApplicationHostWindow,
+    create_qapplication,
+    initialize_qapplication,
+)
 from building_manager_mini.ui.application_selection import ApplicationChoice
+from building_manager_mini.ui.error_handling import register_excepthook
 from meter_reading_mini.app_context import AppContext, create_app_context
 from meter_reading_mini.core.backup_restore_contracts import RestoreResult
 from meter_reading_mini.core.backup_restore_service import BackupRestoreService
@@ -79,7 +83,6 @@ from meter_reading_mini.restart import (
 )
 from meter_reading_mini.ui.display_settings import apply_display_settings, load_display_settings
 from meter_reading_mini.ui.error_handling import (
-    install_excepthook,
     show_domain_error,
     show_unexpected_error,
 )
@@ -154,7 +157,7 @@ def _validate_meter_reading_database(path: Path) -> None:
 
 
 def _create_qapplication() -> QApplication:
-    return QApplication([])
+    return create_qapplication()
 
 
 def _report_startup_error(message: str, *, gui_message: str | None = None) -> None:
@@ -179,23 +182,10 @@ def _initialize_ui(
     application_factory: Callable[[], QApplication] | None,
     paths: AppPaths,
 ) -> QApplication:
-    application = QApplication.instance()
-    if application is None:
-        factory = application_factory or _create_qapplication
-        application = factory()
-        if not isinstance(application, QApplication) or QApplication.instance() is not application:
-            raise RuntimeError("QApplication ファクトリがアプリケーションを作成しませんでした")
-
-        application_ref = [application]
-
-        def release_application() -> None:
-            created_application = application_ref.pop()
-            created_application.quit()
-            delete_qobject(created_application)
-
-        resources.callback(release_application)
-    if not isinstance(application, QApplication):
-        raise RuntimeError("QApplication 以外のアプリケーションが既に存在します")
+    application = initialize_qapplication(
+        resources,
+        application_factory or _create_qapplication,
+    )
 
     icon_path = Path(__file__).parent / "assets" / "meter-reading-mini.ico"
     icon = QIcon(str(icon_path))
@@ -374,9 +364,7 @@ def run_app(
                         on_logging_initialized=mark_logging_initialized,
                         recovery=recover_interrupted_operation,
                     )
-                    previous_excepthook = sys.excepthook
-                    install_excepthook(resolved_paths.log_path)
-                    resources.callback(setattr, sys, "excepthook", previous_excepthook)
+                    register_excepthook(resources, resolved_paths.log_path)
 
                     application = _initialize_ui(ui_resources, application_factory, resolved_paths)
                     settings = load_ui_settings(resolved_paths.ui_settings_path)

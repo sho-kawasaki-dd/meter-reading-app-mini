@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from typing import TypeGuard
 
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
     QToolBar,
     QWidget,
 )
+from shiboken6 import delete as delete_qobject
 
 from building_manager_mini.ui.application_selection import (
     ApplicationChoice,
@@ -21,6 +24,37 @@ type ApplicationOpener = Callable[[str], QWidget]
 type ApplicationSelectionHandler = Callable[[str], None]
 type ApplicationErrorHandler = Callable[[Exception], None]
 type ApplicationLeaveHandler = Callable[[str, QWidget], bool]
+
+
+def _is_qapplication(application: object) -> TypeGuard[QApplication]:
+    return isinstance(application, QApplication)
+
+
+def create_qapplication() -> QApplication:
+    return QApplication([])
+
+
+def initialize_qapplication(
+    resources: ExitStack,
+    application_factory: Callable[[], object],
+) -> QApplication:
+    application = QApplication.instance()
+    if application is None:
+        application = application_factory()
+        if not isinstance(application, QApplication) or QApplication.instance() is not application:
+            raise RuntimeError("QApplication ファクトリがアプリケーションを作成しませんでした")
+
+        application_ref = [application]
+
+        def release_application() -> None:
+            created_application = application_ref.pop()
+            created_application.quit()
+            delete_qobject(created_application)
+
+        resources.callback(release_application)
+    elif not _is_qapplication(application):
+        raise RuntimeError("QApplication 以外のアプリケーションが既に存在します")
+    return application
 
 
 def _allow_leave(_application_id: str, _page: QWidget) -> bool:

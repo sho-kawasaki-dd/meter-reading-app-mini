@@ -92,6 +92,7 @@ src/building_manager_mini/startup.py
 src/building_manager_mini/ui/__init__.py
 src/building_manager_mini/ui/application_host.py
 src/building_manager_mini/ui/application_selection.py
+src/building_manager_mini/ui/error_handling.py
 src/meter_reading_mini/__init__.py
 src/meter_reading_mini/__main__.py
 src/meter_reading_mini/app.py

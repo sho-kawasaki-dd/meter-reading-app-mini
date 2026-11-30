@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Callable
-from pathlib import Path
-from types import TracebackType
 
-from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+from PySide6.QtWidgets import QMessageBox, QWidget
 
+from building_manager_mini.ui.error_handling import install_excepthook as install_excepthook
 from meter_reading_mini.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
@@ -50,21 +48,3 @@ def run_guarded[T](parent: QWidget | None, func: Callable[[], T]) -> tuple[bool,
     except Exception as error:
         show_unexpected_error(parent, error)
     return False, None
-
-
-def install_excepthook(log_path: Path) -> None:
-    def handle_uncaught_exception(
-        exception_type: type[BaseException],
-        error: BaseException,
-        traceback: TracebackType | None,
-    ) -> None:
-        logger.error(
-            "未捕捉例外",
-            exc_info=(exception_type, error, traceback),
-        )
-        application = QApplication.instance()
-        if isinstance(application, QApplication):
-            message = "予期しないエラーが発生しました。詳細はログを確認してください。"
-            QMessageBox.critical(None, "エラー", f"{message}\nログ: {log_path}")
-
-    sys.excepthook = handle_uncaught_exception
