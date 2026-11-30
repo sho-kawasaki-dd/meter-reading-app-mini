@@ -14,7 +14,7 @@ from building_manager_mini import settings_context
 from building_manager_mini.core.settings_contracts import CommonSettingsError, Staff
 from building_manager_mini.db.migrations import open_database, open_database_readonly
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
-from building_manager_mini.paths import AppPaths, StartupPaths
+from building_manager_mini.paths import AppPaths, StartupPaths, ensure_dirs
 from building_manager_mini.settings_context import open_settings_service
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from building_manager_mini.ui.common_settings_dialog import CommonSettingsDialog
@@ -25,9 +25,13 @@ from meter_reading_mini.app_context import (
     create_app_context,
 )
 from meter_reading_mini.db.connection import connect
-from meter_reading_mini.db.migrations import create_schema, migrate_schema
+from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, migrate_schema
 from meter_reading_mini.db.migrations import open_database as open_meter_database
-from meter_reading_mini.runtime import has_business_date_dependencies, register_application
+from meter_reading_mini.runtime import (
+    MeterRuntimeDependencies,
+    has_business_date_dependencies,
+    register_application,
+)
 from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
 from meter_reading_mini.ui.dialogs.settings_dialog import SettingsDialog
 from meter_reading_mini.ui.main_window import MainWindow
@@ -124,25 +128,55 @@ def test_common_settings_session_closes_writer_and_blocks_unknown_dependencies(
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
-def test_common_settings_entry_refuses_legacy_database_without_changes(
+def test_common_settings_entry_migrates_legacy_database_before_opening(
     tmp_path: Path, version: int
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    ensure_dirs(paths)
+    ddl = files("meter_reading_mini.db").joinpath("schema_v1.sql").read_text("utf-8")
+    with closing(connect(paths.db_path)) as connection:
+        create_schema(connection, ddl, version=1)
+        migrate_schema(connection, 1, version)
+    with pytest.raises(CommonSettingsError, match="未移行"):
+        has_business_date_dependencies(paths)
+    completed: list[tuple[Path | None, Path | None]] = []
+    registration = register_application(
+        MeterRuntimeDependencies(
+            migration_notifier=lambda legacy, backup: completed.append((legacy, backup))
+        ),
+        initialize_ui=False,
+    )
+
+    with open_settings_service(paths, None, (registration,)) as service:
+        assert service.get_timezone().key == "Asia/Tokyo"
+        assert not has_business_date_dependencies(paths)
+
+    [(legacy_source, backup)] = completed
+    assert legacy_source is None
+    assert backup is not None and backup.is_file()
+    with closing(open_database_readonly(paths.common_db_path)):
+        pass
+    with closing(connect(paths.db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+
+
+def test_common_settings_entry_keeps_legacy_database_when_migration_is_not_possible(
+    tmp_path: Path,
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     paths.db_path.parent.mkdir(parents=True)
     ddl = files("meter_reading_mini.db").joinpath("schema_v1.sql").read_text("utf-8")
     with closing(connect(paths.db_path)) as connection:
         create_schema(connection, ddl, version=1)
-        migrate_schema(connection, 1, version)
+        connection.execute("PRAGMA user_version = 99")
     before = paths.db_path.read_bytes()
     with (
-        pytest.raises(CommonSettingsError, match="未移行"),
+        pytest.raises(CommonSettingsError, match="検針 DB"),
         open_settings_service(paths, None, (register_application(initialize_ui=False),)),
     ):
-        pytest.fail("未移行 DB で共通設定を開きました")
+        pytest.fail("検査できない DB で共通設定を開きました")
     assert not paths.common_db_path.exists()
     assert paths.db_path.read_bytes() == before
-    with pytest.raises(CommonSettingsError, match="未移行"):
-        has_business_date_dependencies(paths)
 
 
 def test_registered_dependency_check_rejects_missing_schema_and_orphan_sidecar(

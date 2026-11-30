@@ -28,8 +28,10 @@ from meter_reading_mini.initial_migration import (
     migrate_legacy_root_database,
 )
 from meter_reading_mini.runtime import (
+    MeterRuntimeDependencies,
     meter_database_requires_migration,
     meter_recovery_databases,
+    prepare_meter_common_database,
     validate_meter_reading_database,
 )
 
@@ -408,3 +410,109 @@ def test_legacy_copy_reports_unrecoverable_rollback(
         _migrate_legacy(paths, legacy)
 
     assert paths.recovery_pending_path.exists()
+
+
+class _Notices:
+    def __init__(self, *, confirm: bool = True) -> None:
+        self.confirm = confirm
+        self.confirmed: list[Path] = []
+        self.completed: list[tuple[Path | None, Path | None]] = []
+
+    def dependencies(self) -> MeterRuntimeDependencies:
+        def confirm(source: Path) -> bool:
+            self.confirmed.append(source)
+            return self.confirm
+
+        return MeterRuntimeDependencies(
+            legacy_lock_factory=lambda _path: FakeLock(),
+            legacy_copy_confirmer=confirm,
+            migration_notifier=lambda legacy, backup: self.completed.append((legacy, backup)),
+        )
+
+
+def _snapshot(root: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_prepare_migrates_current_root_and_notifies_automatic_backup(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    notices = _Notices()
+
+    prepare_meter_common_database(paths, None, notices.dependencies())
+
+    _assert_pair_published(paths)
+    assert notices.confirmed == []
+    [(legacy_source, backup)] = notices.completed
+    assert legacy_source is None
+    assert backup is not None and backup.parent == paths.backup_root
+
+    common_before = paths.common_db_path.read_bytes()
+    meter_before = paths.db_path.read_bytes()
+    prepare_meter_common_database(paths, None, notices.dependencies())
+    assert len(notices.completed) == 1
+    assert paths.common_db_path.read_bytes() == common_before
+    assert paths.db_path.read_bytes() == meter_before
+
+
+def test_prepare_confirms_then_copies_legacy_database_without_changing_it(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    legacy = _legacy_database(tmp_path)
+    legacy_before = _snapshot(legacy.parent)
+    notices = _Notices()
+
+    prepare_meter_common_database(paths, legacy, notices.dependencies())
+
+    _assert_pair_published(paths)
+    assert notices.confirmed == [legacy]
+    assert notices.completed == [(legacy, None)]
+    assert _snapshot(legacy.parent) == legacy_before
+
+
+def test_prepare_stops_without_creating_databases_when_legacy_copy_is_declined(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    legacy = _legacy_database(tmp_path)
+    legacy_before = _snapshot(legacy.parent)
+    notices = _Notices(confirm=False)
+
+    with pytest.raises(MigrationError, match="取り消しました"):
+        prepare_meter_common_database(paths, legacy, notices.dependencies())
+
+    assert not paths.db_path.exists()
+    assert not paths.common_db_path.exists()
+    assert not paths.recovery_pending_path.exists()
+    assert notices.completed == []
+    assert _snapshot(legacy.parent) == legacy_before
+
+
+@pytest.mark.parametrize("from_legacy", [False, True])
+def test_prepare_failure_explains_unchanged_originals_and_retry(
+    tmp_path: Path, from_legacy: bool
+) -> None:
+    paths = _paths(tmp_path)
+    source = _legacy_database(tmp_path) if from_legacy else paths.db_path
+    if not from_legacy:
+        _create_v6_database(paths.db_path)
+    with closing(connect(source)) as connection:
+        connection.execute("UPDATE staff SET name = '担当A ' WHERE id = 5")
+    source_before = _snapshot(source.parent)
+    notices = _Notices()
+
+    with pytest.raises(MigrationError, match="重複") as raised:
+        prepare_meter_common_database(
+            paths, source if from_legacy else None, notices.dependencies()
+        )
+
+    expected = "旧 DB と旧バックアップは変更していません。" if from_legacy else "元の状態です。"
+    assert expected in raised.value.message
+    assert "もう一度開いてください" in raised.value.message
+    assert not paths.common_db_path.exists()
+    assert not paths.recovery_pending_path.exists()
+    assert notices.completed == []
+    assert _snapshot(source.parent) == source_before
+    if not from_legacy:
+        assert not list(paths.backup_root.glob("initial-migration-*"))

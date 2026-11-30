@@ -34,7 +34,7 @@ from building_manager_mini.db.recovery import (
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.db.settings_repository import transaction as common_transaction
 from building_manager_mini.paths import AppPaths
-from building_manager_mini.startup import validate_recovery_databases
+from building_manager_mini.startup import StartupDatabaseState, validate_recovery_databases
 from meter_reading_mini.core.errors import DomainError, MigrationError
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly
@@ -340,3 +340,50 @@ def migrate_legacy_root_database(
         if prepared and not cancelled:
             _abort_migration(paths, databases, error)
         raise
+
+
+def run_initial_migration(
+    state: StartupDatabaseState,
+    paths: AppPaths,
+    legacy_database_path: Path | None,
+    databases: Mapping[str, RegisteredDatabase],
+    *,
+    validate_meter_database: Callable[[Path], None],
+    lock_factory: LockFactory,
+    confirm_legacy_copy: Callable[[Path], bool],
+    notify_completed: Callable[[Path | None, Path | None], None],
+) -> None:
+    """DB 状態判定の移行行に応じて初回移行を実行し、確認・完了を利用者へ知らせる。
+
+    全体ロック取得・中断復旧の後、検針・共通 DB の接続がない状態で呼び出す。
+    """
+    try:
+        if state == StartupDatabaseState.LEGACY_AT_CURRENT_PATH:
+            result = migrate_current_root_database(
+                paths, databases, validate_meter_database=validate_meter_database
+            )
+            notify_completed(None, result.automatic_backup_path)
+        elif state == StartupDatabaseState.LEGACY_AT_OLD_PATH:
+            if legacy_database_path is None:
+                raise ValueError("旧保存先のパスがありません。")
+            if not confirm_legacy_copy(legacy_database_path):
+                raise MigrationError(
+                    "初回移行を取り消しました。DB は作成・変更していません。"
+                    "移行するときは、検針の選択または共通設定をもう一度開いてください。"
+                )
+            if migrate_legacy_root_database(
+                paths, legacy_database_path, databases, lock_factory=lock_factory
+            ):
+                notify_completed(legacy_database_path, None)
+        else:
+            raise ValueError(f"初回移行の対象ではない状態です: {state}")
+    except MigrationError as error:
+        if state == StartupDatabaseState.LEGACY_AT_OLD_PATH:
+            note = "旧 DB と旧バックアップは変更していません。"
+        else:
+            note = "移行前の検針 DB は元の状態です。"
+        raise MigrationError(
+            f"{error.message}\n{note}"
+            "原因を解消してから、検針の選択または共通設定をもう一度開いてください。",
+            error.backup_path,
+        ) from error

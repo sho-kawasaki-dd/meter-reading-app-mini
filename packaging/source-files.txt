@@ -190,6 +190,7 @@ src/meter_reading_mini/ui/dialogs/reading_history_dialog.py
 src/meter_reading_mini/ui/dialogs/settings_dialog.py
 src/meter_reading_mini/ui/display_settings.py
 src/meter_reading_mini/ui/error_handling.py
+src/meter_reading_mini/ui/initial_migration_dialogs.py
 src/meter_reading_mini/ui/main_window.py
 src/meter_reading_mini/ui/models/__init__.py
 src/meter_reading_mini/ui/models/mobile_reading_preview_model.py
