@@ -4,7 +4,6 @@ import logging
 import os
 import shutil
 import sqlite3
-import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
@@ -18,9 +17,6 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 from shiboken6 import delete as delete_qobject
 
 from building_manager_mini.core.recovery import PendingRecoveryError
-from building_manager_mini.db.migrations import (
-    open_database_readonly as open_common_database_readonly,
-)
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
     cancel_unpublished_initial_migration,
@@ -36,6 +32,11 @@ from building_manager_mini.paths import (
     resolve_startup_paths,
 )
 from building_manager_mini.settings import load_ui_settings, set_last_application
+from building_manager_mini.startup import (
+    recover_pending_at_startup,
+    register_recovery_databases,
+    validate_recovery_databases,
+)
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from building_manager_mini.ui.application_selection import ApplicationChoice
 from meter_reading_mini.app_context import AppContext, create_app_context
@@ -160,22 +161,6 @@ def _validate_meter_reading_database(path: Path) -> None:
             business_reasons = check_business_integrity(connection)
             if business_reasons:
                 raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(business_reasons))
-
-
-def _validate_common_database(path: Path) -> None:
-    with closing(open_common_database_readonly(path)):
-        pass
-
-
-def _validate_recovery_database_set(databases: Mapping[str, RegisteredDatabase]) -> None:
-    for database in databases.values():
-        try:
-            info = database.path.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError(f"DB が通常の単独ファイルではありません: {database.path}")
-        database.validate(database.path)
 
 
 def _create_qapplication() -> QApplication:
@@ -382,23 +367,20 @@ def run_app(
                     ensure_dirs(resolved_paths)
                     (logging_configurator or configure_logging)(log_dir=resolved_paths.log_dir)
                     logging_initialized = True
-                    recovery_databases = {
-                        "common": RegisteredDatabase(
-                            resolved_paths.common_db_path, _validate_common_database
-                        ),
-                        METER_READING_APPLICATION_ID: RegisteredDatabase(
-                            resolved_paths.db_path, _validate_meter_reading_database
-                        ),
-                    }
+                    recovery_databases = register_recovery_databases(
+                        resolved_paths,
+                        {
+                            METER_READING_APPLICATION_ID: RegisteredDatabase(
+                                resolved_paths.db_path, _validate_meter_reading_database
+                            )
+                        },
+                    )
 
                     def recover_interrupted_operation() -> None:
-                        recover_pending(
-                            resolved_paths.recovery_pending_path,
-                            resolved_paths.safety_backup_root,
+                        recover_pending_at_startup(
+                            resolved_paths,
                             recovery_databases,
-                            validate_set=lambda: _validate_recovery_database_set(
-                                recovery_databases
-                            ),
+                            recovery_handler=recover_pending,
                         )
 
                     recover_interrupted_operation()
@@ -500,7 +482,7 @@ def run_app(
                                         resolved_paths.recovery_pending_path,
                                         resolved_paths.safety_backup_root,
                                         recovery_databases,
-                                        validate_set=lambda: _validate_recovery_database_set(
+                                        validate_set=lambda: validate_recovery_databases(
                                             recovery_databases
                                         ),
                                     ):

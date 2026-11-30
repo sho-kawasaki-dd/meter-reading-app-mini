@@ -88,6 +88,7 @@ src/building_manager_mini/entrypoint.py
 src/building_manager_mini/launcher.py
 src/building_manager_mini/paths.py
 src/building_manager_mini/settings.py
+src/building_manager_mini/startup.py
 src/building_manager_mini/ui/__init__.py
 src/building_manager_mini/ui/application_host.py
 src/building_manager_mini/ui/application_selection.py
@@ -215,6 +216,7 @@ tests/building_manager_mini/test_recovery.py
 tests/building_manager_mini/test_recovery_gate.py
 tests/building_manager_mini/test_sender_address.py
 tests/building_manager_mini/test_settings.py
+tests/building_manager_mini/test_startup.py
 tests/meter_reading_mini/__init__.py
 tests/meter_reading_mini/conftest.py
 tests/meter_reading_mini/mobile_draft_helpers.py

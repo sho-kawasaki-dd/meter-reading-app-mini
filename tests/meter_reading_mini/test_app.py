@@ -24,6 +24,7 @@ from building_manager_mini.paths import (
     resolve_paths,
 )
 from building_manager_mini.settings import load_ui_settings
+from building_manager_mini.startup import register_recovery_databases
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from meter_reading_mini import app as app_module
 from meter_reading_mini.core.errors import ValidationError
@@ -148,17 +149,18 @@ def test_pending_recovery_restores_database_before_startup(
         app_module._validate_meter_reading_database(backup_path)
         return backup_path
 
+    recovery_databases = register_recovery_databases(
+        paths,
+        {
+            "meter-reading": app_module.RegisteredDatabase(
+                paths.db_path, app_module._validate_meter_reading_database
+            )
+        },
+    )
     prepare_operation(
         paths.recovery_pending_path,
         paths.safety_backup_root,
-        {
-            "common": app_module.RegisteredDatabase(
-                paths.common_db_path, app_module._validate_common_database
-            ),
-            "meter-reading": app_module.RegisteredDatabase(
-                paths.db_path, app_module._validate_meter_reading_database
-            ),
-        },
+        recovery_databases,
         ["meter-reading"],
         operation_id="a" * 32,
         operation_kind="initial_migration",
