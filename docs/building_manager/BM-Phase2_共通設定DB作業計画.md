@@ -18,14 +18,72 @@
 
 日誌 DB・日誌画面・3 DB の復元は Phase 3、メール作成・送付履歴は Phase 8。検針の締め時刻などアプリ固有の設定、旧保存先、インストーラーの名称・ガードは変更しない。
 
+## 進捗と残務 (2026-11-30 時点)
+
+2 章の各チェックボックスは機能単位の受入条件であり、複数 PR にまたがる。進捗はこの節で PR 単位に管理し、2 章のチェックは受入条件をすべて満たした時点で入れる。下表の「①-1」は 2 章 ① の 1 番目の項目を指す。
+
+### PR 分割と状況
+
+| PR | ブランチ | 範囲 (3 章の分割) | 主な受入条件 (2 章) | 状況 |
+| --- | --- | --- | --- | --- |
+| ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 実装中 (残務は下記) |
+| ②a | 未作成 | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面 | ①-4・①-6、③-3〜③-5 | 未着手 |
+| ②b | 未作成 | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表 | ①-5、③-1・③-2、② の初回移行経路 | 未着手 (旧保存先複製の中断記録接続のみ #83 で先行) |
+| ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面 | ②-2 の ZIP 部分、④ | 未着手 |
+| ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤ | 未着手 |
+
+### PR #83 で完了済み (コードと対象テストで確認済み)
+
+- [x] 保存先に `common/common.db`・`backups/safety/`・`recovery/pending.json` を定義した ([paths.py](../../src/building_manager_mini/paths.py))。
+- [x] 共通 DB v1 の DDL・版別検査・読取専用接続 ([schema.sql](../../src/building_manager_mini/db/schema.sql)・[migrations.py](../../src/building_manager_mini/db/migrations.py))。UUID 主キー・一意な氏名・有効状態・差出人、旧 ID 対応表 (一意キーと外部キー)、業務タイムゾーンを持つ。
+- [x] 担当者・タイムゾーンの共通 Service / Repository ([settings_service.py](../../src/building_manager_mini/core/settings_service.py)・[settings_repository.py](../../src/building_manager_mini/db/settings_repository.py)) と差出人アドレス検証 ([sender_address.py](../../src/building_manager_mini/core/sender_address.py))。既存アプリの業務フローには未接続。
+- [x] 中断復旧基盤 ([db/recovery.py](../../src/building_manager_mini/db/recovery.py)): SQLite backup による保全と SHA-256・サイズ記録、`pending.json` の原子的確定、進行中への更新、完了時の DB 検査と記録・保全の清掃、全対象の巻き戻し・再試行、副ファイル (`-wal` 等) の除去確認。自動保全はコールバック注入で、旧検針単体 `.db` (初回移行の例外) と `.zip` の拡張子・保存先を検査する。
+- [x] 起動時の中断記録の検出・自動復旧と、記録・保全の検査失敗や復旧不能時に DB・画面を開く前に起動を禁止する処理。
+- [x] 旧保存先から新ルートへの初回複製を中断記録の作成・完了検査・公開競合時の取消へ接続した ([app.py](../../src/meter_reading_mini/app.py)・[legacy_migration.py](../../src/meter_reading_mini/db/legacy_migration.py))。v7 移行・共通 DB 作成は②b の範囲。
+- [x] 共通起動層 ([startup.py](../../src/building_manager_mini/startup.py)) へ、共通 DB と登録アプリ DB の復旧登録・検証、全体ロックとインストーラーガードの取得 (競合時の解放)、保存先準備 → ログ初期化 → 復旧の順序を移した。検針 DB 検証とログ設定はアプリ側から注入する。
+- [x] 未捕捉例外フックの登録・解除と QApplication の生成・終了管理を共通 UI ([error_handling.py](../../src/building_manager_mini/ui/error_handling.py)・[application_host.py](../../src/building_manager_mini/ui/application_host.py)) へ移した。
+- [x] 初回複製の DB 公開直後と起動時の巻き戻し中に子プロセスを終了し、共通入口の再起動で DB を不存在状態へ戻してから選択画面へ進む実入口試験。
+- [x] 共通基盤の層境界テスト (`core`/`db`/`ui` の依存方向・壁時計直呼び出し禁止)、CI の 90% カバレッジゲート (`settings.py`・`core/*`・`db/*`)。
+- [x] 配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` への共通 DB スキーマと新規モジュールの追加、収録一覧の照合テスト。
+
+### PR #83 の残務
+
+起動ホスト全体のオーケストレーションは現在も検針の [run_app](../../src/meter_reading_mini/app.py) にあり、共通基盤側は部品 (ロック・復旧・ホスト画面) の提供にとどまる。#83 の受入条件は「既存入口を壊さず、後続機能を未接続の状態で安全に起動できる」こととする。
+
+#### A. アプリ登録契約を定義する
+
+- [ ] `building_manager_mini` 側に登録契約 (Protocol またはデータクラス) を定義する。最低限、アプリ ID・表示名、復旧対象 DB の登録 (識別名・パス・検証関数)、画面オープナー、離脱確認、終了処理を含める。
+- [ ] 後続 PR で使う拡張点 (候補検査・業務整合性検査・業務日依存データ判定・共通設定保存後の再読込通知) を契約上どう追加するか決め、#83 では未使用の既定実装または未定義のまま後続 PR で追加する方針を本計画に記録する。
+- [ ] entry point `building_manager_mini.application` の値を `run_app` から登録オブジェクトへ変更するか判断し、変更する場合は `pyproject.toml`・`packaging/meter_reading_mini.spec`・`scripts/build_windows.py` (`METER_READING_ENTRY_POINT`)・`bundle-files.txt` の照合を追随させる。
+- [ ] 契約自体が Qt 以外の検針実装を import しないことを境界テストで検査する (共通基盤 → 検針の import 禁止は既存テストを維持)。
+
+#### B. 起動ホストを共通基盤へ引き上げる
+
+- [ ] 共通基盤に起動ホスト関数を置き、保存先解決 → 再起動通知の取得・検証 → 全体ロック・インストーラーガード → 保存先準備・ログ・中断復旧 → 例外フック → QApplication → `ui_settings.json` 読込 → `ApplicationHostWindow` 生成・アプリ選択 → イベントループ → 終了処理を一続きで実行する。
+- [ ] 登録アプリの列挙・選択記憶 (`set_last_application`) と未登録 ID の拒否を共通ホストで行う。
+- [ ] 全体ロック・インストーラーガードの通常終了時・例外終了時の解放を共通ホストの `ExitStack` で管理し、各終了経路で解放されることをテストする。
+- [ ] 検針 [app.py](../../src/meter_reading_mini/app.py) を登録契約の実装へ縮小する。残すのは検針 DB の準備・旧保存先からの初回複製 (中断記録接続を含む)・起動時処理・`MainWindow` 生成・検針固有の UI 設定・検針 DB 検証関数とする。
+- [ ] 復元後の再起動の受け口 (再起動通知の検証・完了通知の表示・`restart_application` 呼出し) を共通ホストへ移す。復元後に開く画面を「常にアプリ選択画面」(1 章の決定) へ変える時期を #83 か③のどちらにするか決め、本計画に記録する。#83 で変えない場合は既存の検針画面再表示を維持し、回帰しないことをテストで確認する。
+- [ ] 旧 `uv run python -m meter_reading_mini` の案内終了、旧 `METER_READING_MINI_DATA_DIR` のみ指定時の起動拒否 (ログ未作成) を維持する。
+- [ ] `run_app` に注入しているテスト用フック (ロック・ガード・ログ・DB オープン・通知・イベントループ等) を共通ホスト側の注入点へ移し、既存の [test_app.py](../../tests/meter_reading_mini/test_app.py) の検証内容を失わずに共通側・検針側のテストへ振り分ける。
+- [ ] 共通設定画面・一括バックアップ／復元画面の配置は、#83 ではホスト側の入口 (メニュー等) を設けず、②a・③で追加する前提を明記する。
+
+#### C. 配布・検証
+
+- [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) で `_internal/building_manager_mini/db/schema.sql` の同梱を確認する。`common.db` の作成確認は共通 DB を実際に作る②a で追加する。
+- [ ] 起動ホスト移行後に Ruff 検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通 `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針 `core/*`・`db/*`) を確認する。
+- [ ] 最新 head で `test (windows-latest)`・`test (ubuntu-latest)` の成功を確認する (2026-11-30 時点で `5185c60` は Ubuntu 成功・Windows 実行中)。
+- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で直接起動して、アプリ選択 → 検針画面 → 終了・再起動、二重起動拒否、旧保存先からの初回複製を手動確認する。
+- [ ] PR #83 の本文 (実装済み・未実装・検証状況) を更新し、CI 結果と手動確認を区別して記録してからマージする。
+
 ## 2. 実施順と受入条件
 
 ### ① 対象 DB と移行候補を定義する
 
-着手済み: 保全・復旧記録のパス定義、共通 DB v1 の DDL・版別検査・担当者とタイムゾーンの Service / Repository、および差出人アドレスの検証関数。SQLite backup による保全、中断記録の確定・進行中への更新、完了時の DB 検査と記録解除、保全データからの全対象巻き戻しの基盤を追加した。旧保存先から新ルートへの初回複製に中断記録の作成・完了検査を接続した。起動時は全体ロック・ログ初期化後に中断記録を自動復旧し、記録・保全データの検査失敗や復旧不能時は DB・画面を開く前に起動を禁止する。共通起動層へ共通 DB と登録アプリ DB の復旧登録・検証、全体ロック・インストーラーガードの取得と競合時の解放、保存先ディレクトリ準備・ログ初期化・復旧の順序を移し、検針 DB 検証とログ設定処理はアプリ側から注入する。未捕捉例外フックの実装・登録・解除と QApplication の生成・終了管理を共通 UI に移したが、ロックの通常終了時の解放、検針固有の UI 設定、起動ホスト全体のオーケストレーションは引き続き既存入口に残る。初回複製の DB 公開直後と、起動時の巻き戻し中に子プロセスを終了し、共通入口の再起動で DB を元の不存在状態へ戻してから選択画面へ進む実入口試験を追加した。組復元・旧単体復元への保全・復旧経路接続は未実装。共通 DB は既存入口から未接続であり、起動ホストの引き上げも未実装。
+進捗は「[進捗と残務](#進捗と残務-2026-11-30-時点)」を参照する。以下の各項目は受入条件であり、複数 PR にまたがるものは全 PR で満たした時点でチェックする。
 
 - [ ] [保存先](../../src/building_manager_mini/paths.py) に `common/common.db`、`backups/safety/<操作ID>/`、`recovery/pending.json` の位置を集約する。全体ロック・ログ初期化・中断復旧・`ApplicationHostWindow`・共通設定画面・一括バックアップ／復元・復元後再起動のオーケストレーションを `building_manager_mini` 側へ引き上げ、検針アプリはアプリ登録契約 (`pyproject.toml` の entry point・`packaging/meter_reading_mini.spec`・`scripts/build_windows.py` を追随) で接続する。対象 DB の識別名・候補検査・業務整合性検査・業務日依存データ判定は登録制とし、共通基盤は検針の Repository や UI を import しない。`ui_settings.json`・ログ・ロック・旧バックアップは組に含めない。
-- [ ] 共通 DB 初版に UUID 主キーの担当者 (一意な氏名・有効状態・任意の差出人)、旧 ID 対応表、業務タイムゾーンを設ける。対応表は `(取得元アプリ, 取得元 DB の UUID, 旧整数 ID)` を一意にし、共通担当者への外部キーを検査する。差出人は前後空白を除去し、空欄または 254 文字以下で `@` が 1 つの ASCII アドレスに限る (大文字・小文字は正規化せず保持)。ローカル部は 1〜64 文字とし、ローカル部・ドメインとも先頭・末尾・連続する `.` を拒否する。ドメインには `.` を含め、空白・制御文字・`, ; < > " ' ( ) [ ] \` を含む値、表示名形式、日本語ドメインは拒否する。同一アドレスの複数担当者への登録は許可する。DB ごとにスキーマ版を独立管理する。
+- [x] 共通 DB 初版に UUID 主キーの担当者 (一意な氏名・有効状態・任意の差出人)、旧 ID 対応表、業務タイムゾーンを設ける。対応表は `(取得元アプリ, 取得元 DB の UUID, 旧整数 ID)` を一意にし、共通担当者への外部キーを検査する。差出人は前後空白を除去し、空欄または 254 文字以下で `@` が 1 つの ASCII アドレスに限る (大文字・小文字は正規化せず保持)。ローカル部は 1〜64 文字とし、ローカル部・ドメインとも先頭・末尾・連続する `.` を拒否する。ドメインには `.` を含め、空白・制御文字・`, ; < > " ' ( ) [ ] \` を含む値、表示名形式、日本語ドメインは拒否する。同一アドレスの複数担当者への登録は許可する。DB ごとにスキーマ版を独立管理する。
 - [ ] 共通 DB の DDL と版別検査定義を作り、配布用 spec・`bundle-files.txt`・`source-files.txt`・ビルド・exe 検証にも追加する。収録一覧と実パッケージの一致をテストする。また `building_manager_mini/core`・`db` の層境界検査 (`ui → core → db`・Qt 非依存・壁時計直呼び出し禁止) と CI の 90% カバレッジゲート (`settings.py`・`core/*`・`db/*`) を追加する。
 - [ ] 検針の [v6 スキーマ](../../src/meter_reading_mini/db/schema.sql) を `schema_v6.sql` へ凍結し、[移行・版別検査](../../src/meter_reading_mini/db/migrations.py) に v7 を追加する。新規作成と段階移行の到達スキーマを一致させる。検針 DB v7 に移行元系統 UUID の保持先 (`meter_app_settings` の予約キーまたは専用 1 行メタ表) を設け、純粋な新規 v7 DB では未設定 (NULL/未登録)、v6 以前からの初回移行または旧単体復元時にのみ記録する。DB 上の UUID 化対象列は `assignment_calculation_corrections.staff_id` (`TEXT NOT NULL` + UUID 形式検査) とする。v6 → v7 移行は系統 UUID と旧 ID→UUID 対応表を外部注入する専用手順とし、既存の単体 `open_database()` による v6 以前の自動 `pre-migrate` 移行は無効化する。旧担当者表とタイムゾーン設定を現行マスタとして残さず、`meter_app_settings` から `app.timezone.v1` を削除し、`bootstrap_default_settings` の初期投入対象からも外す。`db/restore.py` の旧 `staff` 件数参照を置換する。配布用 spec・DDL 収録一覧・ビルド・exe 検証にも新旧スキーマを反映する。
 - [ ] 初回移行は一時候補で全担当者 (無効者を含む) と全参照を照合する。新規環境では旧担当者ごとに UUID を割り当て、氏名・有効状態を保って共通 DB へ登録し、対応表を作る。氏名で統合せず、記録時の `staff_name`・`updated_by`、検針結果・監査署名は書き換えない。タイムゾーンは旧設定を継承し、未設定時だけ `Asia/Tokyo` とする。不正な設定や参照切れは移行失敗として通知する。
