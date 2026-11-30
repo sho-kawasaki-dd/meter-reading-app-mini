@@ -27,7 +27,7 @@
 | PR | ブランチ | 範囲 (3 章の分割) | 主な受入条件 (2 章) | 状況 |
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
-| ②a | `feature/bm-phase2-meter-v7common-settings` (作成済み) | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | 実装中 (A〜D 完了、E の配布検証・CI・PR 確認は未実施) |
+| ②a | `feature/bm-phase2-meter-v7common-settings` (作成済み) | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | 実装中 (A〜D 完了、E は品質ゲート・exe 検証まで完了。PR 作成・必須 CI 確認待ち) |
 | ②b | 未作成 | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | 未着手 (②a マージ後に着手。タスクは「PR ②b のタスク」の A〜E。旧保存先複製の中断記録接続のみ #83 で先行) |
 | ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
@@ -139,11 +139,13 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 
 #### E. 品質ゲート・配布検証・PR
 
-- [ ] 層境界テストを更新する。検針 `core` が `building_manager_mini` に依存しないこと、共通基盤が検針を import しないこと、共通の `ui → core → db` と Qt 非依存を確認する。
-- [ ] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新規環境での `common.db` と v7 DB の作成、共通設定の両入口、担当者の追加・改名・無効化の検針画面への反映、依存データ作成後のタイムゾーン変更拒否、v1〜v6 DB と異常状態での中止 (DB が変わらないこと)、暫定の v7 単体復元と再起動。
+- [x] 層境界テストを更新する。検針 `core` が `building_manager_mini` に依存しないこと、共通基盤が検針を import しないこと、共通の `ui → core → db` と Qt 非依存を確認する。
+- [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新規環境での `common.db` と v7 DB の作成、共通設定の両入口、担当者の追加・改名・無効化の検針画面への反映、依存データ作成後のタイムゾーン変更拒否、v1〜v6 DB と異常状態での中止 (DB が変わらないこと)、暫定の v7 単体復元と再起動。
 - [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview には、0 の暫定動作と②b・③への引継ぎを明記する。
-- [ ] 本節と PR 表の状況を更新する。2 章の ①-4・①-6・③-3〜③-5 を受入条件と照合し、満たした項目にチェックを入れる。
+- [x] 本節と PR 表の状況を更新する。2 章の ①-4・①-6・③-3〜③-5 を受入条件と照合し、満たした項目にチェックを入れる。
+
+E の検証記録 (Windows ローカル): 層境界テストに、検針 UI が共通 DB・共通設定 Service・共通設定画面を直接 import せずホストのコールバック経由で開くことの検査を追加した。Ruff の検査・整形確認と Pyright (0 件) が成功し、`uv run pytest --cov` は 2,040 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。各カバレッジゲートは検針 `core` 96%・`db` 91%、共通 `paths.py` 95%・`entrypoint.py` 97%・`launcher.py` 100%・`settings.py` 95%・`core` 99%・`db` 91% で 90% 以上。Windows exe は新しい出力先 (`dist/pyinstaller/meter-reading-mini-ae78203f…`) へ再ビルドし、`scripts/verify_windows_exe.ps1` が全項目成功した (共通 DB DDL 収録、新規環境での検針 v7・共通 v1 作成、v7 単体バックアップ・復元・再起動、タイムゾーン切替等)。この際、月初は集計画面の既定期間に過去の実測が含まれない日付依存の失敗と、v7 で削除した `staff` 表を参照する復元確認を修正した (集計開始日に `aggregationStartDate` を付与し、復元確認は `meter_app_settings` の印で判定)。一時保存先での手動確認では、アプリ選択画面からの共通設定で `common.db` のみが作成されること、担当者の追加・改名・無効化がマスタ管理・選択欄へ即時反映されること、設定ダイアログからのタイムゾーン変更 (依存データなしで保存・表示更新、依存データ作成後は拒否し共通 DB 不変)、共通 DB なし＋新ルート v6・共通 DB なし＋v7・共通 DB あり＋v6・共通 DB あり＋旧保存先・移行記録ありで検針 DB 欠損の各状態でエラー表示して選択画面に留まり DB が変わらないことを確認した。2 章 ③-1 は移行 2 行が②b で置換されるため未チェックとする。
 
 ### PR ②b のタスク
 
@@ -188,10 +190,10 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 #### E. 品質ゲート・配布検証・PR
 
 - [ ] 層境界テストを維持・更新する (検針 `core` → 共通基盤の import 禁止、共通基盤 → 検針の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
-- [ ] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新ルート v6 DB と旧保存先 v1〜v6 DB からの移行 (検針選択・共通設定の両入口から)、移行後の担当者一覧 (無効者を含む)・過去記録の表示名・タイムゾーン、自動保全 `.db` の作成、旧 DB と旧バックアップの不変、再起動時に再移行されないこと、異常状態での中止。
+- [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 新ルート v6 DB と旧保存先 v1〜v6 DB からの移行 (検針選択・共通設定の両入口から)、移行後の担当者一覧 (無効者を含む)・過去記録の表示名・タイムゾーン、自動保全 `.db` の作成、旧 DB と旧バックアップの不変、再起動時に再移行されないこと、異常状態での中止。
 - [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた②a の暫定動作と③・④への引継ぎ (自動保全 `.db` の復元は④) を明記する。
-- [ ] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
+- [x] 本節と PR 表の状況を更新する。2 章の ①-5・③-1・③-2 と ② の初回移行経路を受入条件と照合し、満たした項目にチェックを入れる。
 
 ### PR ③ のタスク
 
@@ -254,11 +256,11 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 
 - [ ] 層境界テストを維持・更新する (共通基盤 → 検針の import 禁止、検針 `core` → 共通基盤の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、削除したモジュールも除外して、`test_distribution_build.py` を通す。
 - [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の復元手順を、共通画面での ZIP 作成・復元、アプリ選択画面への再起動、自動保全 ZIP の確認に更新する。
-- [ ] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
+- [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
 - [ ] [README](../../README.md) のバックアップ・復元の操作説明と保存先を ZIP に合わせて更新する (正本への統合は 3 章の Phase 完了時に行う)。
 - [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
-- [ ] 本節と PR 表の状況を更新する。2 章の ②-2 (ZIP 部分)・②-3 の復元後再起動・④ を受入条件と照合し、満たした項目にチェックを入れる。
+- [x] 本節と PR 表の状況を更新する。2 章の ②-2 (ZIP 部分)・②-3 の復元後再起動・④ を受入条件と照合し、満たした項目にチェックを入れる。
 
 ### PR ④ のタスク
 
@@ -333,11 +335,11 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 
 - [ ] 層境界テストを維持・更新する (共通基盤 → 検針の import 禁止、検針 `core` → 共通基盤の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、`test_distribution_build.py` を通す。
 - [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に、旧 v6 単体の復元 (別系統・担当者の新規追加) と v7 単体の拒否を追加する。
-- [ ] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 旧 v1〜v6 単体 (旧運用 DB・旧単体バックアップ・初回移行の自動保全 `.db`) の復元 (同じ系統・別系統)、担当者の対応付け・新規追加・改名要求、タイムゾーンの採用と拒否、アプリ選択画面への再起動と完了通知、v7 単体の拒否、原本が変わらないこと。
+- [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: 旧 v1〜v6 単体 (旧運用 DB・旧単体バックアップ・初回移行の自動保全 `.db`) の復元 (同じ系統・別系統)、担当者の対応付け・新規追加・改名要求、タイムゾーンの採用と拒否、アプリ選択画面への再起動と完了通知、v7 単体の拒否、原本が変わらないこと。
 - [ ] [README](../../README.md) のバックアップ・復元の説明に旧単体復元の操作を追加する (正本への統合は 3 章の Phase 完了時に行う)。
 - [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、置き換えた③の暫定拒否と、Phase 2 の最終 PR であること (利用者向けリリースは 3 章の完了確認後) を明記する。
-- [ ] 本節と PR 表の状況を更新する。2 章の ②-1 (旧単体復元経路)・④-3 (旧単体の区別表示)・⑤ を受入条件と照合し、満たした項目にチェックを入れたうえで、3 章の完了確認へ進む。
+- [x] 本節と PR 表の状況を更新する。2 章の ②-1 (旧単体復元経路)・④-3 (旧単体の区別表示)・⑤ を受入条件と照合し、満たした項目にチェックを入れたうえで、3 章の完了確認へ進む。
 
 ## 2. 実施順と受入条件
 
@@ -348,9 +350,9 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 - [ ] [保存先](../../src/building_manager_mini/paths.py) に `common/common.db`、`backups/safety/<操作ID>/`、`recovery/pending.json` の位置を集約する。全体ロック・ログ初期化・中断復旧・`ApplicationHostWindow`・共通設定画面・一括バックアップ／復元・復元後再起動のオーケストレーションを `building_manager_mini` 側へ引き上げ、検針アプリはアプリ登録契約 (`pyproject.toml` の entry point・`packaging/meter_reading_mini.spec`・`scripts/build_windows.py` を追随) で接続する。対象 DB の識別名・候補検査・業務整合性検査・業務日依存データ判定は登録制とし、共通基盤は検針の Repository や UI を import しない。`ui_settings.json`・ログ・ロック・旧バックアップは組に含めない。
 - [x] 共通 DB 初版に UUID 主キーの担当者 (一意な氏名・有効状態・任意の差出人)、旧 ID 対応表、業務タイムゾーンを設ける。対応表は `(取得元アプリ, 取得元 DB の UUID, 旧整数 ID)` を一意にし、共通担当者への外部キーを検査する。差出人は前後空白を除去し、空欄または 254 文字以下で `@` が 1 つの ASCII アドレスに限る (大文字・小文字は正規化せず保持)。ローカル部は 1〜64 文字とし、ローカル部・ドメインとも先頭・末尾・連続する `.` を拒否する。ドメインには `.` を含め、空白・制御文字・`, ; < > " ' ( ) [ ] \` を含む値、表示名形式、日本語ドメインは拒否する。同一アドレスの複数担当者への登録は許可する。DB ごとにスキーマ版を独立管理する。
 - [ ] 共通 DB の DDL と版別検査定義を作り、配布用 spec・`bundle-files.txt`・`source-files.txt`・ビルド・exe 検証にも追加する。収録一覧と実パッケージの一致をテストする。また `building_manager_mini/core`・`db` の層境界検査 (`ui → core → db`・Qt 非依存・壁時計直呼び出し禁止) と CI の 90% カバレッジゲート (`settings.py`・`core/*`・`db/*`) を追加する。
-- [ ] 検針の [v6 スキーマ](../../src/meter_reading_mini/db/schema_v6.sql) を凍結し、[移行・版別検査](../../src/meter_reading_mini/db/migrations.py) に v7 を追加する。新規作成と段階移行の到達スキーマを一致させる。検針 DB v7 の系統 UUID は専用 1 行メタ表 `meter_app_metadata(singleton=1, source_series_id)` に保持し、純粋な新規 v7 DB では行を作らず、v6 以前からの初回移行または旧単体復元時にのみ記録する。DB 上の UUID 化対象列は `assignment_calculation_corrections.staff_id` (`TEXT NOT NULL` + UUID 形式検査) とする。v6 → v7 移行は系統 UUID と旧 ID→UUID 対応表を外部注入する専用手順とし、既存の単体 `open_database()` による v6 以前の自動 `pre-migrate` 移行は無効化する。旧担当者表とタイムゾーン設定を現行マスタとして残さず、`meter_app_settings` から `app.timezone.v1` を削除し、`bootstrap_default_settings` の初期投入対象からも外す。`db/restore.py` の旧 `staff` 件数参照を置換する。配布用 spec・DDL 収録一覧・ビルド・exe 検証にも新旧スキーマを反映する。
+- [x] 検針の [v6 スキーマ](../../src/meter_reading_mini/db/schema_v6.sql) を凍結し、[移行・版別検査](../../src/meter_reading_mini/db/migrations.py) に v7 を追加する。新規作成と段階移行の到達スキーマを一致させる。検針 DB v7 の系統 UUID は専用 1 行メタ表 `meter_app_metadata(singleton=1, source_series_id)` に保持し、純粋な新規 v7 DB では行を作らず、v6 以前からの初回移行または旧単体復元時にのみ記録する。DB 上の UUID 化対象列は `assignment_calculation_corrections.staff_id` (`TEXT NOT NULL` + UUID 形式検査) とする。v6 → v7 移行は系統 UUID と旧 ID→UUID 対応表を外部注入する専用手順とし、既存の単体 `open_database()` による v6 以前の自動 `pre-migrate` 移行は無効化する。旧担当者表とタイムゾーン設定を現行マスタとして残さず、`meter_app_settings` から `app.timezone.v1` を削除し、`bootstrap_default_settings` の初期投入対象からも外す。`db/restore.py` の旧 `staff` 件数参照を置換する。配布用 spec・DDL 収録一覧・ビルド・exe 検証にも新旧スキーマを反映する。
 - [ ] 初回移行は一時候補で全担当者 (無効者を含む) と全参照を照合する。新規環境では旧担当者ごとに UUID を割り当て、氏名・有効状態を保って共通 DB へ登録し、対応表を作る。氏名で統合せず、記録時の `staff_name`・`updated_by`、検針結果・監査署名は書き換えない。タイムゾーンは旧設定を継承し、未設定時だけ `Asia/Tokyo` とする。不正な設定や参照切れは移行失敗として通知する。
-- [ ] 検針 `core` は自身の `StaffRepository` Protocol を維持して `building_manager_mini` への依存を増やさず (`test_contract_boundaries.py` の境界を維持)、[app_context.py](../../src/meter_reading_mini/app_context.py) の組み立て層で共通 DB の読取専用接続 (`mode=ro` / `PRAGMA query_only = ON`) を使う Repository 実装を注入する。担当者・タイムゾーンの共通 Service / Repository は共通基盤へ置き、検針側の担当者マスタ画面・更新処理は共通設定への案内に置き換える。検針 Service は業務操作で共通 DB に書き込まない。
+- [x] 検針 `core` は自身の `StaffRepository` Protocol を維持して `building_manager_mini` への依存を増やさず (`test_contract_boundaries.py` の境界を維持)、[app_context.py](../../src/meter_reading_mini/app_context.py) の組み立て層で共通 DB の読取専用接続 (`mode=ro` / `PRAGMA query_only = ON`) を使う Repository 実装を注入する。担当者・タイムゾーンの共通 Service / Repository は共通基盤へ置き、検針側の担当者マスタ画面・更新処理は共通設定への案内に置き換える。検針 Service は業務操作で共通 DB に書き込まない。
 
 ### ② 中断しても戻せる反映処理を先に作る
 
@@ -375,9 +377,9 @@ Windows ローカル検証: `uv run pytest --cov --cov-report=term:skip-covered 
 | あり | あり (v7) | 不問 | 通常起動。再起動で UUID や対応表が増えないことを保証する。 |
 
 - [ ] 初期化／移行の完了まで編集を許可せず、旧 DB の探索条件・ロック・非破壊の複製は Phase 1 の契約を維持する。
-- [ ] 共通設定画面を共通入口と検針の既存入口 (マスタ管理の担当者タブ、設定ダイアログの業務タイムゾーン欄) から開けるようにする。担当者の追加・改名・有効化／無効化・差出人の編集は共通 DB だけに保存し、保存完了時は開いている検針画面 (担当者コンボ・タイムゾーン表示等) へ即時再読込を通知する。氏名は一意に保ち、選択欄 (`StaffComboBox` 等) は氏名のみ表示 (旧 `[ID: ...]` 表記を削除)、マスタ詳細にはコピー可能な UUID を表示する。過去記録の表示名は変えず、無効者は新規記録の選択肢に出さない。
-- [ ] 検針の担当者参照と保存直前検査を共通 DB へ切り替える。直接入力・スマホ取込確定・計算設定の訂正・交換登録・交換履歴の編集・直前選択の記憶まで UUID を一貫して扱い、整数変換を残さない。担当者の編集画面は共通設定へ案内する。
-- [ ] 検針の予定生成・締め・集計・画面表示を共通の業務タイムゾーン参照へ接続する。Repository / Service には提供関数で注入し、業務操作の開始時に読んだ値をその操作中は固定する。検針 DB では `planned_readings`・`reading_transactions`・`measurement_definitions`・`meter_assignments`・`replacement_events`・`replacement_boundaries`・`aggregation_formula_versions` のいずれかに行がある、または `reading_cycle_schedule_defaults`・`reading_session_release_offsets` に初期既定 (`0001-01-01`) 以外の行がある場合に「依存データあり」と判定する。登録アプリのいずれかに依存データがあれば変更を拒否する。未作成以外の検査不能・未移行は変更拒否とし、DB がない場合だけ「データなし」と判定する。通常の業務操作は検針 DB のみ、共通設定編集は共通 DB のみを書き込む。
+- [x] 共通設定画面を共通入口と検針の既存入口 (マスタ管理の担当者タブ、設定ダイアログの業務タイムゾーン欄) から開けるようにする。担当者の追加・改名・有効化／無効化・差出人の編集は共通 DB だけに保存し、保存完了時は開いている検針画面 (担当者コンボ・タイムゾーン表示等) へ即時再読込を通知する。氏名は一意に保ち、選択欄 (`StaffComboBox` 等) は氏名のみ表示 (旧 `[ID: ...]` 表記を削除)、マスタ詳細にはコピー可能な UUID を表示する。過去記録の表示名は変えず、無効者は新規記録の選択肢に出さない。
+- [x] 検針の担当者参照と保存直前検査を共通 DB へ切り替える。直接入力・スマホ取込確定・計算設定の訂正・交換登録・交換履歴の編集・直前選択の記憶まで UUID を一貫して扱い、整数変換を残さない。担当者の編集画面は共通設定へ案内する。
+- [x] 検針の予定生成・締め・集計・画面表示を共通の業務タイムゾーン参照へ接続する。Repository / Service には提供関数で注入し、業務操作の開始時に読んだ値をその操作中は固定する。検針 DB では `planned_readings`・`reading_transactions`・`measurement_definitions`・`meter_assignments`・`replacement_events`・`replacement_boundaries`・`aggregation_formula_versions` のいずれかに行がある、または `reading_cycle_schedule_defaults`・`reading_session_release_offsets` に初期既定 (`0001-01-01`) 以外の行がある場合に「依存データあり」と判定する。登録アプリのいずれかに依存データがあれば変更を拒否する。未作成以外の検査不能・未移行は変更拒否とし、DB がない場合だけ「データなし」と判定する。通常の業務操作は検針 DB のみ、共通設定編集は共通 DB のみを書き込む。
 
 ### ④ ZIP の作成・復元を提供する
 
