@@ -326,7 +326,6 @@ Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認し
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
-$legacyFixtureDirectory = Join-Path $runDirectory 'legacy-fixture'
 $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
@@ -356,20 +355,21 @@ try {
     New-Item -ItemType Directory -Path $emptyTimezoneDirectory | Out-Null
     $env:PYTHONTZPATH = $emptyTimezoneDirectory
     [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $null, 'Process')
-    Invoke-ProjectPython @(
-        'scripts\create_manual_test_data.py',
-        '--data-dir',
-        $legacyFixtureDirectory,
-        '--days-back',
-        '30',
-        '--measured-percent',
-        '100'
-    )
     $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
     New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
-    Copy-Item -LiteralPath (
-        Join-Path $legacyFixtureDirectory 'meter_reading\meter_reading.db'
-    ) -Destination $legacyDatabase
+    $prepareLegacy = @'
+import sys
+from contextlib import closing
+from importlib.resources import files
+from pathlib import Path
+from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import create_schema
+
+schema = files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+with closing(connect(Path(sys.argv[1]))) as conn:
+    create_schema(conn, schema, version=6)
+'@
+    Invoke-ProjectPython @('-c', $prepareLegacy, $legacyDatabase)
     $legacyDatabaseHash = (Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $migrationDataDirectory
     $env:METER_READING_MINI_DATA_DIR = $legacyDataDirectory
@@ -377,10 +377,19 @@ try {
     Register-Process $migration.Id
     $migrationId = Wait-LockProcess $migrationDataDirectory
     Register-Process $migrationId
-    $notice = Wait-Window $migrationId 'アプリケーションを起動できません'
-    $failureMessage = 'アプリケーションの起動に失敗しました。保存先と実行環境を確認してください。'
-    $null = Find-Name $notice $failureMessage ([System.Windows.Automation.ControlType]::Text)
+    $selection = Wait-Window $migrationId '建物管理 mini'
+    $openButton = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $openButton
+    $notice = Wait-Window $migrationId '入力内容を確認してください'
+    $details = $notice.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+    if (-not ($details | Where-Object { $_.Current.Name -like '*初回移行は PR ②b で対応予定*' })) {
+        throw '旧保存先の未移行 DB に対する案内を確認できませんでした。'
+    }
     Close-Notice $notice
+    $selection.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     $migrationProcess = Get-Process -Id $migrationId -ErrorAction SilentlyContinue
     if ($null -ne $migrationProcess -and -not $migrationProcess.WaitForExit(30000)) {
         throw '未移行の旧保存先 DB を検出した exe が終了しませんでした。'
@@ -394,6 +403,9 @@ try {
     }
     if (Test-Path -LiteralPath (Join-Path $migrationDataDirectory 'common\common.db')) {
         throw '未移行 DB の検出時に共通 DB が作成されました。'
+    }
+    if (Get-ChildItem -LiteralPath $legacyDataDirectory -Filter 'meter_reading.db-*') {
+        throw '未移行 DB の検出時に旧保存先に副ファイルが残りました。'
     }
     Write-Output '旧保存先の未移行 DB で起動を中止し、旧 DB 不変・新規 DB 未作成を確認しました。'
     $env:METER_READING_MINI_DATA_DIR = $null

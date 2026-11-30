@@ -30,13 +30,13 @@ from building_manager_mini.ui.host_runner import (
     run_host,
 )
 from meter_reading_mini.app_context import AppContext, create_app_context
+from meter_reading_mini.db.legacy_migration import migrate_legacy_database
 from meter_reading_mini.runtime import (
     BackupRestoreService,
     MeterReadingRuntime,
     MeterRuntimeDependencies,
     apply_display_settings,
     load_display_settings,
-    migrate_legacy_database,
     open_database,
     register_application,
 )

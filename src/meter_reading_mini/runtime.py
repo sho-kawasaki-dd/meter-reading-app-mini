@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import logging
-import shutil
 import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from uuid import uuid4
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
@@ -20,26 +18,21 @@ from building_manager_mini.core.application_contracts import (
     open_registered_screen,
     shutdown_registered_application,
 )
-from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.db.migrations import inspect_database_readonly
 from building_manager_mini.db.migrations import (
     open_database_readonly as open_common_database_readonly,
 )
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
-    cancel_unpublished_initial_migration,
-    complete_operation,
-    mark_operation_applying,
-    prepare_operation,
     recover_pending,
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
-    InstanceLockFactory,
     RecoveryHandler,
+    prepare_common_database,
     recover_pending_at_startup,
     register_recovery_databases,
-    validate_recovery_databases,
 )
 from meter_reading_mini.app_context import (
     AppContext,
@@ -52,14 +45,12 @@ from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.errors import (
     DomainError,
     InvalidBackupError,
-    MigrationError,
     RestoreError,
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
-from meter_reading_mini.db.backup import check_sqlite_integrity, copy_database
+from meter_reading_mini.db.backup import check_sqlite_integrity
 from meter_reading_mini.db.connection import connect_readonly
 from meter_reading_mini.db.integrity import check_business_integrity
-from meter_reading_mini.db.legacy_migration import migrate_legacy_database
 from meter_reading_mini.db.migrations import (
     MIN_SUPPORTED_SCHEMA_VERSION,
     SCHEMA_VERSION,
@@ -75,7 +66,6 @@ from meter_reading_mini.ui.display_settings import (
     load_display_settings,
 )
 from meter_reading_mini.ui.main_window import MainWindow
-from meter_reading_mini.ui.single_instance import SingleInstanceLock
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +88,6 @@ class StartupPreparer(Protocol):
     def __call__(self, conn: sqlite3.Connection) -> None: ...
 
 
-class MigrationNotifier(Protocol):
-    def __call__(self, legacy_database_path: Path, new_database_path: Path) -> None: ...
-
-
 class StartupErrorNotifier(Protocol):
     def __call__(self, error: BaseException) -> None: ...
 
@@ -110,17 +96,30 @@ class MainWindowFactory(Protocol):
     def __call__(self, context: AppContext) -> QMainWindow: ...
 
 
+def _inspect_meter_schema(connection: sqlite3.Connection) -> int:
+    version_row = connection.execute("PRAGMA user_version").fetchone()
+    if version_row is None or type(version_row[0]) is not int:
+        raise ValueError("検針 DB のスキーマ版を確認できません。")
+    version = version_row[0]
+    if not MIN_SUPPORTED_SCHEMA_VERSION <= version <= SCHEMA_VERSION:
+        raise ValueError(f"検針 DB のスキーマ版が未対応です: {version}")
+    schema_reasons = inspect_schema(connection, version)
+    if schema_reasons:
+        raise ValueError("検針 DB のスキーマが不正です: " + "、".join(schema_reasons))
+    return version
+
+
+def meter_database_requires_migration(path: Path) -> bool:
+    try:
+        with inspect_database_readonly(path) as connection:
+            return _inspect_meter_schema(connection) < SCHEMA_VERSION
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise ValueError(f"検針 DB を検査できません: {path} ({error})") from error
+
+
 def validate_meter_reading_database(path: Path) -> None:
     with closing(connect_readonly(path)) as connection:
-        version_row = connection.execute("PRAGMA user_version").fetchone()
-        if version_row is None or type(version_row[0]) is not int:
-            raise ValueError("検針 DB のスキーマ版を確認できません。")
-        version = version_row[0]
-        if not MIN_SUPPORTED_SCHEMA_VERSION <= version <= SCHEMA_VERSION:
-            raise ValueError(f"検針 DB のスキーマ版が未対応です: {version}")
-        schema_reasons = inspect_schema(connection, version)
-        if schema_reasons:
-            raise ValueError("検針 DB のスキーマが不正です: " + "、".join(schema_reasons))
+        version = _inspect_meter_schema(connection)
         integrity_reasons = check_sqlite_integrity(connection)
         if integrity_reasons:
             raise ValueError("検針 DB の整合性が不正です: " + "、".join(integrity_reasons))
@@ -139,17 +138,14 @@ def validate_meter_reading_database(path: Path) -> None:
 class MeterRuntimeDependencies:
     database_opener: DatabaseOpener = open_database
     common_database_opener: CommonDatabaseOpener = open_common_database_readonly
+    meter_requires_migration: Callable[[Path], bool] = meter_database_requires_migration
     startup_preparer: StartupPreparer | None = None
-    migration_notifier: MigrationNotifier | None = None
     main_window_factory: MainWindowFactory | None = None
     recovery_handler: RecoveryHandler = recover_pending
     display_settings_loader: Callable[[Path], DisplaySettings] = load_display_settings
     display_settings_applier: Callable[[DisplaySettings], None] = apply_display_settings
-    legacy_lock_factory: InstanceLockFactory = SingleInstanceLock
     backup_service_factory: Callable[..., BackupRestoreService] = BackupRestoreService
     startup_error_notifier: StartupErrorNotifier | None = None
-    migration_runner: Callable[..., bool] = migrate_legacy_database
-    database_validator: Callable[[Path], None] = validate_meter_reading_database
 
 
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
@@ -220,9 +216,6 @@ def register_application(
         recovery_handler=recover_pending,
         display_settings_loader=load_display_settings,
         display_settings_applier=apply_display_settings,
-        legacy_lock_factory=SingleInstanceLock,
-        migration_runner=migrate_legacy_database,
-        database_validator=validate_meter_reading_database,
         backup_service_factory=BackupRestoreService,
     )
 
@@ -301,9 +294,13 @@ class MeterReadingRuntime(ApplicationRuntime):
             databases,
             recovery_handler=self.dependencies.recovery_handler,
         )
+        prepare_common_database(
+            self.paths,
+            self.legacy_database_path,
+            meter_requires_migration=self.dependencies.meter_requires_migration,
+        )
         resources = ExitStack()
         try:
-            migration_completed = self._migrate_legacy_database(databases)
             common_connection = self.dependencies.common_database_opener(self.paths.common_db_path)
             self._common_connection = common_connection
             resources.callback(self._close_common_connection_once)
@@ -321,21 +318,6 @@ class MeterReadingRuntime(ApplicationRuntime):
             )
             self._connection = connection
             resources.callback(self._close_connection_once)
-
-            if migration_completed and self.legacy_database_path is not None:
-                if self.dependencies.migration_notifier is not None:
-                    self.dependencies.migration_notifier(
-                        self.legacy_database_path,
-                        self.paths.db_path,
-                    )
-                else:
-                    QMessageBox.information(
-                        None,
-                        "検針 DB の移行が完了しました",
-                        "旧版の検針 DB を新しい保存先へ複製しました。\n"
-                        "旧 DB と旧バックアップは変更していません。\n"
-                        "以後、旧版で入力した内容は新しい DB には反映されません。",
-                    )
 
             context = create_app_context(
                 connection,
@@ -443,65 +425,3 @@ class MeterReadingRuntime(ApplicationRuntime):
             return
         self._common_connection_closed = True
         self._common_connection.close()
-
-    def _migrate_legacy_database(
-        self,
-        databases: Mapping[str, RegisteredDatabase],
-    ) -> bool:
-        if self.legacy_database_path is None:
-            return False
-        operation_id = uuid4().hex
-
-        def prepare_legacy_migration() -> None:
-            if self.paths.common_db_path.exists():
-                raise MigrationError("共通 DB が存在するため、旧 DB の初回移行を実行できません。")
-
-            def create_backup(snapshots: Mapping[str, Path]) -> Path:
-                if set(snapshots) != {"meter-reading"}:
-                    raise ValueError("初回移行用の単体自動保全を作成できません。")
-                backup_path = self.paths.backup_root / f"initial-migration-{operation_id}.db"
-                shutil.copyfile(snapshots["meter-reading"], backup_path)
-                self.dependencies.database_validator(backup_path)
-                return backup_path
-
-            prepare_operation(
-                self.paths.recovery_pending_path,
-                self.paths.safety_backup_root,
-                databases,
-                ["meter-reading"],
-                operation_id=operation_id,
-                operation_kind="initial_migration",
-                copy_database=copy_database,
-                create_and_verify_backup=create_backup,
-            )
-            mark_operation_applying(
-                self.paths.recovery_pending_path,
-                self.paths.safety_backup_root,
-                databases,
-            )
-
-        def complete_legacy_migration() -> None:
-            if not complete_operation(
-                self.paths.recovery_pending_path,
-                self.paths.safety_backup_root,
-                databases,
-                validate_set=lambda: validate_recovery_databases(databases),
-            ):
-                raise PendingRecoveryError("旧 DB 移行の中断記録が完了前に失われました。")
-
-        def cancel_legacy_migration() -> None:
-            if not cancel_unpublished_initial_migration(
-                self.paths.recovery_pending_path,
-                self.paths.safety_backup_root,
-                databases,
-            ):
-                raise PendingRecoveryError("公開競合後の移行記録を確認できません。")
-
-        return self.dependencies.migration_runner(
-            self.paths.db_path,
-            self.legacy_database_path,
-            lock_factory=self.dependencies.legacy_lock_factory,
-            before_publish=prepare_legacy_migration,
-            after_publish=complete_legacy_migration,
-            on_publication_conflict=cancel_legacy_migration,
-        )

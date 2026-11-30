@@ -93,3 +93,13 @@ class SQLiteSettingsRepository:
         )
         if cursor.rowcount != 1:
             raise CommonSettingsError("業務タイムゾーン設定が見つかりません。")
+
+    def has_staff_migration(self, source_application: str) -> bool:
+        return (
+            _execute(
+                self._conn,
+                "SELECT 1 FROM staff_legacy_id_map WHERE source_application = ? LIMIT 1",
+                (source_application,),
+            ).fetchone()
+            is not None
+        )

@@ -1,12 +1,89 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from building_manager_mini.db import migrations
+
+
+def test_creation_never_replaces_existing_database(tmp_path: Path) -> None:
+    path = tmp_path / "common.db"
+    with closing(migrations.open_database(path)) as conn:
+        conn.execute("UPDATE common_settings SET timezone = 'UTC'")
+    original = path.read_bytes()
+
+    with pytest.raises(FileExistsError, match="共通 DB は既に存在します"):
+        migrations.create_database(path)
+
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_creation_does_not_publish_candidate_with_a_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_database = migrations.open_database
+
+    def open_database_with_pending_journal(path: Path) -> sqlite3.Connection:
+        conn = open_database(path)
+        Path(f"{path}-journal").touch()
+        return conn
+
+    monkeypatch.setattr(migrations, "open_database", open_database_with_pending_journal)
+
+    with pytest.raises(migrations.CommonSchemaError, match="関連ファイルが残っています"):
+        migrations.create_database(tmp_path / "common.db")
+
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "expected"), [("-wal", "通常の単独ファイル"), ("-journal", "未処理")]
+)
+def test_startup_inspection_rejects_unreadable_or_pending_sidecars(
+    tmp_path: Path, sidecar: str, expected: str
+) -> None:
+    path = tmp_path / "common.db"
+    migrations.create_database(path)
+    original = path.read_bytes()
+    extra_path = Path(f"{path}{sidecar}")
+    if sidecar == "-wal":
+        extra_path.mkdir()
+    else:
+        extra_path.write_bytes(b"pending rollback")
+
+    with pytest.raises(OSError, match=expected), migrations.inspect_database_readonly(path):
+        pytest.fail("安全に読み取れない DB が検査に使われました")
+
+    assert path.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {path, extra_path}
+
+
+def test_startup_inspection_does_not_create_disappeared_database(tmp_path: Path) -> None:
+    path = tmp_path / "disappeared.db"
+    with pytest.raises(FileNotFoundError), migrations.inspect_database_readonly(path):
+        pytest.fail("消失した DB を再作成しました")
+    assert not list(tmp_path.iterdir())
+
+
+def test_startup_inspection_detects_sidecar_change_during_read(tmp_path: Path) -> None:
+    path = tmp_path / "common.db"
+    migrations.create_database(path)
+    original = path.read_bytes()
+    journal = Path(f"{path}-journal")
+    with (
+        pytest.raises(OSError, match="検査中に DB または関連ファイルが変更"),
+        migrations.inspect_database_readonly(path) as conn,
+    ):
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        journal.write_bytes(b"created by another process")
+
+    assert path.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {path, journal}
 
 
 def test_new_database_initializes_and_reopens_without_changing_records(tmp_path: Path) -> None:
