@@ -33,7 +33,7 @@ def _registration(
         display_name=application_id if display_name is None else display_name,
         recovery_databases=lambda _root: {},
         backup_databases=lambda _root: {},
-        create_runtime=lambda _paths, _legacy_path, *, open_common_settings: runtime,
+        create_runtime=lambda *_args, **_kwargs: runtime,
         initialize_application=lambda _paths, _application: None,
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, page: runtime.can_leave(page),
@@ -44,6 +44,7 @@ def _registration(
         has_business_date_dependencies=lambda _paths: False,
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
+        skip_automatic_backup=lambda _paths, _snapshots: False,
     )
 
 
@@ -161,6 +162,7 @@ def test_registration_load_does_not_invoke_database_registrar(
         has_business_date_dependencies=registration.has_business_date_dependencies,
         reload_common_settings=registration.reload_common_settings,
         prepare_common_settings=registration.prepare_common_settings,
+        skip_automatic_backup=registration.skip_automatic_backup,
     )
     entry = SimpleNamespace(name="example", load=lambda: lambda: registration)
     monkeypatch.setattr(entrypoint, "entry_points", lambda **kwargs: [entry])

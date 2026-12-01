@@ -24,7 +24,6 @@ UI_ROOT = PACKAGE_ROOT / "ui"
 CONTRACT_FILES = (
     "aggregation_contracts.py",
     "aggregation_export_contracts.py",
-    "backup_restore_contracts.py",
     "contract_models.py",
     "errors.py",
     "meter_reading_sync_repositories.py",
@@ -35,7 +34,6 @@ CONTRACT_FILES = (
 CONTRACT_MODULES = {
     "meter_reading_mini.core.aggregation_contracts",
     "meter_reading_mini.core.aggregation_export_contracts",
-    "meter_reading_mini.core.backup_restore_contracts",
     "meter_reading_mini.core.contract_models",
     "meter_reading_mini.core.errors",
     "meter_reading_mini.core.meter_reading_sync_repositories",
@@ -208,7 +206,8 @@ def test_shared_layers_preserve_dependencies_and_wall_clock_boundary() -> None:
                     assert not _is_module_or_submodule(module, "building_manager_mini.db"), path
                     assert not _is_module_or_submodule(module, "sqlite3"), path
             if layer in {"core", "db"}:
-                assert not _uses_direct_wall_clock(tree), path
+                is_shared_clock = path == BUILDING_MANAGER_ROOT / "core" / "timeutil.py"
+                assert _uses_direct_wall_clock(tree) is is_shared_clock, path
 
 
 def test_meter_core_and_db_do_not_import_shared_launcher() -> None:

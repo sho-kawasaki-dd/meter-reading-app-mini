@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDateEdit,
-    QDialog,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -32,7 +31,6 @@ from PySide6.QtWidgets import (
 )
 
 from meter_reading_mini.app_context import AppContext
-from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.contract_models import Category, ReadingCycle
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
@@ -46,7 +44,6 @@ from meter_reading_mini.core.reading_overview import (
     filter_reading_overview,
     summarize_reading_overview,
 )
-from meter_reading_mini.ui.dialogs.backup_restore_dialog import BackupRestoreDialog
 from meter_reading_mini.ui.dialogs.direct_reading_dialog import DirectReadingDialog
 from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
 from meter_reading_mini.ui.dialogs.meter_replacement_dialog import MeterReplacementDialog
@@ -117,20 +114,15 @@ class MainWindow(QMainWindow):
         *,
         database_path: Path | None = None,
         display_settings_path: Path | None = None,
-        backup_restore_service: BackupRestoreService | None = None,
-        backup_directory: Path | None = None,
-        request_restore: Callable[[], None] | None = None,
+        open_backup_restore: Callable[[], None] | None = None,
         open_common_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._services = services
         self._database_path = database_path.resolve() if database_path is not None else None
         self._display_settings_path = display_settings_path
-        self._backup_restore_service = backup_restore_service
-        self._backup_directory = backup_directory
-        self._request_restore = request_restore
+        self._open_common_backup_restore = open_backup_restore
         self._open_common_settings = open_common_settings
-        self._restore_pending = False
         self._staff_memory = StaffSelectionMemory()
         self._sheet_save_directory_memory = SheetSaveDirectoryMemory()
         self._dashboard: DashboardWindow | None = None
@@ -169,11 +161,7 @@ class MainWindow(QMainWindow):
         self.backup_restore_action = QAction("バックアップ・復元", self)
         self.database_path_action = QAction("データベースの保存先", self)
         self.database_path_action.setEnabled(self._database_path is not None)
-        self.backup_restore_action.setEnabled(
-            self._backup_restore_service is not None
-            and self._backup_directory is not None
-            and self._request_restore is not None
-        )
+        self.backup_restore_action.setEnabled(self._open_common_backup_restore is not None)
         for action in (
             self.refresh_action,
             self.mobile_reading_action,
@@ -293,7 +281,9 @@ class MainWindow(QMainWindow):
             lambda: self._guard(self._open_reading_history)
         )
         self.settings_action.triggered.connect(lambda: self._guard(self._open_settings))
-        self.backup_restore_action.triggered.connect(lambda: self._guard(self._open_backup_restore))
+        self.backup_restore_action.triggered.connect(
+            lambda: self._guard(self._request_backup_restore)
+        )
         self.database_path_action.triggered.connect(lambda: self._guard(self._show_database_path))
         self.review_correction_button.clicked.connect(
             lambda: self._guard(self._show_review_guidance)
@@ -356,8 +346,6 @@ class MainWindow(QMainWindow):
             self._refresh_and_reload(boundary, follow_today=True)
 
     def _guard(self, operation: Callable[[], object], *, clear_on_error: bool = False) -> None:
-        if self._restore_pending:
-            return
         succeeded, _ = run_guarded(self, operation)
         if not succeeded and clear_on_error:
             self._clear_view()
@@ -686,31 +674,10 @@ class MainWindow(QMainWindow):
         finally:
             self._reading_history = None
 
-    def _open_backup_restore(self) -> None:
-        service = self._backup_restore_service
-        directory = self._backup_directory
-        request_restore = self._request_restore
-        if service is None or directory is None or request_restore is None:
+    def _request_backup_restore(self) -> None:
+        if self._open_common_backup_restore is None:
             raise ValidationError("バックアップ・復元の準備ができていません。")
-        dialog = BackupRestoreDialog(service, directory, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._restore_pending = True
-        self.boundary_timer.stop()
-        self.setEnabled(False)
-        try:
-            request_restore()
-        except Exception as error:
-            self._restore_pending = False
-            self.setEnabled(True)
-            self.boundary_timer.start()
-            try:
-                service.discard_preview()
-            except Exception as cleanup_error:
-                raise ExceptionGroup(
-                    "復元の中断と候補の削除に失敗しました", [error, cleanup_error]
-                ) from error
-            raise
+        self._open_common_backup_restore()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.boundary_timer.stop()

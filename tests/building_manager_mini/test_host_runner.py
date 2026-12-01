@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     RegisteredDatabase,
 )
+from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
+from building_manager_mini.db.migrations import open_database
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
+from building_manager_mini.entrypoint import create_backup_restore_service
 from building_manager_mini.paths import AppPaths, StartupPaths
+from building_manager_mini.startup import StartupDatabaseError
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from building_manager_mini.ui.application_selection import ApplicationChoice
+from building_manager_mini.ui.backup_restore_dialog import BackupRestoreDialog
 from building_manager_mini.ui.host_runner import HostDependencies, run_host
 
 
@@ -54,7 +64,7 @@ def _registration(
             "example": RegisteredDatabase(root / "example.db", lambda _path: None)
         },
         backup_databases=lambda _root: {},
-        create_runtime=lambda _paths, _legacy_path, *, open_common_settings: (
+        create_runtime=lambda _paths, _legacy_path, *, open_common_settings, open_backup_restore: (
             events.append("runtime.create") or Runtime()
         ),
         initialize_application=lambda _paths, _application: events.append("application.initialize"),
@@ -69,6 +79,7 @@ def _registration(
         has_business_date_dependencies=lambda _paths: False,
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
+        skip_automatic_backup=lambda _paths, _snapshots: False,
     )
 
 
@@ -193,3 +204,200 @@ def test_unknown_selected_application_fails_and_releases_both_locks(
         "guard.release",
     ]
     assert errors and "not-registered" in errors[0]
+
+
+def test_common_bundle_restore_closes_runtime_before_apply_and_restarts(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    paths.backup_root.mkdir()
+    paths.common_db_path.parent.mkdir()
+    with closing(open_database(paths.common_db_path)) as current, transaction(current):
+        SQLiteSettingsRepository(current).set_timezone("Asia/Tokyo")
+
+    source_db = tmp_path / "source-common.db"
+    source_db.parent.mkdir(exist_ok=True)
+    with closing(open_database(source_db)) as source, transaction(source):
+        SQLiteSettingsRepository(source).set_timezone("America/New_York")
+    bundle_path = tmp_path / "source.zip"
+    create_backup_bundle(
+        bundle_path,
+        {"common": common_backup_database(source_db)},
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+    events: list[str] = []
+    restarted_with: list[Path | None] = []
+    restore_callbacks: list[Callable[[], None]] = []
+    page = QWidget()
+
+    class Runtime:
+        def open_screen(self) -> QWidget:
+            return page
+
+        def can_leave(self, page: object) -> bool:
+            del page
+            return True
+
+        def shutdown(self, *, allow_restart: bool = True) -> None:
+            del allow_restart
+            events.append("runtime.shutdown")
+            page.close()
+
+    runtime = Runtime()
+
+    def create_runtime(
+        _paths: AppPaths,
+        _legacy: Path | None,
+        *,
+        open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
+    ) -> Runtime:
+        del open_common_settings
+        restore_callbacks.append(open_backup_restore)
+        return runtime
+
+    registration = ApplicationRegistration(
+        application_id="example",
+        display_name="例示",
+        recovery_databases=lambda _root: {},
+        backup_databases=lambda _root: {},
+        create_runtime=create_runtime,
+        initialize_application=lambda _paths, _application: None,
+        screen_opener=lambda current_runtime: current_runtime.open_screen(),
+        leave_confirmation=lambda current_runtime, current_page: current_runtime.can_leave(
+            current_page
+        ),
+        shutdown=lambda runtime, *, allow_restart=True: runtime.shutdown(
+            allow_restart=allow_restart
+        ),
+        restore_failure_reporter=lambda error: pytest.fail(str(error)),
+        restart_failure_reporter=lambda error, backup_path: pytest.fail(f"{error}: {backup_path}"),
+        restart_target=True,
+        has_business_date_dependencies=lambda _paths: False,
+        reload_common_settings=lambda _runtime: None,
+        prepare_common_settings=lambda _paths, _legacy: None,
+        skip_automatic_backup=lambda _paths, _snapshots: False,
+    )
+
+    def drive_dialog(dialog: BackupRestoreDialog) -> int:
+        dialog.source_edit.setText(str(bundle_path))
+        dialog._inspect_source()
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+        )
+        dialog._confirm_restore()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(BackupRestoreDialog, "exec", drive_dialog)
+
+    def run_loop(application: QApplication) -> int:
+        loop = QEventLoop()
+        monkeypatch.setattr(application, "quit", loop.quit)
+        QTimer.singleShot(0, restore_callbacks[0])
+        return loop.exec()
+
+    def restart_runner(_paths: AppPaths, backup: Path | None, **_kwargs: object) -> None:
+        events.append("restart")
+        restarted_with.append(backup)
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            lock_factory=lambda _path: _Lock(events, "lock"),
+            installation_guard_factory=lambda: _Lock(events, "guard"),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=lambda applications, *, last_application=None: "example",
+            event_loop_runner=run_loop,
+            restart_runner=restart_runner,
+            app_version="0.3.0",
+            backup_restore_service_factory=create_backup_restore_service,
+        ),
+    )
+
+    assert result == 0
+    assert events.index("runtime.shutdown") < events.index("restart")
+    assert restarted_with and restarted_with[0] is not None
+    assert list(paths.backup_root.glob("automatic-*.zip"))
+    with closing(open_database(paths.common_db_path)) as restored:
+        assert SQLiteSettingsRepository(restored).get_timezone() == "America/New_York"
+
+
+def test_abnormal_database_state_opens_restore_only_from_selection(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    events: list[str] = []
+    registration = _registration(events, QWidget())
+
+    def reject_database_state(_paths: AppPaths, _legacy: Path | None) -> None:
+        raise StartupDatabaseError("検針 DB の片側欠損です。")
+
+    registration = replace(registration, prepare_common_settings=reject_database_state)
+    observed: list[str] = []
+
+    def inspect_dialog(dialog: BackupRestoreDialog) -> int:
+        assert not dialog.backup_button.isEnabled()
+        assert dialog.inspect_button.isEnabled()
+        observed.append(dialog.status_label.text())
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(BackupRestoreDialog, "exec", inspect_dialog)
+    hosts: list[ApplicationHostWindow] = []
+
+    def create_host(
+        applications: Sequence[ApplicationChoice],
+        *,
+        opener: Callable[[str], QWidget],
+        on_selected: Callable[[str], None],
+        on_error: Callable[[Exception], None],
+        can_leave: Callable[[str, QWidget], bool],
+        last_application: str | None = None,
+    ) -> ApplicationHostWindow:
+        host = ApplicationHostWindow(
+            applications,
+            opener=opener,
+            on_selected=on_selected,
+            on_error=on_error,
+            can_leave=can_leave,
+            last_application=last_application,
+        )
+        hosts.append(host)
+        return host
+
+    def event_loop(_application: QApplication) -> int:
+        hosts[0].selection.backup_restore_button.click()
+        return 0
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            lock_factory=lambda _path: _Lock(events, "lock"),
+            installation_guard_factory=lambda: _Lock(events, "guard"),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_window_factory=create_host,
+            backup_restore_service_factory=create_backup_restore_service,
+            event_loop_runner=event_loop,
+        ),
+    )
+
+    assert result == 0
+    assert observed and "片側欠損" in observed[0]
+    assert not paths.common_db_path.exists()

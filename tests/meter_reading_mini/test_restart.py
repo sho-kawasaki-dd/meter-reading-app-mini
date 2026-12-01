@@ -77,6 +77,24 @@ def test_explicit_paths_are_propagated_without_an_existing_override(
     restart.restart_application(paths, paths.backup_dir / "saved.db", launcher=launch, timeout=1)
 
 
+def test_restart_accepts_restore_without_an_automatic_backup(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    notices: list[restart.RestartNotice] = []
+
+    def launch(command: list[str], *, env: Mapping[str, str]) -> RunningProcess:
+        notice = restart.take_restart_notice(dict(env), paths.data_dir)
+        assert notice is not None
+        assert notice.backup_path is None
+        restart.signal_restart_ready(notice)
+        notices.append(notice)
+        return RunningProcess()
+
+    restart.restart_application(paths, None, launcher=launch, timeout=1)
+
+    assert len(notices) == 1
+
+
 def test_frozen_restart_uses_the_executable_and_preserves_the_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

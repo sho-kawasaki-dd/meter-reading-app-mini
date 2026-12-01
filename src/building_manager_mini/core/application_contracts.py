@@ -81,6 +81,7 @@ class RuntimeFactory(Protocol):
         /,
         *,
         open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
     ) -> ApplicationRuntime: ...
 
 
@@ -101,7 +102,7 @@ class RestoreFailureReporter(Protocol):
 
 
 class RestartFailureReporter(Protocol):
-    def __call__(self, error: Exception, backup_path: Path) -> None: ...
+    def __call__(self, error: Exception, backup_path: Path | None) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +122,7 @@ class ApplicationRegistration:
     has_business_date_dependencies: Callable[[AppPaths], bool]
     reload_common_settings: Callable[[ApplicationRuntime], None]
     prepare_common_settings: Callable[[AppPaths, Path | None], None]
+    skip_automatic_backup: Callable[[AppPaths, Mapping[str, Path]], bool]
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -140,6 +142,7 @@ class ApplicationRegistration:
                 self.has_business_date_dependencies,
                 self.reload_common_settings,
                 self.prepare_common_settings,
+                self.skip_automatic_backup,
             )
         ):
             raise TypeError("アプリ登録の処理はすべて呼び出し可能である必要があります。")

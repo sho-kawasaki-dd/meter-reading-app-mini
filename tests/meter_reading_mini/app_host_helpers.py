@@ -25,7 +25,6 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
         recovery_handler=app.recover_pending,
         display_settings_loader=app.load_display_settings,
         display_settings_applier=app.apply_display_settings,
-        backup_service_factory=app.BackupRestoreService,
         legacy_copy_confirmer=overrides.get("legacy_copy_confirmer", lambda _source: True),
         migration_notifier=overrides.get("migration_notifier", lambda _legacy, _backup: None),
     )
@@ -61,6 +60,7 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
         startup_error_reporter=app._report_startup_error,
         restore_error_reporter=app._show_restore_failure,
         restart_error_reporter=app._show_restart_failure,
+        app_version="0.3.0",
     )
     return run_host(
         (app.register_application(runtime_dependencies),),

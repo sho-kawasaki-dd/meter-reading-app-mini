@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from building_manager_mini.core.application_contracts import ApplicationRegistration
 from building_manager_mini.db.recovery import RegisteredDatabase, recover_pending
+from building_manager_mini.entrypoint import create_backup_restore_service
 from building_manager_mini.installation_guard import InstallationGuardError
 from building_manager_mini.logging_config import configure_logging
 from building_manager_mini.paths import (
@@ -26,13 +27,13 @@ from building_manager_mini.ui.host_runner import (
     STARTUP_FAILURE,
     STARTUP_LOCKED,
     STARTUP_SUCCESS,
+    HostDependencies,
     announce_restart_ready,
     run_host,
 )
 from meter_reading_mini.app_context import AppContext, create_app_context
 from meter_reading_mini.db.legacy_migration import migrate_legacy_database
 from meter_reading_mini.runtime import (
-    BackupRestoreService,
     MeterReadingRuntime,
     MeterRuntimeDependencies,
     apply_display_settings,
@@ -91,7 +92,11 @@ def _announce_restart_ready(notice: RestartNotice) -> None:
 
 def run_app(paths: AppPaths | None = None) -> int:
     """旧呼出し元向けの薄い互換ラッパー。"""
-    return run_host((register_application(),), paths)
+    return run_host(
+        (register_application(),),
+        paths,
+        dependencies=HostDependencies(backup_restore_service_factory=create_backup_restore_service),
+    )
 
 
 __all__ = [
@@ -101,7 +106,6 @@ __all__ = [
     "METER_READING_APPLICATION_ID",
     "AppContext",
     "ApplicationRegistration",
-    "BackupRestoreService",
     "InstallationGuardError",
     "MeterReadingRuntime",
     "MeterRuntimeDependencies",

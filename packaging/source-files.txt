@@ -76,7 +76,9 @@ src/building_manager_mini/__init__.py
 src/building_manager_mini/__main__.py
 src/building_manager_mini/core/__init__.py
 src/building_manager_mini/core/application_contracts.py
+src/building_manager_mini/core/backup_restore_service.py
 src/building_manager_mini/core/backup_bundle.py
+src/building_manager_mini/core/timeutil.py
 src/building_manager_mini/core/recovery.py
 src/building_manager_mini/core/sender_address.py
 src/building_manager_mini/core/settings_contracts.py
@@ -102,6 +104,7 @@ src/building_manager_mini/startup.py
 src/building_manager_mini/ui/__init__.py
 src/building_manager_mini/ui/application_host.py
 src/building_manager_mini/ui/application_selection.py
+src/building_manager_mini/ui/backup_restore_dialog.py
 src/building_manager_mini/ui/error_handling.py
 src/building_manager_mini/ui/host_runner.py
 src/building_manager_mini/ui/single_instance.py
@@ -118,8 +121,6 @@ src/meter_reading_mini/core/aggregation_formulas.py
 src/meter_reading_mini/core/aggregation_json.py
 src/meter_reading_mini/core/assignment_calculation.py
 src/meter_reading_mini/core/assignment_calculation_settings.py
-src/meter_reading_mini/core/backup_restore_contracts.py
-src/meter_reading_mini/core/backup_restore_service.py
 src/meter_reading_mini/core/contract_models.py
 src/meter_reading_mini/core/decimal_arithmetic.py
 src/meter_reading_mini/core/errors.py
@@ -166,7 +167,6 @@ src/meter_reading_mini/db/integrity.py
 src/meter_reading_mini/db/migrations.py
 src/meter_reading_mini/db/legacy_migration.py
 src/meter_reading_mini/db/repositories.py
-src/meter_reading_mini/db/restore.py
 src/meter_reading_mini/db/schema.sql
 src/meter_reading_mini/db/schema_v1.sql
 src/meter_reading_mini/db/schema_v3.sql
@@ -185,7 +185,6 @@ src/meter_reading_mini/ui/csv_export.py
 src/meter_reading_mini/ui/dialog_placement.py
 src/meter_reading_mini/ui/dialogs/__init__.py
 src/meter_reading_mini/ui/dialogs/aggregation_json_export_dialog.py
-src/meter_reading_mini/ui/dialogs/backup_restore_dialog.py
 src/meter_reading_mini/ui/dialogs/direct_reading_dialog.py
 src/meter_reading_mini/ui/dialogs/master_dialog.py
 src/meter_reading_mini/ui/dialogs/meter_replacement_dialog.py
@@ -226,6 +225,8 @@ tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
 tests/building_manager_mini/test_backup_bundle.py
+tests/building_manager_mini/test_backup_restore_dialog.py
+tests/building_manager_mini/test_backup_restore_service.py
 tests/building_manager_mini/test_backup_bundle_recovery.py
 tests/building_manager_mini/test_backup_bundle_restore.py
 tests/building_manager_mini/test_common_migrations.py
@@ -249,11 +250,9 @@ tests/meter_reading_mini/test_aggregation_formulas.py
 tests/meter_reading_mini/test_aggregation_workflow.py
 tests/meter_reading_mini/test_api_models.py
 tests/meter_reading_mini/test_app.py
-tests/meter_reading_mini/test_app_restore.py
 tests/meter_reading_mini/test_assignment_calculation_settings.py
 tests/meter_reading_mini/test_backup.py
 tests/meter_reading_mini/test_backup_registration.py
-tests/meter_reading_mini/test_backup_restore_dialog.py
 tests/meter_reading_mini/test_business_integrity.py
 tests/meter_reading_mini/test_common_settings_integration.py
 tests/meter_reading_mini/test_connection.py
@@ -311,7 +310,6 @@ tests/meter_reading_mini/test_replacement_planned_reading_generation.py
 tests/meter_reading_mini/test_reports.py
 tests/meter_reading_mini/test_repositories.py
 tests/meter_reading_mini/test_restart.py
-tests/meter_reading_mini/test_restore.py
 tests/meter_reading_mini/test_schedule_editor.py
 tests/meter_reading_mini/test_settings_dialog.py
 tests/meter_reading_mini/test_single_instance.py

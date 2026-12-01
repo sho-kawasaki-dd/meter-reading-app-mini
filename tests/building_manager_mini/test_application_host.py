@@ -59,6 +59,22 @@ def test_host_opens_and_reuses_application_page_in_one_window(qapp) -> None:
     host.close()
 
 
+def test_selection_exposes_common_backup_restore_entry(qapp) -> None:
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: QWidget(),
+        on_selected=lambda _application_id: None,
+        on_error=lambda error: pytest.fail(str(error)),
+    )
+    requested: list[bool] = []
+    host.selection.backup_restore_requested.connect(lambda: requested.append(True))
+
+    host.selection.backup_restore_button.click()
+
+    assert requested == [True]
+    host.close()
+
+
 def test_host_preserves_current_page_when_switch_is_cancelled(qapp) -> None:
     pages = {"meter-reading": QWidget(), "work-log-test": QWidget()}
     decisions = iter((False, True, True))

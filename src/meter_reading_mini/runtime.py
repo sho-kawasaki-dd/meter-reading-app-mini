@@ -43,8 +43,6 @@ from meter_reading_mini.app_context import (
     build_common_timezone_provider,
     create_app_context,
 )
-from meter_reading_mini.core.backup_restore_contracts import RestoreResult
-from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.errors import (
     DomainError,
     InvalidBackupError,
@@ -64,7 +62,6 @@ from meter_reading_mini.db.migrations import (
     open_database,
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
-from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
 from meter_reading_mini.initial_migration import (
     APPLICATION_ID,
     require_correction_staff_in_common,
@@ -184,7 +181,6 @@ class MeterRuntimeDependencies:
     recovery_handler: RecoveryHandler = recover_pending
     display_settings_loader: Callable[[Path], DisplaySettings] = load_display_settings
     display_settings_applier: Callable[[DisplaySettings], None] = apply_display_settings
-    backup_service_factory: Callable[..., BackupRestoreService] = BackupRestoreService
     startup_error_notifier: StartupErrorNotifier | None = None
     legacy_lock_factory: LockFactory = SingleInstanceLock
     legacy_copy_confirmer: Callable[[Path], bool] = confirm_legacy_copy
@@ -350,7 +346,7 @@ def report_restore_failure(error: Exception) -> None:
     )
 
 
-def report_restart_failure(error: Exception, backup_path: Path) -> None:
+def report_restart_failure(error: Exception, backup_path: Path | None) -> None:
     logger.error(
         "復元後の再起動を確認できませんでした",
         exc_info=(type(error), error, error.__traceback__),
@@ -359,9 +355,13 @@ def report_restart_failure(error: Exception, backup_path: Path) -> None:
         None,
         "再起動を確認できません",
         "DB は復元されましたが、アプリの再起動を確認できませんでした。\n"
-        f"保全バックアップ: {backup_path}\n"
-        "アプリが起動していなければ手動で起動してください。"
-        "問題がある場合は保全バックアップを確認してください。",
+        + (
+            f"保全バックアップ: {backup_path}\n"
+            if backup_path is not None
+            else "自動保全バックアップは作成されていません。\n"
+        )
+        + "アプリが起動していなければ手動で起動してください。"
+        + "問題がある場合は保全バックアップを確認してください。",
     )
 
 
@@ -374,7 +374,6 @@ def register_application(
         recovery_handler=recover_pending,
         display_settings_loader=load_display_settings,
         display_settings_applier=apply_display_settings,
-        backup_service_factory=BackupRestoreService,
     )
 
     def create_runtime(
@@ -382,11 +381,16 @@ def register_application(
         legacy_path: Path | None,
         *,
         open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
     ) -> MeterReadingRuntime:
         if not isinstance(paths, AppPaths):
             raise TypeError("検針アプリの保存先が不正です。")
         return MeterReadingRuntime(
-            paths, legacy_path, dependencies=dependencies, open_common_settings=open_common_settings
+            paths,
+            legacy_path,
+            dependencies=dependencies,
+            open_common_settings=open_common_settings,
+            open_backup_restore=open_backup_restore,
         )
 
     def prepare_settings(paths: AppPaths, legacy_path: Path | None) -> None:
@@ -428,6 +432,9 @@ def register_application(
         has_business_date_dependencies=has_business_date_dependencies,
         reload_common_settings=reload_settings,
         prepare_common_settings=prepare_settings,
+        skip_automatic_backup=lambda paths, snapshots: should_skip_automatic_bundle_backup(
+            snapshots, meter_backup_databases(paths.data_dir)
+        ),
     )
 
 
@@ -439,15 +446,15 @@ class MeterReadingRuntime(ApplicationRuntime):
         *,
         dependencies: MeterRuntimeDependencies | None = None,
         open_common_settings: Callable[[], None] | None = None,
+        open_backup_restore: Callable[[], None] | None = None,
     ) -> None:
         self.paths = paths
         self.legacy_database_path = legacy_database_path
         self.dependencies = dependencies or MeterRuntimeDependencies()
         self._open_common_settings = open_common_settings
-        self.restore_requested = False
+        self._open_backup_restore = open_backup_restore
         self._resources: ExitStack | None = None
         self._window: QMainWindow | None = None
-        self._backup_service: BackupRestoreService | None = None
         self._connection: sqlite3.Connection | None = None
         self._connection_closed = False
         self._common_connection: sqlite3.Connection | None = None
@@ -504,45 +511,23 @@ class MeterReadingRuntime(ApplicationRuntime):
             else:
                 context.startup_preparation.prepare()
 
-            backup_service: BackupRestoreService | None = None
             application = QApplication.instance()
             if application is None:
                 raise RuntimeError("検針画面を作成できません: QApplication がありません。")
 
-            def request_restore() -> None:
-                if self.restore_requested:
-                    raise RuntimeError("復元の終了処理は既に開始されています。")
-                self.restore_requested = True
-                application.quit()
-
             if self.dependencies.main_window_factory is not None:
                 window = self.dependencies.main_window_factory(context)
             else:
-                backup_service = self.dependencies.backup_service_factory(
-                    SQLiteBackupRestoreRepository(
-                        connection,
-                        self.paths.db_path,
-                        staff_exists=lambda staff_id: (
-                            staff_repository.get_staff(staff_id) is not None
-                        ),
-                    ),
-                    self.paths.backup_dir,
-                    timezone_provider=context.timezone_provider,
-                )
-                resources.callback(backup_service.discard_preview)
                 window = MainWindow(
                     context,
                     database_path=self.paths.db_path,
                     display_settings_path=self.paths.ui_settings_path,
-                    backup_restore_service=backup_service,
-                    backup_directory=self.paths.backup_dir,
-                    request_restore=request_restore,
+                    open_backup_restore=self._open_backup_restore,
                     open_common_settings=self._open_common_settings,
                 )
 
             resources.callback(self._close_window_once)
             self._window = window
-            self._backup_service = backup_service
             self._resources = resources
             return window
         except BaseException:
@@ -560,32 +545,15 @@ class MeterReadingRuntime(ApplicationRuntime):
             self._window.reload_common_settings()
 
     def shutdown(self, *, allow_restart: bool = True) -> Path | None:
+        del allow_restart
         if self._closed:
             return None
         self._closed = True
         resources = self._resources
         self._resources = None
-        if not self.restore_requested:
-            if resources is not None:
-                resources.close()
-            return None
-        if not allow_restart:
-            if resources is not None:
-                resources.close()
-            return None
-        if self._backup_service is None:
-            if resources is not None:
-                resources.close()
-            raise RuntimeError("復元サービスが利用できません。")
-        self._close_window_once()
-        try:
-            result: RestoreResult = self._backup_service.restore_after_shutdown(
-                self._close_connection_once
-            )
-        finally:
-            if resources is not None:
-                resources.close()
-        return result.backup_path
+        if resources is not None:
+            resources.close()
+        return None
 
     def _close_window_once(self) -> None:
         if self._window_closed or self._window is None:

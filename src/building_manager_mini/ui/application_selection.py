@@ -19,6 +19,7 @@ type ApplicationChoice = tuple[str, str]
 class ApplicationSelectionWidget(QWidget):
     open_requested = Signal(str)
     common_settings_requested = Signal()
+    backup_restore_requested = Signal()
 
     def __init__(
         self,
@@ -55,6 +56,9 @@ class ApplicationSelectionWidget(QWidget):
         self.common_settings_button = QPushButton("共通設定", self)
         self.common_settings_button.clicked.connect(self.common_settings_requested.emit)
         layout.addWidget(self.common_settings_button)
+        self.backup_restore_button = QPushButton("バックアップ・復元", self)
+        self.backup_restore_button.clicked.connect(self.backup_restore_requested.emit)
+        layout.addWidget(self.backup_restore_button)
 
     @property
     def selected_application(self) -> str:
