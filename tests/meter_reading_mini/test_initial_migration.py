@@ -3,10 +3,13 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
+from building_manager_mini.core.backup_bundle import BackupBundleError
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.db.migrations import open_database_readonly as open_common_readonly
 from building_manager_mini.db.recovery import RegisteredDatabase
@@ -21,11 +24,12 @@ from meter_reading_mini import initial_migration
 from meter_reading_mini.core.errors import MigrationError
 from meter_reading_mini.db import legacy_migration
 from meter_reading_mini.db.connection import connect, connect_readonly
-from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION
+from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION, migrate_schema
 from meter_reading_mini.initial_migration import (
     InitialMigrationResult,
     migrate_current_root_database,
     migrate_legacy_root_database,
+    prepare_legacy_meter_restore_candidate,
 )
 from meter_reading_mini.runtime import (
     MeterRuntimeDependencies,
@@ -34,6 +38,10 @@ from meter_reading_mini.runtime import (
     prepare_meter_common_database,
     validate_meter_reading_database,
 )
+
+
+class _DiskUsage(NamedTuple):
+    free: int
 
 
 class FakeLock:
@@ -65,10 +73,214 @@ def _create_v6_database(path: Path) -> None:
         )
 
 
+def _create_legacy_version(path: Path, version: int) -> None:
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for definition in (
+            *SCHEMA_SPECS[1].tables,
+            *SCHEMA_SPECS[1].indexes,
+            *SCHEMA_SPECS[1].triggers,
+        ):
+            connection.execute(definition.sql)
+        connection.execute("PRAGMA user_version = 1")
+        if version > 1:
+            migrate_schema(connection, 1, version)
+        connection.executemany(
+            "INSERT INTO staff (id, name, is_active) VALUES (?, ?, ?)",
+            [(1, "担当A", 1), (2, "無効担当", 0)],
+        )
+        connection.execute(
+            "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
+            "VALUES ('app.timezone.v1', 'America/Los_Angeles', '2026-02-04 03:00:00')"
+        )
+
+
 def _paths(tmp_path: Path) -> AppPaths:
     paths = AppPaths.from_root(tmp_path / "data")
     ensure_dirs(paths)
     return paths
+
+
+def _write_current_database_files(paths: AppPaths) -> tuple[bytes, bytes]:
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.common_db_path.write_bytes(b"current common database")
+    paths.db_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.db_path.write_bytes(b"current meter database")
+    return paths.common_db_path.read_bytes(), paths.db_path.read_bytes()
+
+
+def _current_database_files(paths: AppPaths) -> tuple[bytes, bytes]:
+    return paths.common_db_path.read_bytes(), paths.db_path.read_bytes()
+
+
+@pytest.mark.parametrize("version", range(1, 7))
+def test_legacy_restore_candidate_migrates_all_supported_versions_without_touching_sources(
+    tmp_path: Path, version: int
+) -> None:
+    paths = _paths(tmp_path)
+    current_before = _write_current_database_files(paths)
+    source = tmp_path / f"legacy-v{version}.db"
+    _create_legacy_version(source, version)
+    source_before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+
+    with prepare_legacy_meter_restore_candidate(source, paths) as candidate:
+        assert candidate.source_schema_version == version
+        assert candidate.candidate_path.is_file()
+        with closing(connect_readonly(candidate.candidate_path)) as meter:
+            assert meter.execute("PRAGMA user_version").fetchone() == (6,)
+        assert candidate.legacy_settings.timezone == "America/Los_Angeles"
+        assert [
+            (row.staff_id, row.name, row.is_active, row.correction_reference_count)
+            for row in candidate.legacy_settings.staff
+        ] == [(1, "担当A", True, 0), (2, "無効担当", False, 0)]
+        temporary_parent = candidate.candidate_path.parent
+
+    assert not temporary_parent.exists()
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == source_before
+    assert (paths.common_db_path.read_bytes(), paths.db_path.read_bytes()) == current_before
+
+
+@pytest.mark.parametrize(
+    ("version", "message"),
+    [(0, "サポートされていません"), (7, "より新しい")],
+)
+def test_legacy_restore_candidate_rejects_versions_outside_v1_to_v6(
+    tmp_path: Path, version: int, message: str
+) -> None:
+    paths = _paths(tmp_path)
+    current_before = _write_current_database_files(paths)
+    source = tmp_path / "unsupported.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute(f"PRAGMA user_version = {version}")
+    before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+
+    with (
+        pytest.raises(MigrationError, match=message),
+        prepare_legacy_meter_restore_candidate(source, paths),
+    ):
+        pytest.fail("未対応版の候補を返してはいけません")
+
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == before
+    assert _current_database_files(paths) == current_before
+
+
+@pytest.mark.parametrize("source_contents", [b"not SQLite", b"SQLite format 3\x00broken"])
+def test_legacy_restore_candidate_rejects_non_sqlite_and_corrupt_files(
+    tmp_path: Path, source_contents: bytes
+) -> None:
+    paths = _paths(tmp_path)
+    current_before = _write_current_database_files(paths)
+    source = tmp_path / "invalid.db"
+    source.write_bytes(source_contents)
+    before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+
+    with (
+        pytest.raises((BackupBundleError, MigrationError)),
+        prepare_legacy_meter_restore_candidate(source, paths),
+    ):
+        pytest.fail("不正な SQLite ファイルの候補を返してはいけません")
+
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == before
+    assert _current_database_files(paths) == current_before
+
+
+def test_legacy_restore_candidate_rejects_invalid_schema_and_timezone(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    current_before = _write_current_database_files(paths)
+    schema_invalid = tmp_path / "bad-schema.db"
+    with closing(sqlite3.connect(schema_invalid, autocommit=True)) as connection:
+        connection.execute("PRAGMA user_version = 6")
+    schema_before = (
+        sha256(schema_invalid.read_bytes()).digest(),
+        schema_invalid.stat().st_mtime_ns,
+    )
+
+    with (
+        pytest.raises(MigrationError, match="スキーマが不正"),
+        prepare_legacy_meter_restore_candidate(schema_invalid, paths),
+    ):
+        pytest.fail("不正なスキーマ候補を返してはいけません")
+
+    bad_timezone = tmp_path / "bad-timezone.db"
+    _create_v6_database(bad_timezone)
+    with closing(sqlite3.connect(bad_timezone, autocommit=True)) as connection:
+        connection.execute(
+            "UPDATE meter_app_settings SET setting_value = 'Invalid/Timezone' "
+            "WHERE setting_key = 'app.timezone.v1'"
+        )
+    timezone_before = (sha256(bad_timezone.read_bytes()).digest(), bad_timezone.stat().st_mtime_ns)
+    with (
+        pytest.raises(MigrationError, match="業務タイムゾーンが不正"),
+        prepare_legacy_meter_restore_candidate(bad_timezone, paths),
+    ):
+        pytest.fail("不正なタイムゾーン候補を返してはいけません")
+
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+    assert (
+        sha256(schema_invalid.read_bytes()).digest(),
+        schema_invalid.stat().st_mtime_ns,
+    ) == schema_before
+    assert (
+        sha256(bad_timezone.read_bytes()).digest(),
+        bad_timezone.stat().st_mtime_ns,
+    ) == timezone_before
+    assert _current_database_files(paths) == current_before
+
+
+def test_legacy_restore_candidate_defaults_missing_timezone_to_tokyo(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    source = tmp_path / "legacy.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute("DELETE FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'")
+
+    with prepare_legacy_meter_restore_candidate(source, paths) as candidate:
+        assert candidate.legacy_settings.timezone == "Asia/Tokyo"
+
+
+def test_legacy_restore_candidate_accepts_initial_migration_automatic_backup(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    migration_result = _migrate_current(paths)
+    assert migration_result.automatic_backup_path is not None
+    source = migration_result.automatic_backup_path
+    source_before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+
+    with prepare_legacy_meter_restore_candidate(source, paths) as candidate:
+        assert candidate.source_schema_version == 6
+        assert candidate.legacy_settings.timezone == "America/Los_Angeles"
+
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == source_before
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+
+
+def test_legacy_restore_candidate_refuses_insufficient_space_before_creating_temp_files(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    current_before = _write_current_database_files(paths)
+    source = tmp_path / "legacy.db"
+    _create_v6_database(source)
+    source_before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+
+    with (
+        pytest.raises(BackupBundleError, match="空き容量がありません"),
+        prepare_legacy_meter_restore_candidate(
+            source, paths, disk_usage=lambda _path: _DiskUsage(0)
+        ),
+    ):
+        pytest.fail("空き容量不足時に候補を作ってはいけません")
+
+    assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == source_before
+    assert _current_database_files(paths) == current_before
 
 
 def _databases(paths: AppPaths) -> Mapping[str, RegisteredDatabase]:

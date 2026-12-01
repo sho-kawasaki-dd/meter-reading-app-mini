@@ -4,6 +4,7 @@ import hashlib
 import json
 import ntpath
 import re
+import stat
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -35,6 +36,10 @@ _ARCHIVE_ERRORS = (
 )
 
 type BundleKind = Literal["user", "automatic"]
+type RestoreSourceKind = Literal["bundle", "legacy_database"]
+
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_ZIP_HEADERS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +67,37 @@ class BundleRestorePreview:
 
 class BackupBundleError(CommonSettingsError):
     pass
+
+
+def classify_restore_source(path: Path) -> RestoreSourceKind:
+    """拡張子とファイルヘッダーの両方を検査して復元元の形式を返す。"""
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise BackupBundleError(f"復元元ファイルを確認できません: {path} ({error})") from error
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise BackupBundleError(f"通常の単独ファイルではありません: {path}")
+
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(len(_SQLITE_HEADER))
+    except OSError as error:
+        raise BackupBundleError(f"復元元ファイルを読み込めません: {path} ({error})") from error
+
+    suffix = path.suffix.casefold()
+    if suffix == ".zip":
+        if any(header.startswith(signature) for signature in _ZIP_HEADERS):
+            return "bundle"
+        if header.startswith(_SQLITE_HEADER):
+            raise BackupBundleError("拡張子は ZIP ですが、内容は SQLite DB です。")
+        raise BackupBundleError("拡張子は ZIP ですが、ZIP ヘッダーがありません。")
+    if suffix == ".db":
+        if header.startswith(_SQLITE_HEADER):
+            return "legacy_database"
+        if any(header.startswith(signature) for signature in _ZIP_HEADERS):
+            raise BackupBundleError("拡張子は DB ですが、内容は ZIP です。")
+        raise BackupBundleError("拡張子は DB ですが、SQLite ヘッダーがありません。")
+    raise BackupBundleError("復元元は ZIP または旧検針 DB (.db) を指定してください。")
 
 
 def bundle_archive_path(database_id: str) -> str:

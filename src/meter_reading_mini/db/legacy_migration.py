@@ -53,6 +53,7 @@ class LegacyStaff:
     staff_id: int
     name: str
     is_active: bool
+    correction_reference_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +87,7 @@ def prepare_v6_candidate(
     candidate_path: Path,
     *,
     inspect_source: Callable[[Path], AbstractContextManager[sqlite3.Connection]],
-) -> None:
+) -> int:
     """原本の読取専用検査と複製を行い、呼出し側の一時領域だけで v6 へ移行する。"""
     with inspect_source(source_path) as source:
         version = _inspect_source(source, max_version=LEGACY_SCHEMA_VERSION)
@@ -95,6 +96,7 @@ def prepare_v6_candidate(
         check_migration_prechecks(candidate, version, LEGACY_SCHEMA_VERSION)
         migrate_schema(candidate, version, LEGACY_SCHEMA_VERSION)
     ensure_standalone_database(candidate_path)
+    return version
 
 
 def read_legacy_settings(conn: sqlite3.Connection) -> LegacySettings:
@@ -102,20 +104,45 @@ def read_legacy_settings(conn: sqlite3.Connection) -> LegacySettings:
         raise UnsupportedSchemaError("旧設定の読取対象は検針 DB v6 です。")
     staff: list[LegacyStaff] = []
     ids_by_name: dict[str, int] = {}
+    reference_counts = {
+        staff_id: count
+        for staff_id, count in conn.execute(
+            "SELECT staff_id, COUNT(*) FROM assignment_calculation_corrections GROUP BY staff_id"
+        )
+    }
+    if any(
+        type(staff_id) is not int or type(count) is not int or count < 0
+        for staff_id, count in reference_counts.items()
+    ):
+        raise MigrationError("旧担当者の訂正記録参照件数が不正です。")
     for staff_id, name, is_active in conn.execute(
         "SELECT id, name, is_active FROM staff ORDER BY id"
     ):
-        if staff_id <= 0:
+        if type(staff_id) is not int or staff_id <= 0:
             raise MigrationError(f"旧担当者 ID が不正です: {staff_id}")
         if not isinstance(name, str) or not (normalized := name.strip()):
             raise MigrationError(f"旧担当者 ID {staff_id} の氏名が空または不正です。")
+        if type(is_active) is not int or is_active not in (0, 1):
+            raise MigrationError(f"旧担当者 ID {staff_id} の有効状態が不正です。")
         if normalized in ids_by_name:
             raise MigrationError(
                 f"旧担当者 ID {ids_by_name[normalized]} と {staff_id} の氏名が"
                 "前後空白の除去後に重複しています。"
             )
         ids_by_name[normalized] = staff_id
-        staff.append(LegacyStaff(staff_id, normalized, bool(is_active)))
+        staff.append(
+            LegacyStaff(
+                staff_id,
+                normalized,
+                bool(is_active),
+                reference_counts.pop(staff_id, 0),
+            )
+        )
+    if reference_counts:
+        raise MigrationError(
+            "訂正記録が存在しない旧担当者 ID を参照しています: "
+            + "、".join(map(str, sorted(reference_counts)))
+        )
 
     row = conn.execute(
         "SELECT setting_value FROM meter_app_settings WHERE setting_key = 'app.timezone.v1'"

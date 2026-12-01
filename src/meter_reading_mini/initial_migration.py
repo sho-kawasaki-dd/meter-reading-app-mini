@@ -12,9 +12,18 @@ from tempfile import TemporaryDirectory
 from typing import NoReturn
 from uuid import uuid4
 
+from building_manager_mini.core.backup_bundle import (
+    BackupBundleError,
+    classify_restore_source,
+)
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.core.settings_contracts import CommonSettingsError, Staff
 from building_manager_mini.core.settings_service import SettingsService
+from building_manager_mini.db.backup_bundle_restore import (
+    DiskUsage,
+    database_size,
+    require_available_space,
+)
 from building_manager_mini.db.migrations import (
     SQLITE_SIDECARS,
     inspect_database_readonly,
@@ -40,6 +49,7 @@ from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly
 from meter_reading_mini.db.integrity import check_business_integrity, list_correction_staff_ids
 from meter_reading_mini.db.legacy_migration import (
+    LegacySettings,
     LockFactory,
     ensure_standalone_database,
     migrate_legacy_database,
@@ -97,6 +107,60 @@ class InitialMigrationCandidates:
                 )
             if repo.get_timezone() != self.timezone:
                 raise MigrationError("共通 DB の業務タイムゾーンが旧設定と一致しません。")
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyMeterRestoreCandidate:
+    source_schema_version: int
+    candidate_path: Path
+    legacy_settings: LegacySettings
+
+
+@contextmanager
+def prepare_legacy_meter_restore_candidate(
+    source_path: Path,
+    paths: AppPaths,
+    *,
+    disk_usage: DiskUsage = shutil.disk_usage,
+) -> Generator[LegacyMeterRestoreCandidate]:
+    """旧単体 DB を検査し、一時領域に v6 候補と旧設定情報を準備する。"""
+    if classify_restore_source(source_path) != "legacy_database":
+        raise BackupBundleError("旧検針 DB の候補作成には SQLite の .db ファイルが必要です。")
+    if not paths.data_dir.is_dir():
+        raise BackupBundleError(f"一時候補の保存先がありません: {paths.data_dir}")
+
+    current_sizes = {
+        database_id: database_size(database_path)
+        for database_id, database_path in (
+            (COMMON_DATABASE_ID, paths.common_db_path),
+            (APPLICATION_ID, paths.db_path),
+        )
+    }
+    source_size = database_size(source_path)
+    common_candidate_size = max(current_sizes[COMMON_DATABASE_ID], 64 * 1024)
+    current_total = sum(current_sizes.values())
+    required = source_size + common_candidate_size + current_total * 2
+    require_available_space(paths.data_dir, required, disk_usage=disk_usage)
+
+    with TemporaryDirectory(prefix=".legacy-meter-restore-", dir=paths.data_dir) as directory:
+        candidate_path = Path(directory) / "meter_reading_v6.db"
+        try:
+            source_version = prepare_v6_candidate(
+                source_path.absolute(),
+                candidate_path,
+                inspect_source=lambda path: inspect_database_readonly(
+                    path, workspace_parent=Path(directory)
+                ),
+            )
+            with closing(connect_readonly(candidate_path, immutable=True)) as candidate:
+                legacy_settings = read_legacy_settings(candidate)
+        except (OSError, sqlite3.Error, DomainError) as error:
+            raise MigrationError(f"旧単体 DB の候補を作成・検査できません: {error}") from error
+        yield LegacyMeterRestoreCandidate(
+            source_version,
+            candidate_path,
+            legacy_settings,
+        )
 
 
 @contextmanager
