@@ -78,6 +78,7 @@ src/building_manager_mini/core/__init__.py
 src/building_manager_mini/core/application_contracts.py
 src/building_manager_mini/core/backup_restore_service.py
 src/building_manager_mini/core/backup_bundle.py
+src/building_manager_mini/core/legacy_restore.py
 src/building_manager_mini/core/timeutil.py
 src/building_manager_mini/core/recovery.py
 src/building_manager_mini/core/sender_address.py
@@ -234,6 +235,7 @@ tests/building_manager_mini/test_common_migrations.py
 tests/building_manager_mini/test_common_settings.py
 tests/building_manager_mini/test_host_runner.py
 tests/building_manager_mini/test_launcher.py
+tests/building_manager_mini/test_legacy_restore.py
 tests/building_manager_mini/test_paths.py
 tests/building_manager_mini/test_recovery.py
 tests/building_manager_mini/test_recovery_gate.py
