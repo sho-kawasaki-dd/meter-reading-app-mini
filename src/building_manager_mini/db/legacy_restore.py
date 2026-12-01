@@ -396,10 +396,14 @@ def _source_identity(path: Path) -> _SourceIdentity:
 
 
 def _database_identity(path: Path) -> tuple[_FileIdentity | None, ...]:
-    return tuple(
-        _file_identity(item)
-        for item in (path, *(Path(f"{path}{suffix}") for suffix in _IDENTITY_SIDECARS))
-    )
+    identity: list[_FileIdentity | None] = [_file_identity(path)]
+    for suffix in _IDENTITY_SIDECARS:
+        sidecar_identity = _file_identity(Path(f"{path}{suffix}"))
+        # 読取専用 SQLite 接続が残す空の sidecar は DB 内容を変更しない。
+        identity.append(
+            sidecar_identity if sidecar_identity is None or sidecar_identity.size > 0 else None
+        )
+    return tuple(identity)
 
 
 def _file_identity(path: Path) -> _FileIdentity | None:

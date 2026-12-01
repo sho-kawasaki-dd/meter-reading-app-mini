@@ -294,7 +294,7 @@ def read_meter_series_id(path: Path) -> str | None:
             "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
         ).fetchone()
     if row is None:
-        raise ValueError("検針 DB の系統 UUID を確認できません。")
+        return None
     return str(row[0])
 
 

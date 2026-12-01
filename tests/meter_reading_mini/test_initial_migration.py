@@ -59,7 +59,14 @@ from meter_reading_mini import initial_migration
 from meter_reading_mini.core.errors import MigrationError
 from meter_reading_mini.db import legacy_migration
 from meter_reading_mini.db.connection import connect, connect_readonly
-from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION, migrate_schema
+from meter_reading_mini.db.migrations import (
+    SCHEMA_SPECS,
+    SCHEMA_VERSION,
+    migrate_schema,
+)
+from meter_reading_mini.db.migrations import (
+    open_database as open_meter_database,
+)
 from meter_reading_mini.initial_migration import (
     InitialMigrationResult,
     migrate_current_root_database,
@@ -73,6 +80,7 @@ from meter_reading_mini.runtime import (
     meter_legacy_restore_database,
     meter_recovery_databases,
     prepare_meter_common_database,
+    read_meter_series_id,
     should_skip_automatic_bundle_backup,
     validate_meter_reading_database,
 )
@@ -118,6 +126,20 @@ def test_legacy_restore_registration_reads_v6_version_before_schema_validation(
     _create_v6_database(source)
 
     assert meter_legacy_restore_database().read_schema_version(source) == 6
+
+
+def test_new_v7_database_has_no_current_series_for_legacy_restore(tmp_path: Path) -> None:
+    database_path = tmp_path / "new-meter.db"
+    with closing(
+        open_meter_database(
+            database_path,
+            tmp_path / "backups",
+            backup_timestamp=lambda: "20261201-000000",
+        )
+    ):
+        pass
+
+    assert read_meter_series_id(database_path) is None
 
 
 def _create_legacy_version(path: Path, version: int) -> None:
@@ -477,6 +499,20 @@ def test_legacy_restore_reuses_same_series_without_common_candidate(tmp_path: Pa
             assert meter.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
     assert sha256(paths.common_db_path.read_bytes()).digest() == common_before
+
+
+def test_legacy_restore_revalidation_ignores_empty_sqlite_sidecars(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-empty-sidecars.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with _prepare_legacy_restore(paths, source, plan) as prepared:
+        Path(f"{paths.db_path}-wal").write_bytes(b"")
+        Path(f"{paths.db_path}-journal").write_bytes(b"")
+        prepared.verify(source, plan)
 
 
 def test_legacy_restore_same_series_accepts_an_older_staff_snapshot(tmp_path: Path) -> None:
