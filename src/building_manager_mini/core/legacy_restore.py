@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 from uuid import UUID, uuid4
@@ -36,6 +37,25 @@ class LegacyStaffRecord:
         if type(self.correction_reference_count) is not int or self.correction_reference_count < 0:
             raise LegacyRestorePlanError("旧担当者の参照件数が不正です。")
         object.__setattr__(self, "display_name", name)
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyRestoreSource:
+    source_schema_version: int
+    candidate_path: Path
+    legacy_staff: tuple[LegacyStaffRecord, ...]
+    legacy_timezone: str
+
+    def __post_init__(self) -> None:
+        if type(self.source_schema_version) is not int or not 1 <= self.source_schema_version <= 6:
+            raise LegacyRestorePlanError("旧検針 DB のスキーマ版は v1〜v6 に限られます。")
+        staff = tuple(self.legacy_staff)
+        if len({item.legacy_staff_id for item in staff}) != len(staff):
+            raise LegacyRestorePlanError("旧担当者 ID が重複しています。")
+        if len({item.display_name for item in staff}) != len(staff):
+            raise LegacyRestorePlanError("旧担当者名が重複しています。")
+        object.__setattr__(self, "legacy_staff", staff)
+        object.__setattr__(self, "legacy_timezone", _validate_timezone(self.legacy_timezone))
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +163,16 @@ class LegacyRestorePlan:
     timezone: str
     timezone_changed: bool
     replacement_database_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyRestorePreview:
+    source_schema_version: int
+    source_sha256: str
+    source_timezone: str
+    source_record_counts: tuple[tuple[str, int], ...]
+    plan: LegacyRestorePlan
+    will_create_automatic_backup: bool
 
 
 def unresolved_legacy_staff(

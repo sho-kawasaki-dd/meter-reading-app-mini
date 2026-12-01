@@ -1,16 +1,38 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
+from building_manager_mini.core.application_contracts import LegacyRestoreDatabase
 from building_manager_mini.core.backup_bundle import BackupBundleError
+from building_manager_mini.core.legacy_restore import (
+    AddNewStaff,
+    LegacyRestoreChoices,
+    LegacyRestoreContext,
+    LegacyRestorePlan,
+    LegacyRestoreSource,
+    LegacyStaffRecord,
+    build_legacy_restore_plan,
+)
 from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.db.backup_bundle_restore import DiskUsage
+from building_manager_mini.db.legacy_restore import (
+    PreparedLegacyRestore,
+    _source_identity,
+    _validate_current_plan,
+    _validate_plan_source,
+    _validate_replacement_plan,
+    prepare_legacy_restore,
+)
 from building_manager_mini.db.migrations import open_database_readonly as open_common_readonly
 from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
@@ -34,6 +56,7 @@ from meter_reading_mini.initial_migration import (
 from meter_reading_mini.runtime import (
     MeterRuntimeDependencies,
     meter_database_requires_migration,
+    meter_legacy_restore_database,
     meter_recovery_databases,
     prepare_meter_common_database,
     validate_meter_reading_database,
@@ -259,6 +282,511 @@ def test_legacy_restore_candidate_accepts_initial_migration_automatic_backup(
 
     assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == source_before
     assert not list(paths.data_dir.glob(".legacy-meter-restore-*"))
+
+
+def _legacy_restore_plan(paths: AppPaths, source: Path, *, separate: bool) -> LegacyRestorePlan:
+    with prepare_legacy_meter_restore_candidate(source, paths) as candidate:
+        legacy_staff = tuple(
+            LegacyStaffRecord(
+                row.staff_id,
+                row.name,
+                row.is_active,
+                row.correction_reference_count,
+            )
+            for row in candidate.legacy_settings.staff
+        )
+        legacy_timezone = candidate.legacy_settings.timezone
+    with (
+        closing(open_common_readonly(paths.common_db_path)) as common,
+        closing(connect_readonly(paths.db_path)) as meter,
+    ):
+        repository = SQLiteSettingsRepository(common)
+        current_staff = tuple(repository.list_staff(include_inactive=True))
+        series_id = str(
+            meter.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()[0]
+        )
+        mapping = repository.list_legacy_staff_id_map("meter-reading", series_id)
+        timezone = repository.get_timezone()
+    context = LegacyRestoreContext(
+        legacy_staff,
+        legacy_timezone,
+        True,
+        series_id,
+        current_staff,
+        mapping,
+        timezone,
+        False,
+    )
+    choices = (
+        LegacyRestoreChoices(
+            "separate",
+            tuple(
+                AddNewStaff(item.legacy_staff_id, f"復元担当{item.legacy_staff_id}")
+                for item in legacy_staff
+            ),
+            confirm_timezone_change=legacy_timezone != timezone,
+        )
+        if separate
+        else LegacyRestoreChoices("same")
+    )
+    return build_legacy_restore_plan(context, choices)
+
+
+def _prepare_legacy_restore(
+    paths: AppPaths,
+    source: Path,
+    plan: LegacyRestorePlan,
+    *,
+    meter_restore: LegacyRestoreDatabase | None = None,
+    has_business_date_dependencies: Callable[[], object] | None = None,
+    skip_automatic_backup: Callable[[Mapping[str, Path]], object] | None = None,
+    disk_usage: DiskUsage | None = None,
+) -> PreparedLegacyRestore:
+    return prepare_legacy_restore(
+        source,
+        plan,
+        data_root=paths.data_dir,
+        common_database_path=paths.common_db_path,
+        meter_database_path=paths.db_path,
+        meter_restore=meter_restore or meter_legacy_restore_database(),
+        has_business_date_dependencies=has_business_date_dependencies or (lambda: False),
+        skip_automatic_backup=skip_automatic_backup or (lambda _databases: False),
+        disk_usage=disk_usage or shutil.disk_usage,
+    )
+
+
+def test_legacy_restore_prepares_separate_series_candidates_and_keeps_current_databases(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-restore.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute(
+            "UPDATE meter_app_settings SET setting_value = 'Asia/Tokyo' "
+            "WHERE setting_key = 'app.timezone.v1'"
+        )
+    source_before = (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns)
+    current_before = (
+        sha256(paths.common_db_path.read_bytes()).digest(),
+        sha256(paths.db_path.read_bytes()).digest(),
+    )
+    plan = _legacy_restore_plan(paths, source, separate=True)
+
+    with _prepare_legacy_restore(paths, source, plan) as prepared:
+        assert prepared.preview.source_schema_version == 6
+        assert prepared.preview.source_timezone == "Asia/Tokyo"
+        assert prepared.preview.source_record_counts
+        assert prepared.preview.will_create_automatic_backup is True
+        assert set(prepared.candidate_paths) == {"common", "meter-reading"}
+        prepared.verify(source, plan)
+
+        with (
+            closing(open_common_readonly(prepared.candidate_paths["common"])) as common,
+            closing(connect_readonly(prepared.candidate_paths["meter-reading"])) as meter,
+        ):
+            repository = SQLiteSettingsRepository(common)
+            assert repository.get_timezone() == "Asia/Tokyo"
+            assert len(repository.list_staff(include_inactive=True)) == 4
+            assert meter.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+            series_id = meter.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()[0]
+            assert series_id == plan.source_series_id
+            assert repository.list_legacy_staff_id_map("meter-reading", series_id) == dict(
+                plan.staff_id_map
+            )
+
+    assert (sha256(source.read_bytes()).digest(), source.stat().st_mtime_ns) == source_before
+    assert (
+        sha256(paths.common_db_path.read_bytes()).digest(),
+        sha256(paths.db_path.read_bytes()).digest(),
+    ) == current_before
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_reuses_same_series_without_common_candidate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-same-series.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    common_before = sha256(paths.common_db_path.read_bytes()).digest()
+
+    with _prepare_legacy_restore(paths, source, plan) as prepared:
+        assert prepared.preview.plan.series_choice == "same"
+        assert set(prepared.candidate_paths) == {"meter-reading"}
+        prepared.verify(source, plan)
+        with closing(connect_readonly(prepared.candidate_paths["meter-reading"])) as meter:
+            assert meter.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+
+    assert sha256(paths.common_db_path.read_bytes()).digest() == common_before
+
+
+def test_legacy_restore_same_series_accepts_an_older_staff_snapshot(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-older-staff.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute("DELETE FROM staff WHERE id = 5")
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with _prepare_legacy_restore(paths, source, plan) as prepared:
+        assert len(prepared.preview.plan.staff_matches) == 1
+        with closing(connect_readonly(prepared.candidate_paths["meter-reading"])) as meter:
+            assert meter.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        with closing(open_common_readonly(paths.common_db_path)) as common:
+            assert (
+                len(
+                    SQLiteSettingsRepository(common).list_legacy_staff_id_map(
+                        "meter-reading", plan.source_series_id
+                    )
+                )
+                == 2
+            )
+
+
+def test_legacy_restore_plan_change_invalidates_and_discards_candidate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-plan-change.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    prepared = _prepare_legacy_restore(paths, source, plan)
+    candidate = prepared.candidate_paths["meter-reading"]
+
+    with pytest.raises(BackupBundleError, match="照合計画が変わりました"):
+        prepared.verify(source, replace(plan, series_choice="separate"))
+
+    assert not candidate.exists()
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_source_path_change_invalidates_candidate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-path-change.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    prepared = _prepare_legacy_restore(paths, source, plan)
+    candidate = prepared.candidate_paths["meter-reading"]
+
+    with pytest.raises(BackupBundleError, match="復元元が変わりました"):
+        prepared.verify(source.with_name("another.db"), plan)
+
+    assert not candidate.exists()
+
+
+def test_legacy_restore_source_change_invalidates_and_discards_candidate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-source-change.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    prepared = _prepare_legacy_restore(paths, source, plan)
+    candidate = prepared.candidate_paths["meter-reading"]
+    source.write_bytes(source.read_bytes() + b"changed")
+
+    with pytest.raises(BackupBundleError, match="復元元ファイル"):
+        prepared.verify(source, plan)
+
+    assert not candidate.exists()
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_current_database_change_invalidates_candidate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-current-change.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    prepared = _prepare_legacy_restore(paths, source, plan)
+    candidate = prepared.candidate_paths["meter-reading"]
+    with paths.db_path.open("ab") as stream:
+        stream.write(b"changed")
+
+    with pytest.raises(BackupBundleError, match="現行 meter-reading DB が変更"):
+        prepared.verify(source, plan)
+
+    assert not candidate.exists()
+
+
+def test_legacy_restore_rejects_timezone_change_when_dependencies_are_present_or_unknown(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-timezone-guard.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute(
+            "UPDATE meter_app_settings SET setting_value = 'Asia/Tokyo' "
+            "WHERE setting_key = 'app.timezone.v1'"
+        )
+    plan = _legacy_restore_plan(paths, source, separate=True)
+
+    for dependency_result in (True, None):
+        with pytest.raises(BackupBundleError, match="業務日依存データ"):
+            _prepare_legacy_restore(
+                paths,
+                source,
+                plan,
+                has_business_date_dependencies=lambda result=dependency_result: result,
+            )
+
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_checks_space_before_creating_candidates(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-space-check.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with pytest.raises(BackupBundleError, match="空き容量がありません"):
+        _prepare_legacy_restore(
+            paths,
+            source,
+            plan,
+            disk_usage=lambda _path: _DiskUsage(0),
+        )
+
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_rejects_missing_common_database_before_candidate_creation(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-no-common.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+    paths.common_db_path.unlink()
+
+    with pytest.raises(BackupBundleError, match="共通 DB がない"):
+        _prepare_legacy_restore(paths, source, plan)
+
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_candidate_rejects_missing_workspace(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-no-workspace.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with pytest.raises(BackupBundleError, match="一時候補の保存先がありません"):
+        prepare_legacy_restore(
+            source,
+            plan,
+            data_root=tmp_path / "missing-workspace",
+            common_database_path=paths.common_db_path,
+            meter_database_path=paths.db_path,
+            meter_restore=meter_legacy_restore_database(),
+            has_business_date_dependencies=lambda: False,
+            skip_automatic_backup=lambda _items: False,
+        )
+
+
+def test_legacy_restore_preview_can_skip_automatic_bundle_backup(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-skip-backup.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with _prepare_legacy_restore(
+        paths,
+        source,
+        plan,
+        skip_automatic_backup=lambda _databases: True,
+    ) as prepared:
+        assert prepared.preview.will_create_automatic_backup is False
+
+
+def test_legacy_restore_rejects_non_boolean_backup_decision_and_cleans_candidates(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-invalid-backup-decision.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=False)
+
+    with pytest.raises(BackupBundleError, match="判定結果が不正"):
+        _prepare_legacy_restore(paths, source, plan, skip_automatic_backup=lambda _items: None)
+
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_candidate_rejects_wrong_meter_candidate_path(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source_path = tmp_path / "legacy-wrong-candidate.db"
+    _create_v6_database(source_path)
+    plan = _legacy_restore_plan(paths, source_path, separate=False)
+    restore_database = meter_legacy_restore_database()
+    prepare_candidate = restore_database.prepare_candidate
+
+    def prepare_wrong_path(source: Path, candidate: Path):
+        source_info = prepare_candidate(source, candidate)
+        return replace(source_info, candidate_path=candidate.parent / "other.db")
+
+    restore_database = replace(restore_database, prepare_candidate=prepare_wrong_path)
+    with pytest.raises(BackupBundleError, match="候補の保存先が不正"):
+        _prepare_legacy_restore(paths, source_path, plan, meter_restore=restore_database)
+
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
+def test_legacy_restore_rejects_invalid_plan_shapes(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-invalid-plan.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=True)
+    invalid_plans = (
+        replace(plan, replacement_database_ids=("meter-reading",)),
+        replace(plan, staff_id_map=plan.staff_id_map + plan.staff_id_map[:1]),
+        replace(plan, mapping_additions=()),
+        replace(plan, mapping_additions=plan.mapping_additions + plan.mapping_additions[:1]),
+        replace(plan, staff_to_add=()),
+    )
+
+    for invalid_plan in invalid_plans:
+        with pytest.raises(BackupBundleError):
+            _validate_replacement_plan(invalid_plan)
+
+
+def test_legacy_restore_plan_validation_matches_source_and_current_state(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source_path = tmp_path / "legacy-plan-validation.db"
+    _create_v6_database(source_path)
+    same_series_plan = _legacy_restore_plan(paths, source_path, separate=False)
+    separate_plan = _legacy_restore_plan(paths, source_path, separate=True)
+    legacy_source = LegacyRestoreSource(
+        6,
+        tmp_path / "unused-candidate.db",
+        (
+            LegacyStaffRecord(1, "担当A", True, 0),
+            LegacyStaffRecord(5, "無効担当", False, 0),
+        ),
+        "America/Los_Angeles",
+    )
+    with pytest.raises(BackupBundleError, match="全件"):
+        _validate_plan_source(
+            replace(same_series_plan, staff_id_map=same_series_plan.staff_id_map[:1]),
+            legacy_source,
+        )
+    with pytest.raises(BackupBundleError, match="業務タイムゾーン"):
+        _validate_plan_source(replace(same_series_plan, timezone="Asia/Tokyo"), legacy_source)
+    with pytest.raises(BackupBundleError, match="担当者情報"):
+        _validate_plan_source(
+            replace(
+                separate_plan,
+                staff_to_add=(
+                    replace(separate_plan.staff_to_add[0], display_name=""),
+                    *separate_plan.staff_to_add[1:],
+                ),
+            ),
+            legacy_source,
+        )
+
+    same_map = dict(same_series_plan.staff_id_map)
+    existing_ids = set(same_map.values())
+    with pytest.raises(BackupBundleError, match="系統 UUID"):
+        _validate_current_plan(
+            same_series_plan,
+            "00000000-0000-0000-0000-000000000000",
+            existing_ids,
+            same_map,
+        )
+    with pytest.raises(BackupBundleError, match="共通 DB にありません"):
+        _validate_current_plan(
+            same_series_plan,
+            same_series_plan.source_series_id,
+            set(),
+            same_map,
+        )
+    with pytest.raises(BackupBundleError):
+        _validate_current_plan(
+            same_series_plan,
+            same_series_plan.source_series_id,
+            existing_ids,
+            {},
+        )
+
+    with pytest.raises(BackupBundleError, match="衝突"):
+        _validate_current_plan(
+            separate_plan,
+            same_series_plan.source_series_id,
+            existing_ids,
+            {99: "00000000-0000-0000-0000-000000000099"},
+        )
+
+
+def test_legacy_restore_source_identity_requires_a_stable_single_file(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.db"
+    with pytest.raises(BackupBundleError, match="ありません"):
+        _source_identity(missing)
+    source = tmp_path / "identity.db"
+    source.write_bytes(b"SQLite file")
+    linked_source = tmp_path / "identity-linked.db"
+    os.link(source, linked_source)
+    with pytest.raises(BackupBundleError, match="通常の単独ファイル"):
+        _source_identity(source)
+
+
+def test_legacy_restore_candidate_failure_cleans_workspace_without_touching_databases(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-failure.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=True)
+    current_before = (
+        sha256(paths.common_db_path.read_bytes()).digest(),
+        sha256(paths.db_path.read_bytes()).digest(),
+    )
+    meter_restore = replace(
+        meter_legacy_restore_database(),
+        validate_set=lambda *_args: (_ for _ in ()).throw(ValueError("候補検査失敗")),
+    )
+
+    with pytest.raises(BackupBundleError, match="候補を作成・検査"):
+        _prepare_legacy_restore(paths, source, plan, meter_restore=meter_restore)
+
+    assert (
+        sha256(paths.common_db_path.read_bytes()).digest(),
+        sha256(paths.db_path.read_bytes()).digest(),
+    ) == current_before
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
 
 
 def test_legacy_restore_candidate_refuses_insufficient_space_before_creating_temp_files(

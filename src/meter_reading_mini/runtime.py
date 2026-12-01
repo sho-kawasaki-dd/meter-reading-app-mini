@@ -15,6 +15,7 @@ from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
+    LegacyRestoreDatabase,
     confirm_registered_leave,
     open_registered_screen,
     shutdown_registered_application,
@@ -62,8 +63,11 @@ from meter_reading_mini.db.migrations import (
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.initial_migration import (
     APPLICATION_ID,
+    migrate_legacy_meter_restore_candidate,
+    prepare_legacy_meter_restore_source,
     require_correction_staff_in_common,
     run_initial_migration,
+    validate_meter_common_references,
 )
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
@@ -249,6 +253,52 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
         raise ValueError(error.message) from error
 
 
+def validate_legacy_meter_restore_set(
+    meter_path: Path,
+    common_path: Path,
+    source_series_id: str,
+    staff_id_map: Mapping[int, str],
+    legacy_staff_ids: tuple[int, ...],
+) -> None:
+    """旧単体復元候補の業務状態・系統・全担当者対応表を検査する。"""
+    validate_meter_reading_database(meter_path)
+    with (
+        inspect_database_readonly(common_path.absolute()) as common,
+        inspect_database_readonly(meter_path.absolute()) as meter,
+    ):
+        try:
+            validate_meter_common_references(
+                common,
+                meter,
+                source_series_id=source_series_id,
+                staff_id_map=staff_id_map,
+                legacy_staff_ids=legacy_staff_ids,
+            )
+        except DomainError as error:
+            raise ValueError(error.message) from error
+
+
+def read_meter_series_id(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    with inspect_database_readonly(path.absolute()) as meter:
+        row = meter.execute(
+            "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+        ).fetchone()
+    if row is None:
+        raise ValueError("検針 DB の系統 UUID を確認できません。")
+    return str(row[0])
+
+
+def meter_legacy_restore_database() -> LegacyRestoreDatabase:
+    return LegacyRestoreDatabase(
+        prepare_candidate=prepare_legacy_meter_restore_source,
+        migrate_candidate=migrate_legacy_meter_restore_candidate,
+        validate_set=validate_legacy_meter_restore_set,
+        read_series_id=read_meter_series_id,
+    )
+
+
 def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
     paths = AppPaths.from_root(data_root)
     return {
@@ -372,6 +422,7 @@ def register_application(
         skip_automatic_backup=lambda paths, snapshots: should_skip_automatic_bundle_backup(
             snapshots, meter_backup_databases(paths.data_dir)
         ),
+        legacy_restore_database=meter_legacy_restore_database(),
     )
 
 

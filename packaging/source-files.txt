@@ -90,6 +90,7 @@ src/building_manager_mini/db/__init__.py
 src/building_manager_mini/db/backup_bundle.py
 src/building_manager_mini/db/backup_bundle_recovery.py
 src/building_manager_mini/db/backup_bundle_restore.py
+src/building_manager_mini/db/legacy_restore.py
 src/building_manager_mini/db/migrations.py
 src/building_manager_mini/db/recovery.py
 src/building_manager_mini/db/schema.sql
