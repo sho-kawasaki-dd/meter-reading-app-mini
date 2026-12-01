@@ -159,6 +159,30 @@ def unresolved_legacy_staff(
     )
 
 
+def validate_legacy_restore_startup_state(
+    *,
+    common_database_exists: bool,
+    meter_database_schema_version: int | None,
+    legacy_database_exists: bool,
+    restoring_legacy_database: bool,
+) -> None:
+    """旧単体復元を許可する現行 DB 状態か検査する。"""
+    if not common_database_exists:
+        raise LegacyRestorePlanError(
+            "共通 DB がないため旧単体復元を開始できません。共通入口から状態を確認してください。"
+        )
+    if meter_database_schema_version is not None and meter_database_schema_version != 7:
+        raise LegacyRestorePlanError("検針 DB が現行版ではないため旧単体復元を開始できません。")
+    if (
+        meter_database_schema_version is None
+        and legacy_database_exists
+        and not restoring_legacy_database
+    ):
+        raise LegacyRestorePlanError(
+            "旧保存先の検針 DB があるため、その DB を復元元に指定してください。"
+        )
+
+
 def build_legacy_restore_plan(
     context: LegacyRestoreContext, choices: LegacyRestoreChoices
 ) -> LegacyRestorePlan:

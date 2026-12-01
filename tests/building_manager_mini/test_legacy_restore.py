@@ -13,6 +13,7 @@ from building_manager_mini.core.legacy_restore import (
     MatchExistingStaff,
     build_legacy_restore_plan,
     unresolved_legacy_staff,
+    validate_legacy_restore_startup_state,
 )
 from building_manager_mini.core.settings_contracts import Staff
 
@@ -77,6 +78,48 @@ def test_context_rejects_inconsistent_meter_state_and_invalid_timezone() -> None
         _context(meter_database_exists=False, current_series_id=str(uuid4()))
     with pytest.raises(LegacyRestorePlanError, match="タイムゾーンが不正"):
         _context(current_timezone="Not/A_Zone")
+
+
+@pytest.mark.parametrize(
+    (
+        "common_exists",
+        "meter_version",
+        "legacy_exists",
+        "restoring_legacy",
+        "allowed",
+    ),
+    [
+        (True, None, False, False, True),
+        (True, 7, True, False, True),
+        (True, None, True, True, True),
+        (True, None, True, False, False),
+        (False, 7, False, False, False),
+        (True, 6, False, False, False),
+        (False, None, False, False, False),
+    ],
+)
+def test_legacy_restore_startup_state_policy(
+    common_exists: bool,
+    meter_version: int | None,
+    legacy_exists: bool,
+    restoring_legacy: bool,
+    allowed: bool,
+) -> None:
+    if allowed:
+        validate_legacy_restore_startup_state(
+            common_database_exists=common_exists,
+            meter_database_schema_version=meter_version,
+            legacy_database_exists=legacy_exists,
+            restoring_legacy_database=restoring_legacy,
+        )
+    else:
+        with pytest.raises(LegacyRestorePlanError):
+            validate_legacy_restore_startup_state(
+                common_database_exists=common_exists,
+                meter_database_schema_version=meter_version,
+                legacy_database_exists=legacy_exists,
+                restoring_legacy_database=restoring_legacy,
+            )
 
 
 def test_context_rejects_mapping_to_missing_common_staff() -> None:

@@ -41,6 +41,14 @@ class BundleRestoreResult:
     retained_safety_path: Path | None
 
 
+@dataclass(frozen=True, slots=True)
+class LegacyRestoreResult:
+    automatic_backup_path: Path | None
+    retained_safety_path: Path | None
+    series_choice: Literal["same", "separate"]
+    added_staff_count: int
+
+
 @dataclass(slots=True)
 class BackupRestoreSession:
     preview: BundleRestorePreview

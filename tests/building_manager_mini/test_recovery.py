@@ -611,13 +611,51 @@ def test_cancel_refuses_non_initial_migration_and_unknown_safety_file(tmp_path: 
 
     unexpected.unlink()
     record = RecoveryRecord.model_validate_json(pending.read_text(encoding="utf-8"))
-    pending.write_text(
-        record.model_copy(update={"operation_kind": "restore_bundle"}).model_dump_json(),
-        encoding="utf-8",
+    for operation_kind in ("restore_bundle", "restore_legacy"):
+        pending.write_text(
+            record.model_copy(update={"operation_kind": operation_kind}).model_dump_json(),
+            encoding="utf-8",
+        )
+        with pytest.raises(PendingRecoveryError, match="取り消せません"):
+            cancel_unpublished_initial_migration(pending, safety, databases)
+        assert pending.exists()
+
+
+@pytest.mark.parametrize(
+    ("target_ids", "operation_id"),
+    [(("meter-reading",), "8" * 32), (("common", "meter-reading"), "9" * 32)],
+)
+def test_cancel_refuses_legacy_restore_for_each_target_shape(
+    tmp_path: Path, target_ids: tuple[str, ...], operation_id: str
+) -> None:
+    databases = _initial_copy_databases(tmp_path)
+    for identifier, database in databases.items():
+        _create_database(database.path, f"before-{identifier}")
+    pending = tmp_path / "recovery" / "pending.json"
+    safety = tmp_path / "backups" / "safety"
+
+    def create_backup(_snapshots: Mapping[str, Path]) -> Path:
+        destination = tmp_path / "backups" / f"automatic-{operation_id}.zip"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"verified automatic backup")
+        return destination
+
+    prepare_operation(
+        pending,
+        safety,
+        databases,
+        target_ids,
+        operation_id=operation_id,
+        operation_kind="restore_legacy",
+        copy_database=copy_database,
+        create_and_verify_backup=create_backup,
     )
+    mark_operation_applying(pending, safety, databases)
     with pytest.raises(PendingRecoveryError, match="取り消せません"):
         cancel_unpublished_initial_migration(pending, safety, databases)
     assert pending.exists()
+    for identifier, database in databases.items():
+        assert _read_database(database.path) == f"before-{identifier}"
 
 
 def test_process_exit_immediately_after_publishing_record_allows_retry(tmp_path: Path) -> None:
