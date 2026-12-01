@@ -221,6 +221,36 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
             inspect_database_readonly(meter_path.absolute()) as meter,
         ):
             require_correction_staff_in_common(meter, common)
+            series_row = meter.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()
+            series_ids = {
+                str(row[0])
+                for row in common.execute(
+                    "SELECT DISTINCT source_database_id FROM staff_legacy_id_map "
+                    "WHERE source_application = ?",
+                    (_APPLICATION_ID,),
+                )
+            }
+            if series_row is None:
+                if series_ids:
+                    raise ValueError(
+                        "検針 DB に系統 UUID がないため、共通 DB の担当者対応表と一致しません。"
+                    )
+            else:
+                series_id = series_row[0]
+                matching_staff_ids = [
+                    str(row[0])
+                    for row in common.execute(
+                        "SELECT staff_id FROM staff_legacy_id_map "
+                        "WHERE source_application = ? AND source_database_id = ?",
+                        (_APPLICATION_ID, series_id),
+                    )
+                ]
+                if series_ids and series_id not in series_ids:
+                    raise ValueError("検針 DB の系統 UUID が共通 DB の担当者対応表と一致しません。")
+                if len(set(matching_staff_ids)) != len(matching_staff_ids):
+                    raise ValueError("共通 DB の担当者対応表で同じ担当者 UUID が重複しています。")
     except DomainError as error:
         raise ValueError(error.message) from error
 

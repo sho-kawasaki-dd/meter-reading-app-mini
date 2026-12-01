@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from building_manager_mini.core.backup_bundle import inspect_bundle_archive
+from building_manager_mini.core.backup_bundle import BackupBundleError, inspect_bundle_archive
 from building_manager_mini.db.backup_bundle import create_backup_bundle
+from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
 from building_manager_mini.db.migrations import create_database
 from building_manager_mini.paths import AppPaths, ensure_dirs
 from building_manager_mini.startup import register_backup_databases
@@ -23,6 +24,9 @@ from meter_reading_mini.runtime import (
 )
 
 MISSING_STAFF_ID = "22222222-2222-4222-8222-222222222222"
+STAFF_ID = "33333333-3333-4333-8333-333333333333"
+METER_SERIES_ID = "44444444-4444-4444-8444-444444444444"
+COMMON_SERIES_ID = "55555555-5555-4555-8555-555555555555"
 
 
 def _environment(tmp_path: Path) -> AppPaths:
@@ -96,6 +100,88 @@ def test_rejects_meter_database_that_references_staff_missing_from_common(
     assert not destination.exists()
     with pytest.raises(ValueError, match=MISSING_STAFF_ID):
         validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+
+
+def test_restore_candidate_rejects_meter_and_common_with_missing_staff_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _environment(tmp_path)
+    source = tmp_path / "backup.zip"
+    _create(paths, source)
+    monkeypatch.setattr(
+        initial_migration, "list_correction_staff_ids", lambda _connection: [MISSING_STAFF_ID]
+    )
+    databases = register_backup_databases(
+        paths,
+        meter_backup_databases(paths.data_dir),
+    )
+    before = {path: path.read_bytes() for path in (paths.common_db_path, paths.db_path)}
+
+    with pytest.raises(BackupBundleError, match=MISSING_STAFF_ID):
+        prepare_restore_bundle(
+            source,
+            databases,
+            paths.data_dir,
+            business_date_dependencies={"meter-reading": lambda: False},
+            safety_margin_bytes=0,
+            safety_margin_ratio=0,
+        )
+
+    assert {path: path.read_bytes() for path in before} == before
+    assert not list(paths.data_dir.glob(".restore-bundle-*"))
+
+
+def test_rejects_meter_and_common_databases_from_different_series(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        common.execute(
+            "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, '担当A', 1)",
+            (STAFF_ID,),
+        )
+        common.execute(
+            "INSERT INTO staff_legacy_id_map "
+            "(source_application, source_database_id, legacy_staff_id, staff_id) "
+            "VALUES ('meter-reading', ?, 1, ?)",
+            (COMMON_SERIES_ID, STAFF_ID),
+        )
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
+        meter.execute(
+            "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+            (METER_SERIES_ID,),
+        )
+
+    with pytest.raises(ValueError, match="系統 UUID"):
+        validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+
+
+def test_accepts_matching_series_with_other_historical_series_mappings(
+    tmp_path: Path,
+) -> None:
+    paths = _environment(tmp_path)
+    historical_staff_id = "66666666-6666-4666-8666-666666666666"
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        for staff_id, name in ((STAFF_ID, "担当A"), (historical_staff_id, "担当B")):
+            common.execute(
+                "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, ?, 1)",
+                (staff_id, name),
+            )
+        for series_id, staff_id in (
+            (METER_SERIES_ID, STAFF_ID),
+            (COMMON_SERIES_ID, historical_staff_id),
+        ):
+            common.execute(
+                "INSERT INTO staff_legacy_id_map "
+                "(source_application, source_database_id, legacy_staff_id, staff_id) "
+                "VALUES ('meter-reading', ?, 1, ?)",
+                (series_id, staff_id),
+            )
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
+        meter.execute(
+            "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+            (METER_SERIES_ID,),
+        )
+
+    validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
 
 
 def test_candidate_migration_accepts_only_the_current_meter_schema(tmp_path: Path) -> None:

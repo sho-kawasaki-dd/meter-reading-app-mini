@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import re
 import zipfile
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Self
@@ -33,6 +35,29 @@ _ARCHIVE_ERRORS = (
 )
 
 type BundleKind = Literal["user", "automatic"]
+
+
+@dataclass(frozen=True, slots=True)
+class BundleDatabasePreview:
+    database_id: str
+    source_schema_version: int
+    candidate_schema_version: int
+    size: int
+    record_counts: tuple[tuple[str, int], ...]
+    warnings: tuple[str, ...]
+    will_replace: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BundleRestorePreview:
+    kind: BundleKind
+    created_at: str
+    app_version: str
+    databases: tuple[BundleDatabasePreview, ...]
+    replacement_database_ids: tuple[str, ...]
+    preserved_database_ids: tuple[str, ...]
+    will_create_automatic_backup: bool
+    archive_sha256: str
 
 
 class BackupBundleError(CommonSettingsError):
@@ -159,7 +184,7 @@ def parse_manifest(data: bytes) -> BundleManifest:
         raise BackupBundleError(f"manifest が不正です: {error}") from error
 
 
-def inspect_bundle_archive(path: Path) -> BundleManifest:
+def inspect_bundle_archive(path: Path, *, verify_content: bool = True) -> BundleManifest:
     """ZIP の項目と manifest・各 DB の実体 (サイズ・SHA-256) の一致を検査する。"""
     try:
         with zipfile.ZipFile(path) as archive:
@@ -169,10 +194,14 @@ def inspect_bundle_archive(path: Path) -> BundleManifest:
                 raise BackupBundleError("ZIP に同名の項目があります。")
             if any(info.is_dir() for info in infos):
                 raise BackupBundleError("ZIP にディレクトリ項目があります。")
+            if any(_unsafe_archive_name(name) for name in names):
+                raise BackupBundleError("ZIP に絶対パスまたは規定外パスがあります。")
             by_name = {info.filename: info for info in infos}
             manifest_info = by_name.get(MANIFEST_NAME)
             if manifest_info is None:
                 raise BackupBundleError("ZIP に manifest.json がありません。")
+            if manifest_info.flag_bits & 0x1:
+                raise BackupBundleError("暗号化された ZIP は復元できません。")
             if manifest_info.file_size > _MAX_MANIFEST_BYTES:
                 raise BackupBundleError("manifest が大きすぎます。")
             with archive.open(manifest_info) as stream:
@@ -189,12 +218,27 @@ def inspect_bundle_archive(path: Path) -> BundleManifest:
                     raise BackupBundleError(
                         f"DB のサイズが manifest と一致しません: {item.database_id}"
                     )
-                _check_entry_content(archive, info, item)
+                if info.flag_bits & 0x1:
+                    raise BackupBundleError("暗号化された ZIP は復元できません。")
+                if verify_content:
+                    _check_entry_content(archive, info, item)
             return manifest
     except BackupBundleError:
         raise
     except _ARCHIVE_ERRORS as error:
         raise BackupBundleError(f"バックアップ ZIP を検査できません: {error}") from error
+
+
+def _unsafe_archive_name(name: str) -> bool:
+    drive, _tail = ntpath.splitdrive(name)
+    parts = name.replace("\\", "/").split("/")
+    return (
+        "\x00" in name
+        or bool(drive)
+        or name.startswith(("/", "\\"))
+        or "\\" in name
+        or any(part in {".", ".."} for part in parts)
+    )
 
 
 def _check_entry_content(
