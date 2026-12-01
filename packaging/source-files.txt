@@ -85,6 +85,7 @@ src/building_manager_mini/settings_context.py
 src/building_manager_mini/ui/common_settings_dialog.py
 src/building_manager_mini/db/__init__.py
 src/building_manager_mini/db/backup_bundle.py
+src/building_manager_mini/db/backup_bundle_recovery.py
 src/building_manager_mini/db/backup_bundle_restore.py
 src/building_manager_mini/db/migrations.py
 src/building_manager_mini/db/recovery.py
@@ -225,6 +226,7 @@ tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
 tests/building_manager_mini/test_backup_bundle.py
+tests/building_manager_mini/test_backup_bundle_recovery.py
 tests/building_manager_mini/test_backup_bundle_restore.py
 tests/building_manager_mini/test_common_migrations.py
 tests/building_manager_mini/test_common_settings.py

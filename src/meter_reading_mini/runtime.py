@@ -268,6 +268,22 @@ def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
     }
 
 
+def should_skip_automatic_bundle_backup(
+    snapshots: Mapping[str, Path], databases: Mapping[str, BackupDatabase]
+) -> bool:
+    """復元未対応の既知異常状態では自動 ZIP を作らず、安全保全だけを残す。"""
+    meter = snapshots.get(_APPLICATION_ID)
+    if meter is None:
+        return False
+    meter_database = databases.get(_APPLICATION_ID)
+    if meter_database is None:
+        raise ValueError("検針 DB のバックアップ登録がありません。")
+    version = meter_database.read_schema_version(meter)
+    if "common" not in snapshots:
+        return set(snapshots) == {_APPLICATION_ID} and version == SCHEMA_VERSION
+    return 1 <= version <= LEGACY_SCHEMA_VERSION
+
+
 def prepare_meter_common_database(
     paths: AppPaths,
     legacy_database_path: Path | None,

@@ -151,8 +151,14 @@ def _validate_record(
             raise ValueError(f"変更しない DB の保全情報が不正です: {target.database_id}")
     if not any(target.modified for target in record.targets):
         raise ValueError("中断記録に変更対象 DB がありません。")
-    original_database_exists = any(target.modified and target.existed for target in record.targets)
-    if original_database_exists != (record.automatic_backup_path is not None):
+    original_database_exists = any(target.existed for target in record.targets)
+    if not original_database_exists and record.automatic_backup_path is not None:
+        raise ValueError("中断記録の自動保全先が不正です。")
+    if (
+        original_database_exists
+        and record.automatic_backup_path is None
+        and record.operation_kind != "restore_bundle"
+    ):
         raise ValueError("中断記録の自動保全先が不正です。")
     if record.automatic_backup_path is not None:
         automatic_path = Path(record.automatic_backup_path)
@@ -266,12 +272,16 @@ def prepare_operation(
     operation_id: str,
     operation_kind: Literal["initial_migration", "restore_bundle", "restore_legacy"],
     copy_database: Callable[[sqlite3.Connection, Path], None],
-    create_and_verify_backup: Callable[[Mapping[str, Path]], Path],
+    create_and_verify_backup: Callable[[Mapping[str, Path]], Path | None],
 ) -> RecoveryRecord:
     """候補検査・全体ロック取得・全 DB 接続の終了後、現行 DB の変更前に実行する。
 
     自動保全のコールバックは、新しいファイルを確定し復元経路で検査してから返す。
     """
+    safety_directory: Path | None = None
+    safety_files: list[Path] = []
+    safety_directory_created = False
+    pending_written = False
     try:
         pending_path = _absolute_unlinked_path(pending_path)
         target_ids = tuple(target_ids)
@@ -298,17 +308,24 @@ def prepare_operation(
             else:
                 _require_no_sidecars(path)
 
-        if any(existing.values()) and "common" in databases and "common" not in paths:
-            common_path = _absolute_unlinked_path(databases["common"].path)
-            if common_path in paths.values():
-                raise ValueError(f"共通 DB のパスが重複しています: {common_path}")
-            if _exists(common_path):
-                _regular_file(common_path)
-                paths["common"] = common_path
-                existing["common"] = True
+        for identifier, database in databases.items():
+            if identifier in paths:
+                continue
+            if not _IDENTIFIER.fullmatch(identifier):
+                raise ValueError(f"未登録の DB 識別名です: {identifier}")
+            path = _absolute_unlinked_path(database.path)
+            if path in paths.values():
+                raise ValueError(f"登録 DB のパスが重複しています: {path}")
+            if _exists(path):
+                _regular_file(path)
+                paths[identifier] = path
+                existing[identifier] = True
+            else:
+                _require_no_sidecars(path)
 
         safety_directory = _absolute_unlinked_path(safety_root / operation_id)
         safety_directory.mkdir(parents=True, exist_ok=False)
+        safety_directory_created = True
         targets: list[RecoveryTargetRecord] = []
         snapshots: dict[str, Path] = {}
         for identifier, path in paths.items():
@@ -317,6 +334,7 @@ def prepare_operation(
             digest: str | None = None
             if existing[identifier]:
                 safety_path = safety_directory / f"{identifier}.db"
+                safety_files.append(safety_path)
                 with closing(
                     sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, autocommit=True)
                 ) as source:
@@ -349,29 +367,48 @@ def prepare_operation(
             )
 
         automatic_backup_path: Path | None = None
-        if any(existing[identifier] for identifier in target_ids):
+        if any(existing.values()):
             legacy_only = "common" not in snapshots
             if legacy_only:
-                if operation_kind != "initial_migration" or set(snapshots) != {"meter-reading"}:
+                if operation_kind == "restore_bundle" and set(snapshots) == {"meter-reading"}:
+                    with closing(
+                        sqlite3.connect(
+                            f"{snapshots['meter-reading'].as_uri()}?mode=ro",
+                            uri=True,
+                            autocommit=True,
+                        )
+                    ) as current:
+                        version = current.execute("PRAGMA user_version").fetchone()
+                    if version != (7,):
+                        raise ValueError(
+                            "共通 DB がない復元で自動保全を省略できるのは検針 v7 のみです。"
+                        )
+                elif operation_kind != "initial_migration" or set(snapshots) != {"meter-reading"}:
                     raise ValueError("共通 DB のない環境では旧検針 DB の初回移行のみ保全できます。")
-                with closing(
-                    sqlite3.connect(
-                        f"{snapshots['meter-reading'].as_uri()}?mode=ro",
-                        uri=True,
-                        autocommit=True,
-                    )
-                ) as legacy:
-                    version = legacy.execute("PRAGMA user_version").fetchone()
-                if version is None or not 1 <= version[0] <= 6:
-                    raise ValueError("単体で自動保全できるのは旧検針 DB v1～v6 のみです。")
-            automatic_backup_path = _absolute_unlinked_path(create_and_verify_backup(snapshots))
-            if automatic_backup_path.parent != _absolute_unlinked_path(safety_root.parent):
-                raise ValueError("自動保全先がバックアップ保存先ではありません。")
-            if automatic_backup_path.suffix.lower() != (".db" if legacy_only else ".zip"):
-                raise ValueError("自動保全先の形式が不正です。")
-            _regular_file(automatic_backup_path)
-            with automatic_backup_path.open("r+b") as backup:
-                os.fsync(backup.fileno())
+                else:
+                    with closing(
+                        sqlite3.connect(
+                            f"{snapshots['meter-reading'].as_uri()}?mode=ro",
+                            uri=True,
+                            autocommit=True,
+                        )
+                    ) as legacy:
+                        version = legacy.execute("PRAGMA user_version").fetchone()
+                    if version is None or not 1 <= version[0] <= 6:
+                        raise ValueError("単体で自動保全できるのは旧検針 DB v1～v6 のみです。")
+            created_backup = create_and_verify_backup(snapshots)
+            if created_backup is None:
+                if operation_kind != "restore_bundle":
+                    raise ValueError("自動保全を省略できる操作ではありません。")
+            else:
+                automatic_backup_path = _absolute_unlinked_path(created_backup)
+                if automatic_backup_path.parent != _absolute_unlinked_path(safety_root.parent):
+                    raise ValueError("自動保全先がバックアップ保存先ではありません。")
+                if automatic_backup_path.suffix.lower() != (".db" if legacy_only else ".zip"):
+                    raise ValueError("自動保全先の形式が不正です。")
+                _regular_file(automatic_backup_path)
+                with automatic_backup_path.open("r+b") as backup:
+                    os.fsync(backup.fileno())
 
         record = RecoveryRecord(
             format_version=1,
@@ -393,8 +430,25 @@ def prepare_operation(
                     raise ValueError(f"保全データが処理中に変更されました: {snapshot_path}")
 
         _write_record_atomically(pending_path, record, replace_existing=False)
+        pending_written = True
         return record
     except (OSError, ValueError, sqlite3.Error, CommonSettingsError) as error:
+        if safety_directory is not None and safety_directory_created and not pending_written:
+            for path in safety_files:
+                try:
+                    _remove_regular_if_present(path)
+                except (OSError, ValueError):
+                    logger.warning("未公開の保全ファイルを削除できません: %s", path, exc_info=True)
+            try:
+                safety_directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning(
+                    "未公開の保全ディレクトリを削除できません: %s",
+                    safety_directory,
+                    exc_info=True,
+                )
         raise PendingRecoveryError(
             f"DB 操作の保全を準備できません。\n中断記録: {pending_path}\n"
             f"保全先: {safety_root}\n現行 DB を変更せず、管理者に相談してください。"
@@ -431,24 +485,32 @@ def complete_operation(
             _regular_file(Path(record.automatic_backup_path))
         validate_set()
         pending_path.unlink()
-        for target in record.targets:
-            if target.safety_path is not None:
-                try:
-                    _remove_regular_if_present(Path(target.safety_path))
-                except (OSError, ValueError):
-                    logger.warning(
-                        "完了後の保全ファイルを削除できません: %s",
-                        target.safety_path,
-                        exc_info=True,
-                    )
-        try:
-            safety_directory.rmdir()
-        except OSError:
-            logger.warning(
-                "完了後の保全ディレクトリを削除できません: %s",
-                safety_directory,
-                exc_info=True,
-            )
+        retain_safety = (
+            record.operation_kind == "restore_bundle"
+            and record.automatic_backup_path is None
+            and any(target.existed for target in record.targets)
+        )
+        if retain_safety:
+            logger.info("自動保全 ZIP のない復元のため操作前 DB を保持します: %s", safety_directory)
+        else:
+            for target in record.targets:
+                if target.safety_path is not None:
+                    try:
+                        _remove_regular_if_present(Path(target.safety_path))
+                    except (OSError, ValueError):
+                        logger.warning(
+                            "完了後の保全ファイルを削除できません: %s",
+                            target.safety_path,
+                            exc_info=True,
+                        )
+            try:
+                safety_directory.rmdir()
+            except OSError:
+                logger.warning(
+                    "完了後の保全ディレクトリを削除できません: %s",
+                    safety_directory,
+                    exc_info=True,
+                )
         return True
     except (OSError, ValueError, sqlite3.Error, ValidationError, CommonSettingsError) as error:
         raise PendingRecoveryError(
