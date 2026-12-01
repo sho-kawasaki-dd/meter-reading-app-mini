@@ -22,9 +22,10 @@ from building_manager_mini.core.application_contracts import (
 from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
     BackupRestoreServiceFactory,
-    BackupRestoreSession,
     BundleRestoreFailure,
+    LegacyRestoreResult,
     RestoreDatabaseState,
+    RestoreSession,
 )
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.installation_guard import (
@@ -192,6 +193,12 @@ def _report_startup_error(message: str, *, gui_message: str | None = None) -> No
 
 
 def announce_restart_ready(notice: RestartNotice) -> None:
+    restore_details = ""
+    if notice.series_choice is not None and notice.added_staff_count is not None:
+        series_text = "同じ系統" if notice.series_choice == "same" else "別系統"
+        restore_details = (
+            f"\n系統の扱い: {series_text}\n追加した担当者: {notice.added_staff_count} 名"
+        )
     try:
         signal_restart_ready(notice)
     except OSError as error:
@@ -207,7 +214,8 @@ def announce_restart_ready(notice: RestartNotice) -> None:
                 f"保全バックアップ: {notice.backup_path}"
                 if notice.backup_path is not None
                 else "自動保全バックアップは作成されていません。"
-            ),
+            )
+            + restore_details,
         )
         return
     if notice.backup_path is None:
@@ -222,7 +230,7 @@ def announce_restart_ready(notice: RestartNotice) -> None:
     QMessageBox.information(
         None,
         "復元が完了しました",
-        f"DB を復元し、アプリ選択画面を起動しました。\n{backup_message}",
+        f"DB を復元し、アプリ選択画面を起動しました。\n{backup_message}{restore_details}",
     )
 
 
@@ -319,6 +327,7 @@ def run_host(
     restore_failure: Exception | None = None
     restore_state: RestoreDatabaseState = "unchanged"
     restore_completed = False
+    restore_summary: LegacyRestoreResult | None = None
     try:
         if not registrations:
             raise RuntimeError("起動するアプリの登録がありません。")
@@ -413,9 +422,9 @@ def run_host(
                         set_last_application(resolved_paths.ui_settings_path, application_id)
 
                     host_ref: list[ApplicationHostWindow] = []
-                    pending_bundle_restore: (
-                        tuple[BackupRestoreService, BackupRestoreSession] | None
-                    ) = None
+                    pending_bundle_restore: tuple[BackupRestoreService, RestoreSession] | None = (
+                        None
+                    )
 
                     def report_error(error: Exception) -> None:
                         if host_ref:
@@ -502,6 +511,13 @@ def run_host(
                         service_factory = deps.backup_restore_service_factory
                         if service_factory is None:
                             raise RuntimeError("バックアップ・復元サービスが登録されていません。")
+                        legacy_restore_registrations = tuple(
+                            registration.legacy_restore_database
+                            for registration in registrations
+                            if registration.legacy_restore_database is not None
+                        )
+                        if len(legacy_restore_registrations) > 1:
+                            raise ValueError("旧単体復元の登録は 1 アプリに限られます。")
                         service = service_factory(
                             resolved_paths,
                             backup_databases,
@@ -510,9 +526,15 @@ def run_host(
                             skip_automatic_backup=skip_automatic_backup,
                             validate_set=lambda: validate_recovery_databases(recovery_databases),
                             app_version=deps.app_version or version("building-manager-mini"),
+                            legacy_restore_database=(
+                                legacy_restore_registrations[0]
+                                if legacy_restore_registrations
+                                else None
+                            ),
+                            legacy_database_path=legacy_database_path,
                         )
 
-                        def request_restore(session: BackupRestoreSession) -> None:
+                        def request_restore(session: RestoreSession) -> None:
                             nonlocal pending_bundle_restore
                             if pending_bundle_restore is not None:
                                 service.discard_preview(session)
@@ -695,6 +717,9 @@ def run_host(
                             restore_backup = (
                                 result.automatic_backup_path or result.retained_safety_path
                             )
+                            restore_summary = (
+                                result if isinstance(result, LegacyRestoreResult) else None
+                            )
                             restore_completed = True
                         except Exception as error:
                             restore_failure = error
@@ -723,12 +748,16 @@ def run_host(
             if not restore_completed:
                 return STARTUP_SUCCESS
             try:
-                deps.restart_runner(
-                    resolved_paths,
-                    restore_backup,
-                    launcher=deps.restart_launcher,
-                    timeout=deps.restart_timeout,
-                )
+                restart_kwargs: dict[str, object] = {
+                    "launcher": deps.restart_launcher,
+                    "timeout": deps.restart_timeout,
+                }
+                if restore_summary is not None:
+                    restart_kwargs.update(
+                        series_choice=restore_summary.series_choice,
+                        added_staff_count=restore_summary.added_staff_count,
+                    )
+                deps.restart_runner(resolved_paths, restore_backup, **restart_kwargs)
             except Exception as error:
                 (deps.restart_error_reporter or _show_restart_failure)(error, restore_backup)
                 return STARTUP_FAILURE

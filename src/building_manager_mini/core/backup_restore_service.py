@@ -9,9 +9,11 @@ from uuid import uuid4
 
 from building_manager_mini.core.application_contracts import (
     BackupDatabase,
+    LegacyRestoreDatabase,
     RegisteredDatabase,
 )
 from building_manager_mini.core.backup_bundle import BundleRestorePreview
+from building_manager_mini.core.legacy_restore import LegacyRestorePlan, LegacyRestorePreview
 from building_manager_mini.core.timeutil import utc_now
 from building_manager_mini.paths import AppPaths
 
@@ -19,6 +21,9 @@ type AutomaticBackupSkip = Callable[[Mapping[str, Path]], bool]
 type BusinessDateDependencies = Mapping[str, Callable[[], bool]]
 type BackupCreator = Callable[[Path, str, Callable[[], datetime]], None]
 type RestorePreparer = Callable[[Path, str, Callable[[], datetime]], BackupRestoreSession]
+type LegacyRestorePreparer = Callable[
+    [Path, LegacyRestorePlan, str, Callable[[], datetime]], LegacyRestoreSession
+]
 type RestoreDatabaseState = Literal["unchanged", "rolled_back", "recovery_pending"]
 
 
@@ -63,6 +68,32 @@ class BackupRestoreSession:
         return self._restore()
 
 
+@dataclass(slots=True)
+class LegacyRestoreSession:
+    preview: LegacyRestorePreview
+    operation_id: str
+    _discard: Callable[[], None] = field(repr=False)
+    _restore: Callable[[], LegacyRestoreResult] = field(repr=False)
+
+    def discard(self) -> None:
+        self._discard()
+
+    def apply(self) -> LegacyRestoreResult:
+        return self._restore()
+
+
+class RestoreSession(Protocol):
+    @property
+    def preview(self) -> BundleRestorePreview | LegacyRestorePreview: ...
+
+    @property
+    def operation_id(self) -> str: ...
+
+    def discard(self) -> None: ...
+
+    def apply(self) -> BundleRestoreResult | LegacyRestoreResult: ...
+
+
 class BackupRestoreService:
     def __init__(
         self,
@@ -72,6 +103,7 @@ class BackupRestoreService:
         skip_automatic_backup: AutomaticBackupSkip,
         create_backup: BackupCreator,
         prepare_restore: RestorePreparer,
+        prepare_legacy_restore: LegacyRestorePreparer | None = None,
         app_version: str,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -80,6 +112,7 @@ class BackupRestoreService:
         self._skip_automatic_backup = skip_automatic_backup
         self._create_backup = create_backup
         self._prepare_restore = prepare_restore
+        self._prepare_legacy_restore = prepare_legacy_restore
         self._app_version = app_version
         self._now = now
 
@@ -96,11 +129,16 @@ class BackupRestoreService:
     def prepare_restore(self, source: Path) -> BackupRestoreSession:
         return self._prepare_restore(source, uuid4().hex, self._now)
 
+    def prepare_legacy_restore(self, source: Path, plan: LegacyRestorePlan) -> LegacyRestoreSession:
+        if self._prepare_legacy_restore is None:
+            raise ValueError("旧検針 DB の単体復元は登録されていません。")
+        return self._prepare_legacy_restore(source, plan, uuid4().hex, self._now)
+
     @staticmethod
-    def discard_preview(session: BackupRestoreSession) -> None:
+    def discard_preview(session: RestoreSession) -> None:
         session.discard()
 
-    def automatic_backup_destination(self, session: BackupRestoreSession) -> Path | None:
+    def automatic_backup_destination(self, session: RestoreSession) -> Path | None:
         if not session.preview.will_create_automatic_backup:
             return None
         current_databases = {
@@ -113,7 +151,9 @@ class BackupRestoreService:
         return self._paths.backup_root / f"automatic-{session.operation_id}.zip"
 
     @staticmethod
-    def restore(session: BackupRestoreSession) -> BundleRestoreResult:
+    def restore(
+        session: RestoreSession,
+    ) -> BundleRestoreResult | LegacyRestoreResult:
         return session.apply()
 
 
@@ -128,4 +168,6 @@ class BackupRestoreServiceFactory(Protocol):
         skip_automatic_backup: AutomaticBackupSkip,
         validate_set: Callable[[], None],
         app_version: str,
+        legacy_restore_database: LegacyRestoreDatabase | None = None,
+        legacy_database_path: Path | None = None,
     ) -> BackupRestoreService: ...

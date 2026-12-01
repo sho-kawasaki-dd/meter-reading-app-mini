@@ -20,8 +20,11 @@ from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
     BackupRestoreSession,
     BundleRestoreFailure,
+    LegacyRestoreResult,
+    LegacyRestoreSession,
     RestoreDatabaseState,
 )
+from building_manager_mini.core.legacy_restore import LegacyRestorePlan, LegacyRestorePreview
 from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
 from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
@@ -347,6 +350,35 @@ def test_restart_notice_explains_when_only_safety_snapshot_is_available(
     assert str(notice.backup_path) in messages[0]
 
 
+def test_restart_notice_reports_legacy_restore_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restart_directory = tmp_path / ".meter-reading-restart-test"
+    restart_directory.mkdir()
+    notice = RestartNotice(
+        ready_path=restart_directory / "ready",
+        token="d" * 32,
+        backup_path=tmp_path / "automatic.zip",
+        log_dir=tmp_path / "logs",
+        series_choice="separate",
+        added_staff_count=3,
+    )
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, message: messages.append(message),
+    )
+
+    announce_restart_ready(notice)
+
+    assert len(messages) == 1
+    assert "系統の扱い: 別系統" in messages[0]
+    assert "追加した担当者: 3 名" in messages[0]
+    assert str(notice.backup_path) in messages[0]
+
+
 def test_event_loop_failure_during_restore_uses_host_restore_reporter(
     tmp_path: Path,
     qapp: QApplication,
@@ -435,6 +467,117 @@ def test_event_loop_failure_during_restore_uses_host_restore_reporter(
     assert result == 1
     assert failures == [("unchanged", None, "event-loop-failure")]
     assert events.count("preview.discard") == 1
+
+
+def test_legacy_restore_restarts_with_series_and_staff_summary(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    events: list[str] = []
+    restore_callbacks: list[Callable[[], None]] = []
+    restart_arguments: list[tuple[Path | None, dict[str, object]]] = []
+    page = QWidget()
+    registration = _registration(events, page)
+    original_create_runtime = registration.create_runtime
+
+    def create_runtime(
+        runtime_paths: AppPaths,
+        legacy_path: Path | None,
+        *,
+        open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
+    ) -> ApplicationRuntime:
+        restore_callbacks.append(open_backup_restore)
+        return original_create_runtime(
+            runtime_paths,
+            legacy_path,
+            open_common_settings=open_common_settings,
+            open_backup_restore=open_backup_restore,
+        )
+
+    registration = replace(registration, create_runtime=create_runtime)
+    plan = LegacyRestorePlan(
+        series_choice="separate",
+        source_series_id="00000000-0000-4000-8000-000000000001",
+        staff_matches=(),
+        staff_id_map=(),
+        mapping_additions=(),
+        staff_to_add=(),
+        timezone="Asia/Tokyo",
+        timezone_changed=False,
+        replacement_database_ids=("meter-reading",),
+    )
+    session = LegacyRestoreSession(
+        preview=LegacyRestorePreview(
+            source_schema_version=6,
+            source_sha256="a" * 64,
+            source_timezone="Asia/Tokyo",
+            source_record_counts=(),
+            plan=plan,
+            will_create_automatic_backup=False,
+        ),
+        operation_id="e" * 32,
+        _discard=lambda: None,
+        _restore=lambda: LegacyRestoreResult(
+            automatic_backup_path=None,
+            retained_safety_path=None,
+            series_choice="separate",
+            added_staff_count=2,
+        ),
+    )
+    service = BackupRestoreService(
+        paths,
+        {},
+        skip_automatic_backup=lambda _snapshots: False,
+        create_backup=lambda *_args: None,
+        prepare_restore=lambda *_args: pytest.fail("ZIP 復元は実行しません。"),
+        app_version="0.3.0",
+    )
+
+    def request_legacy_restore(dialog: BackupRestoreDialog) -> int:
+        dialog._request_restore(session)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(BackupRestoreDialog, "exec", request_legacy_restore)
+
+    def run_loop(application: QApplication) -> int:
+        loop = QEventLoop()
+        monkeypatch.setattr(application, "quit", loop.quit)
+        QTimer.singleShot(0, restore_callbacks[0])
+        return loop.exec()
+
+    def restart_runner(_paths: AppPaths, backup: Path | None, **kwargs: object) -> None:
+        restart_arguments.append((backup, kwargs))
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            lock_factory=lambda _path: _Lock(events, "lock"),
+            installation_guard_factory=lambda: _Lock(events, "guard"),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=lambda applications, *, last_application=None: "example",
+            event_loop_runner=run_loop,
+            restart_runner=restart_runner,
+            backup_restore_service_factory=lambda *_args, **_kwargs: service,
+        ),
+    )
+
+    assert result == 0
+    assert len(restart_arguments) == 1
+    backup_path, restart_kwargs = restart_arguments[0]
+    assert backup_path is None
+    assert restart_kwargs == {
+        "launcher": None,
+        "timeout": 30.0,
+        "series_choice": "separate",
+        "added_staff_count": 2,
+    }
 
 
 def test_common_bundle_restore_closes_runtime_before_apply_and_restarts(

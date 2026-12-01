@@ -14,6 +14,10 @@ import pytest
 
 from building_manager_mini.core.application_contracts import LegacyRestoreDatabase
 from building_manager_mini.core.backup_bundle import BackupBundleError
+from building_manager_mini.core.backup_restore_service import (
+    BundleRestoreFailure,
+    LegacyRestoreResult,
+)
 from building_manager_mini.core.legacy_restore import (
     AddNewStaff,
     LegacyRestoreChoices,
@@ -24,6 +28,7 @@ from building_manager_mini.core.legacy_restore import (
     build_legacy_restore_plan,
 )
 from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.core.settings_contracts import Staff
 from building_manager_mini.db.backup_bundle_restore import DiskUsage
 from building_manager_mini.db.legacy_restore import (
     PreparedLegacyRestore,
@@ -33,14 +38,22 @@ from building_manager_mini.db.legacy_restore import (
     _validate_replacement_plan,
     prepare_legacy_restore,
 )
-from building_manager_mini.db.migrations import open_database_readonly as open_common_readonly
-from building_manager_mini.db.recovery import RegisteredDatabase
-from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
+from building_manager_mini.db.migrations import (
+    open_database as open_common_database,
+)
+from building_manager_mini.db.migrations import (
+    open_database_readonly as open_common_readonly,
+)
+from building_manager_mini.db.recovery import RegisteredDatabase, recover_pending
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
+from building_manager_mini.entrypoint import create_backup_restore_service
 from building_manager_mini.paths import AppPaths, ensure_dirs
 from building_manager_mini.startup import (
     StartupDatabaseState,
     inspect_startup_databases,
+    register_backup_databases,
     register_recovery_databases,
+    validate_recovery_databases,
 )
 from meter_reading_mini import initial_migration
 from meter_reading_mini.core.errors import MigrationError
@@ -55,10 +68,12 @@ from meter_reading_mini.initial_migration import (
 )
 from meter_reading_mini.runtime import (
     MeterRuntimeDependencies,
+    meter_backup_databases,
     meter_database_requires_migration,
     meter_legacy_restore_database,
     meter_recovery_databases,
     prepare_meter_common_database,
+    should_skip_automatic_bundle_backup,
     validate_meter_reading_database,
 )
 
@@ -133,6 +148,14 @@ def _write_current_database_files(paths: AppPaths) -> tuple[bytes, bytes]:
 
 def _current_database_files(paths: AppPaths) -> tuple[bytes, bytes]:
     return paths.common_db_path.read_bytes(), paths.db_path.read_bytes()
+
+
+def _database_dump(path: Path) -> tuple[str, ...]:
+    with closing(
+        sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, autocommit=True)
+    ) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        return tuple(connection.iterdump())
 
 
 @pytest.mark.parametrize("version", range(1, 7))
@@ -354,6 +377,25 @@ def _prepare_legacy_restore(
         has_business_date_dependencies=has_business_date_dependencies or (lambda: False),
         skip_automatic_backup=skip_automatic_backup or (lambda _databases: False),
         disk_usage=disk_usage or shutil.disk_usage,
+    )
+
+
+def _legacy_restore_service(paths: AppPaths, legacy_database_path: Path | None = None):
+    recovery_databases = _databases(paths)
+    app_backup_databases = meter_backup_databases(paths.data_dir)
+    backup_databases = register_backup_databases(paths, app_backup_databases)
+    return create_backup_restore_service(
+        paths,
+        backup_databases,
+        recovery_databases,
+        business_date_dependencies={"meter-reading": lambda: False},
+        skip_automatic_backup=lambda snapshots: should_skip_automatic_bundle_backup(
+            snapshots, app_backup_databases
+        ),
+        validate_set=lambda: validate_recovery_databases(recovery_databases),
+        app_version="0.3.0",
+        legacy_restore_database=meter_legacy_restore_database(),
+        legacy_database_path=legacy_database_path,
     )
 
 
@@ -883,6 +925,121 @@ def test_current_root_migration_publishes_pair_and_keeps_standalone_backup(
         )
         is StartupDatabaseState.READY
     )
+
+
+def test_initial_migration_backup_restores_same_series_without_adding_staff(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    migration = _migrate_current(paths)
+    assert migration.automatic_backup_path is not None
+    staff_added_after_migration = Staff(
+        "00000000-0000-4000-8000-000000000099", "移行後の担当", True, ""
+    )
+    with closing(open_common_database(paths.common_db_path)) as common, transaction(common):
+        SQLiteSettingsRepository(common).insert_staff(staff_added_after_migration)
+
+    plan = _legacy_restore_plan(paths, migration.automatic_backup_path, separate=False)
+    assert plan.mapping_additions == ()
+    assert plan.staff_to_add == ()
+    service = _legacy_restore_service(paths)
+    session = service.prepare_legacy_restore(migration.automatic_backup_path, plan)
+
+    result = service.restore(session)
+
+    assert isinstance(result, LegacyRestoreResult)
+    assert result.series_choice == "same"
+    assert result.added_staff_count == 0
+    assert result.automatic_backup_path is not None
+    assert result.automatic_backup_path.suffix == ".zip"
+    with closing(open_common_readonly(paths.common_db_path)) as common:
+        repository = SQLiteSettingsRepository(common)
+        staff = repository.list_staff(include_inactive=True)
+        assert staff_added_after_migration in staff
+        assert len(staff) == 3
+        assert repository.list_legacy_staff_id_map("meter-reading", plan.source_series_id) == dict(
+            plan.staff_id_map
+        )
+    assert migration.automatic_backup_path.is_file()
+    assert not paths.recovery_pending_path.exists()
+
+
+@pytest.mark.parametrize("fail_recovery", [False, True])
+def test_legacy_restore_failure_rolls_back_staff_mapping_and_timezone(
+    tmp_path: Path, fail_recovery: bool
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-separate-series.db"
+    _create_v6_database(source)
+    with closing(sqlite3.connect(source, autocommit=True)) as connection:
+        connection.execute(
+            "UPDATE meter_app_settings SET setting_value = 'Asia/Tokyo' "
+            "WHERE setting_key = 'app.timezone.v1'"
+        )
+    plan = _legacy_restore_plan(paths, source, separate=True)
+    common_before = _database_dump(paths.common_db_path)
+    meter_before = _database_dump(paths.db_path)
+    validation_calls = 0
+
+    def fail_final_validation_once() -> None:
+        nonlocal validation_calls
+        validation_calls += 1
+        if validation_calls == 1:
+            with closing(open_common_readonly(paths.common_db_path)) as common:
+                repository = SQLiteSettingsRepository(common)
+                assert repository.get_timezone() == "Asia/Tokyo"
+                assert len(repository.list_staff(include_inactive=True)) == 4
+                assert repository.list_legacy_staff_id_map(
+                    "meter-reading", plan.source_series_id
+                ) == dict(plan.mapping_additions)
+            raise ValueError("最終整合性検査失敗")
+        if fail_recovery:
+            raise ValueError("復旧時の整合性検査失敗")
+        validate_recovery_databases(_databases(paths))
+
+    recovery_databases = _databases(paths)
+    app_backup_databases = meter_backup_databases(paths.data_dir)
+    backup_databases = register_backup_databases(paths, app_backup_databases)
+    service = create_backup_restore_service(
+        paths,
+        backup_databases,
+        recovery_databases,
+        business_date_dependencies={"meter-reading": lambda: False},
+        skip_automatic_backup=lambda snapshots: should_skip_automatic_bundle_backup(
+            snapshots, app_backup_databases
+        ),
+        validate_set=fail_final_validation_once,
+        app_version="0.3.0",
+        legacy_restore_database=meter_legacy_restore_database(),
+    )
+    session = service.prepare_legacy_restore(source, plan)
+
+    with pytest.raises(BundleRestoreFailure) as failure:
+        service.restore(session)
+
+    assert failure.value.state == ("recovery_pending" if fail_recovery else "rolled_back")
+    failure_backup_path = failure.value.backup_path
+    assert failure_backup_path is not None
+    if fail_recovery:
+        assert paths.recovery_pending_path.is_file()
+        assert failure_backup_path == paths.safety_backup_root / session.operation_id
+        assert (failure_backup_path / "common.db").is_file()
+        assert (failure_backup_path / "meter-reading.db").is_file()
+        assert recover_pending(
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            recovery_databases,
+            validate_set=lambda: validate_recovery_databases(recovery_databases),
+        )
+        assert not failure_backup_path.exists()
+    else:
+        assert not paths.recovery_pending_path.exists()
+        assert failure_backup_path.is_file()
+    assert _database_dump(paths.common_db_path) == common_before
+    assert _database_dump(paths.db_path) == meter_before
 
 
 def test_current_root_migration_checkpoints_wal_before_replacement(tmp_path: Path) -> None:

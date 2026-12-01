@@ -24,6 +24,7 @@ from building_manager_mini.core.backup_bundle import BackupBundleError
 from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
     BackupRestoreSession,
+    RestoreSession,
 )
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 
@@ -35,7 +36,7 @@ class BackupRestoreDialog(QDialog):
         self,
         service: BackupRestoreService,
         *,
-        request_restore: Callable[[BackupRestoreSession], None],
+        request_restore: Callable[[RestoreSession], None],
         restore_only_reason: str | None = None,
         parent: QWidget | None = None,
     ) -> None:

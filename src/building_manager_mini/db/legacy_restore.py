@@ -248,7 +248,12 @@ def prepare_legacy_restore(
         if source_identity_after != source_identity:
             raise BackupBundleError("候補作成中に復元元が変更されました。")
         if current_identities_after != initial_identities:
-            raise BackupBundleError("候補作成中に現行 DB が変更されました。")
+            changed = sorted(
+                identifier
+                for identifier, identity in current_identities_after.items()
+                if identity != initial_identities[identifier]
+            )
+            raise BackupBundleError("候補作成中に現行 DB が変更されました: " + "、".join(changed))
 
         existing_databases = {
             identifier: path

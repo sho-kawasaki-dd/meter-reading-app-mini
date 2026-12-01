@@ -9,6 +9,7 @@ from pathlib import Path
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     BackupDatabase,
+    LegacyRestoreDatabase,
     RegisteredDatabase,
 )
 from building_manager_mini.core.backup_restore_service import (
@@ -17,13 +18,23 @@ from building_manager_mini.core.backup_restore_service import (
     BackupRestoreSession,
     BundleRestoreResult,
     BusinessDateDependencies,
+    LegacyRestoreResult,
+    LegacyRestoreSession,
+)
+from building_manager_mini.core.legacy_restore import (
+    LegacyRestorePlan,
+    validate_legacy_restore_startup_state,
 )
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_recovery import (
     apply_prepared_bundle_restore,
+    apply_prepared_legacy_restore,
     copy_database,
 )
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
+from building_manager_mini.db.legacy_restore import (
+    prepare_legacy_restore as prepare_legacy_restore_candidate,
+)
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.ui.host_runner import HostDependencies, run_host
 
@@ -39,6 +50,8 @@ def create_backup_restore_service(
     skip_automatic_backup: AutomaticBackupSkip,
     validate_set: Callable[[], None],
     app_version: str,
+    legacy_restore_database: LegacyRestoreDatabase | None = None,
+    legacy_database_path: Path | None = None,
 ) -> BackupRestoreService:
     def create_user_backup(destination: Path, version: str, now: Callable[[], datetime]) -> None:
         create_backup_bundle(
@@ -84,12 +97,87 @@ def create_backup_restore_service(
             _restore=restore,
         )
 
+    def prepare_legacy_restore(
+        source: Path,
+        plan: LegacyRestorePlan,
+        operation_id: str,
+        now: Callable[[], datetime],
+    ) -> LegacyRestoreSession:
+        if legacy_restore_database is None:
+            raise ValueError("旧検針 DB の単体復元は登録されていません。")
+        prepared = prepare_legacy_restore_candidate(
+            source,
+            plan,
+            data_root=paths.data_dir,
+            common_database_path=paths.common_db_path,
+            meter_database_path=paths.db_path,
+            meter_restore=legacy_restore_database,
+            has_business_date_dependencies=business_date_dependencies.get(
+                "meter-reading", lambda: None
+            ),
+            skip_automatic_backup=skip_automatic_backup,
+        )
+
+        def revalidate() -> tuple[tuple[str, ...], Mapping[str, Path]]:
+            prepared.verify(source, plan)
+            return plan.replacement_database_ids, prepared.candidate_paths
+
+        def validate_legacy_startup_state(
+            common_exists: bool,
+            meter_version: int | None,
+            legacy_exists: bool,
+            restoring_legacy: bool,
+        ) -> None:
+            validate_legacy_restore_startup_state(
+                common_database_exists=common_exists,
+                meter_database_schema_version=meter_version,
+                legacy_database_exists=legacy_exists,
+                restoring_legacy_database=restoring_legacy,
+            )
+
+        def restore_legacy() -> LegacyRestoreResult:
+            try:
+                return apply_prepared_legacy_restore(
+                    source,
+                    legacy_database_path,
+                    plan.replacement_database_ids,
+                    prepared.candidate_paths,
+                    revalidate,
+                    backup_databases,
+                    recovery_databases,
+                    paths.recovery_pending_path,
+                    paths.safety_backup_root,
+                    paths.backup_root,
+                    paths.data_dir,
+                    operation_id=operation_id,
+                    app_version=app_version,
+                    now=now,
+                    skip_automatic_backup=skip_automatic_backup,
+                    copy_database=copy_database,
+                    validate_startup_state=validate_legacy_startup_state,
+                    validate_set=validate_set,
+                    series_choice=plan.series_choice,
+                    added_staff_count=len(plan.staff_to_add),
+                )
+            finally:
+                prepared.close()
+
+        return LegacyRestoreSession(
+            preview=prepared.preview,
+            operation_id=operation_id,
+            _discard=prepared.close,
+            _restore=restore_legacy,
+        )
+
     return BackupRestoreService(
         paths,
         backup_databases,
         skip_automatic_backup=skip_automatic_backup,
         create_backup=create_user_backup,
         prepare_restore=prepare_restore,
+        prepare_legacy_restore=(
+            prepare_legacy_restore if legacy_restore_database is not None else None
+        ),
         app_version=app_version,
     )
 

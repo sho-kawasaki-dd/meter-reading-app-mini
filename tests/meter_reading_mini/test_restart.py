@@ -95,6 +95,56 @@ def test_restart_accepts_restore_without_an_automatic_backup(tmp_path: Path) -> 
     assert len(notices) == 1
 
 
+def test_restart_transfers_legacy_restore_summary(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    notices: list[restart.RestartNotice] = []
+
+    def launch(command: list[str], *, env: Mapping[str, str]) -> RunningProcess:
+        del command
+        notice = restart.take_restart_notice(dict(env), paths.data_dir)
+        assert notice is not None
+        assert notice.series_choice == "same"
+        assert notice.added_staff_count == 2
+        restart.signal_restart_ready(notice)
+        notices.append(notice)
+        return RunningProcess()
+
+    restart.restart_application(
+        paths,
+        paths.backup_dir / "automatic.zip",
+        launcher=launch,
+        timeout=1,
+        series_choice="same",
+        added_staff_count=2,
+    )
+
+    assert len(notices) == 1
+
+
+@pytest.mark.parametrize(
+    ("series_choice", "added_staff_count"),
+    [(None, 0), ("same", None), ("unknown", 1), ("separate", -1)],
+)
+def test_restart_rejects_invalid_legacy_restore_summary(
+    tmp_path: Path,
+    series_choice: str | None,
+    added_staff_count: int | None,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+
+    with pytest.raises(ValueError, match="完了情報が不正"):
+        restart.restart_application(
+            paths,
+            None,
+            launcher=lambda command, *, env: RunningProcess(),
+            timeout=1,
+            series_choice=series_choice,  # type: ignore[arg-type]
+            added_staff_count=added_staff_count,
+        )
+
+
 def test_frozen_restart_uses_the_executable_and_preserves_the_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
