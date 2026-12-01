@@ -435,17 +435,13 @@ uv run python -m building_manager_mini
 
 ### バックアップ・復元
 
-1. メイン画面の「ファイル」→「バックアップ・復元」を開きます。
-2. 「バックアップを保存」で保存先を選びます。既定名は業務タイムゾーンによる `meter_reading_YYYYMMDD_HHMMSS.db` です。既存ファイルは上書きできないため、別の名前を選んでください。
-3. 復元する場合は復元元を指定し、「復元候補を検査」でスキーマ版・データ件数・警告を確認します。復元元の変更、参照のキャンセル、検査失敗、最終確認のキャンセル後は再検査が必要です。
-4. 「内容を確認して復元」で現行 DB の上書き・自動保全・再起動を確認します。操作とタイマーを停止し、現行 DB を `backups/meter_reading/pre-restore_日時.db` に保全してから置換します。
-5. 新プロセスの起動完了を確認して通知します。再起動を確認できない場合は保全バックアップの場所を案内します。アプリが起動していなければ手動で起動し、必要に応じて保全先を確認してください。
+1. アプリ選択画面の「バックアップ・復元」か、検針画面の「ファイル」→「バックアップ・復元」を開きます。
+2. 「ZIP バックアップを保存」を押し、保存先を選びます。既定名は UTC 時刻の `backup-YYYYMMDD-HHMMSS.zip` です。既存ファイルは上書きされません。ZIP には共通設定 DB と、存在する場合は検針 DB が含まれます。
+3. 復元する場合は ZIP を選択し、「復元候補を検査」でスキーマ版・データ件数・警告・置換対象を確認します。復元元を変更した場合や検査・最終確認を取り消した場合は、再検査が必要です。
+4. 「内容を確認して復元」で DB の置換、自動保全先、再起動を確認します。処理中は各アプリを終了して接続を閉じ、安全保全を確保してから置換します。
+5. `.db` 単体ファイルの復元は現在未対応です。旧検針 DB v1〜v6 の単体復元は後続対応予定です。異常な DB 状態ではバックアップ作成を無効にし、ZIP 復元のみを利用できます。
 
-[バックアップ・復元 Service](src/meter_reading_mini/core/backup_restore_service.py) と
-[復元基盤](src/meter_reading_mini/db/restore.py) は、`sqlite3.Connection.backup()` による
-WAL 内のコミット済みデータを含むバックアップを作成します。BM-Phase 2 の開発中、この入口で復元できるのは共通 DB の担当者参照を照合できる検針 DB v7 の単体ファイルのみです。
-バックアップは専用一時領域で作成し、排他的に予約した保存先へ書き込みます。
-保存先の差替えや予期しない関連ファイルを検出すると中止し、所有不明の関連ファイルを削除しません。
+利用者用 ZIP と自動保全 ZIP は `<データ保存先>/backups/`、安全保全は `<データ保存先>/backups/safety/` に保存されます。DB を開けない異常状態では自動保全 ZIP を作成できない場合があり、その場合は安全保全先が画面に通知されます。
 復元元に空でない WAL がある場合は元 DB と WAL を一時領域へコピーし、読取専用で検査します。
 元 DB の `-shm` は作成・変更せず、空でないロールバックジャーナルがある候補は拒否します。
 [業務整合性検査](src/meter_reading_mini/db/integrity.py) は Decimal 値・結果状態・
@@ -671,6 +667,9 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `src/building_manager_mini/entrypoint.py` | 共通起動・アプリ登録を組み立て |
 | `src/building_manager_mini/launcher.py` | アプリ選択と切替を統括 |
 | `src/building_manager_mini/paths.py` | 全アプリの保存先を解決 |
+| `src/building_manager_mini/core/backup_restore_service.py` | 共通 ZIP バックアップ・復元 Service |
+| `src/building_manager_mini/ui/backup_restore_dialog.py` | 共通バックアップ・復元画面 |
+| `src/building_manager_mini/db/backup_bundle*.py` | ZIP の作成・候補検査・組復元 |
 | `src/meter_reading_mini/app.py` | 検針アプリの起動アダプターを組み立て |
 | `src/meter_reading_mini/config.py` | 共通保存先 API の後方互換 |
 | `src/meter_reading_mini/restart.py` | 実行形態に応じた再起動と起動完了の確認 |
@@ -682,8 +681,6 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `core/aggregation_export_contracts.py` | 全対象集計の出力期間・スナップショットの契約 |
 | `core/aggregation_formulas.py` | 集計式の登録・版管理 |
 | `core/aggregation_json.py` | 全対象の集計スナップショットから JSON を組立 |
-| `core/backup_restore_contracts.py` | バックアップ・復元の契約 |
-| `core/backup_restore_service.py` | バックアップ・復元の操作 |
 | `core/errors.py` | 業務例外の基底型と共通例外 |
 | `core/logging_config.py` | ローテーション付きログの設定 |
 | `core/measurement_definition_service.py` | 測定定義の業務操作・入力検証 |
@@ -716,10 +713,9 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `db/repositories.py` | 標準 `sqlite3` による Repository 実装 |
 | `db/bootstrap_seeds.py` | DB の既定設定の初期投入 |
 | `db/backup.py` | SQLite バックアップ関連処理 |
-| `db/restore.py` | 復元候補の検査・移行・保全・置換 |
 | `ui/single_instance.py` | QLockFile による多重起動防止 |
 | `ui/display_settings.py` | フォント・文字サイズ等の表示設定 |
-| `ui/dialogs/` | 集計 JSON・スマホ検針・PC 直接入力・交換・マスタ管理・設定・バックアップ / 復元のダイアログ |
+| `ui/dialogs/` | 集計 JSON・スマホ検針・PC 直接入力・交換・マスタ管理・設定のダイアログ |
 | `ui/widgets/` | スケジュール編集・マスタ管理・計算条件訂正・集計ダッシュボードの画面部品 |
 | `ui/dialog_placement.py` | ダイアログの画面内配置 |
 | `ui/error_handling.py` | 業務例外・予期しない例外の UI 通知 |

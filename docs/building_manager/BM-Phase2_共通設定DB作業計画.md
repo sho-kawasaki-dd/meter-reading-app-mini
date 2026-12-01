@@ -29,7 +29,7 @@
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
 | ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A〜C 完了。D〜G は未着手。タスクは「PR ③ のタスク」の A〜G) |
+| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A〜D 完了。E〜G は未完了。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
 ### PR #83 で完了済み (コードと対象テストで確認済み)
@@ -99,7 +99,7 @@
 - [x] v6 → v7 の専用移行関数を作る。系統 UUID と旧 ID→UUID 対応表を引数で受け取り、次を 1 トランザクションで行う: `staff_id` の置換、`staff` 表と `app.timezone.v1` の削除、系統 UUID の記録、`user_version` の更新、版別検査。対応表の欠落・不正 UUID・余分な対応は失敗とし、全体をロールバックする。この関数は汎用の `MIGRATIONS` には登録せず、`open_database()` からは呼べないようにする。
 - [x] [open_database](../../src/meter_reading_mini/db/migrations.py) の v1〜v6 自動移行 (`pre-migrate` バックアップを含む) を無効化し、専用の「未移行」例外で DB を変更せずに中止する。②b が一時候補に v1 → v6 の段階移行を適用できるよう、`migrate_schema` と既存の移行ステップは残す。
 - [x] 移行のテストを追加する: v1〜v5 → v6 の既存ステップと v6 → v7 を順に適用した到達スキーマが、新規作成した v7 と一致すること。業務行・`staff_name`・`updated_by`・監査署名が変わらないこと。失敗時にロールバックされること。v1〜v6 を `open_database()` で開いても DB とバックアップ先が変わらないこと。
-- [x] [bootstrap_seeds.py](../../src/meter_reading_mini/db/bootstrap_seeds.py) と [repositories.py](../../src/meter_reading_mini/db/repositories.py) から `app.timezone.v1` の初期投入と参照を削除する。[db/restore.py](../../src/meter_reading_mini/db/restore.py) の旧 `staff` 件数参照は、v7 で意味を持つ値 (訂正記録の担当者参照件数など) へ置き換え、候補表示を合わせて直す。
+- [x] [bootstrap_seeds.py](../../src/meter_reading_mini/db/bootstrap_seeds.py) と [repositories.py](../../src/meter_reading_mini/db/repositories.py) から `app.timezone.v1` の初期投入と参照を削除する。当時の `db/restore.py` にあった旧 `staff` 件数参照は、v7 で意味を持つ値 (訂正記録の担当者参照件数など) へ置き換え、候補表示を合わせて直す。
 - [x] 配布物を更新する: spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に `schema_v6.sql` を追加する。[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の検針 DB 版の期待値を 6 から 7 に変え、#83 から引き継いだ `common.db` の作成確認を追加する。収録一覧の照合テストを通す。
 
 #### B. 担当者・タイムゾーンを共通 DB へ接続する
@@ -219,7 +219,7 @@ E の検証記録 (Windows ローカル): 層境界テスト ([test_contract_bou
 #### A. ZIP 形式と作成 (DB 非公開の処理)
 
 - [x] `building_manager_mini/core` に ZIP 形式の契約を定義する。manifest には形式名、`format_version: 1`、種別 (利用者用／自動保全)、作成時刻 (UTC)、アプリ版、DB ごとの識別名・ZIP 内パス (識別名から決まる固定パス)・スキーマ版・SHA-256・サイズを記録する。manifest は未知キー・重複キーを拒否する厳格なモデルとし、Qt と sqlite3 に依存させない。
-- [x] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にバックアップ対象 DB の拡張点を追加する。内容は識別名・現行パス・スキーマ版の読取、一時コピーでの候補移行と版別検査、業務整合性検査 (Decimal 値・状態と値の対応・交換境界)、共通 DB 候補との DB 間参照検査 (担当者 UUID・系統 UUID・タイムゾーン) とする。検針側は既存の [restore.py](../../src/meter_reading_mini/db/restore.py) の検査と②b の DB 間参照検査を再利用し、組み立て層で提供する。不正な登録を拒否することもテストする。
+- [x] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にバックアップ対象 DB の拡張点を追加する。内容は識別名・現行パス・スキーマ版の読取、一時コピーでの候補移行と版別検査、業務整合性検査 (Decimal 値・状態と値の対応・交換境界)、共通 DB 候補との DB 間参照検査 (担当者 UUID・系統 UUID・タイムゾーン) とする。検針側は当時の `db/restore.py` にあった検査と②b の DB 間参照検査を再利用し、組み立て層で提供する。不正な登録を拒否することもテストする。
 - [x] 共通 `db` に ZIP 作成関数を作る。各 DB を読取専用で開き、`sqlite3.Connection.backup()` で一時ディレクトリへ取得する。続けて単独ファイル化 (`journal_mode = DELETE`)・版別検査・DB 間参照検査を行ってから manifest を作り、`.partial` へ書き込んで `fsync` する。完成した ZIP を B の検査で再検査し、`os.replace` で確定する。共通 DB は必須とし、検針 DB は作成済みの場合だけ収録する。失敗時は `.partial` と一時ファイルを残さず、既存ファイルを上書きしない。
 - [x] ZIP 作成のテストを追加する。確認内容は、2 DB ZIP・共通 DB のみ ZIP の manifest と実体の一致、WAL 内のコミット済みデータが収録されること、各段階 (取得・検査・書込・再検査・確定) の失敗で成果物と `.partial` が残らないこと、作成中に現行 DB が変わらないこと。
 
@@ -251,17 +251,19 @@ C の検証記録 (Windows ローカル): [backup_bundle_recovery.py](../../src/
 
 #### D. 共通のバックアップ・復元画面と入口
 
-- [ ] 共通のバックアップ・復元画面を `building_manager_mini/ui` に作る。ZIP 作成 (既定ファイル名・保存先の選択・成功時の保存先表示) と、ZIP の選択・候補検査・プレビュー・最終確認・復元を備える。最終確認では、置換する DB・自動保全先・再起動することを明示する。処理中は操作を無効にする。
-- [ ] 共通入口 (アプリ選択画面) に画面の入口を追加する。開く前に DB 状態判定を行う。新規環境と移行行では、共通設定画面と同じ手順 (共通 DB の作成、②b の初回移行) を経てから開く。異常行では、異常の内容を表示したうえで ZIP 復元だけを有効にし、作成は無効にする。
-- [ ] 検針の既存入口 (「ファイル」→「バックアップ・復元」) を置き換え、ホストから注入された呼出しで共通画面を開く。検針 UI は共通画面を直接生成しない。未保存編集がある場合は、既存の離脱確認で解決してから開く。
-- [ ] ②a の暫定 v7 単体バックアップ・復元を廃止する。対象は [backup_restore_dialog.py](../../src/meter_reading_mini/ui/dialogs/backup_restore_dialog.py)、[backup_restore_service.py](../../src/meter_reading_mini/core/backup_restore_service.py)、`SQLiteBackupRestoreRepository` の単体の作成・置換経路、`runtime.py` の `restore_requested`・`restore_after_shutdown`、`pre-restore_*.db` への保全とする。検査部分は B の検針検査として再利用する。単体置換で検査を迂回できないこと、`.db` を選ぶと 0 のとおり拒否されることをテストする。
+- [x] 共通のバックアップ・復元画面を `building_manager_mini/ui` に作る。ZIP 作成 (既定ファイル名・保存先の選択・成功時の保存先表示) と、ZIP の選択・候補検査・プレビュー・最終確認・復元を備える。最終確認では、置換する DB・自動保全先・再起動することを明示する。処理中は操作を無効にする。
+- [x] 共通入口 (アプリ選択画面) に画面の入口を追加する。開く前に DB 状態判定を行う。新規環境と移行行では、共通設定画面と同じ手順 (共通 DB の作成、②b の初回移行) を経てから開く。異常行では、異常の内容を表示したうえで ZIP 復元だけを有効にし、作成は無効にする。
+- [x] 検針の既存入口 (「ファイル」→「バックアップ・復元」) を置き換え、ホストから注入された呼出しで共通画面を開く。検針 UI は共通画面を直接生成しない。未保存編集がある場合は、既存の離脱確認で解決してから開く。
+- [x] ②a の暫定 v7 単体バックアップ・復元を廃止する。対象は旧 `src/meter_reading_mini/ui/dialogs/backup_restore_dialog.py`、`src/meter_reading_mini/core/backup_restore_service.py`、`SQLiteBackupRestoreRepository` の単体の作成・置換経路、`runtime.py` の `restore_requested`・`restore_after_shutdown`、`pre-restore_*.db` への保全とする。検査部分は B の検針検査として再利用する。単体置換で検査を迂回できないこと、`.db` を選ぶと 0 のとおり拒否されることをテストする。
+
+D の検証記録 (Windows ローカル): 共通画面を [backup_restore_dialog.py](../../src/building_manager_mini/ui/backup_restore_dialog.py) に実装し、ZIP 作成・候補検査・プレビュー・最終確認・置換対象／自動保全先／再起動の通知と、処理中の操作無効化を追加した。アプリ選択画面と検針メニューの両方から開け、検針側はホスト注入のコールバックと既存の離脱確認だけを使う。画面表示前に共通 DB の準備・初回移行を行い、異常状態では理由を示して ZIP 作成を無効にし、復元候補検査だけを利用可能にする。`.db` は単体復元未対応として拒否する。旧検針単体復元 UI・Service・Repository 接続を削除し、旧専用テストを共通 ZIP 候補検査と新 UI／ホスト経路のテストへ移した。core Service は DB 実装を直接 import せず、[entrypoint.py](../../src/building_manager_mini/entrypoint.py) から DB 操作を注入する。README の操作手順・保存先とモジュール一覧も ZIP 経路に更新した。配布許可リストから削除済みファイルを除外し、`test_distribution_build.py` は 30 件成功。対象 84 件と全テスト 2,114 件が成功し、Windows の `time.tzset()` 非対応による 1 件をスキップ、総合カバレッジ 93%。全体 Ruff・format check、Pyright (0 件) も成功した。Windows exe の手動確認と必須 CI は G に残す。復元後にアプリ選択画面を表示する変更と実入口の中断・失敗試験は E・F に残す。
 
 #### E. 復元後の再起動をアプリ選択画面へ変更する
 
 - [ ] 復元の実行を、イベントループ終了後の共通ホスト ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) へ移す。登録アプリの終了処理で全接続を閉じてから C の反映手順を実行し、成功時は `restart_application` で共通入口を起動する。再起動通知には自動保全 ZIP のパスを渡す。
 - [ ] 再起動後は `restart_target` のアプリを自動で開かず、アプリ選択画面を表示してから完了通知 (自動保全先を含む) を表示する。登録契約の `restart_target` と関連処理・テストは削除する。
 - [ ] 復元失敗・再起動失敗の通知を共通ホストに集約する。通知には現行 DB の状態 (変更なし／巻き戻し済み／復旧待ち) と保全先を含める。異常状態からの復元に成功した後、状態判定が通常起動になることを確認する。
-- [ ] 既存の復元・再起動テスト ([test_app_restore.py](../../tests/meter_reading_mini/test_app_restore.py)・[test_restart.py](../../tests/meter_reading_mini/test_restart.py) 等) を、ZIP とアプリ選択画面を前提に更新・移設する。
+- [ ] 既存の復元・再起動テスト ([test_host_runner.py](../../tests/building_manager_mini/test_host_runner.py)・[test_backup_restore_service.py](../../tests/building_manager_mini/test_backup_restore_service.py)・[test_restart.py](../../tests/meter_reading_mini/test_restart.py) 等) を、ZIP とアプリ選択画面を前提に更新・移設する。
 
 #### F. 中断・失敗時の実入口試験
 
@@ -274,7 +276,7 @@ C の検証記録 (Windows ローカル): [backup_bundle_recovery.py](../../src/
 - [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の復元手順を、共通画面での ZIP 作成・復元、アプリ選択画面への再起動、自動保全 ZIP の確認に更新する。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
-- [ ] [README](../../README.md) のバックアップ・復元の操作説明と保存先を ZIP に合わせて更新する (正本への統合は 3 章の Phase 完了時に行う)。
+- [x] [README](../../README.md) のバックアップ・復元の操作説明と保存先を ZIP に合わせて更新する (正本への統合は 3 章の Phase 完了時に行う)。
 - [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ②-2 (ZIP 部分)・②-3 の復元後再起動・④ を受入条件と照合し、満たした項目にチェックを入れる。
 
@@ -399,7 +401,7 @@ C の検証記録 (Windows ローカル): [backup_bundle_recovery.py](../../src/
 
 ### ④ ZIP の作成・復元を提供する
 
-- [ ] [既存のバックアップ・復元 Service](../../src/meter_reading_mini/core/backup_restore_service.py) の検針検査を再利用する。全体ロックと処理中の書込み禁止により対象 DB の取得間で業務・設定を変更できないようにし、各 DB を `sqlite3.Connection.backup()` で取得する。利用者用 ZIP は共通設定 DB を必須とし、検針 DB が作成済みなら 2 DB、未作成なら共通設定 DB のみを収録する (`format_version: 1`)。ZIP は `manifest.json` と対象 DB のみを収録する。manifest は形式名・`format_version: 1`・種別 (利用者用／自動保全)・作成時刻 UTC・アプリ版・各 DB の識別名・ZIP 内パス・スキーマ版・SHA-256・サイズを記録する。完成した ZIP を再検査してから `.partial` から `os.replace` で確定し、失敗時は不完全な ZIP を成功扱いにしない。
+- [ ] 共通の [バックアップ・復元 Service](../../src/building_manager_mini/core/backup_restore_service.py) と検針 [候補検査登録](../../src/meter_reading_mini/runtime.py) を再利用する。全体ロックと処理中の書込み禁止により対象 DB の取得間で業務・設定を変更できないようにし、各 DB を `sqlite3.Connection.backup()` で取得する。利用者用 ZIP は共通設定 DB を必須とし、検針 DB が作成済みなら 2 DB、未作成なら共通設定 DB のみを収録する (`format_version: 1`)。ZIP は `manifest.json` と対象 DB のみを収録する。manifest は形式名・`format_version: 1`・種別 (利用者用／自動保全)・作成時刻 UTC・アプリ版・各 DB の識別名・ZIP 内パス・スキーマ版・SHA-256・サイズを記録する。完成した ZIP を再検査してから `.partial` から `os.replace` で確定し、失敗時は不完全な ZIP を成功扱いにしない。
 - [ ] ZIP の一覧と実体を照合する。`common` 欠落・重複・未知の DB、規定外パス・絶対パス・`..`・ディレクトリ項目、manifest 外のファイル、ハッシュ不一致・サイズ不一致・未対応版は拒否する。展開データは manifest のサイズを上限とし、空き容量は一時展開＋`safety/` 保全＋自動保全 ZIP の見込み合計に安全マージンを加えて `shutil.disk_usage` (テスト時に注入可能) で事前確認する。読取専用検査 → 一時コピーの移行 → 各 DB の業務検査 (数値・状態・交換境界を含む) → 共通担当者参照・タイムゾーンの全件照合 → 対象と保全先の確認 → ②による保全・置換の順を守る。ZIP に含まれない現行 DB (例: 共通 DB のみ ZIP を検針 DB あり環境へ復元) が存在する場合はその DB を置換せず、現行 DB との担当者参照・タイムゾーン整合を置換前に検査して不整合なら拒否する。候補検査・取消では現行 DB を変更しない。
 - [ ] 共通のバックアップ・復元画面で、ZIP と旧 v1〜v6 検針単体の復元を区別して表示する。v7 以降の単体ファイルは拒否する。検針の既存入口から単体置換で検査を迂回できないようにし、復元成功後は保持中の Service・接続を使い回さず共通入口 (アプリ選択画面) から再起動する。復元後の検針画面自動表示からアプリ選択画面への変更は③で行い、完了通知とあわせて検証する。DB 状態判定表の異常行でも、共通入口のバックアップ・復元画面から ZIP の復元だけを実行できる。このとき業務画面・共通設定画面・ZIP 作成は開かない (2026-12-01 利用者確認)。
 

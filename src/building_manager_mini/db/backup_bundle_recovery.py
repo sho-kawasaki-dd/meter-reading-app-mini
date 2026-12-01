@@ -4,7 +4,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import closing, suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -14,6 +14,7 @@ from building_manager_mini.core.backup_bundle import (
     COMMON_DATABASE_ID,
     BackupBundleError,
 )
+from building_manager_mini.core.backup_restore_service import BundleRestoreResult
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_restore import (
     BusinessDateDependencies,
@@ -38,20 +39,12 @@ class _DatabaseCopier(Protocol):
 type AutomaticBackupSkip = Callable[[Mapping[str, Path]], bool]
 
 
-@dataclass(frozen=True, slots=True)
-class BundleRestoreResult:
-    automatic_backup_path: Path | None
-    retained_safety_path: Path | None
-
-    @property
-    def notification(self) -> str | None:
-        if self.retained_safety_path is None:
-            return None
-        return (
-            "自動保全 ZIP は作成できません。操作前の DB は安全保全先に保持しました。\n"
-            f"保全先: {self.retained_safety_path}\n"
-            "復元可能な一式が必要な場合は、状態を確認してから操作してください。"
-        )
+def copy_database(source: sqlite3.Connection, destination: Path) -> None:
+    with closing(sqlite3.connect(destination, autocommit=True)) as output:
+        source.backup(output)
+        mode = output.execute("PRAGMA journal_mode = DELETE").fetchone()
+        if mode is None or str(mode[0]).lower() != "delete":
+            raise sqlite3.DatabaseError(f"保全 DB を単独ファイルにできません: {destination}")
 
 
 def create_verified_automatic_backup(
