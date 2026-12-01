@@ -52,6 +52,7 @@ class BackupDatabase:
 class LegacyRestoreDatabase:
     """旧単体復元で検針固有の候補作成・移行・DB 間検査を提供する。"""
 
+    read_schema_version: Callable[[Path], int]
     prepare_candidate: Callable[[Path, Path], LegacyRestoreSource]
     migrate_candidate: Callable[[Path, str, Mapping[int, str]], None]
     validate_set: Callable[[Path, Path, str, Mapping[int, str], tuple[int, ...]], None]
@@ -61,6 +62,7 @@ class LegacyRestoreDatabase:
         if not all(
             callable(callback)
             for callback in (
+                self.read_schema_version,
                 self.prepare_candidate,
                 self.migrate_candidate,
                 self.validate_set,

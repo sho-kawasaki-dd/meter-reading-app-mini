@@ -12,8 +12,16 @@ from building_manager_mini.core.application_contracts import (
     LegacyRestoreDatabase,
     RegisteredDatabase,
 )
-from building_manager_mini.core.backup_bundle import BundleRestorePreview
-from building_manager_mini.core.legacy_restore import LegacyRestorePlan, LegacyRestorePreview
+from building_manager_mini.core.backup_bundle import (
+    BackupBundleError,
+    BundleRestorePreview,
+    classify_restore_source,
+)
+from building_manager_mini.core.legacy_restore import (
+    LegacyRestoreContext,
+    LegacyRestorePlan,
+    LegacyRestorePreview,
+)
 from building_manager_mini.core.timeutil import utc_now
 from building_manager_mini.paths import AppPaths
 
@@ -24,6 +32,7 @@ type RestorePreparer = Callable[[Path, str, Callable[[], datetime]], BackupResto
 type LegacyRestorePreparer = Callable[
     [Path, LegacyRestorePlan, str, Callable[[], datetime]], LegacyRestoreSession
 ]
+type LegacyRestoreInspector = Callable[[Path], LegacyRestoreContext]
 type RestoreDatabaseState = Literal["unchanged", "rolled_back", "recovery_pending"]
 
 
@@ -104,6 +113,8 @@ class BackupRestoreService:
         create_backup: BackupCreator,
         prepare_restore: RestorePreparer,
         prepare_legacy_restore: LegacyRestorePreparer | None = None,
+        inspect_legacy_restore: LegacyRestoreInspector | None = None,
+        read_legacy_schema_version: Callable[[Path], int] | None = None,
         app_version: str,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -113,6 +124,8 @@ class BackupRestoreService:
         self._create_backup = create_backup
         self._prepare_restore = prepare_restore
         self._prepare_legacy_restore = prepare_legacy_restore
+        self._inspect_legacy_restore = inspect_legacy_restore
+        self._read_legacy_schema_version = read_legacy_schema_version
         self._app_version = app_version
         self._now = now
 
@@ -133,6 +146,18 @@ class BackupRestoreService:
         if self._prepare_legacy_restore is None:
             raise ValueError("旧検針 DB の単体復元は登録されていません。")
         return self._prepare_legacy_restore(source, plan, uuid4().hex, self._now)
+
+    def inspect_legacy_restore_source(self, source: Path) -> LegacyRestoreContext:
+        if self._inspect_legacy_restore is None or self._read_legacy_schema_version is None:
+            raise ValueError("旧検針 DB の単体復元は登録されていません。")
+        if classify_restore_source(source) != "legacy_database":
+            raise BackupBundleError("旧単体復元には SQLite の .db ファイルを指定してください。")
+        version = self._read_legacy_schema_version(source)
+        if version >= 7:
+            raise BackupBundleError("単体復元の対象外です。v7 以降は ZIP を使用してください。")
+        if not 1 <= version <= 6:
+            raise BackupBundleError(f"単体復元の対象外です。未対応のスキーマ版です: v{version}")
+        return self._inspect_legacy_restore(source)
 
     @staticmethod
     def discard_preview(session: RestoreSession) -> None:

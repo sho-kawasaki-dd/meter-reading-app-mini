@@ -111,6 +111,15 @@ def _create_v6_database(path: Path) -> None:
         )
 
 
+def test_legacy_restore_registration_reads_v6_version_before_schema_validation(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "legacy-v6.db"
+    _create_v6_database(source)
+
+    assert meter_legacy_restore_database().read_schema_version(source) == 6
+
+
 def _create_legacy_version(path: Path, version: int) -> None:
     with closing(sqlite3.connect(path, autocommit=True)) as connection:
         for definition in (

@@ -199,6 +199,14 @@ def _read_meter_schema_version(path: Path) -> int:
         return _inspect_meter_schema(connection)
 
 
+def _read_legacy_meter_schema_version(path: Path) -> int:
+    with closing(connect_readonly(path)) as connection:
+        version_row = connection.execute("PRAGMA user_version").fetchone()
+    if version_row is None or type(version_row[0]) is not int:
+        raise ValueError("旧検針 DB のスキーマ版を確認できません。")
+    return version_row[0]
+
+
 def migrate_meter_backup_candidate(path: Path) -> None:
     version = _read_meter_schema_version(path)
     if version != SCHEMA_VERSION:
@@ -292,6 +300,7 @@ def read_meter_series_id(path: Path) -> str | None:
 
 def meter_legacy_restore_database() -> LegacyRestoreDatabase:
     return LegacyRestoreDatabase(
+        read_schema_version=_read_legacy_meter_schema_version,
         prepare_candidate=prepare_legacy_meter_restore_source,
         migrate_candidate=migrate_legacy_meter_restore_candidate,
         validate_set=validate_legacy_meter_restore_set,
