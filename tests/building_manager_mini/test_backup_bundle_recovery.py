@@ -1,0 +1,517 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+import zipfile
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from building_manager_mini.core.application_contracts import BackupDatabase
+from building_manager_mini.core.backup_bundle import (
+    MANIFEST_NAME,
+    BackupBundleError,
+    inspect_bundle_archive,
+)
+from building_manager_mini.core.backup_restore_service import BundleRestoreFailure
+from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.db.backup_bundle import create_backup_bundle
+from building_manager_mini.db.backup_bundle_recovery import (
+    BundleRestoreResult,
+    apply_prepared_bundle_restore,
+    create_verified_automatic_backup,
+)
+from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
+from building_manager_mini.db.migrations import (
+    create_database,
+    inspect_database_readonly,
+    open_database,
+    validate_schema,
+)
+from building_manager_mini.db.recovery import RegisteredDatabase
+from building_manager_mini.paths import AppPaths, ensure_dirs
+from building_manager_mini.startup import (
+    StartupDatabaseState,
+    inspect_startup_databases,
+    register_backup_databases,
+)
+from meter_reading_mini.runtime import should_skip_automatic_bundle_backup
+
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def _create_meter_database(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE item (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO item VALUES (?)", (value,))
+        connection.execute("PRAGMA user_version = 7")
+
+
+def _read_meter_database(path: Path) -> str:
+    with closing(sqlite3.connect(path)) as connection:
+        row = connection.execute("SELECT value FROM item").fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def _validate_meter_database(path: Path) -> None:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError("検針 DB の整合性が不正です。")
+        connection.execute("SELECT value FROM item").fetchall()
+        if connection.execute("PRAGMA user_version").fetchone() != (7,):
+            raise ValueError("検針 DB の版が不正です。")
+
+
+def _meter_backup_database(path: Path) -> BackupDatabase:
+    def read_version(candidate: Path) -> int:
+        with closing(sqlite3.connect(candidate)) as connection:
+            row = connection.execute("PRAGMA user_version").fetchone()
+        assert row is not None
+        return int(row[0])
+
+    def migrate_candidate(candidate: Path) -> None:
+        if read_version(candidate) != 7:
+            raise ValueError("未対応版")
+
+    return BackupDatabase(
+        path=path,
+        read_schema_version=read_version,
+        migrate_candidate=migrate_candidate,
+        validate_candidate=_validate_meter_database,
+        validate_against_common=lambda _candidate, _common: None,
+    )
+
+
+def _copy_database(source: sqlite3.Connection, destination: Path) -> None:
+    with closing(sqlite3.connect(destination, autocommit=True)) as target:
+        source.backup(target)
+
+
+def _validate_common(path: Path) -> None:
+    with inspect_database_readonly(path) as connection:
+        validate_schema(connection)
+
+
+def _create_source_bundle(path: Path, databases, ids: tuple[str, ...]) -> None:
+    create_backup_bundle(
+        path,
+        {identifier: databases[identifier] for identifier in ids},
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: NOW,
+    )
+
+
+def _environment(tmp_path: Path):
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    create_database(paths.common_db_path)
+    _create_meter_database(paths.db_path, "現行の検針")
+    backup_databases = register_backup_databases(
+        paths, {"meter-reading": _meter_backup_database(paths.db_path)}
+    )
+    recovery_databases = {
+        "common": RegisteredDatabase(paths.common_db_path, _validate_common),
+        "meter-reading": RegisteredDatabase(paths.db_path, _validate_meter_database),
+    }
+    return paths, backup_databases, recovery_databases
+
+
+def _prepare(path: Path, databases, data_root: Path):
+    return prepare_restore_bundle(
+        path,
+        databases,
+        data_root,
+        business_date_dependencies={"meter-reading": lambda: False},
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    )
+
+
+def test_automatic_bundle_is_verified_through_restore_candidate_path(tmp_path: Path) -> None:
+    paths, databases, _ = _environment(tmp_path)
+    snapshots = {
+        "common": tmp_path / "common-snapshot.db",
+        "meter-reading": tmp_path / "meter-snapshot.db",
+    }
+    for identifier, snapshot in snapshots.items():
+        with (
+            closing(sqlite3.connect(databases[identifier].path)) as source,
+            closing(sqlite3.connect(snapshot)) as target,
+        ):
+            source.backup(target)
+
+    destination = create_verified_automatic_backup(
+        snapshots,
+        databases,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="a" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        skip=lambda _snapshots: False,
+    )
+
+    assert destination is not None
+    assert destination == paths.backup_root / f"automatic-{'a' * 32}.zip"
+    manifest = inspect_bundle_archive(destination)
+    assert manifest.kind == "automatic"
+    assert {item.database_id for item in manifest.databases} == set(snapshots)
+    with _prepare(destination, databases, paths.data_dir) as prepared:
+        assert prepared.preview.replacement_database_ids == ("common", "meter-reading")
+    with zipfile.ZipFile(destination) as archive:
+        assert MANIFEST_NAME in archive.namelist()
+
+
+def test_automatic_bundle_verification_failure_removes_published_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, databases, _ = _environment(tmp_path)
+    snapshots = {
+        "common": tmp_path / "common-snapshot.db",
+        "meter-reading": tmp_path / "meter-snapshot.db",
+    }
+    for identifier, snapshot in snapshots.items():
+        with (
+            closing(sqlite3.connect(databases[identifier].path)) as source,
+            closing(sqlite3.connect(snapshot)) as target,
+        ):
+            source.backup(target)
+
+    import building_manager_mini.db.backup_bundle_recovery as recovery_module
+
+    monkeypatch.setattr(
+        recovery_module,
+        "prepare_restore_bundle",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(BackupBundleError("復元検査失敗")),
+    )
+    destination = paths.backup_root / f"automatic-{'b' * 32}.zip"
+    with pytest.raises(BackupBundleError, match="復元検査失敗"):
+        create_verified_automatic_backup(
+            snapshots,
+            databases,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="b" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            skip=lambda _snapshots: False,
+        )
+    assert not destination.exists()
+
+
+def test_automatic_bundle_can_be_omitted_by_anomaly_policy(tmp_path: Path) -> None:
+    paths, databases, _ = _environment(tmp_path)
+    result = create_verified_automatic_backup(
+        {"meter-reading": paths.db_path},
+        databases,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="1" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        skip=lambda _snapshots: True,
+    )
+
+    assert result is None
+    assert not (paths.backup_root / f"automatic-{'1' * 32}.zip").exists()
+
+
+def test_meter_policy_skips_only_the_two_confirmed_unrestorable_states(
+    tmp_path: Path,
+) -> None:
+    meter_path = tmp_path / "meter.db"
+    _create_meter_database(meter_path, "検針")
+    meter = _meter_backup_database(meter_path)
+    common = BackupDatabase(
+        path=tmp_path / "common.db",
+        read_schema_version=lambda _path: 1,
+        migrate_candidate=lambda _path: None,
+        validate_candidate=lambda _path: None,
+        validate_against_common=lambda _candidate, _common: None,
+    )
+
+    assert should_skip_automatic_bundle_backup(
+        {"meter-reading": meter_path}, {"meter-reading": meter}
+    )
+    assert not should_skip_automatic_bundle_backup(
+        {"common": tmp_path / "common.db", "meter-reading": meter_path},
+        {"common": common, "meter-reading": meter},
+    )
+
+    with closing(sqlite3.connect(meter_path)) as connection:
+        connection.execute("PRAGMA user_version = 6")
+        connection.commit()
+    assert should_skip_automatic_bundle_backup(
+        {"common": tmp_path / "common.db", "meter-reading": meter_path},
+        {"common": common, "meter-reading": meter},
+    )
+
+
+def test_bundle_restore_snapshots_all_databases_and_can_be_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, databases, ("common", "meter-reading"))
+    with closing(open_database(paths.common_db_path)) as connection:
+        connection.execute(
+            "UPDATE common_settings SET timezone = 'America/New_York' WHERE singleton = 1"
+        )
+    with closing(sqlite3.connect(paths.db_path)) as connection:
+        connection.execute("UPDATE item SET value = '操作前の検針'")
+        connection.commit()
+    prepared = _prepare(source, databases, paths.data_dir)
+    before_timezone = _common_timezone(paths.common_db_path)
+    before_meter = _read_meter_database(paths.db_path)
+    pending = paths.recovery_pending_path
+    safety_root = paths.safety_backup_root
+    replace = os.replace
+    failed = False
+
+    def fail_meter_once(source_path, destination_path) -> None:
+        nonlocal failed
+        if Path(destination_path) == paths.db_path and not failed:
+            failed = True
+            raise OSError("検針 DB 置換の失敗")
+        replace(source_path, destination_path)
+
+    monkeypatch.setattr(
+        "building_manager_mini.db.backup_bundle_recovery.os.replace", fail_meter_once
+    )
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    with pytest.raises(BundleRestoreFailure, match="検針 DB 置換") as failure:
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            pending,
+            safety_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="c" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies={"meter-reading": lambda: False},
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == paths.backup_root / f"automatic-{'c' * 32}.zip"
+    assert failed
+    assert not pending.exists()
+    assert not (safety_root / ("c" * 32)).exists()
+    assert _common_timezone(paths.common_db_path) == before_timezone
+    assert _read_meter_database(paths.db_path) == before_meter
+    automatic_backup = paths.backup_root / f"automatic-{'c' * 32}.zip"
+    assert inspect_bundle_archive(automatic_backup).kind == "automatic"
+
+
+def test_bundle_restore_rolls_back_after_final_set_validation_failure(tmp_path: Path) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, databases, ("common", "meter-reading"))
+    with closing(open_database(paths.common_db_path)) as connection:
+        connection.execute(
+            "UPDATE common_settings SET timezone = 'America/New_York' WHERE singleton = 1"
+        )
+    with closing(sqlite3.connect(paths.db_path)) as connection:
+        connection.execute("UPDATE item SET value = '操作前の検針'")
+        connection.commit()
+    before_timezone = _common_timezone(paths.common_db_path)
+    before_meter = _read_meter_database(paths.db_path)
+    calls = 0
+
+    def validate_set() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("DB 間の最終検査に失敗しました")
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    with pytest.raises(BundleRestoreFailure, match="完了検査") as failure:
+        apply_prepared_bundle_restore(
+            _prepare(source, databases, paths.data_dir),
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="9" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies={"meter-reading": lambda: False},
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == paths.backup_root / f"automatic-{'9' * 32}.zip"
+    assert calls == 2
+    assert not paths.recovery_pending_path.exists()
+    assert not (paths.safety_backup_root / ("9" * 32)).exists()
+    assert _common_timezone(paths.common_db_path) == before_timezone
+    assert _read_meter_database(paths.db_path) == before_meter
+
+
+def test_bundle_restore_reports_pending_when_rollback_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, databases, ("common", "meter-reading"))
+    prepared = _prepare(source, databases, paths.data_dir)
+
+    import building_manager_mini.db.backup_bundle_recovery as recovery_module
+
+    monkeypatch.setattr(
+        recovery_module,
+        "recover_pending",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PendingRecoveryError("復旧失敗")),
+    )
+    replace = os.replace
+
+    def fail_meter_replace(source_path, destination_path) -> None:
+        if Path(destination_path) == paths.db_path:
+            raise OSError("検針 DB 置換の失敗")
+        replace(source_path, destination_path)
+
+    monkeypatch.setattr(recovery_module.os, "replace", fail_meter_replace)
+    with pytest.raises(BundleRestoreFailure, match="復旧処理にも失敗") as failure:
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="8" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies={"meter-reading": lambda: False},
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=lambda: None,
+        )
+
+    assert failure.value.state == "recovery_pending"
+    backup_path = failure.value.backup_path
+    assert backup_path == paths.safety_backup_root / ("8" * 32)
+    assert backup_path is not None
+    assert paths.recovery_pending_path.is_file()
+    assert backup_path.joinpath("common.db").is_file()
+
+
+def test_successful_bundle_restore_returns_automatic_backup_location(tmp_path: Path) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, databases, ("common", "meter-reading"))
+    prepared = _prepare(source, databases, paths.data_dir)
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    result = apply_prepared_bundle_restore(
+        prepared,
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="2" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        business_date_dependencies={"meter-reading": lambda: False},
+        skip_automatic_backup=lambda _snapshots: False,
+        copy_database=_copy_database,
+        validate_set=validate_set,
+    )
+
+    expected_backup = paths.backup_root / f"automatic-{'2' * 32}.zip"
+    assert result.automatic_backup_path == expected_backup
+    assert result.retained_safety_path is None
+    assert expected_backup.is_file()
+    assert not (paths.safety_backup_root / ("2" * 32)).exists()
+    assert not paths.recovery_pending_path.exists()
+
+
+def test_meter_only_restore_retains_safety_snapshot_and_returns_notice(
+    tmp_path: Path,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    paths.common_db_path.unlink()
+    source_paths = AppPaths.from_root(tmp_path / "source")
+    ensure_dirs(source_paths)
+    create_database(source_paths.common_db_path)
+    _create_meter_database(source_paths.db_path, "復元候補")
+    source_databases = register_backup_databases(
+        source_paths, {"meter-reading": _meter_backup_database(source_paths.db_path)}
+    )
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, source_databases, ("common", "meter-reading"))
+    prepared = _prepare(source, databases, paths.data_dir)
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    result = apply_prepared_bundle_restore(
+        prepared,
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="f" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        business_date_dependencies={"meter-reading": lambda: False},
+        skip_automatic_backup=lambda snapshots: should_skip_automatic_bundle_backup(
+            snapshots, databases
+        ),
+        copy_database=_copy_database,
+        validate_set=validate_set,
+    )
+
+    assert isinstance(result, BundleRestoreResult)
+    assert result.automatic_backup_path is None
+    expected_safety = paths.safety_backup_root / ("f" * 32)
+    assert result.retained_safety_path == expected_safety
+    assert expected_safety.joinpath("meter-reading.db").exists()
+    assert not paths.recovery_pending_path.exists()
+    assert _read_meter_database(paths.db_path) == "復元候補"
+    assert (
+        inspect_startup_databases(
+            paths,
+            None,
+            meter_requires_migration=lambda _path: False,
+        )
+        == StartupDatabaseState.READY
+    )
+
+
+def _common_timezone(path: Path) -> str:
+    with inspect_database_readonly(path) as connection:
+        row = connection.execute(
+            "SELECT timezone FROM common_settings WHERE singleton = 1"
+        ).fetchone()
+    assert row is not None
+    return str(row[0])

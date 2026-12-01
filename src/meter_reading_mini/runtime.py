@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Protocol
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QApplication, QMainWindow
 
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     ApplicationRuntime,
+    BackupDatabase,
     confirm_registered_leave,
     open_registered_screen,
     shutdown_registered_application,
@@ -42,12 +43,8 @@ from meter_reading_mini.app_context import (
     build_common_timezone_provider,
     create_app_context,
 )
-from meter_reading_mini.core.backup_restore_contracts import RestoreResult
-from meter_reading_mini.core.backup_restore_service import BackupRestoreService
 from meter_reading_mini.core.errors import (
     DomainError,
-    InvalidBackupError,
-    RestoreError,
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.backup import check_sqlite_integrity
@@ -63,8 +60,11 @@ from meter_reading_mini.db.migrations import (
     open_database,
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
-from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
-from meter_reading_mini.initial_migration import APPLICATION_ID, run_initial_migration
+from meter_reading_mini.initial_migration import (
+    APPLICATION_ID,
+    require_correction_staff_in_common,
+    run_initial_migration,
+)
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
     apply_display_settings,
@@ -179,7 +179,6 @@ class MeterRuntimeDependencies:
     recovery_handler: RecoveryHandler = recover_pending
     display_settings_loader: Callable[[Path], DisplaySettings] = load_display_settings
     display_settings_applier: Callable[[DisplaySettings], None] = apply_display_settings
-    backup_service_factory: Callable[..., BackupRestoreService] = BackupRestoreService
     startup_error_notifier: StartupErrorNotifier | None = None
     legacy_lock_factory: LockFactory = SingleInstanceLock
     legacy_copy_confirmer: Callable[[Path], bool] = confirm_legacy_copy
@@ -189,6 +188,94 @@ class MeterRuntimeDependencies:
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
     return {_APPLICATION_ID: RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+
+
+def _read_meter_schema_version(path: Path) -> int:
+    with closing(connect_readonly(path)) as connection:
+        return _inspect_meter_schema(connection)
+
+
+def migrate_meter_backup_candidate(path: Path) -> None:
+    version = _read_meter_schema_version(path)
+    if version != SCHEMA_VERSION:
+        raise ValueError(
+            f"ZIP で収録・復元できる検針 DB はスキーマ版 {SCHEMA_VERSION} のみです: {version}"
+        )
+
+
+def validate_meter_backup_candidate(path: Path) -> None:
+    migrate_meter_backup_candidate(path)
+    validate_meter_reading_database(path)
+
+
+def validate_meter_backup_against_common(meter_path: Path, common_path: Path) -> None:
+    try:
+        with (
+            inspect_database_readonly(common_path.absolute()) as common,
+            inspect_database_readonly(meter_path.absolute()) as meter,
+        ):
+            require_correction_staff_in_common(meter, common)
+            series_row = meter.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()
+            series_ids = {
+                str(row[0])
+                for row in common.execute(
+                    "SELECT DISTINCT source_database_id FROM staff_legacy_id_map "
+                    "WHERE source_application = ?",
+                    (_APPLICATION_ID,),
+                )
+            }
+            if series_row is None:
+                if series_ids:
+                    raise ValueError(
+                        "検針 DB に系統 UUID がないため、共通 DB の担当者対応表と一致しません。"
+                    )
+            else:
+                series_id = series_row[0]
+                matching_staff_ids = [
+                    str(row[0])
+                    for row in common.execute(
+                        "SELECT staff_id FROM staff_legacy_id_map "
+                        "WHERE source_application = ? AND source_database_id = ?",
+                        (_APPLICATION_ID, series_id),
+                    )
+                ]
+                if series_ids and series_id not in series_ids:
+                    raise ValueError("検針 DB の系統 UUID が共通 DB の担当者対応表と一致しません。")
+                if len(set(matching_staff_ids)) != len(matching_staff_ids):
+                    raise ValueError("共通 DB の担当者対応表で同じ担当者 UUID が重複しています。")
+    except DomainError as error:
+        raise ValueError(error.message) from error
+
+
+def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
+    paths = AppPaths.from_root(data_root)
+    return {
+        _APPLICATION_ID: BackupDatabase(
+            path=paths.db_path,
+            read_schema_version=_read_meter_schema_version,
+            migrate_candidate=migrate_meter_backup_candidate,
+            validate_candidate=validate_meter_backup_candidate,
+            validate_against_common=validate_meter_backup_against_common,
+        )
+    }
+
+
+def should_skip_automatic_bundle_backup(
+    snapshots: Mapping[str, Path], databases: Mapping[str, BackupDatabase]
+) -> bool:
+    """復元未対応の既知異常状態では自動 ZIP を作らず、安全保全だけを残す。"""
+    meter = snapshots.get(_APPLICATION_ID)
+    if meter is None:
+        return False
+    meter_database = databases.get(_APPLICATION_ID)
+    if meter_database is None:
+        raise ValueError("検針 DB のバックアップ登録がありません。")
+    version = meter_database.read_schema_version(meter)
+    if "common" not in snapshots:
+        return set(snapshots) == {_APPLICATION_ID} and version == SCHEMA_VERSION
+    return 1 <= version <= LEGACY_SCHEMA_VERSION
 
 
 def prepare_meter_common_database(
@@ -218,60 +305,6 @@ def prepare_meter_common_database(
     )
 
 
-def _restore_backup_path(error: BaseException) -> Path | None:
-    if isinstance(error, RestoreError) and error.backup_path is not None:
-        return error.backup_path
-    if isinstance(error, BaseExceptionGroup):
-        for nested in error.exceptions:
-            path = _restore_backup_path(nested)
-            if path is not None:
-                return path
-    return None
-
-
-def report_restore_failure(error: Exception) -> None:
-    if isinstance(error, DomainError):
-        detail = error.message
-    elif "イベントループが正常終了しなかったため復元を中止しました" in str(error):
-        detail = str(error)
-    else:
-        logger.error(
-            "復元処理で予期しないエラーが発生しました",
-            exc_info=(type(error), error, error.__traceback__),
-        )
-        detail = "予期しないエラーが発生しました。詳細はログを確認してください。"
-    if (
-        isinstance(error, InvalidBackupError)
-        or (isinstance(error, RestoreError) and error.recovered)
-        or (isinstance(error, RuntimeError) and "イベントループが正常終了" in str(error))
-    ):
-        state = "復元を中止し、現行 DB の置換は行っていません。"
-    else:
-        state = "DB の置換状態を確認してください。"
-    backup_path = _restore_backup_path(error)
-    backup = f"\n保全バックアップ: {backup_path}" if backup_path is not None else ""
-    QMessageBox.critical(
-        None,
-        "復元を完了できません",
-        f"{state}\n{detail}{backup}\nアプリを手動で起動し、必要に応じて保全先を確認してください。",
-    )
-
-
-def report_restart_failure(error: Exception, backup_path: Path) -> None:
-    logger.error(
-        "復元後の再起動を確認できませんでした",
-        exc_info=(type(error), error, error.__traceback__),
-    )
-    QMessageBox.critical(
-        None,
-        "再起動を確認できません",
-        "DB は復元されましたが、アプリの再起動を確認できませんでした。\n"
-        f"保全バックアップ: {backup_path}\n"
-        "アプリが起動していなければ手動で起動してください。"
-        "問題がある場合は保全バックアップを確認してください。",
-    )
-
-
 def register_application(
     runtime_dependencies: MeterRuntimeDependencies | None = None,
     *,
@@ -281,7 +314,6 @@ def register_application(
         recovery_handler=recover_pending,
         display_settings_loader=load_display_settings,
         display_settings_applier=apply_display_settings,
-        backup_service_factory=BackupRestoreService,
     )
 
     def create_runtime(
@@ -289,11 +321,16 @@ def register_application(
         legacy_path: Path | None,
         *,
         open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
     ) -> MeterReadingRuntime:
         if not isinstance(paths, AppPaths):
             raise TypeError("検針アプリの保存先が不正です。")
         return MeterReadingRuntime(
-            paths, legacy_path, dependencies=dependencies, open_common_settings=open_common_settings
+            paths,
+            legacy_path,
+            dependencies=dependencies,
+            open_common_settings=open_common_settings,
+            open_backup_restore=open_backup_restore,
         )
 
     def prepare_settings(paths: AppPaths, legacy_path: Path | None) -> None:
@@ -323,17 +360,18 @@ def register_application(
         application_id=_APPLICATION_ID,
         display_name="検針",
         recovery_databases=meter_recovery_databases,
+        backup_databases=meter_backup_databases,
         create_runtime=create_runtime,
         initialize_application=initialize_application,
         screen_opener=open_registered_screen,
         leave_confirmation=confirm_registered_leave,
         shutdown=shutdown_registered_application,
-        restore_failure_reporter=report_restore_failure,
-        restart_failure_reporter=report_restart_failure,
-        restart_target=True,
         has_business_date_dependencies=has_business_date_dependencies,
         reload_common_settings=reload_settings,
         prepare_common_settings=prepare_settings,
+        skip_automatic_backup=lambda paths, snapshots: should_skip_automatic_bundle_backup(
+            snapshots, meter_backup_databases(paths.data_dir)
+        ),
     )
 
 
@@ -345,15 +383,15 @@ class MeterReadingRuntime(ApplicationRuntime):
         *,
         dependencies: MeterRuntimeDependencies | None = None,
         open_common_settings: Callable[[], None] | None = None,
+        open_backup_restore: Callable[[], None] | None = None,
     ) -> None:
         self.paths = paths
         self.legacy_database_path = legacy_database_path
         self.dependencies = dependencies or MeterRuntimeDependencies()
         self._open_common_settings = open_common_settings
-        self.restore_requested = False
+        self._open_backup_restore = open_backup_restore
         self._resources: ExitStack | None = None
         self._window: QMainWindow | None = None
-        self._backup_service: BackupRestoreService | None = None
         self._connection: sqlite3.Connection | None = None
         self._connection_closed = False
         self._common_connection: sqlite3.Connection | None = None
@@ -410,45 +448,23 @@ class MeterReadingRuntime(ApplicationRuntime):
             else:
                 context.startup_preparation.prepare()
 
-            backup_service: BackupRestoreService | None = None
             application = QApplication.instance()
             if application is None:
                 raise RuntimeError("検針画面を作成できません: QApplication がありません。")
 
-            def request_restore() -> None:
-                if self.restore_requested:
-                    raise RuntimeError("復元の終了処理は既に開始されています。")
-                self.restore_requested = True
-                application.quit()
-
             if self.dependencies.main_window_factory is not None:
                 window = self.dependencies.main_window_factory(context)
             else:
-                backup_service = self.dependencies.backup_service_factory(
-                    SQLiteBackupRestoreRepository(
-                        connection,
-                        self.paths.db_path,
-                        staff_exists=lambda staff_id: (
-                            staff_repository.get_staff(staff_id) is not None
-                        ),
-                    ),
-                    self.paths.backup_dir,
-                    timezone_provider=context.timezone_provider,
-                )
-                resources.callback(backup_service.discard_preview)
                 window = MainWindow(
                     context,
                     database_path=self.paths.db_path,
                     display_settings_path=self.paths.ui_settings_path,
-                    backup_restore_service=backup_service,
-                    backup_directory=self.paths.backup_dir,
-                    request_restore=request_restore,
+                    open_backup_restore=self._open_backup_restore,
                     open_common_settings=self._open_common_settings,
                 )
 
             resources.callback(self._close_window_once)
             self._window = window
-            self._backup_service = backup_service
             self._resources = resources
             return window
         except BaseException:
@@ -465,33 +481,14 @@ class MeterReadingRuntime(ApplicationRuntime):
         if isinstance(self._window, MainWindow):
             self._window.reload_common_settings()
 
-    def shutdown(self, *, allow_restart: bool = True) -> Path | None:
+    def shutdown(self) -> None:
         if self._closed:
-            return None
+            return
         self._closed = True
         resources = self._resources
         self._resources = None
-        if not self.restore_requested:
-            if resources is not None:
-                resources.close()
-            return None
-        if not allow_restart:
-            if resources is not None:
-                resources.close()
-            return None
-        if self._backup_service is None:
-            if resources is not None:
-                resources.close()
-            raise RuntimeError("復元サービスが利用できません。")
-        self._close_window_once()
-        try:
-            result: RestoreResult = self._backup_service.restore_after_shutdown(
-                self._close_connection_once
-            )
-        finally:
-            if resources is not None:
-                resources.close()
-        return result.backup_path
+        if resources is not None:
+            resources.close()
 
     def _close_window_once(self) -> None:
         if self._window_closed or self._window is None:

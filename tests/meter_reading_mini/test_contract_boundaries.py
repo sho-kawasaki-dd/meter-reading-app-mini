@@ -24,7 +24,6 @@ UI_ROOT = PACKAGE_ROOT / "ui"
 CONTRACT_FILES = (
     "aggregation_contracts.py",
     "aggregation_export_contracts.py",
-    "backup_restore_contracts.py",
     "contract_models.py",
     "errors.py",
     "meter_reading_sync_repositories.py",
@@ -35,7 +34,6 @@ CONTRACT_FILES = (
 CONTRACT_MODULES = {
     "meter_reading_mini.core.aggregation_contracts",
     "meter_reading_mini.core.aggregation_export_contracts",
-    "meter_reading_mini.core.backup_restore_contracts",
     "meter_reading_mini.core.contract_models",
     "meter_reading_mini.core.errors",
     "meter_reading_mini.core.meter_reading_sync_repositories",
@@ -67,7 +65,9 @@ def _imported_modules(tree: ast.AST, path: Path) -> list[str]:
             if node.level == 0:
                 module = node.module or ""
                 modules.append(module)
-                if module == "meter_reading_mini":
+                if module == "meter_reading_mini" or _is_module_or_submodule(
+                    module, "building_manager_mini"
+                ):
                     modules.extend(f"{module}.{alias.name}" for alias in node.names)
             else:
                 base_parts = package_parts[: len(package_parts) - node.level + 1]
@@ -125,7 +125,7 @@ def _uses_direct_wall_clock(tree: ast.AST) -> bool:
             normalized = (module_imports[chain[0]], *chain[1:])
         else:
             continue
-        if normalized[-2:] in {("datetime", "now"), ("date", "today")}:
+        if normalized[-2:] in {("datetime", "now"), ("datetime", "utcnow"), ("date", "today")}:
             return True
     return False
 
@@ -151,7 +151,9 @@ def test_core_and_db_do_not_import_pyside6() -> None:
     for path in (*_python_files(CORE_ROOT), *_python_files(DB_ROOT)):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         assert not any(
-            _is_module_or_submodule(module, "PySide6") for module in _imported_modules(tree, path)
+            _is_module_or_submodule(module, qt_module)
+            for module in _imported_modules(tree, path)
+            for qt_module in ("PySide6", "shiboken6")
         ), path
 
 
@@ -173,7 +175,16 @@ def test_application_registration_contract_does_not_import_qt_or_meter_reading()
         assert not _is_module_or_submodule(module, "meter_reading_mini")
 
 
-def test_shared_layers_preserve_dependencies_and_wall_clock_boundary() -> None:
+def test_backup_bundle_format_contract_does_not_import_sqlite_or_qt() -> None:
+    path = BUILDING_MANAGER_ROOT / "core" / "backup_bundle.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for module in _absolute_imported_modules(tree):
+        assert not _is_module_or_submodule(module, "sqlite3")
+        assert not _is_module_or_submodule(module, "PySide6")
+        assert not _is_module_or_submodule(module, "meter_reading_mini")
+
+
+def test_shared_layers_preserve_dependencies() -> None:
     for layer in ("core", "db", "ui"):
         for path in _python_files(BUILDING_MANAGER_ROOT / layer):
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -198,8 +209,6 @@ def test_shared_layers_preserve_dependencies_and_wall_clock_boundary() -> None:
                 else:
                     assert not _is_module_or_submodule(module, "building_manager_mini.db"), path
                     assert not _is_module_or_submodule(module, "sqlite3"), path
-            if layer in {"core", "db"}:
-                assert not _uses_direct_wall_clock(tree), path
 
 
 def test_meter_core_and_db_do_not_import_shared_launcher() -> None:
@@ -232,11 +241,14 @@ def test_ui_does_not_import_database_or_sqlite() -> None:
             assert not _is_module_or_submodule(module, "meter_reading_mini.db"), path
 
 
-def test_meter_ui_opens_common_settings_only_through_host_callback() -> None:
+def test_meter_ui_uses_host_callbacks_for_common_settings_and_backup_restore() -> None:
     forbidden = (
         "building_manager_mini.db",
+        "building_manager_mini.core.backup_bundle",
+        "building_manager_mini.core.backup_restore_service",
         "building_manager_mini.core.settings_service",
         "building_manager_mini.settings_context",
+        "building_manager_mini.ui.backup_restore_dialog",
         "building_manager_mini.ui.common_settings_dialog",
     )
     for path in _python_files(UI_ROOT):
@@ -265,19 +277,12 @@ def test_initial_migration_assembly_does_not_import_ui_or_qt() -> None:
 
 
 def test_direct_wall_clock_access_is_limited_to_timeutil() -> None:
-    allowed_path = CORE_ROOT / "timeutil.py"
-    for path in (
-        *_python_files(CORE_ROOT),
-        *_python_files(DB_ROOT),
-        *_python_files(UI_ROOT),
-        PACKAGE_ROOT / "app.py",
-        PACKAGE_ROOT / "app_context.py",
-        PACKAGE_ROOT / "initial_migration.py",
-    ):
-        if path == allowed_path:
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        assert not _uses_direct_wall_clock(tree), path
+    for package in (PACKAGE_ROOT, BUILDING_MANAGER_ROOT):
+        for path in _python_files(package):
+            if path == package / "core" / "timeutil.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            assert not _uses_direct_wall_clock(tree), path
 
 
 def test_sql_does_not_use_localtime_modifier() -> None:

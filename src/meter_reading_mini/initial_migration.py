@@ -55,6 +55,16 @@ APPLICATION_ID = "meter-reading"
 COMMON_DATABASE_ID = "common"
 
 
+def require_correction_staff_in_common(
+    meter: sqlite3.Connection, common: sqlite3.Connection
+) -> None:
+    """訂正記録が参照する担当者がすべて共通 DB にあることを検査する。"""
+    repo = SQLiteSettingsRepository(common)
+    for staff_id in list_correction_staff_ids(meter):
+        if repo.get_staff(staff_id) is None:
+            raise MigrationError(f"訂正記録の担当者 ID が共通 DB にありません: {staff_id}")
+
+
 @dataclass(frozen=True, slots=True)
 class InitialMigrationCandidates:
     common_path: Path
@@ -73,10 +83,8 @@ class InitialMigrationCandidates:
             reasons = check_business_integrity(meter)
             if reasons:
                 raise MigrationError("検針 DB の業務整合性が不正です: " + "、".join(reasons))
+            require_correction_staff_in_common(meter, common)
             repo = SQLiteSettingsRepository(common)
-            for staff_id in list_correction_staff_ids(meter):
-                if repo.get_staff(staff_id) is None:
-                    raise MigrationError(f"訂正記録の担当者 ID が共通 DB にありません: {staff_id}")
             series_row = meter.execute(
                 "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
             ).fetchone()

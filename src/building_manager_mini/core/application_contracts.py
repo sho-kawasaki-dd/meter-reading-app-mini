@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,12 +15,62 @@ class RegisteredDatabase:
     validate: Callable[[Path], None]
 
 
+_BACKUP_IDENTIFIER = re.compile(r"[a-z][a-z0-9-]*\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class BackupDatabase:
+    """バックアップ ZIP に収録する DB の拡張点。識別名は登録マッピングのキーで表す。
+
+    検査関数は不正な DB に対して ValueError を送出する。
+    """
+
+    path: Path
+    read_schema_version: Callable[[Path], int]
+    # 一時コピー上で現行のスキーマ版へ段階移行する。収録できない版は ValueError で拒否する。
+    migrate_candidate: Callable[[Path], None]
+    # 版別スキーマ検査と業務整合性検査 (Decimal 値・状態と値の対応・交換境界等)。
+    validate_candidate: Callable[[Path], None]
+    # 第 1 引数は検査対象 DB の候補、第 2 引数は共通 DB の候補。担当者・系統の整合を検査する。
+    validate_against_common: Callable[[Path, Path], None]
+
+    def __post_init__(self) -> None:
+        if not all(
+            callable(callback)
+            for callback in (
+                self.read_schema_version,
+                self.migrate_candidate,
+                self.validate_candidate,
+                self.validate_against_common,
+            )
+        ):
+            raise TypeError("バックアップ対象 DB の処理はすべて呼び出し可能である必要があります。")
+
+
+def validate_backup_databases(
+    databases: Mapping[str, object], *, reserved: frozenset[str] = frozenset({"common"})
+) -> None:
+    """アプリが登録したバックアップ対象 DB の識別名・型・パス重複を検査する。"""
+    seen_paths: set[Path] = set()
+    for identifier, database in databases.items():
+        if _BACKUP_IDENTIFIER.fullmatch(identifier) is None:
+            raise ValueError(f"バックアップ対象 DB の識別名が不正です: {identifier}")
+        if identifier in reserved:
+            raise ValueError(f"共通基盤が登録する識別名は使用できません: {identifier}")
+        if not isinstance(database, BackupDatabase):
+            raise TypeError(f"バックアップ対象 DB の登録が不正です: {identifier}")
+        key = database.path.absolute()
+        if key in seen_paths:
+            raise ValueError(f"バックアップ対象 DB のパスが重複しています: {database.path}")
+        seen_paths.add(key)
+
+
 class ApplicationRuntime(Protocol):
     def open_screen(self) -> object: ...
 
     def can_leave(self, page: object) -> bool: ...
 
-    def shutdown(self, *, allow_restart: bool = True) -> Path | None: ...
+    def shutdown(self) -> None: ...
 
 
 class RuntimeFactory(Protocol):
@@ -30,6 +81,7 @@ class RuntimeFactory(Protocol):
         /,
         *,
         open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
     ) -> ApplicationRuntime: ...
 
 
@@ -37,20 +89,7 @@ type ApplicationInitializer = Callable[[AppPaths, object], None]
 
 
 class ApplicationShutdown(Protocol):
-    def __call__(
-        self,
-        runtime: ApplicationRuntime,
-        *,
-        allow_restart: bool = True,
-    ) -> Path | None: ...
-
-
-class RestoreFailureReporter(Protocol):
-    def __call__(self, error: Exception) -> None: ...
-
-
-class RestartFailureReporter(Protocol):
-    def __call__(self, error: Exception, backup_path: Path) -> None: ...
+    def __call__(self, runtime: ApplicationRuntime) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,17 +97,16 @@ class ApplicationRegistration:
     application_id: str
     display_name: str
     recovery_databases: Callable[[Path], Mapping[str, RegisteredDatabase]]
+    backup_databases: Callable[[Path], Mapping[str, BackupDatabase]]
     create_runtime: RuntimeFactory
     initialize_application: ApplicationInitializer
     screen_opener: Callable[[ApplicationRuntime], object]
     leave_confirmation: Callable[[ApplicationRuntime, object], bool]
     shutdown: ApplicationShutdown
-    restore_failure_reporter: RestoreFailureReporter
-    restart_failure_reporter: RestartFailureReporter
-    restart_target: bool
     has_business_date_dependencies: Callable[[AppPaths], bool]
     reload_common_settings: Callable[[ApplicationRuntime], None]
     prepare_common_settings: Callable[[AppPaths, Path | None], None]
+    skip_automatic_backup: Callable[[AppPaths, Mapping[str, Path]], bool]
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -77,21 +115,19 @@ class ApplicationRegistration:
             callable(callback)
             for callback in (
                 self.recovery_databases,
+                self.backup_databases,
                 self.create_runtime,
                 self.initialize_application,
                 self.screen_opener,
                 self.leave_confirmation,
                 self.shutdown,
-                self.restore_failure_reporter,
-                self.restart_failure_reporter,
                 self.has_business_date_dependencies,
                 self.reload_common_settings,
                 self.prepare_common_settings,
+                self.skip_automatic_backup,
             )
         ):
             raise TypeError("アプリ登録の処理はすべて呼び出し可能である必要があります。")
-        if type(self.restart_target) is not bool:
-            raise TypeError("再起動対象の設定は真偽値である必要があります。")
 
 
 def open_registered_screen(runtime: ApplicationRuntime) -> object:
@@ -102,7 +138,5 @@ def confirm_registered_leave(runtime: ApplicationRuntime, page: object) -> bool:
     return runtime.can_leave(page)
 
 
-def shutdown_registered_application(
-    runtime: ApplicationRuntime, *, allow_restart: bool = True
-) -> Path | None:
-    return runtime.shutdown(allow_restart=allow_restart)
+def shutdown_registered_application(runtime: ApplicationRuntime) -> None:
+    runtime.shutdown()

@@ -24,7 +24,6 @@ from meter_reading_mini.core.contract_models import (
     ResultStatus,
     ValueSchema,
 )
-from meter_reading_mini.core.errors import InvalidBackupError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
@@ -38,7 +37,7 @@ from meter_reading_mini.db.integrity import (
 )
 from meter_reading_mini.db.migrations import create_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
-from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
+from meter_reading_mini.runtime import validate_meter_backup_candidate
 
 from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
@@ -198,18 +197,15 @@ def signed_raw_only_database(
     return conn
 
 
-def test_restore_preserves_negative_raw_only_readings_across_replacement(
+def test_backup_preserves_negative_raw_only_readings_across_replacement(
     signed_raw_only_database: sqlite3.Connection, tmp_path: Path
 ) -> None:
     conn = signed_raw_only_database
-    path = tmp_path / "meter-reading.db"
-    backup = tmp_path / "signed.db"
-    restore = SQLiteBackupRestoreRepository(conn, path)
-    restore.create_backup(backup)
+    path = tmp_path / "copy" / "meter-reading.db"
+    path.parent.mkdir()
+    copy_database(conn, path)
     conn.execute("UPDATE reading_transactions SET raw_reading = '50'")
-    restore.preview_restore(backup)
-    restore.restore_after_shutdown(tmp_path / "before-restore.db", conn.close)
-    with closing(connect_readonly(path)) as restored:
+    with closing(connect_readonly(path, immutable=True)) as restored:
         assert restored.execute("SELECT raw_reading FROM reading_transactions").fetchall() == [
             ("-2.50",),
             ("-2.50",),
@@ -232,13 +228,12 @@ def test_restore_preserves_negative_raw_only_readings_across_replacement(
 def test_restore_rejects_negative_zero_in_signed_raw_only_columns(
     signed_raw_only_database: sqlite3.Connection, tmp_path: Path, table: str, column: str
 ) -> None:
-    restore = SQLiteBackupRestoreRepository(signed_raw_only_database, tmp_path / "meter-reading.db")
     backup = tmp_path / "negative-zero.db"
-    restore.create_backup(backup)
+    copy_database(signed_raw_only_database, backup)
     with closing(connect(backup)) as candidate:
         candidate.execute(f"UPDATE {table} SET {column} = ?", ("-0.00",))
-    with pytest.raises(InvalidBackupError, match=column):
-        restore.preview_restore(backup)
+    with pytest.raises(ValueError, match=column):
+        validate_meter_backup_candidate(backup)
 
 
 @pytest.mark.parametrize(
@@ -265,9 +260,8 @@ def test_restore_rejects_invalid_reading_sign(
     superseded: bool,
 ) -> None:
     conn, successor = prepared_database
-    restore = SQLiteBackupRestoreRepository(conn, tmp_path / "meter-reading.db")
     backup = tmp_path / "bad-sign.db"
-    restore.create_backup(backup)
+    copy_database(conn, backup)
     with closing(connect(backup)) as candidate:
         if superseded:
             candidate.execute(
@@ -282,8 +276,8 @@ def test_restore_rejects_invalid_reading_sign(
             )
         else:
             candidate.execute(f"UPDATE replacement_boundaries SET {column} = ?", (value,))
-    with pytest.raises(InvalidBackupError, match=column):
-        restore.preview_restore(backup)
+    with pytest.raises(ValueError, match=column):
+        validate_meter_backup_candidate(backup)
 
 
 @pytest.mark.parametrize(

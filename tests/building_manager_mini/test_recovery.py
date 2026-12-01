@@ -341,6 +341,71 @@ def test_prepare_new_database_needs_no_automatic_backup(tmp_path: Path) -> None:
     assert not database.exists()
 
 
+def test_restore_bundle_can_skip_automatic_zip_for_unrestorable_meter_only_state(
+    tmp_path: Path,
+) -> None:
+    common = tmp_path / "common.db"
+    meter = tmp_path / "meter.db"
+    _create_database(meter, "検針")
+    with closing(sqlite3.connect(meter)) as connection:
+        connection.execute("PRAGMA user_version = 7")
+        connection.commit()
+    databases = {
+        "common": RegisteredDatabase(common, _validate_database),
+        "meter-reading": RegisteredDatabase(meter, _validate_database),
+    }
+    pending = tmp_path / "recovery" / "pending.json"
+    safety = tmp_path / "backups" / "safety"
+
+    record = prepare_operation(
+        pending,
+        safety,
+        databases,
+        ["common", "meter-reading"],
+        operation_id="d" * 32,
+        operation_kind="restore_bundle",
+        copy_database=copy_database,
+        create_and_verify_backup=lambda snapshots: (
+            None if set(snapshots) == {"meter-reading"} else pytest.fail("想定外の DB 一式")
+        ),
+    )
+
+    assert record.automatic_backup_path is None
+    assert record.targets[0].existed is False
+    assert record.targets[1].existed is True
+    assert pending.exists()
+    assert recover_pending(pending, safety, databases, validate_set=lambda: None)
+    assert meter.exists()
+    assert not common.exists()
+
+
+def test_automatic_backup_failure_cleans_unpublished_safety_snapshots(tmp_path: Path) -> None:
+    database = tmp_path / "common.db"
+    _create_database(database, "変更前")
+    pending = tmp_path / "recovery" / "pending.json"
+    safety = tmp_path / "backups" / "safety"
+    databases = {"common": RegisteredDatabase(database, _validate_database)}
+
+    def fail_backup(_snapshots: Mapping[str, Path]) -> Path:
+        raise ValueError("ZIP の検査に失敗しました")
+
+    with pytest.raises(PendingRecoveryError, match="保全を準備できません"):
+        prepare_operation(
+            pending,
+            safety,
+            databases,
+            ["common"],
+            operation_id="e" * 32,
+            operation_kind="restore_bundle",
+            copy_database=copy_database,
+            create_and_verify_backup=fail_backup,
+        )
+
+    assert _read_database(database) == "変更前"
+    assert not pending.exists()
+    assert not (safety / ("e" * 32)).exists()
+
+
 def test_mark_and_complete_operation_lifecycle(tmp_path: Path) -> None:
     database = tmp_path / "new.db"
     pending = tmp_path / "recovery" / "pending.json"

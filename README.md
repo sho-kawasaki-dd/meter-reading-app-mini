@@ -140,7 +140,7 @@ uv run python -m building_manager_mini
 
 BM-Phase 2 の開発中は、アプリ選択画面で「検針」または「共通設定」を開くと DB の状態を確認します。新規環境で共通設定を先に開いた場合は共通設定 DB (v1) だけを作成し、検針を開くと検針 DB (v7) も作成します。既存の共通 DB に検針の移行記録がなく、新旧どちらにも検針 DB がなければ、検針 DB だけを作成します。
 
-旧 v1〜v6 検針 DB の初回移行は PR ②b で対応予定です。それまでは、新ルート・旧保存先のどちらで見つかった場合も、DB を作成・複製・変更せず検針・共通設定の表示を中止します。共通 DB と検針 DB の片側欠損や移行状態の不整合でも自動修復はしません。表示された案内に従い、保存先を確認してください。既存の DB やバックアップは削除せず保管してください。
+共通 DB がまだない場合、旧 v1〜v6 検針 DB は初めて DB を準備するときに移行します。旧保存先から移行する場合は確認後に複製し、原本は変更しません。新ルートにある旧 DB を移行する場合は移行前の DB を単体ファイルに保全します。共通 DB と検針 DB の片側欠損や移行状態の不整合は自動修復しません。既存の DB やバックアップを削除せず、表示された案内と[バックアップ・復元](#バックアップ復元)の手順を確認してください。
 
 手動確認用のサンプルデータを作る場合は、リポジトリルートで次を実行します。
 既定では OS の一時フォルダーに新しい DB を作り、既存 DB がある保存先への上書きは拒否します。
@@ -413,7 +413,9 @@ UTF-8 BOM なしの JSON 形式 v1 (`kind: "mrm-usage-aggregation"`, `v: 1`) で
 - 共通ロック・表示設定: `app.lock`、`ui_settings.json`
 - 共通設定 DB: `common\common.db`
 - 検針 DB: `meter_reading\meter_reading.db`
-- 検針の単体バックアップ・移行前バックアップ: `backups\meter_reading\`
+- ZIP バックアップの既定保存先: `backups\` (自動保全 ZIP は `automatic-<操作ID>.zip`)
+- 新ルートの旧検針 DB を初回移行する前の保全: `backups\initial-migration-<操作ID>.db`
+- 復元中の安全保全と中断復旧記録: `backups\safety\<操作ID>\`、`recovery\pending.json`
 - ログ: `logs\app.log` (環境変数の有無にかかわらずデータルート配下)
 
 `BUILDING_MANAGER_MINI_DATA_DIR` は一時保存先の指定に使います。旧変数
@@ -435,28 +437,14 @@ uv run python -m building_manager_mini
 
 ### バックアップ・復元
 
-1. メイン画面の「ファイル」→「バックアップ・復元」を開きます。
-2. 「バックアップを保存」で保存先を選びます。既定名は業務タイムゾーンによる `meter_reading_YYYYMMDD_HHMMSS.db` です。既存ファイルは上書きできないため、別の名前を選んでください。
-3. 復元する場合は復元元を指定し、「復元候補を検査」でスキーマ版・データ件数・警告を確認します。復元元の変更、参照のキャンセル、検査失敗、最終確認のキャンセル後は再検査が必要です。
-4. 「内容を確認して復元」で現行 DB の上書き・自動保全・再起動を確認します。操作とタイマーを停止し、現行 DB を `backups/meter_reading/pre-restore_日時.db` に保全してから置換します。
-5. 新プロセスの起動完了を確認して通知します。再起動を確認できない場合は保全バックアップの場所を案内します。アプリが起動していなければ手動で起動し、必要に応じて保全先を確認してください。
+1. アプリ選択画面の「バックアップ・復元」か、検針画面の「ファイル」→「バックアップ・復元」を開きます。
+2. 作成する場合は「ZIP バックアップを保存」で保存先を選びます。既定名は UTC 時刻の `backup-YYYYMMDD-HHMMSS.zip` です。既存ファイルは上書きされません。ZIP には `manifest.json`・共通設定 DB と、作成済みの場合は検針 DB が含まれます。表示設定 `ui_settings.json`、ログ、ロックは含みません。
+3. 復元する場合は利用者用または自動保全の ZIP を選び、「復元候補を検査」でスキーマ版・データ件数・警告・置換対象を確認します。ZIP に収録されていない現行 DB は置き換えません。保持する DB と候補の担当者参照や業務タイムゾーンに不整合があれば復元できません。復元元の変更や最終確認の取消後は再検査が必要です。
+4. 「内容を確認して復元」で置換対象・自動保全先・再起動を確認して確定します。アプリは各 DB 接続を閉じ、候補を再検証し、変更前の DB を保全してから置き換えます。どちらの入口から復元しても、完了後はアプリ選択画面が開き、自動保全先を通知します。
 
-[バックアップ・復元 Service](src/meter_reading_mini/core/backup_restore_service.py) と
-[復元基盤](src/meter_reading_mini/db/restore.py) は、`sqlite3.Connection.backup()` による
-WAL 内のコミット済みデータを含むバックアップを作成します。BM-Phase 2 の開発中、この入口で復元できるのは共通 DB の担当者参照を照合できる検針 DB v7 の単体ファイルのみです。
-バックアップは専用一時領域で作成し、排他的に予約した保存先へ書き込みます。
-保存先の差替えや予期しない関連ファイルを検出すると中止し、所有不明の関連ファイルを削除しません。
-復元元に空でない WAL がある場合は元 DB と WAL を一時領域へコピーし、読取専用で検査します。
-元 DB の `-shm` は作成・変更せず、空でないロールバックジャーナルがある候補は拒否します。
-[業務整合性検査](src/meter_reading_mini/db/integrity.py) は Decimal 値・結果状態・
-割当条件・期間の重複・訂正履歴・交換境界・集計式も検査します。
+DB の片側欠損などの異常状態でも、アプリ選択画面から ZIP 復元を利用できます。この場合、ZIP 作成は無効です。現行 DB を復元できる ZIP として保全できない場合は、操作前の DB を `backups\safety\<操作ID>\` に保持し、その場所を通知します。復元が中断した場合は、次回起動時に通常画面を開く前に復旧します。
 
-確定時は復元元と候補を再検証し、チェックポイント・接続終了と保全内容を確認して原子的に置換します。
-新プロセスはロック取得・起動準備・画面表示とイベントループ開始後に確認を返し、
-30 秒以内に確認できない場合は成功と扱いません。変更検出用 SHA-256 は送信者認証ではありません。
-表示設定 `ui_settings.json` は復元対象外です。
-Python 実行と一時保存先を使った実 exe での復元・再起動を自動検証済みです。
-インストール後の復元・再起動は 5c-2 で検証します。
+検針 v7 以降の単体 `.db` は復元対象外です。旧 v1〜v6 の単体復元は後続対応予定のため、旧 DB や初回移行前の保全 `.db` は削除せず保管してください。ZIP の SHA-256 は内容の変更検出用であり、送信者認証ではありません。
 
 ## Windows 開発用 exe のビルドと検証
 
@@ -483,7 +471,7 @@ $env:BUILDING_MANAGER_MINI_DATA_DIR = Join-Path $env:TEMP ("building-manager-min
 
 一連の自動検証には PowerShell 7、操作可能な Windows デスクトップ、Playwright の Chromium が必要です。
 合成データを一時領域に作成し、起動・DB パス・二重起動・起動失敗の通知・集計と Qt Charts の PNG 出力・
-シート出力と Chromium・バックアップ・復元後の別プロセス起動・タイムゾーンを検証します。
+シート出力と Chromium・ZIP の作成と復元・自動保全 ZIP の再復元・アプリ選択画面への再起動・タイムゾーンを検証します。
 空の保存先から最新スキーマの DB が作成されることも確認します。実データは使用しません。
 
 ```powershell
@@ -671,6 +659,9 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `src/building_manager_mini/entrypoint.py` | 共通起動・アプリ登録を組み立て |
 | `src/building_manager_mini/launcher.py` | アプリ選択と切替を統括 |
 | `src/building_manager_mini/paths.py` | 全アプリの保存先を解決 |
+| `src/building_manager_mini/core/backup_restore_service.py` | 共通 ZIP バックアップ・復元 Service |
+| `src/building_manager_mini/ui/backup_restore_dialog.py` | 共通バックアップ・復元画面 |
+| `src/building_manager_mini/db/backup_bundle*.py` | ZIP の作成・候補検査・組復元 |
 | `src/meter_reading_mini/app.py` | 検針アプリの起動アダプターを組み立て |
 | `src/meter_reading_mini/config.py` | 共通保存先 API の後方互換 |
 | `src/meter_reading_mini/restart.py` | 実行形態に応じた再起動と起動完了の確認 |
@@ -682,8 +673,6 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `core/aggregation_export_contracts.py` | 全対象集計の出力期間・スナップショットの契約 |
 | `core/aggregation_formulas.py` | 集計式の登録・版管理 |
 | `core/aggregation_json.py` | 全対象の集計スナップショットから JSON を組立 |
-| `core/backup_restore_contracts.py` | バックアップ・復元の契約 |
-| `core/backup_restore_service.py` | バックアップ・復元の操作 |
 | `core/errors.py` | 業務例外の基底型と共通例外 |
 | `core/logging_config.py` | ローテーション付きログの設定 |
 | `core/measurement_definition_service.py` | 測定定義の業務操作・入力検証 |
@@ -716,10 +705,9 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `db/repositories.py` | 標準 `sqlite3` による Repository 実装 |
 | `db/bootstrap_seeds.py` | DB の既定設定の初期投入 |
 | `db/backup.py` | SQLite バックアップ関連処理 |
-| `db/restore.py` | 復元候補の検査・移行・保全・置換 |
 | `ui/single_instance.py` | QLockFile による多重起動防止 |
 | `ui/display_settings.py` | フォント・文字サイズ等の表示設定 |
-| `ui/dialogs/` | 集計 JSON・スマホ検針・PC 直接入力・交換・マスタ管理・設定・バックアップ / 復元のダイアログ |
+| `ui/dialogs/` | 集計 JSON・スマホ検針・PC 直接入力・交換・マスタ管理・設定のダイアログ |
 | `ui/widgets/` | スケジュール編集・マスタ管理・計算条件訂正・集計ダッシュボードの画面部品 |
 | `ui/dialog_placement.py` | ダイアログの画面内配置 |
 | `ui/error_handling.py` | 業務例外・予期しない例外の UI 通知 |

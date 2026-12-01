@@ -26,7 +26,7 @@ _RESTART_DIR_PREFIX = ".meter-reading-restart-"
 class RestartNotice:
     ready_path: Path
     token: str
-    backup_path: Path
+    backup_path: Path | None
     log_dir: Path
 
 
@@ -54,7 +54,15 @@ def take_restart_notice(
     if all(value is None for value in values):
         return None
     ready, token, backup, log_dir = values
-    if not all(values) or ready is None or token is None or backup is None or log_dir is None:
+    if (
+        ready is None
+        or token is None
+        or backup is None
+        or log_dir is None
+        or not ready
+        or not token
+        or not log_dir
+    ):
         raise RuntimeError("再起動の確認情報が不完全です。")
     ready_path = Path(ready)
     if (
@@ -66,7 +74,7 @@ def take_restart_notice(
         or any(character not in "0123456789abcdef" for character in token)
     ):
         raise RuntimeError("再起動の確認情報が不正です。")
-    return RestartNotice(ready_path, token, Path(backup), Path(log_dir))
+    return RestartNotice(ready_path, token, Path(backup) if backup else None, Path(log_dir))
 
 
 def signal_restart_ready(notice: RestartNotice) -> None:
@@ -80,7 +88,7 @@ def _launch_process(command: list[str], *, env: Mapping[str, str]) -> RestartPro
 
 def restart_application(
     paths: AppPaths,
-    backup_path: Path,
+    backup_path: Path | None,
     *,
     launcher: RestartLauncher | None = None,
     timeout: float = 30.0,
@@ -104,7 +112,7 @@ def restart_application(
             {
                 _READY_PATH_ENV: str(ready_path),
                 _READY_TOKEN_ENV: token,
-                _BACKUP_PATH_ENV: str(backup_path.resolve()),
+                _BACKUP_PATH_ENV: str(backup_path.resolve()) if backup_path is not None else "",
                 _LOG_DIR_ENV: str(paths.log_dir.resolve()),
             }
         )

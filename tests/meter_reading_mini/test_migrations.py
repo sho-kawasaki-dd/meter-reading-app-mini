@@ -34,7 +34,6 @@ from meter_reading_mini.db.migrations import (
     normalize_sql,
     open_database,
 )
-from meter_reading_mini.db.restore import _restore_summary
 from meter_reading_mini.initial_migration import prepare_initial_migration_candidates
 
 
@@ -715,7 +714,9 @@ def test_v6_to_v7_migration_preserves_business_data_and_uses_supplied_uuids(
             ).fetchone()
             is None
         )
-        assert _restore_summary(conn).correction_staff_count == 1
+        assert conn.execute(
+            "SELECT COUNT(DISTINCT staff_id) FROM assignment_calculation_corrections"
+        ).fetchone() == (1,)
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
             conn.execute("UPDATE assignment_calculation_corrections SET staff_id = 'not-a-uuid'")
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):

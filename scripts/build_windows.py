@@ -11,9 +11,12 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from email.parser import BytesHeaderParser
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
+
+from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "packaging" / "meter_reading_mini.spec"
@@ -24,6 +27,7 @@ PACKAGE = ROOT / "src" / "meter_reading_mini"
 COMMON_PACKAGE = ROOT / "src" / "building_manager_mini"
 INTERNAL = Path("_internal")
 APP_ENTRY_POINTS = INTERNAL / f"building_manager_mini-{APP_VERSION}.dist-info" / "entry_points.txt"
+APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
@@ -46,12 +50,32 @@ APP_RESOURCES = (
 REQUIRED_FILES = (
     Path(f"{APP_NAME}.exe"),
     APP_ENTRY_POINTS,
+    APP_METADATA,
     INTERNAL / "building_manager_mini" / "db" / "schema.sql",
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
     INTERNAL / "PySide6" / "Qt6Charts.dll",
     INTERNAL / "PySide6" / "plugins" / "platforms" / "qwindows.dll",
+)
+REQUIRED_BACKUP_MODULES = frozenset(
+    {
+        "building_manager_mini.core.backup_bundle",
+        "building_manager_mini.core.backup_restore_service",
+        "building_manager_mini.core.timeutil",
+        "building_manager_mini.db.backup_bundle",
+        "building_manager_mini.db.backup_bundle_recovery",
+        "building_manager_mini.db.backup_bundle_restore",
+        "building_manager_mini.ui.backup_restore_dialog",
+    }
+)
+REMOVED_BACKUP_MODULES = frozenset(
+    {
+        "meter_reading_mini.core.backup_restore_contracts",
+        "meter_reading_mini.core.backup_restore_service",
+        "meter_reading_mini.db.restore",
+        "meter_reading_mini.ui.dialogs.backup_restore_dialog",
+    }
 )
 
 
@@ -81,7 +105,25 @@ def _validate_distribution(directory: Path) -> None:
     ):
         raise RuntimeError("検針アプリの起動登録が実行時メタデータにありません。")
 
-    _validate_executable(directory / f"{APP_NAME}.exe")
+    metadata_directory = directory / APP_METADATA.parent
+    metadata_files = {path.name for path in metadata_directory.iterdir()}
+    if metadata_files != {APP_METADATA.name, APP_ENTRY_POINTS.name}:
+        raise RuntimeError(f"実行時メタデータに不要な項目があります: {metadata_directory}")
+    metadata = BytesHeaderParser().parsebytes((directory / APP_METADATA).read_bytes())
+    if metadata.get("Version") != APP_VERSION:
+        raise RuntimeError("ZIP の作成に必要なアプリ版が配布メタデータと一致しません。")
+
+    executable = directory / f"{APP_NAME}.exe"
+    _validate_executable(executable)
+    modules = set(CArchiveReader(str(executable)).open_embedded_archive("PYZ.pyz").toc)
+    missing_modules = sorted(REQUIRED_BACKUP_MODULES - modules)
+    removed_modules = sorted(REMOVED_BACKUP_MODULES & modules)
+    if missing_modules or removed_modules:
+        raise RuntimeError(
+            f"バックアップ・復元モジュールの収録が不正です: "
+            f"不足={missing_modules}、廃止済み={removed_modules}"
+        )
+
     for name in APP_RESOURCES:
         bundled = directory / INTERNAL / "meter_reading_mini" / name
         if bundled.read_bytes() != (PACKAGE / name).read_bytes():

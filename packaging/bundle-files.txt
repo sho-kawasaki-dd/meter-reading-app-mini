@@ -1,3 +1,4 @@
+# PYZ 内の共通 ZIP バックアップ・復元モジュールは scripts/build_windows.py で別に照合する。
 _internal/PySide6/MSVCP140.dll
 _internal/PySide6/MSVCP140_1.dll
 _internal/PySide6/MSVCP140_2.dll
@@ -80,6 +81,7 @@ _internal/api-ms-win-crt-string-l1-1-0.dll
 _internal/api-ms-win-crt-time-l1-1-0.dll
 _internal/api-ms-win-crt-utility-l1-1-0.dll
 _internal/base_library.zip
+_internal/building_manager_mini-0.3.0.dist-info/METADATA
 _internal/building_manager_mini-0.3.0.dist-info/entry_points.txt
 _internal/building_manager_mini/db/schema.sql
 _internal/libcrypto-3-x64.dll
