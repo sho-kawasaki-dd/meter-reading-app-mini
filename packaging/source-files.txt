@@ -229,6 +229,7 @@ tests/building_manager_mini/test_backup_restore_dialog.py
 tests/building_manager_mini/test_backup_restore_service.py
 tests/building_manager_mini/test_backup_bundle_recovery.py
 tests/building_manager_mini/test_backup_bundle_restore.py
+tests/building_manager_mini/test_backup_bundle_process.py
 tests/building_manager_mini/test_common_migrations.py
 tests/building_manager_mini/test_common_settings.py
 tests/building_manager_mini/test_host_runner.py
