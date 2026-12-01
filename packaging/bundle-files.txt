@@ -1,4 +1,4 @@
-# PYZ 内の共通 ZIP バックアップ・復元モジュールは scripts/build_windows.py で別に照合する。
+# PYZ 内の ZIP・旧単体復元モジュールは scripts/build_windows.py で別に照合する。
 _internal/PySide6/MSVCP140.dll
 _internal/PySide6/MSVCP140_1.dll
 _internal/PySide6/MSVCP140_2.dll

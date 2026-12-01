@@ -344,7 +344,7 @@ function Save-Bundle(
     Close-Notice $notice
 }
 
-function Start-BundleInspection(
+function Start-RestoreInspection(
     [System.Windows.Automation.AutomationElement]$Dialog, [string]$Path
 ) {
     $source = Find-IdSuffix $Dialog 'bundleRestoreSource'
@@ -353,10 +353,10 @@ function Start-BundleInspection(
     Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
 }
 
-function Assert-BundleRejected(
+function Assert-RestoreRejected(
     [System.Windows.Automation.AutomationElement]$Dialog, [string]$Path, [string]$Reason
 ) {
-    Start-BundleInspection $Dialog $Path
+    Start-RestoreInspection $Dialog $Path
     $notice = Wait-Window $Dialog.Current.ProcessId 'バックアップ・復元' -Exclude ([IntPtr]$Dialog.Current.NativeWindowHandle)
     Assert-NoticeContains $notice $Reason
     Close-Notice $notice
@@ -366,38 +366,31 @@ function Assert-BundleRejected(
     }
 }
 
-function Restore-Bundle(
+function Assert-RestorePreview(
     [System.Windows.Automation.AutomationElement]$Dialog,
-    [string]$Path,
-    [string]$DataDirectory,
-    [string[]]$ExpectedPreview,
-    [switch]$WithoutAutomaticBackup
+    [string]$IdSuffix,
+    [string[]]$ExpectedText
 ) {
-    $previousId = $Dialog.Current.ProcessId
-    Start-BundleInspection $Dialog $Path
-    $button = Find-Name $Dialog '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (-not $button.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $button.Current.IsEnabled) {
-        throw "復元候補の検査が完了しませんでした: $Path"
-    }
-    $preview = Find-IdSuffix $Dialog 'bundleRestorePreview'
+    $preview = Find-IdSuffix $Dialog $IdSuffix
     $previewText = $preview.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    foreach ($text in $ExpectedPreview) {
+    foreach ($text in $ExpectedText) {
         if (-not $previewText.Contains($text)) {
             throw "復元候補の表示に期待する内容がありません: $text"
         }
     }
+}
 
-    Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
-    $confirmation = Wait-Window $previousId '復元の最終確認'
-    $yes = Find-Name $confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
+function Confirm-Restore(
+    [System.Windows.Automation.AutomationElement]$Confirmation,
+    [string]$DataDirectory,
+    [string[]]$ExpectedNotice
+) {
+    $previousId = $Confirmation.Current.ProcessId
+    $yes = Find-Name $Confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
     $previousProcess = Get-Process -Id $previousId
     $null = $previousProcess.Handle
     $script:restorePending = @{ DataDirectory = $DataDirectory; PreviousId = $previousId }
-    Send-Click ([IntPtr]$confirmation.Current.NativeWindowHandle) $yes
+    Send-Click ([IntPtr]$Confirmation.Current.NativeWindowHandle) $yes
     try {
         $restartedId = Wait-LockProcess $DataDirectory $previousId
     }
@@ -412,8 +405,9 @@ function Restore-Bundle(
 
     $notice = Wait-Window $restartedId '復元が完了しました'
     Assert-NoticeContains $notice 'アプリ選択画面を起動しました。'
-    $backupNotice = if ($WithoutAutomaticBackup) { '安全保全先:' } else { '自動保全 ZIP:' }
-    Assert-NoticeContains $notice $backupNotice
+    foreach ($text in $ExpectedNotice) {
+        Assert-NoticeContains $notice $text
+    }
     Close-Notice $notice
     $selection = Wait-Window $restartedId '建物管理 mini'
     $null = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
@@ -422,6 +416,125 @@ function Restore-Bundle(
         throw 'アプリ選択画面ではなく検針画面が開きました。'
     }
     return $restartedId
+}
+
+function Restore-Bundle(
+    [System.Windows.Automation.AutomationElement]$Dialog,
+    [string]$Path,
+    [string]$DataDirectory,
+    [string[]]$ExpectedPreview,
+    [switch]$WithoutAutomaticBackup
+) {
+    $previousId = $Dialog.Current.ProcessId
+    Start-RestoreInspection $Dialog $Path
+    $button = Find-Name $Dialog '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (-not $button.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $button.Current.IsEnabled) {
+        throw "復元候補の検査が完了しませんでした: $Path"
+    }
+    Assert-RestorePreview $Dialog 'bundleRestorePreview' $ExpectedPreview
+    Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
+    $confirmation = Wait-Window $previousId '復元の最終確認'
+    $backupNotice = if ($WithoutAutomaticBackup) { '安全保全先:' } else { '自動保全 ZIP:' }
+    Confirm-Restore $confirmation $DataDirectory @($backupNotice)
+}
+
+function Select-LastComboItem(
+    [System.Windows.Automation.AutomationElement]$Dialog,
+    [System.Windows.Automation.AutomationElement]$Combo,
+    [string]$ItemName
+) {
+    $expand = $Combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+        $expand.Collapse()
+    }
+    $Combo.SetFocus()
+    # End キーを検証中のダイアログだけに送り、コンボボックスの選択結果を照合する。
+    if (-not [MeterSmokeNative]::PostMessage(
+        [IntPtr]$Dialog.Current.NativeWindowHandle, 0x0100, [UIntPtr]0x23, [IntPtr]::Zero
+    )) {
+        throw "「$ItemName」を選択するキーを送れません。"
+    }
+    $value = $Combo.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while ($value.Current.Value -ne $ItemName -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    if ($value.Current.Value -ne $ItemName) {
+        throw "「$ItemName」を選択できませんでした。"
+    }
+}
+
+function Get-StaffCellEditor(
+    [IntPtr]$Window,
+    [System.Windows.Automation.AutomationElement]$Cell,
+    [System.Windows.Automation.ControlType]$Type
+) {
+    # Qt は表の UIA ツリーにセル内の編集部品を出さないため、セルからフォーカスを取得する。
+    Send-Click $Window $Cell
+    $rectangle = $Cell.Current.BoundingRectangle
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $editor = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if (
+            $null -ne $editor -and $editor.Current.ProcessId -eq $Cell.Current.ProcessId -and
+            $editor.Current.ControlType -eq $Type -and $rectangle.Contains($editor.Current.BoundingRectangle)
+        ) {
+            return $editor
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "担当者照合のセルで操作部品「$($Type.ProgrammaticName)」を確認できませんでした。"
+}
+
+function Restore-LegacyDatabase(
+    [System.Windows.Automation.AutomationElement]$Dialog,
+    [string]$Path,
+    [string]$DataDirectory
+) {
+    $processId = $Dialog.Current.ProcessId
+    Start-RestoreInspection $Dialog $Path
+    $wizard = Wait-Window $processId '旧検針 DB の復元'
+    $handle = [IntPtr]$wizard.Current.NativeWindowHandle
+    $next = Find-Name $wizard '次へ' ([System.Windows.Automation.ControlType]::Button)
+    $comboType = [System.Windows.Automation.ControlType]::ComboBox
+    $comboCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $comboType
+    )
+    $series = $wizard.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $comboCondition)
+    if ($null -eq $series) {
+        throw '系統の選択欄が見つかりません。'
+    }
+    Select-LastComboItem $wizard $series '別系統として復元'
+    Send-Click $handle $next
+    $table = Find-IdSuffix $wizard 'legacyRestoreStaffTable'
+    $grid = $table.GetCurrentPattern([System.Windows.Automation.GridPattern]::Pattern)
+    for ($row = 0; $row -lt 2; $row++) {
+        $staff = Get-StaffCellEditor $handle ($grid.GetItem($row, 4)) $comboType
+        Select-LastComboItem $wizard $staff '新規追加'
+        $name = Get-StaffCellEditor $handle ($grid.GetItem($row, 5)) ([System.Windows.Automation.ControlType]::Edit)
+        $name.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($grid.GetItem($row, 1).Current.Name)
+    }
+    Send-Click $handle $next
+    $adopt = Find-Name $wizard '旧 DB の業務タイムゾーンを採用する' ([System.Windows.Automation.ControlType]::CheckBox)
+    $adopt.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    Send-Click $handle $next
+
+    $restore = Find-Name $wizard '復元を実行' ([System.Windows.Automation.ControlType]::Button)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (-not $restore.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    Assert-RestorePreview $wizard 'legacyRestorePreview' @(
+        '旧 DB スキーマ: v6', '系統: 別系統', '山田 → 新規追加', '佐藤 → 新規追加',
+        '置換する DB: common、meter-reading', '自動保全先:'
+    )
+    $restore.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $confirmation = Wait-Window $processId '旧検針 DB の最終確認'
+    Confirm-Restore $confirmation $DataDirectory @('自動保全 ZIP:', '系統の扱い: 別系統', '追加した担当者: 2 名')
 }
 
 function Close-Host([int]$ProcessId) {
@@ -1012,37 +1125,13 @@ else:
     $backup = Open-SelectionBackup $restartedId
     $corruptBundle = Join-Path $runDirectory 'corrupt.zip'
     Set-Content -LiteralPath $corruptBundle -Value 'not a ZIP'
-    Assert-BundleRejected $backup $corruptBundle 'バックアップ ZIP を検査できません'
-    $prepareOldVersions = @'
-import sys
-from contextlib import closing
-from importlib.resources import files
-from pathlib import Path
-from meter_reading_mini.db.connection import connect
-from meter_reading_mini.db.migrations import create_schema, migrate_schema
-
-root = Path(sys.argv[1])
-schema = files("meter_reading_mini.db").joinpath("schema_v1.sql").read_text(encoding="utf-8")
-for version in range(1, 6):
-    with closing(connect(root / f"legacy-v{version}.db")) as connection:
-        create_schema(connection, schema, version=1)
-        if version > 1:
-            migrate_schema(connection, 1, version)
-'@
-    Invoke-ProjectPython @('-c', $prepareOldVersions, $runDirectory)
-    $singleDatabases = @(
-        foreach ($version in 1..5) { Join-Path $runDirectory "legacy-v$version.db" }
-        $legacyDatabase
-        $abnormalDatabase
-    )
-    foreach ($singleDatabase in $singleDatabases) {
-        Assert-BundleRejected $backup $singleDatabase '単体 DB の復元は未対応です。'
-    }
+    Assert-RestoreRejected $backup $corruptBundle 'バックアップ ZIP を検査できません'
+    Assert-RestoreRejected $backup $abnormalDatabase '単体復元の対象外です。v7 以降は ZIP を使用してください。'
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
     $backup.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Check-DatabasePath $restartedId (Join-Path $dataDirectory 'meter_reading\meter_reading.db')
     Close-Host $restartedId
-    Write-Output '破損 ZIP と v1〜v7 単体 DB の拒否を確認しました。'
+    Write-Output '破損 ZIP と v7 単体 DB の拒否を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonOnlyDirectory
     $commonOnly = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -1057,6 +1146,31 @@ for version in range(1, 6):
     Invoke-ProjectPython @('-c', $checkRestore, $commonOnlyDirectory, 'live', '0', 'common')
     Close-Host $restartedId
     Write-Output '共通 DB のみの新規環境で、ZIP の作成・復元後も検針 DB が作成されないことを確認しました。'
+
+    $sourceModifiedAt = (Get-Item -LiteralPath $legacyDatabase).LastWriteTimeUtc
+    $commonOnly = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $commonOnly.Id
+    $commonOnlyId = Wait-LockProcess $commonOnlyDirectory
+    Register-Process $commonOnlyId
+    $backup = Open-SelectionBackup $commonOnlyId
+    $restartedId = Restore-LegacyDatabase $backup $legacyDatabase $commonOnlyDirectory
+    Invoke-ProjectPython @('-c', $checkRestore, $commonOnlyDirectory, 'live', '0', 'common', 'meter-reading')
+    Assert-MigratedState $commonOnlyDirectory 'America/New_York' $false
+    $automatic = @(Get-ChildItem -LiteralPath (Join-Path $commonOnlyDirectory 'backups') -Filter 'automatic-*.zip' -File)
+    if ($automatic.Count -ne 2) {
+        throw '共通 DB の ZIP 復元と旧単体復元の自動保全 ZIP がそろっていません。'
+    }
+    foreach ($bundle in $automatic) {
+        Invoke-ProjectPython @('-c', $checkRestore, $bundle.FullName, 'automatic', '0', 'common')
+    }
+    if (
+        (Get-FileHash -LiteralPath $legacyDatabase -Algorithm SHA256).Hash -ne $legacyDatabaseHash -or
+        (Get-Item -LiteralPath $legacyDatabase).LastWriteTimeUtc -ne $sourceModifiedAt
+    ) {
+        throw '旧単体復元の原本 DB が変更されました。'
+    }
+    Close-Host $restartedId
+    Write-Output '旧 v6 単体を別系統で復元し、担当者の新規追加・タイムゾーン・原本不変を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $abnormalDirectory
     $abnormal = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru

@@ -13,6 +13,7 @@ from building_manager_mini.core.backup_restore_service import (
     LegacyRestorePreview,
     LegacyRestoreResult,
     LegacyRestoreSession,
+    RestoreSession,
 )
 from building_manager_mini.core.legacy_restore import (
     LegacyRestoreContext,
@@ -120,7 +121,7 @@ def test_dialog_rejects_v7_single_database_restore_as_zip_only(
     dialog.close()
 
 
-def test_legacy_restore_dialog_requires_matching_and_discards_cancelled_preview(
+def test_legacy_restore_discards_only_unconfirmed_preview(
     tmp_path: Path,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
@@ -145,7 +146,7 @@ def test_legacy_restore_dialog_requires_matching_and_discards_cancelled_preview(
     )
     sessions: list[LegacyRestoreSession] = []
     discarded: list[bool] = []
-    requested: list[object] = []
+    requested: list[RestoreSession] = []
     service = _service(paths)
     monkeypatch.setattr(service, "inspect_legacy_restore_source", lambda _source: context)
 
@@ -173,10 +174,15 @@ def test_legacy_restore_dialog_requires_matching_and_discards_cancelled_preview(
         "question",
         lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
     )
+
+    def request_restore(session: RestoreSession) -> None:
+        requested.append(session)
+        dialog.reject()
+
     dialog = LegacyRestoreDialog(
         service,
         source,
-        request_restore=requested.append,
+        request_restore=request_restore,
     )
 
     assert dialog.series_combo.count() == 2
@@ -195,9 +201,14 @@ def test_legacy_restore_dialog_requires_matching_and_discards_cancelled_preview(
     assert first_reason is not None and second_reason is not None
     assert "重複" in first_reason.text()
     assert "重複" in second_reason.text()
-    second_resolution.setCurrentIndex(2)
     second_name = dialog.staff_table.cellWidget(1, 5)
     assert isinstance(second_name, QLineEdit)
+    assert not second_name.isEnabled()
+    second_resolution.setCurrentIndex(2)
+    assert second_name.isEnabled()
+    second_resolution.setCurrentIndex(1)
+    assert not second_name.isEnabled()
+    second_resolution.setCurrentIndex(2)
     second_name.setText("既存担当")
     assert not dialog.next_button.isEnabled()
     second_name.setText("新規担当")
@@ -213,4 +224,16 @@ def test_legacy_restore_dialog_requires_matching_and_discards_cancelled_preview(
     assert discarded == [True]
     assert requested == []
     assert len(sessions) == 1
+
+    dialog._previous()
+    dialog._next()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    dialog._confirm()
+
+    assert requested == sessions[1:]
+    assert discarded == [True]
     dialog.close()

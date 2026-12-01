@@ -440,17 +440,17 @@ class LegacyRestoreDialog(QDialog):
                 resolution.addItem("新規追加", "new")
                 name_edit.setEnabled(False)
 
-                def resolution_changed(_index: int, editor: QLineEdit = name_edit) -> None:
-                    self._resolution_changed(editor)
+                def resolution_changed(
+                    _index: int,
+                    combo: QComboBox = resolution,
+                    editor: QLineEdit = name_edit,
+                ) -> None:
+                    editor.setEnabled(combo.currentData() == "new")
 
                 resolution.currentIndexChanged.connect(resolution_changed)
                 resolution.currentIndexChanged.connect(self._staff_changed)
                 name_edit.textChanged.connect(self._staff_changed)
             self.staff_table.setRowHeight(row, 34)
-
-    def _resolution_changed(self, editor: QLineEdit) -> None:
-        combo = self.sender()
-        editor.setEnabled(isinstance(combo, QComboBox) and combo.currentData() == "new")
 
     def _staff_changed(self, *_args: object) -> None:
         if self._session is not None:
@@ -689,8 +689,9 @@ class LegacyRestoreDialog(QDialog):
         if answer != QMessageBox.StandardButton.Yes:
             self._discard_session()
             return
-        self._request_restore(session)
+        # 終了要求で reject が呼ばれても、ホストへ渡す候補は破棄しない。
         self._session = None
+        self._request_restore(session)
         self.accept()
 
     def reject(self) -> None:

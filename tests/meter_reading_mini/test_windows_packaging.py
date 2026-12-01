@@ -57,6 +57,8 @@ def _populate_distribution(directory: Path) -> None:
     ("missing", "removed", "message"),
     [
         ("building_manager_mini.db.backup_bundle_restore", None, "不足=.*backup_bundle_restore"),
+        ("building_manager_mini.core.legacy_restore", None, "不足=.*core.legacy_restore"),
+        ("building_manager_mini.db.legacy_restore", None, "不足=.*db.legacy_restore"),
         (None, "meter_reading_mini.db.restore", "廃止済み=.*meter_reading_mini.db.restore"),
     ],
 )
