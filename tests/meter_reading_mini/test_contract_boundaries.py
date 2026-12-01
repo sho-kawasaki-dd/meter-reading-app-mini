@@ -173,6 +173,15 @@ def test_application_registration_contract_does_not_import_qt_or_meter_reading()
         assert not _is_module_or_submodule(module, "meter_reading_mini")
 
 
+def test_backup_bundle_format_contract_does_not_import_sqlite_or_qt() -> None:
+    path = BUILDING_MANAGER_ROOT / "core" / "backup_bundle.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for module in _absolute_imported_modules(tree):
+        assert not _is_module_or_submodule(module, "sqlite3")
+        assert not _is_module_or_submodule(module, "PySide6")
+        assert not _is_module_or_submodule(module, "meter_reading_mini")
+
+
 def test_shared_layers_preserve_dependencies_and_wall_clock_boundary() -> None:
     for layer in ("core", "db", "ui"):
         for path in _python_files(BUILDING_MANAGER_ROOT / layer):

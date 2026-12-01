@@ -53,6 +53,7 @@ def _registration(
         recovery_databases=lambda root: {
             "example": RegisteredDatabase(root / "example.db", lambda _path: None)
         },
+        backup_databases=lambda _root: {},
         create_runtime=lambda _paths, _legacy_path, *, open_common_settings: (
             events.append("runtime.create") or Runtime()
         ),

@@ -32,6 +32,7 @@ def _registration(
         application_id=application_id,
         display_name=application_id if display_name is None else display_name,
         recovery_databases=lambda _root: {},
+        backup_databases=lambda _root: {},
         create_runtime=lambda _paths, _legacy_path, *, open_common_settings: runtime,
         initialize_application=lambda _paths, _application: None,
         screen_opener=lambda runtime: runtime.open_screen(),
@@ -148,6 +149,7 @@ def test_registration_load_does_not_invoke_database_registrar(
         application_id=registration.application_id,
         display_name=registration.display_name,
         recovery_databases=lambda _root: events.append("database-registrar") or {},
+        backup_databases=lambda _root: events.append("backup-registrar") or {},
         create_runtime=registration.create_runtime,
         initialize_application=registration.initialize_application,
         screen_opener=registration.screen_opener,
@@ -169,7 +171,12 @@ def test_registration_load_does_not_invoke_database_registrar(
 
 @pytest.mark.parametrize(
     "field",
-    ["has_business_date_dependencies", "reload_common_settings", "prepare_common_settings"],
+    [
+        "backup_databases",
+        "has_business_date_dependencies",
+        "reload_common_settings",
+        "prepare_common_settings",
+    ],
 )
 def test_registration_rejects_invalid_settings_callbacks(field: str) -> None:
     with pytest.raises(TypeError, match="呼び出し可能"):

@@ -8,7 +8,12 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
 
+from building_manager_mini.core.application_contracts import (
+    BackupDatabase,
+    validate_backup_databases,
+)
 from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.db.backup_bundle import common_backup_database
 from building_manager_mini.db.migrations import (
     SQLITE_SIDECARS,
     create_database,
@@ -239,6 +244,19 @@ def register_recovery_databases(
         raise ValueError("common DB は共通基盤が登録します。")
     return {
         "common": RegisteredDatabase(paths.common_db_path, _validate_common_database),
+        **application_databases,
+    }
+
+
+def register_backup_databases(
+    paths: AppPaths,
+    application_databases: Mapping[str, BackupDatabase],
+) -> dict[str, BackupDatabase]:
+    if "common" in application_databases:
+        raise ValueError("common DB は共通基盤が登録します。")
+    validate_backup_databases(application_databases)
+    return {
+        "common": common_backup_database(paths.common_db_path),
         **application_databases,
     }
 

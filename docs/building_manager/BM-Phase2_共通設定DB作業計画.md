@@ -28,8 +28,8 @@
 | --- | --- | --- | --- | --- |
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功。マージ待ち) |
-| ③ | 未作成 | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 未着手 (②b マージ後に着手。タスクは「PR ③ のタスク」の A〜G) |
+| ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
+| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A 完了: ZIP 形式・登録契約・ZIP 作成。B〜G は未着手。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
 ### PR #83 で完了済み (コードと対象テストで確認済み)
@@ -218,10 +218,12 @@ E の検証記録 (Windows ローカル): 層境界テスト ([test_contract_bou
 
 #### A. ZIP 形式と作成 (DB 非公開の処理)
 
-- [ ] `building_manager_mini/core` に ZIP 形式の契約を定義する。manifest には形式名、`format_version: 1`、種別 (利用者用／自動保全)、作成時刻 (UTC)、アプリ版、DB ごとの識別名・ZIP 内パス (識別名から決まる固定パス)・スキーマ版・SHA-256・サイズを記録する。manifest は未知キー・重複キーを拒否する厳格なモデルとし、Qt と sqlite3 に依存させない。
-- [ ] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にバックアップ対象 DB の拡張点を追加する。内容は識別名・現行パス・スキーマ版の読取、一時コピーでの候補移行と版別検査、業務整合性検査 (Decimal 値・状態と値の対応・交換境界)、共通 DB 候補との DB 間参照検査 (担当者 UUID・系統 UUID・タイムゾーン) とする。検針側は既存の [restore.py](../../src/meter_reading_mini/db/restore.py) の検査と②b の DB 間参照検査を再利用し、組み立て層で提供する。不正な登録を拒否することもテストする。
-- [ ] 共通 `db` に ZIP 作成関数を作る。各 DB を読取専用で開き、`sqlite3.Connection.backup()` で一時ディレクトリへ取得する。続けて単独ファイル化 (`journal_mode = DELETE`)・版別検査・DB 間参照検査を行ってから manifest を作り、`.partial` へ書き込んで `fsync` する。完成した ZIP を B の検査で再検査し、`os.replace` で確定する。共通 DB は必須とし、検針 DB は作成済みの場合だけ収録する。失敗時は `.partial` と一時ファイルを残さず、既存ファイルを上書きしない。
-- [ ] ZIP 作成のテストを追加する。確認内容は、2 DB ZIP・共通 DB のみ ZIP の manifest と実体の一致、WAL 内のコミット済みデータが収録されること、各段階 (取得・検査・書込・再検査・確定) の失敗で成果物と `.partial` が残らないこと、作成中に現行 DB が変わらないこと。
+- [x] `building_manager_mini/core` に ZIP 形式の契約を定義する。manifest には形式名、`format_version: 1`、種別 (利用者用／自動保全)、作成時刻 (UTC)、アプリ版、DB ごとの識別名・ZIP 内パス (識別名から決まる固定パス)・スキーマ版・SHA-256・サイズを記録する。manifest は未知キー・重複キーを拒否する厳格なモデルとし、Qt と sqlite3 に依存させない。
+- [x] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にバックアップ対象 DB の拡張点を追加する。内容は識別名・現行パス・スキーマ版の読取、一時コピーでの候補移行と版別検査、業務整合性検査 (Decimal 値・状態と値の対応・交換境界)、共通 DB 候補との DB 間参照検査 (担当者 UUID・系統 UUID・タイムゾーン) とする。検針側は既存の [restore.py](../../src/meter_reading_mini/db/restore.py) の検査と②b の DB 間参照検査を再利用し、組み立て層で提供する。不正な登録を拒否することもテストする。
+- [x] 共通 `db` に ZIP 作成関数を作る。各 DB を読取専用で開き、`sqlite3.Connection.backup()` で一時ディレクトリへ取得する。続けて単独ファイル化 (`journal_mode = DELETE`)・版別検査・DB 間参照検査を行ってから manifest を作り、`.partial` へ書き込んで `fsync` する。完成した ZIP を B の検査で再検査し、`os.replace` で確定する。共通 DB は必須とし、検針 DB は作成済みの場合だけ収録する。失敗時は `.partial` と一時ファイルを残さず、既存ファイルを上書きしない。
+- [x] ZIP 作成のテストを追加する。確認内容は、2 DB ZIP・共通 DB のみ ZIP の manifest と実体の一致、WAL 内のコミット済みデータが収録されること、各段階 (取得・検査・書込・再検査・確定) の失敗で成果物と `.partial` が残らないこと、作成中に現行 DB が変わらないこと。
+
+A の検証記録 (Windows ローカル): ZIP 形式の契約は [backup_bundle.py (core)](../../src/building_manager_mini/core/backup_bundle.py) に置き、`BundleManifest`・`BundleDatabase` は未知キー・型違い (strict)・重複キー・規定外の ZIP 内パス (`<識別名>.db` のみ)・共通 DB 欠落・識別名重複を拒否する。作成時刻は UTC の `YYYY-MM-DD HH:MM:SS` で、時刻は呼び出し側から注入する。同ファイルの `inspect_bundle_archive` は、作成直後の再検査として項目一覧 (ディレクトリ・同名・manifest 外・欠落)・manifest・サイズ・SHA-256 の一致を確認する。展開サイズの上限・空き容量・対応版・復元候補の検査は B で、この検査を拡張する。バックアップ対象 DB の拡張点は登録契約の `BackupDatabase` (識別名は `ApplicationRegistration.backup_databases` が返す対応表のキー) とし、`validate_backup_databases` が識別名・予約名 `common`・型・パス重複を検査する。共通 DB の登録は [startup.py](../../src/building_manager_mini/startup.py) の `register_backup_databases` が先頭に追加する。検針は [runtime.py](../../src/meter_reading_mini/runtime.py) の `meter_backup_databases` で v7 の読取・検査・業務整合性検査 (`validate_meter_reading_database`) と、②b の訂正記録の担当者参照検査 (`require_correction_staff_in_common`。`InitialMigrationCandidates.validate_set` と共有) を提供する。系統 UUID の整合は復元の照合規則を決める④で追加する。[backup_bundle.py (db)](../../src/building_manager_mini/db/backup_bundle.py) の `create_backup_bundle` は、読取専用接続・`backup()`・`journal_mode = DELETE`・版別検査・DB 間参照検査・`.partial` の `fsync`・再検査・`os.replace` の順に進み、保存先に同名のファイルがあれば上書きしない。`tests/building_manager_mini/test_backup_bundle.py`・`tests/meter_reading_mini/test_backup_registration.py` を追加し、`uv run ruff check`・`ruff format --check`・`uv run pyright` が成功し、`uv run pytest --cov` は 2,177 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合 94%、共通 `core` 98%・`db` 92%、検針 `core` 96%・`db` 91% だった。自動保全 ZIP への接続は C、画面は D に残す。
 
 #### B. ZIP の検査と復元候補 (DB 非公開の処理)
 

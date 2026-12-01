@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     ApplicationRuntime,
+    BackupDatabase,
     confirm_registered_leave,
     open_registered_screen,
     shutdown_registered_application,
@@ -64,7 +65,11 @@ from meter_reading_mini.db.migrations import (
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.db.restore import SQLiteBackupRestoreRepository
-from meter_reading_mini.initial_migration import APPLICATION_ID, run_initial_migration
+from meter_reading_mini.initial_migration import (
+    APPLICATION_ID,
+    require_correction_staff_in_common,
+    run_initial_migration,
+)
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
     apply_display_settings,
@@ -189,6 +194,48 @@ class MeterRuntimeDependencies:
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
     return {_APPLICATION_ID: RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+
+
+def _read_meter_schema_version(path: Path) -> int:
+    with closing(connect_readonly(path)) as connection:
+        return _inspect_meter_schema(connection)
+
+
+def migrate_meter_backup_candidate(path: Path) -> None:
+    version = _read_meter_schema_version(path)
+    if version != SCHEMA_VERSION:
+        raise ValueError(
+            f"ZIP で収録・復元できる検針 DB はスキーマ版 {SCHEMA_VERSION} のみです: {version}"
+        )
+
+
+def validate_meter_backup_candidate(path: Path) -> None:
+    migrate_meter_backup_candidate(path)
+    validate_meter_reading_database(path)
+
+
+def validate_meter_backup_against_common(meter_path: Path, common_path: Path) -> None:
+    try:
+        with (
+            inspect_database_readonly(common_path.absolute()) as common,
+            inspect_database_readonly(meter_path.absolute()) as meter,
+        ):
+            require_correction_staff_in_common(meter, common)
+    except DomainError as error:
+        raise ValueError(error.message) from error
+
+
+def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
+    paths = AppPaths.from_root(data_root)
+    return {
+        _APPLICATION_ID: BackupDatabase(
+            path=paths.db_path,
+            read_schema_version=_read_meter_schema_version,
+            migrate_candidate=migrate_meter_backup_candidate,
+            validate_candidate=validate_meter_backup_candidate,
+            validate_against_common=validate_meter_backup_against_common,
+        )
+    }
 
 
 def prepare_meter_common_database(
@@ -323,6 +370,7 @@ def register_application(
         application_id=_APPLICATION_ID,
         display_name="検針",
         recovery_databases=meter_recovery_databases,
+        backup_databases=meter_backup_databases,
         create_runtime=create_runtime,
         initialize_application=initialize_application,
         screen_opener=open_registered_screen,
