@@ -21,7 +21,7 @@ public static class MeterSmokeNative
     private delegate bool EnumCallback(IntPtr window, IntPtr context);
 
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback callback, IntPtr context);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
@@ -38,12 +38,12 @@ public static class MeterSmokeNative
         return id;
     }
 
-    public static IntPtr FindWindow(int processId, string title)
+    public static IntPtr FindWindow(int processId, string title, IntPtr excluded)
     {
         IntPtr found = IntPtr.Zero;
         EnumWindows((window, context) =>
         {
-            if (ProcessId(window) != processId || !IsWindowVisible(window))
+            if (window == excluded || ProcessId(window) != processId || !IsWindowVisible(window))
                 return true;
             var text = new StringBuilder(1024);
             GetWindowText(window, text, text.Capacity);
@@ -57,15 +57,19 @@ public static class MeterSmokeNative
 }
 '@
 
-function Wait-Window([int]$ProcessId, [string]$Title, [int]$Seconds = 30) {
+function Wait-Window(
+    [int]$ProcessId, [string]$Title, [int]$Seconds = 30, [IntPtr]$Exclude = [IntPtr]::Zero
+) {
+    $process = Get-Process -Id $ProcessId
+    $null = $process.Handle
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
-        $handle = [MeterSmokeNative]::FindWindow($ProcessId, $Title)
+        $handle = [MeterSmokeNative]::FindWindow($ProcessId, $Title, $Exclude)
         if ($handle -ne [IntPtr]::Zero) {
             return [System.Windows.Automation.AutomationElement]::FromHandle($handle)
         }
-        if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
-            throw "画面「$Title」の表示前にプロセス $ProcessId が終了しました。"
+        if ($process.HasExited) {
+            throw "画面「$Title」の表示前にプロセス $ProcessId が終了しました: 終了コード $($process.ExitCode)"
         }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -170,26 +174,35 @@ function Open-FileAction(
     [string]$Name
 ) {
     $menu = Find-Name $Main 'ファイル' ([System.Windows.Automation.ControlType]::MenuItem)
-    $menu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    Send-Click ([IntPtr]$Main.Current.NativeWindowHandle) $menu
     Start-Sleep -Milliseconds 150
     $action = Find-Name $Main $Name ([System.Windows.Automation.ControlType]::MenuItem)
     Send-PopupClick $action
 }
 
 function Close-Notice([System.Windows.Automation.AutomationElement]$Notice) {
-    $processId = $Notice.Current.ProcessId
     $title = $Notice.Current.Name
+    $handle = [IntPtr]$Notice.Current.NativeWindowHandle
     $button = Find-Name $Notice 'OK' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$Notice.Current.NativeWindowHandle) $button
+    Send-Click $handle $button
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (
-        [MeterSmokeNative]::FindWindow($processId, $title) -ne [IntPtr]::Zero -and
-        [DateTime]::UtcNow -lt $deadline
-    ) {
+    while ([MeterSmokeNative]::IsWindowVisible($handle) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 100
     }
-    if ([MeterSmokeNative]::FindWindow($processId, $title) -ne [IntPtr]::Zero) {
+    if ([MeterSmokeNative]::IsWindowVisible($handle)) {
         throw "通知「$title」を閉じられませんでした。"
+    }
+}
+
+function Assert-NoticeContains(
+    [System.Windows.Automation.AutomationElement]$Notice, [string]$Text
+) {
+    $items = $Notice.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+    if (-not ($items | Where-Object { $_.Current.Name.Contains($Text) })) {
+        throw "通知に期待する内容がありません: $Text"
     }
 }
 
@@ -306,6 +319,126 @@ function Register-Process([int]$ProcessId) {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "プロセス $ProcessId の実行ファイルを確認できませんでした: $observedPath (指定: $exePath)"
+}
+
+function Open-SelectionBackup([int]$ProcessId) {
+    $selection = Wait-Window $ProcessId '建物管理 mini'
+    $button = Find-Name $selection 'バックアップ・復元' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
+    Wait-Window $ProcessId 'バックアップ・復元'
+}
+
+function Save-Bundle(
+    [System.Windows.Automation.AutomationElement]$Dialog, [string]$Path
+) {
+    $processId = $Dialog.Current.ProcessId
+    $button = Find-Name $Dialog 'ZIP バックアップを保存' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
+    $save = Wait-Window $processId 'ZIP バックアップを保存'
+    Save-FileDialog $save $Path
+    $notice = Wait-Window $processId 'バックアップ'
+    Assert-NoticeContains $notice 'ZIP を保存しました。'
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "ZIP バックアップが保存されませんでした: $Path"
+    }
+    Close-Notice $notice
+}
+
+function Start-BundleInspection(
+    [System.Windows.Automation.AutomationElement]$Dialog, [string]$Path
+) {
+    $source = Find-IdSuffix $Dialog 'bundleRestoreSource'
+    $source.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Path)
+    $button = Find-Name $Dialog '復元候補を検査' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
+}
+
+function Assert-BundleRejected(
+    [System.Windows.Automation.AutomationElement]$Dialog, [string]$Path, [string]$Reason
+) {
+    Start-BundleInspection $Dialog $Path
+    $notice = Wait-Window $Dialog.Current.ProcessId 'バックアップ・復元' -Exclude ([IntPtr]$Dialog.Current.NativeWindowHandle)
+    Assert-NoticeContains $notice $Reason
+    Close-Notice $notice
+    $button = Find-Name $Dialog '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
+    if ($button.Current.IsEnabled) {
+        throw "拒否された復元候補を確定できます: $Path"
+    }
+}
+
+function Restore-Bundle(
+    [System.Windows.Automation.AutomationElement]$Dialog,
+    [string]$Path,
+    [string]$DataDirectory,
+    [string[]]$ExpectedPreview,
+    [switch]$WithoutAutomaticBackup
+) {
+    $previousId = $Dialog.Current.ProcessId
+    Start-BundleInspection $Dialog $Path
+    $button = Find-Name $Dialog '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (-not $button.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $button.Current.IsEnabled) {
+        throw "復元候補の検査が完了しませんでした: $Path"
+    }
+    $preview = Find-IdSuffix $Dialog 'bundleRestorePreview'
+    $previewText = $preview.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    foreach ($text in $ExpectedPreview) {
+        if (-not $previewText.Contains($text)) {
+            throw "復元候補の表示に期待する内容がありません: $text"
+        }
+    }
+
+    Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
+    $confirmation = Wait-Window $previousId '復元の最終確認'
+    $yes = Find-Name $confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
+    $previousProcess = Get-Process -Id $previousId
+    $null = $previousProcess.Handle
+    $script:restorePending = @{ DataDirectory = $DataDirectory; PreviousId = $previousId }
+    Send-Click ([IntPtr]$confirmation.Current.NativeWindowHandle) $yes
+    try {
+        $restartedId = Wait-LockProcess $DataDirectory $previousId
+    }
+    catch {
+        if ($previousProcess.HasExited) {
+            throw "復元後の再起動を確認できません: 元のプロセスの終了コード $($previousProcess.ExitCode)。$($_.Exception.Message)"
+        }
+        throw
+    }
+    Register-Process $restartedId
+    $script:restorePending = $null
+
+    $notice = Wait-Window $restartedId '復元が完了しました'
+    Assert-NoticeContains $notice 'アプリ選択画面を起動しました。'
+    $backupNotice = if ($WithoutAutomaticBackup) { '安全保全先:' } else { '自動保全 ZIP:' }
+    Assert-NoticeContains $notice $backupNotice
+    Close-Notice $notice
+    $selection = Wait-Window $restartedId '建物管理 mini'
+    $null = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    $null = Find-Name $selection 'バックアップ・復元' ([System.Windows.Automation.ControlType]::Button)
+    if (Has-Name $selection 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
+        throw 'アプリ選択画面ではなく検針画面が開きました。'
+    }
+    return $restartedId
+}
+
+function Close-Host([int]$ProcessId) {
+    $process = Get-Process -Id $ProcessId
+    $null = $process.Handle
+    $hostWindow = Wait-Window $ProcessId '建物管理 mini'
+    if (-not [MeterSmokeNative]::PostMessage(
+        [IntPtr]$hostWindow.Current.NativeWindowHandle, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero
+    )) {
+        throw '検証中の exe に終了を要求できませんでした。'
+    }
+    if (-not $process.WaitForExit(30000)) {
+        throw '検証中の exe が終了しませんでした。'
+    }
+    if ($process.ExitCode -ne 0) {
+        throw "検証中の exe が正常に終了しませんでした: 終了コード $($process.ExitCode)"
+    }
 }
 
 function Invoke-InitialMigration(
@@ -439,8 +572,9 @@ $dataDirectory = Join-Path $runDirectory 'data'
 $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
+$commonOnlyDirectory = Join-Path $runDirectory 'common-only-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
-$backupPath = Join-Path $runDirectory 'snapshot.db'
+$backupPath = Join-Path $runDirectory 'snapshot.zip'
 $sheetPath = Join-Path $runDirectory 'sheet.html'
 $chartPath = Join-Path $runDirectory 'chart.png'
 $processes = [System.Collections.Generic.Dictionary[int, DateTime]]::new()
@@ -453,7 +587,7 @@ $environmentNames = @(
     'PYTHONUTF8'
 )
 $previousEnvironment = @{}
-$restorePending = $false
+$restorePending = $null
 foreach ($name in $environmentNames) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
@@ -762,87 +896,191 @@ with sync_playwright() as playwright:
     Invoke-ProjectPython @('-c', $browserCheck, $sheetPath)
     Write-Output 'exe が出力したシートを file: URL の Chromium で確認しました。'
 
+    # ZIP は出力ダイアログの状態を引き継がない別の起動で検証する。
+    Close-Host $processId
+    $initial = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $initial.Id
+    $processId = Wait-LockProcess $dataDirectory
+    Register-Process $processId
+    Open-MeterReading $processId
     $main = Wait-Window $processId '建物管理 mini'
     Open-FileAction $main 'バックアップ・復元'
     $backup = Wait-Window $processId 'バックアップ・復元'
-    $button = Find-Name $backup 'バックアップを保存' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$backup.Current.NativeWindowHandle) $button
-    $save = Wait-Window $processId 'バックアップを保存'
-    Save-FileDialog $save $backupPath
-    $notice = Wait-Window $processId 'バックアップ'
-    if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-        throw 'バックアップが保存されませんでした。'
-    }
-    Close-Notice $notice
-    $marker = @'
-import sys
-from pathlib import Path
-from meter_reading_mini.db.connection import connect
+    Save-Bundle $backup $backupPath
 
-connection = connect(Path(sys.argv[1]))
-try:
+    $changeRestoreData = @'
+import sys
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
+from building_manager_mini.db.migrations import open_database
+from building_manager_mini.db.settings_repository import transaction
+from meter_reading_mini.db.connection import connect as connect_meter
+
+root = Path(sys.argv[1])
+with closing(open_database(root / "common" / "common.db")) as connection, transaction(connection):
+    connection.execute(
+        "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, ?, 1)",
+        (str(uuid4()), "復元前変更"),
+    )
+with closing(connect_meter(root / "meter_reading" / "meter_reading.db")) as connection:
     connection.execute(
         "INSERT INTO meter_app_settings (setting_key, setting_value, updated_at) "
         "VALUES ('verify.restore.marker', '復元前変更', '2026-01-01 00:00:00')"
     )
-finally:
-    connection.close()
 '@
-    Invoke-ProjectPython @('-c', $marker, (Join-Path $dataDirectory 'meter_reading\meter_reading.db'))
-    $source = Find-IdSuffix $backup 'restoreSource'
-    $source.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($backupPath)
-    $button = Find-Name $backup '復元候補を検査' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$backup.Current.NativeWindowHandle) $button
-    $button = Find-Name $backup '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (-not $button.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $button.Current.IsEnabled) {
-        throw '復元候補の検査が完了しませんでした。'
-    }
-    $preview = Find-IdSuffix $backup 'restorePreview'
-    $previewText = $preview.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    if ($previewText -notmatch '元のスキーマ版: 7' -or $previewText -notmatch '訂正記録の担当者参照: 0 件') {
-        throw '復元候補の内容が期待値と一致しません。'
-    }
-    Send-Click ([IntPtr]$backup.Current.NativeWindowHandle) $button
-    $confirmation = Wait-Window $processId '復元の最終確認'
-    $yes = Find-Name $confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
-    $restorePending = $true
-    Send-Click ([IntPtr]$confirmation.Current.NativeWindowHandle) $yes
-    $restartedId = Wait-LockProcess $dataDirectory $processId
-    Register-Process $restartedId
-    $restorePending = $false
-    $notice = Wait-Window $restartedId '復元が完了しました'
-    $noticeItems = $notice.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    if (-not ($noticeItems | Where-Object { $_.Current.Name -like '*保全バックアップ:*' })) {
-        throw '保全バックアップの通知がありません。'
-    }
-    Close-Notice $notice
-    Check-DatabasePath $restartedId (Join-Path $dataDirectory 'meter_reading\meter_reading.db')
-    $preserved = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'backups\meter_reading') -Filter 'pre-restore_*.db' -File)
-    if ($preserved.Count -ne 1) {
-        throw '復元前の保全バックアップを特定できません。'
-    }
     $checkRestore = @'
+import hashlib
+import json
 import sqlite3
 import sys
+from contextlib import closing
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
-for path, expected in ((sys.argv[1], 0), (sys.argv[2], 1)):
-    with sqlite3.connect(path) as connection:
-        count = connection.execute(
-            "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = ? AND setting_value = ?",
-            ("verify.restore.marker", "復元前変更"),
-        ).fetchone()[0]
-        if count != expected:
-            raise RuntimeError(f"復元後または保全バックアップの内容が不正: {path}")
+path = Path(sys.argv[1])
+kind, expected_markers, *ids = sys.argv[2:]
+versions = {"common": 1, "meter-reading": 7}
+live_paths = {"common": "common/common.db", "meter-reading": "meter_reading/meter_reading.db"}
+queries = {
+    "common": "SELECT COUNT(*) FROM staff WHERE display_name = '復元前変更'",
+    "meter-reading": "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = 'verify.restore.marker'",
+}
+
+def check_database(db_path, identifier):
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        count = connection.execute(queries[identifier]).fetchone()[0]
+    if version != versions[identifier] or count != int(expected_markers):
+        raise RuntimeError(f"スキーマ版または復元前変更の件数が不正: {db_path}, {version=}, {count=}")
+
+if kind == "live":
+    if {key for key, name in live_paths.items() if (path / name).is_file()} != set(ids):
+        raise RuntimeError(f"現行 DB の構成が不正です: {path}")
+    if (path / "recovery" / "pending.json").exists():
+        raise RuntimeError(f"復元後に進行中記録が残りました: {path}")
+    for identifier in ids:
+        check_database(path / live_paths[identifier], identifier)
+else:
+    with ZipFile(path) as archive, TemporaryDirectory(dir=path.parent) as directory:
+        manifest = json.loads(archive.read("manifest.json"))
+        expected_names = ["manifest.json", *(f"{identifier}.db" for identifier in ids)]
+        if sorted(archive.namelist()) != sorted(expected_names):
+            raise RuntimeError(f"ZIP の収録ファイルが不正です: {path}")
+        if (
+            manifest["format_version"] != 1
+            or manifest["kind"] != kind
+            or manifest["app_version"] != version("building-manager-mini")
+            or sorted(item["database_id"] for item in manifest["databases"]) != sorted(ids)
+        ):
+            raise RuntimeError(f"ZIP の manifest が不正です: {path}")
+        for item in manifest["databases"]:
+            identifier = item["database_id"]
+            name = f"{identifier}.db"
+            payload = archive.read(name)
+            if (
+                item["archive_path"] != name
+                or item["schema_version"] != versions[identifier]
+                or item["size"] != len(payload)
+                or item["sha256"] != hashlib.sha256(payload).hexdigest()
+            ):
+                raise RuntimeError(f"ZIP 内の DB が manifest と一致しません: {path}, {name}")
+            db_path = Path(directory) / name
+            db_path.write_bytes(payload)
+            check_database(db_path, identifier)
 '@
-    Invoke-ProjectPython @('-c', $checkRestore, (Join-Path $dataDirectory 'meter_reading\meter_reading.db'), $preserved[0].FullName)
-    Open-MeterReading $restartedId
-    $main = Wait-Window $restartedId '建物管理 mini'
-    $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
-    Write-Output 'バックアップ・DB 置換・旧 DB 保全・exe の再起動と保存先引継ぎを確認しました。'
+    Invoke-ProjectPython @('-c', $checkRestore, $backupPath, 'user', '0', 'common', 'meter-reading')
+    Invoke-ProjectPython @('-c', $changeRestoreData, $dataDirectory)
+    Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
+    $expectedPreview = @('common: 置換', 'スキーマ: v1 → v1', 'meter-reading: 置換', 'スキーマ: v7 → v7')
+    $restartedId = Restore-Bundle $backup $backupPath $dataDirectory $expectedPreview
+    Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading')
+    $preserved = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'backups') -Filter 'automatic-*.zip' -File)
+    if ($preserved.Count -ne 1) {
+        throw '復元前の自動保全 ZIP を特定できません。'
+    }
+    Invoke-ProjectPython @('-c', $checkRestore, $preserved[0].FullName, 'automatic', '1', 'common', 'meter-reading')
+    Write-Output '2 DB を取得時点へ戻し、操作前の内容を自動保全 ZIP に確認しました。'
+
+    $backup = Open-SelectionBackup $restartedId
+    $restartedId = Restore-Bundle $backup $preserved[0].FullName $dataDirectory (@('種別: 自動保全') + $expectedPreview)
+    Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
+    Write-Output '両入口で ZIP 復元を行い、2 DB の巻き戻し、自動保全 ZIP の再復元、選択画面への再起動を確認しました。'
+
+    $backup = Open-SelectionBackup $restartedId
+    $corruptBundle = Join-Path $runDirectory 'corrupt.zip'
+    Set-Content -LiteralPath $corruptBundle -Value 'not a ZIP'
+    Assert-BundleRejected $backup $corruptBundle 'バックアップ ZIP を検査できません'
+    $prepareOldVersions = @'
+import sys
+from contextlib import closing
+from importlib.resources import files
+from pathlib import Path
+from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import create_schema, migrate_schema
+
+root = Path(sys.argv[1])
+schema = files("meter_reading_mini.db").joinpath("schema_v1.sql").read_text(encoding="utf-8")
+for version in range(1, 6):
+    with closing(connect(root / f"legacy-v{version}.db")) as connection:
+        create_schema(connection, schema, version=1)
+        if version > 1:
+            migrate_schema(connection, 1, version)
+'@
+    Invoke-ProjectPython @('-c', $prepareOldVersions, $runDirectory)
+    $singleDatabases = @(
+        foreach ($version in 1..5) { Join-Path $runDirectory "legacy-v$version.db" }
+        $legacyDatabase
+        $abnormalDatabase
+    )
+    foreach ($singleDatabase in $singleDatabases) {
+        Assert-BundleRejected $backup $singleDatabase '単体 DB の復元は未対応です。'
+    }
+    Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
+    $backup.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    Check-DatabasePath $restartedId (Join-Path $dataDirectory 'meter_reading\meter_reading.db')
+    Close-Host $restartedId
+    Write-Output '破損 ZIP と v1〜v7 単体 DB の拒否を確認しました。'
+
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonOnlyDirectory
+    $commonOnly = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $commonOnly.Id
+    $commonOnlyId = Wait-LockProcess $commonOnlyDirectory
+    Register-Process $commonOnlyId
+    $backup = Open-SelectionBackup $commonOnlyId
+    $commonOnlyBackup = Join-Path $runDirectory 'common-only.zip'
+    Save-Bundle $backup $commonOnlyBackup
+    Invoke-ProjectPython @('-c', $checkRestore, $commonOnlyBackup, 'user', '0', 'common')
+    $restartedId = Restore-Bundle $backup $commonOnlyBackup $commonOnlyDirectory @('common: 置換')
+    Invoke-ProjectPython @('-c', $checkRestore, $commonOnlyDirectory, 'live', '0', 'common')
+    Close-Host $restartedId
+    Write-Output '共通 DB のみの新規環境で、ZIP の作成・復元後も検針 DB が作成されないことを確認しました。'
+
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $abnormalDirectory
+    $abnormal = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $abnormal.Id
+    $abnormalId = Wait-LockProcess $abnormalDirectory
+    Register-Process $abnormalId
+    $backup = Open-SelectionBackup $abnormalId
+    $button = Find-Name $backup 'ZIP バックアップを保存' ([System.Windows.Automation.ControlType]::Button)
+    if ($button.Current.IsEnabled) {
+        throw '共通 DB が欠損した状態で ZIP 作成が有効です。'
+    }
+    $restartedId = Restore-Bundle $backup $backupPath $abnormalDirectory $expectedPreview -WithoutAutomaticBackup
+    Invoke-ProjectPython @('-c', $checkRestore, $abnormalDirectory, 'live', '0', 'common', 'meter-reading')
+    $abnormalBackups = Join-Path $abnormalDirectory 'backups'
+    $safety = @(Get-ChildItem -LiteralPath (Join-Path $abnormalBackups 'safety') -Directory)
+    if (
+        (Get-ChildItem -LiteralPath $abnormalBackups -Filter 'automatic-*.zip' -File) -or
+        $safety.Count -ne 1 -or
+        -not (Test-Path -LiteralPath (Join-Path $safety[0].FullName 'meter-reading.db') -PathType Leaf)
+    ) {
+        throw '共通 DB 欠損時の安全保全が期待値と一致しません。'
+    }
+    Close-Host $restartedId
+    Write-Output '共通 DB 欠損時は ZIP 作成を無効にし、復元後は安全保全先を通知することを確認しました。'
 
     $otherData = Join-Path $runDirectory 'new-york'
     $prepareTimezone = @'
@@ -932,18 +1170,14 @@ with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as conne
 catch {
     Write-Output "検証エラー: $($_.Exception.Message)"
     foreach ($processIdToInspect in $processes.Keys) {
-        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
-            [System.Windows.Automation.TreeScope]::Children,
-            [System.Windows.Automation.Condition]::TrueCondition
-        )
-        foreach ($window in $windows) {
-            if ($window.Current.ProcessId -eq $processIdToInspect -and $window.Current.Name) {
-                Write-Output "検証中プロセスの画面: $($window.Current.Name)"
-            }
+        $process = Get-Process -Id $processIdToInspect -ErrorAction SilentlyContinue
+        if ($null -ne $process -and $process.Path -eq $exePath -and $process.MainWindowTitle) {
+            Write-Output "検証中プロセスの画面: $($process.MainWindowTitle)"
         }
     }
     foreach ($directory in @(
         $dataDirectory,
+        $commonOnlyDirectory,
         $migrationDataDirectory,
         (Join-Path $runDirectory 'current-root-data'),
         (Join-Path $runDirectory 'abnormal-data'),
@@ -962,7 +1196,7 @@ finally {
     $cleanupBlocked = $false
     if ($restorePending) {
         try {
-            $restartedId = Wait-LockProcess $dataDirectory $processId
+            $restartedId = Wait-LockProcess $restorePending.DataDirectory $restorePending.PreviousId
             Register-Process $restartedId
         }
         catch [System.Management.Automation.RuntimeException] {

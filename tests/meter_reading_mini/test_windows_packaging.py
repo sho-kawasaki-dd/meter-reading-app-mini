@@ -4,6 +4,7 @@ import importlib.util
 import struct
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -16,6 +17,14 @@ build_windows = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_windows)
 
 
+@pytest.fixture(autouse=True)
+def archive_modules(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    modules = set(build_windows.REQUIRED_BACKUP_MODULES)
+    archive = SimpleNamespace(open_embedded_archive=lambda _: SimpleNamespace(toc=modules))
+    monkeypatch.setattr(build_windows, "CArchiveReader", lambda _: archive)
+    return modules
+
+
 def _populate_distribution(directory: Path) -> None:
     for relative in build_windows.REQUIRED_FILES:
         target = directory / relative
@@ -25,6 +34,8 @@ def _populate_distribution(directory: Path) -> None:
                 f"[building_manager_mini.application]\n{build_windows.METER_READING_ENTRY_POINT}\n",
                 encoding="utf-8",
             )
+        elif relative == build_windows.APP_METADATA:
+            target.write_bytes(f"Version: {build_windows.APP_VERSION}\n".encode())
         else:
             target.write_bytes(b"test")
     header = bytearray(0x86)
@@ -40,6 +51,43 @@ def _populate_distribution(directory: Path) -> None:
     (directory / common_schema).write_bytes(
         (build_windows.COMMON_PACKAGE / "db" / "schema.sql").read_bytes()
     )
+
+
+@pytest.mark.parametrize(
+    ("missing", "removed", "message"),
+    [
+        ("building_manager_mini.db.backup_bundle_restore", None, "不足=.*backup_bundle_restore"),
+        (None, "meter_reading_mini.db.restore", "廃止済み=.*meter_reading_mini.db.restore"),
+    ],
+)
+def test_distribution_rejects_incorrect_backup_modules(
+    tmp_path: Path,
+    archive_modules: set[str],
+    missing: str | None,
+    removed: str | None,
+    message: str,
+) -> None:
+    _populate_distribution(tmp_path)
+    if missing is not None:
+        archive_modules.remove(missing)
+    if removed is not None:
+        archive_modules.add(removed)
+
+    with pytest.raises(RuntimeError, match=message):
+        build_windows._validate_distribution(tmp_path)
+
+
+def test_distribution_rejects_incorrect_application_metadata(tmp_path: Path) -> None:
+    _populate_distribution(tmp_path)
+    metadata = tmp_path / build_windows.APP_METADATA
+    metadata.write_bytes(b"Version: 0.0.0\n")
+    with pytest.raises(RuntimeError, match="ZIP の作成に必要なアプリ版"):
+        build_windows._validate_distribution(tmp_path)
+
+    metadata.write_bytes(f"Version: {build_windows.APP_VERSION}\n".encode())
+    metadata.with_name("direct_url.json").write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="実行時メタデータに不要な項目"):
+        build_windows._validate_distribution(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -174,7 +222,8 @@ def test_frozen_v4_schema_is_included_in_pyinstaller_spec() -> None:
     assert '"schema_v6.sql"' in spec_source
     assert 'root / "src" / "building_manager_mini" / "__main__.py"' in spec_source
     assert '"meter_reading_mini.app"' in spec_source
-    assert 'Path(application_metadata_source) / "entry_points.txt"' in spec_source
+    assert '"entry_points.txt"' in spec_source
+    assert '"METADATA"' in spec_source
     assert 'common_package / "db" / "schema.sql"' in spec_source
 
 

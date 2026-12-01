@@ -40,10 +40,12 @@ application_metadata = copy_metadata("building-manager-mini")
 if len(application_metadata) != 1:
     raise RuntimeError("building-manager-mini の配布メタデータを一つに特定できません。")
 application_metadata_source, application_metadata_destination = application_metadata[0]
-application_entry_points = Path(application_metadata_source) / "entry_points.txt"
-if not application_entry_points.is_file():
-    raise RuntimeError(f"アプリの entry points がありません: {application_entry_points}")
-datas.append((str(application_entry_points), application_metadata_destination))
+application_metadata_files = {"entry_points.txt", "METADATA"}
+for name in sorted(application_metadata_files):
+    source = Path(application_metadata_source) / name
+    if not source.is_file():
+        raise RuntimeError(f"アプリの配布メタデータがありません: {source}")
+    datas.append((str(source), application_metadata_destination))
 
 analysis = Analysis(
     [str(entry_point)],
@@ -95,6 +97,9 @@ excluded_directories = (
 
 def included(entry):
     destination = str(entry[0]).replace("\\", "/").lower()
+    # ZIP manifest の版数取得が自動収集する開発環境のメタデータを除外する。
+    if destination.startswith(f"{application_metadata_destination.lower()}/"):
+        return destination.rsplit("/", 1)[-1] in {"entry_points.txt", "metadata"}
     return (
         destination.rsplit("/", 1)[-1] not in excluded_names
         and not destination.startswith(excluded_directories)
@@ -103,6 +108,7 @@ def included(entry):
 
 analysis.binaries = [entry for entry in analysis.binaries if included(entry)]
 analysis.datas = [entry for entry in analysis.datas if included(entry)]
+# 共通 ZIP バックアップ・復元の通常 import は PYZ に収録し、build_windows.py で照合する。
 pyz = PYZ(analysis.pure)
 exe = EXE(
     pyz,

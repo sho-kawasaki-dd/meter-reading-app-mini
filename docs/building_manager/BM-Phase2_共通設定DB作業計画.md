@@ -29,7 +29,7 @@
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
 | ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A〜F 完了。G は未完了。タスクは「PR ③ のタスク」の A〜G) |
+| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、②-3 の復元後再起動、④ の ZIP 部分 | A〜F 完了。G は本節の検証記録を参照 (人手による確認・PR の必須 CI は未確認) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
 ### PR #83 で完了済み (コードと対象テストで確認済み)
@@ -276,13 +276,21 @@ F の検証記録 (Windows ローカル): [test_backup_bundle_process.py](../../
 
 #### G. 品質ゲート・配布検証・PR
 
-- [ ] 層境界テストを維持・更新する (共通基盤 → 検針の import 禁止、検針 `core` → 共通基盤の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、削除したモジュールも除外して、`test_distribution_build.py` を通す。
-- [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の復元手順を、共通画面での ZIP 作成・復元、アプリ選択画面への再起動、自動保全 ZIP の確認に更新する。
+- [x] 層境界テストを維持・更新する (共通基盤 → 検針の import 禁止、検針 `core` → 共通基盤の import 禁止、Qt 非依存・壁時計直呼び出し禁止)。新規モジュールを配布用 spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に追加し、削除したモジュールも除外して、`test_distribution_build.py` を通す。
+- [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の復元手順を、共通画面での ZIP 作成・復元、アプリ選択画面への再起動、自動保全 ZIP の確認に更新する。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通: `paths.py`・`entrypoint.py`・`launcher.py`・`settings.py`・`core/*`・`db/*`、検針: `core/*`・`db/*`) を確認する。
-- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
+- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で手動確認する。確認項目: ZIP の作成 (2 DB・共通 DB のみ)、両入口からの画面表示、復元・アプリ選択画面への再起動・完了通知、自動保全 ZIP からの復元、異常状態からの復元、破損 ZIP と単体 `.db` (v1〜v6・v7) の拒否。
 - [x] [README](../../README.md) のバックアップ・復元の操作説明と保存先を ZIP に合わせて更新する (正本への統合は 3 章の Phase 完了時に行う)。
-- [x] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
+- [ ] 必須 CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。PR の Overview に、廃止した②a の暫定 v7 単体復元と、④への引継ぎ (0 の暫定拒否を旧単体復元の入口へ置き換えること) を明記する。
 - [x] 本節と PR 表の状況を更新する。2 章の ②-2 (ZIP 部分)・②-3 の復元後再起動・④ を受入条件と照合し、満たした項目にチェックを入れる。
+
+G の検証記録 (Windows ローカル):
+
+- [層境界テスト](../../tests/meter_reading_mini/test_contract_boundaries.py) は、共通画面を検針 UI から直接 import せずホスト経由で開くことと、両アプリで時刻ヘルパー以外の壁時計直呼び出しを禁止することを検査する。ZIP 関連モジュールは [spec](../../packaging/meter_reading_mini.spec) の通常の依存解析で exe 内の PYZ に収録し、[ビルド時の PYZ 検査](../../scripts/build_windows.py) で新規 7 モジュールの存在と廃止した検針の 4 モジュールの不在を検査する。[物理ファイル許可リスト](../../packaging/bundle-files.txt) は、ZIP manifest のアプリ版取得に必要な `METADATA` を追加した。アプリの配布メタデータは起動登録と版数取得に必要な 2 ファイルに絞り、開発環境の情報を収録しない。[ソース許可リスト](../../packaging/source-files.txt) は追加・削除済みソースと一致する。層境界・配布・Windows パッケージングの対象テストは 86 件成功した。
+- Ruff の検査・整形確認、Pyright (0 件) は成功した。Windows の既定 Qt 設定で `uv run --locked pytest --cov -q` は 2,132 件成功・1 件スキップ (`time.tzset()` が Windows 非対応)。カバレッジは総合 94%、検針 `core` 96%・`db` 90%、共通 `paths.py` 95%・`entrypoint.py` 98%・`launcher.py` 100%・`settings.py` 95%・`core` 98%・`db` 91% で、各 90% ゲートを満たした。
+- 新しい出力先への Windows exe ビルドと、一時保存先での [exe 自動検証](../../scripts/verify_windows_exe.ps1) は成功した。両入口での復元、2 DB・共通 DB のみの ZIP、アプリ選択画面への再起動と完了通知、自動保全 ZIP からの再復元、共通 DB 欠損時の安全保全、破損 ZIP と v1〜v7 単体 `.db` の拒否を確認した。以前は再起動したプロセスで続けて再復元した試行が途中終了したが、セキュリティソフトに引っかかっていたとの利用者報告後に再実行し、連続復元を含む自動検証が 2 回成功した。途中終了の原因は確定していない。人手による確認は未実施。
+- 2 章 ②-2 の ZIP 部分と ②-3 の ZIP 復元後再起動、④-1・④-2、④-3 の ZIP 部分を A〜F のテスト結果と照合した。②-2・②-3 のチェックは旧単体復元の経路も満たした時点とし、④-3 のチェックは ZIP と旧単体の区別表示がそろう④まで保留する。
+- PR の Overview への引継ぎ: ②a の暫定 v7 単体復元を廃止した。③では単体 `.db` を拒否しており、④では v1〜v6 に限り、この暫定拒否を照合付きの旧単体復元入口に置き換える。利用者向けリリースは④と Phase 完了確認の後とする。
 
 ### PR ④ のタスク
 
@@ -405,8 +413,8 @@ F の検証記録 (Windows ローカル): [test_backup_bundle_process.py](../../
 
 ### ④ ZIP の作成・復元を提供する
 
-- [ ] 共通の [バックアップ・復元 Service](../../src/building_manager_mini/core/backup_restore_service.py) と検針 [候補検査登録](../../src/meter_reading_mini/runtime.py) を再利用する。全体ロックと処理中の書込み禁止により対象 DB の取得間で業務・設定を変更できないようにし、各 DB を `sqlite3.Connection.backup()` で取得する。利用者用 ZIP は共通設定 DB を必須とし、検針 DB が作成済みなら 2 DB、未作成なら共通設定 DB のみを収録する (`format_version: 1`)。ZIP は `manifest.json` と対象 DB のみを収録する。manifest は形式名・`format_version: 1`・種別 (利用者用／自動保全)・作成時刻 UTC・アプリ版・各 DB の識別名・ZIP 内パス・スキーマ版・SHA-256・サイズを記録する。完成した ZIP を再検査してから `.partial` から `os.replace` で確定し、失敗時は不完全な ZIP を成功扱いにしない。
-- [ ] ZIP の一覧と実体を照合する。`common` 欠落・重複・未知の DB、規定外パス・絶対パス・`..`・ディレクトリ項目、manifest 外のファイル、ハッシュ不一致・サイズ不一致・未対応版は拒否する。展開データは manifest のサイズを上限とし、空き容量は一時展開＋`safety/` 保全＋自動保全 ZIP の見込み合計に安全マージンを加えて `shutil.disk_usage` (テスト時に注入可能) で事前確認する。読取専用検査 → 一時コピーの移行 → 各 DB の業務検査 (数値・状態・交換境界を含む) → 共通担当者参照・タイムゾーンの全件照合 → 対象と保全先の確認 → ②による保全・置換の順を守る。ZIP に含まれない現行 DB (例: 共通 DB のみ ZIP を検針 DB あり環境へ復元) が存在する場合はその DB を置換せず、現行 DB との担当者参照・タイムゾーン整合を置換前に検査して不整合なら拒否する。候補検査・取消では現行 DB を変更しない。
+- [x] 共通の [バックアップ・復元 Service](../../src/building_manager_mini/core/backup_restore_service.py) と検針 [候補検査登録](../../src/meter_reading_mini/runtime.py) を再利用する。全体ロックと処理中の書込み禁止により対象 DB の取得間で業務・設定を変更できないようにし、各 DB を `sqlite3.Connection.backup()` で取得する。利用者用 ZIP は共通設定 DB を必須とし、検針 DB が作成済みなら 2 DB、未作成なら共通設定 DB のみを収録する (`format_version: 1`)。ZIP は `manifest.json` と対象 DB のみを収録する。manifest は形式名・`format_version: 1`・種別 (利用者用／自動保全)・作成時刻 UTC・アプリ版・各 DB の識別名・ZIP 内パス・スキーマ版・SHA-256・サイズを記録する。完成した ZIP を再検査してから `.partial` から `os.replace` で確定し、失敗時は不完全な ZIP を成功扱いにしない。
+- [x] ZIP の一覧と実体を照合する。`common` 欠落・重複・未知の DB、規定外パス・絶対パス・`..`・ディレクトリ項目、manifest 外のファイル、ハッシュ不一致・サイズ不一致・未対応版は拒否する。展開データは manifest のサイズを上限とし、空き容量は一時展開＋`safety/` 保全＋自動保全 ZIP の見込み合計に安全マージンを加えて `shutil.disk_usage` (テスト時に注入可能) で事前確認する。読取専用検査 → 一時コピーの移行 → 各 DB の業務検査 (数値・状態・交換境界を含む) → 共通担当者参照・タイムゾーンの全件照合 → 対象と保全先の確認 → ②による保全・置換の順を守る。ZIP に含まれない現行 DB (例: 共通 DB のみ ZIP を検針 DB あり環境へ復元) が存在する場合はその DB を置換せず、現行 DB との担当者参照・タイムゾーン整合を置換前に検査して不整合なら拒否する。候補検査・取消では現行 DB を変更しない。
 - [ ] 共通のバックアップ・復元画面で、ZIP と旧 v1〜v6 検針単体の復元を区別して表示する。v7 以降の単体ファイルは拒否する。検針の既存入口から単体置換で検査を迂回できないようにし、復元成功後は保持中の Service・接続を使い回さず共通入口 (アプリ選択画面) から再起動する。復元後の検針画面自動表示からアプリ選択画面への変更は③で行い、完了通知とあわせて検証する。DB 状態判定表の異常行でも、共通入口のバックアップ・復元画面から ZIP の復元だけを実行できる。このとき業務画面・共通設定画面・ZIP 作成は開かない (2026-12-01 利用者確認)。
 
 ### ⑤ 旧検針 DB (v1〜v6) の復元を検証する
