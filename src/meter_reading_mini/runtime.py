@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QApplication, QMainWindow
 
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
@@ -45,8 +45,6 @@ from meter_reading_mini.app_context import (
 )
 from meter_reading_mini.core.errors import (
     DomainError,
-    InvalidBackupError,
-    RestoreError,
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.backup import check_sqlite_integrity
@@ -307,64 +305,6 @@ def prepare_meter_common_database(
     )
 
 
-def _restore_backup_path(error: BaseException) -> Path | None:
-    if isinstance(error, RestoreError) and error.backup_path is not None:
-        return error.backup_path
-    if isinstance(error, BaseExceptionGroup):
-        for nested in error.exceptions:
-            path = _restore_backup_path(nested)
-            if path is not None:
-                return path
-    return None
-
-
-def report_restore_failure(error: Exception) -> None:
-    if isinstance(error, DomainError):
-        detail = error.message
-    elif "イベントループが正常終了しなかったため復元を中止しました" in str(error):
-        detail = str(error)
-    else:
-        logger.error(
-            "復元処理で予期しないエラーが発生しました",
-            exc_info=(type(error), error, error.__traceback__),
-        )
-        detail = "予期しないエラーが発生しました。詳細はログを確認してください。"
-    if (
-        isinstance(error, InvalidBackupError)
-        or (isinstance(error, RestoreError) and error.recovered)
-        or (isinstance(error, RuntimeError) and "イベントループが正常終了" in str(error))
-    ):
-        state = "復元を中止し、現行 DB の置換は行っていません。"
-    else:
-        state = "DB の置換状態を確認してください。"
-    backup_path = _restore_backup_path(error)
-    backup = f"\n保全バックアップ: {backup_path}" if backup_path is not None else ""
-    QMessageBox.critical(
-        None,
-        "復元を完了できません",
-        f"{state}\n{detail}{backup}\nアプリを手動で起動し、必要に応じて保全先を確認してください。",
-    )
-
-
-def report_restart_failure(error: Exception, backup_path: Path | None) -> None:
-    logger.error(
-        "復元後の再起動を確認できませんでした",
-        exc_info=(type(error), error, error.__traceback__),
-    )
-    QMessageBox.critical(
-        None,
-        "再起動を確認できません",
-        "DB は復元されましたが、アプリの再起動を確認できませんでした。\n"
-        + (
-            f"保全バックアップ: {backup_path}\n"
-            if backup_path is not None
-            else "自動保全バックアップは作成されていません。\n"
-        )
-        + "アプリが起動していなければ手動で起動してください。"
-        + "問題がある場合は保全バックアップを確認してください。",
-    )
-
-
 def register_application(
     runtime_dependencies: MeterRuntimeDependencies | None = None,
     *,
@@ -426,9 +366,6 @@ def register_application(
         screen_opener=open_registered_screen,
         leave_confirmation=confirm_registered_leave,
         shutdown=shutdown_registered_application,
-        restore_failure_reporter=report_restore_failure,
-        restart_failure_reporter=report_restart_failure,
-        restart_target=True,
         has_business_date_dependencies=has_business_date_dependencies,
         reload_common_settings=reload_settings,
         prepare_common_settings=prepare_settings,
@@ -544,16 +481,14 @@ class MeterReadingRuntime(ApplicationRuntime):
         if isinstance(self._window, MainWindow):
             self._window.reload_common_settings()
 
-    def shutdown(self, *, allow_restart: bool = True) -> Path | None:
-        del allow_restart
+    def shutdown(self) -> None:
         if self._closed:
-            return None
+            return
         self._closed = True
         resources = self._resources
         self._resources = None
         if resources is not None:
             resources.close()
-        return None
 
     def _close_window_once(self) -> None:
         if self._window_closed or self._window is None:

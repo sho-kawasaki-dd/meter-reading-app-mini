@@ -29,7 +29,7 @@
 | ① #83 | `feature/bm-phase2-common-db-foundation` | 共通 DB・復旧基盤・起動ホスト引き上げ・CI ゲート拡張 | ①-1〜①-3、② の基盤部分 | 完了 (2026-11-30 マージ済み) |
 | ②a #84 | `feature/bm-phase2-meter-v7common-settings` | 検針 v7 スキーマ・共通 DB 接続切替 (担当者・タイムゾーン)・共通設定画面、DB 状態判定表のうち移行不要の行 | ①-4・①-6、③-1 の一部、③-3〜③-5 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
 | ②b #85 | `feature/bm-phase2-initial-migration` | 初回移行 (Phase 1 新ルート v1〜v6・旧保存先複製) の v7 移行＋共通 DB 作成への接続、DB 状態判定表の移行 2 行 (②a の暫定中止を置換) | ①-5、③-1 の残り・③-2、② の初回移行経路 | A〜E 完了 (必須 CI 成功、2026-12-01 マージ済み) |
-| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A〜D 完了。E〜G は未完了。タスクは「PR ③ のタスク」の A〜G) |
+| ③ | `feature/bm-phase2-zip-backup-restore` | ZIP 作成・復元、自動保全 ZIP、共通バックアップ・復元画面、復元後のアプリ選択画面への再起動、②a の暫定 v7 単体復元の廃止 | ②-2 の ZIP 部分、④ | 実装中 (A〜E 完了。F〜G は未完了。タスクは「PR ③ のタスク」の A〜G) |
 | ④ | 未作成 | 旧検針 DB (v1〜v6) 単体復元 | ⑤、②-1 の旧単体復元経路、④-3 の旧単体部分 | 未着手 (③マージ後に着手。タスクは「PR ④ のタスク」の A〜G) |
 
 ### PR #83 で完了済み (コードと対象テストで確認済み)
@@ -260,10 +260,12 @@ D の検証記録 (Windows ローカル): 共通画面を [backup_restore_dialog
 
 #### E. 復元後の再起動をアプリ選択画面へ変更する
 
-- [ ] 復元の実行を、イベントループ終了後の共通ホスト ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) へ移す。登録アプリの終了処理で全接続を閉じてから C の反映手順を実行し、成功時は `restart_application` で共通入口を起動する。再起動通知には自動保全 ZIP のパスを渡す。
-- [ ] 再起動後は `restart_target` のアプリを自動で開かず、アプリ選択画面を表示してから完了通知 (自動保全先を含む) を表示する。登録契約の `restart_target` と関連処理・テストは削除する。
-- [ ] 復元失敗・再起動失敗の通知を共通ホストに集約する。通知には現行 DB の状態 (変更なし／巻き戻し済み／復旧待ち) と保全先を含める。異常状態からの復元に成功した後、状態判定が通常起動になることを確認する。
-- [ ] 既存の復元・再起動テスト ([test_host_runner.py](../../tests/building_manager_mini/test_host_runner.py)・[test_backup_restore_service.py](../../tests/building_manager_mini/test_backup_restore_service.py)・[test_restart.py](../../tests/meter_reading_mini/test_restart.py) 等) を、ZIP とアプリ選択画面を前提に更新・移設する。
+- [x] 復元の実行を、イベントループ終了後の共通ホスト ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) へ移す。登録アプリの終了処理で全接続を閉じてから C の反映手順を実行し、成功時は `restart_application` で共通入口を起動する。再起動通知には自動保全 ZIP のパスを渡す。
+- [x] 再起動後は `restart_target` のアプリを自動で開かず、アプリ選択画面を表示してから完了通知 (自動保全先を含む) を表示する。登録契約の `restart_target` と関連処理・テストは削除する。
+- [x] 復元失敗・再起動失敗の通知を共通ホストに集約する。通知には現行 DB の状態 (変更なし／巻き戻し済み／復旧待ち) と保全先を含める。異常状態からの復元に成功した後、状態判定が通常起動になることを確認する。
+- [x] 既存の復元・再起動テスト ([test_host_runner.py](../../tests/building_manager_mini/test_host_runner.py)・[test_backup_restore_service.py](../../tests/building_manager_mini/test_backup_restore_service.py)・[test_restart.py](../../tests/meter_reading_mini/test_restart.py) 等) を、ZIP とアプリ選択画面を前提に更新・移設する。
+
+E の検証記録 (Windows ローカル): 復元は登録アプリのイベントループ終了後に実行し、復元前に実行時リソースを閉じる。再起動後はアプリ選択画面を表示し、自動保全 ZIP または安全保全先を含む完了通知を表示する。登録契約から `restart_target` とアプリ別の復元・再起動エラー通知を削除し、共通ホストで変更なし・巻き戻し済み・復旧待ちを区別して通知する。イベントループ異常時は復元せず、同じ失敗通知へ集約する。復旧失敗時の中断記録と保全先保持、異常状態から復元後に `READY` 判定となることをテストした。`uv run pytest --cov --cov-report=term:skip-covered -q` は 2,121 件成功・1 件スキップ (Windows の `time.tzset()` 非対応)、総合カバレッジ 94%。Ruff 検査・整形確認と Pyright も成功した。
 
 #### F. 中断・失敗時の実入口試験
 

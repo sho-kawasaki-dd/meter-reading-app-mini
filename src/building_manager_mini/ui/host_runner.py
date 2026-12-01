@@ -23,6 +23,8 @@ from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
     BackupRestoreServiceFactory,
     BackupRestoreSession,
+    BundleRestoreFailure,
+    RestoreDatabaseState,
 )
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.installation_guard import (
@@ -165,7 +167,9 @@ class HostDependencies:
     restart_runner: Callable[..., None] = restart_application
     application_window_factory: ApplicationWindowFactory | None = None
     startup_error_reporter: Callable[..., None] | None = None
-    restore_error_reporter: Callable[[Exception], None] | None = None
+    restore_error_reporter: (
+        Callable[[Exception, RestoreDatabaseState, Path | None], None] | None
+    ) = None
     restart_error_reporter: Callable[[Exception, Path | None], None] | None = None
     backup_restore_service_factory: BackupRestoreServiceFactory | None = None
     app_version: str | None = None
@@ -206,29 +210,52 @@ def announce_restart_ready(notice: RestartNotice) -> None:
             ),
         )
         return
+    if notice.backup_path is None:
+        backup_message = "自動保全バックアップは作成されていません。"
+    elif notice.backup_path.suffix.lower() == ".zip":
+        backup_message = f"自動保全 ZIP: {notice.backup_path}"
+    else:
+        backup_message = (
+            "自動保全 ZIP は作成されず、操作前の DB を安全保全先に保持しました。\n"
+            f"安全保全先: {notice.backup_path}"
+        )
     QMessageBox.information(
         None,
         "復元が完了しました",
-        "DB を復元してアプリを再起動しました。\n"
-        + (
-            f"保全バックアップ: {notice.backup_path}"
-            if notice.backup_path is not None
-            else "自動保全バックアップは作成されていません。"
-        ),
+        f"DB を復元し、アプリ選択画面を起動しました。\n{backup_message}",
     )
 
 
-def _show_restore_failure(error: Exception) -> None:
+def _show_restore_failure(
+    error: Exception,
+    state: RestoreDatabaseState,
+    backup_path: Path | None,
+) -> None:
     logger.error(
-        "復元処理で予期しないエラーが発生しました",
+        "復元処理に失敗しました",
         exc_info=(type(error), error, error.__traceback__),
     )
-    detail = str(getattr(error, "message", "予期しないエラーが発生しました。"))
+    state_text = {
+        "unchanged": "現行 DB は変更されていません。",
+        "rolled_back": "復元に失敗したため、現行 DB を操作前の状態へ戻しました。",
+        "recovery_pending": (
+            "復旧が完了していません。通常の業務画面は開かず、手動で対応してください。"
+        ),
+    }[state]
+    detail = (
+        str(error)
+        if isinstance(error, (BundleRestoreFailure, RuntimeError))
+        else str(getattr(error, "message", "予期しないエラーが発生しました。"))
+    )
+    backup = (
+        f"\n保全先: {backup_path}"
+        if backup_path is not None
+        else "\n保全先: 利用可能なバックアップはありません。"
+    )
     QMessageBox.critical(
         None,
         "復元を完了できません",
-        f"DB の置換状態を確認してください。\n{detail}\n"
-        "アプリを手動で起動し、必要に応じて保全先を確認してください。",
+        f"{state_text}\n{detail}{backup}",
     )
 
 
@@ -240,9 +267,9 @@ def _show_restart_failure(error: Exception, backup_path: Path | None) -> None:
     QMessageBox.critical(
         None,
         "再起動を確認できません",
-        "DB は復元されましたが、アプリの再起動を確認できませんでした。\n"
+        "DB は復元されましたが、共通入口の再起動を確認できませんでした。\n"
         + (
-            f"保全バックアップ: {backup_path}\n"
+            f"保全先: {backup_path}\n"
             if backup_path is not None
             else "自動保全バックアップは作成されていません。\n"
         )
@@ -290,8 +317,7 @@ def run_host(
     logging_initialized = False
     restore_backup: Path | None = None
     restore_failure: Exception | None = None
-    restore_failure_reporter: Callable[[Exception], None] | None = None
-    restart_failure_reporter: Callable[[Exception, Path | None], None] | None = None
+    restore_state: RestoreDatabaseState = "unchanged"
     restore_completed = False
     try:
         if not registrations:
@@ -547,18 +573,10 @@ def run_host(
                                 selected_runtime: ApplicationRuntime = runtime,
                             ) -> None:
                                 nonlocal runtime_shutdown
-                                nonlocal restore_failure_reporter, restart_failure_reporter
                                 if runtime_shutdown:
                                     return
                                 runtime_shutdown = True
-                                result = selected_registration.shutdown(
-                                    selected_runtime,
-                                    allow_restart=False,
-                                )
-                                if result is not None:
-                                    raise RuntimeError(
-                                        "単体 DB 復元の終了処理は共通復元画面から実行できません。"
-                                    )
+                                selected_registration.shutdown(selected_runtime)
 
                             resources.callback(shutdown_runtime)
                             shutdown_runtime_callback = shutdown_runtime
@@ -612,13 +630,7 @@ def run_host(
 
                     resources.callback(close_host_once)
 
-                    if restart_notice is not None:
-                        restart_targets = [item for item in registrations if item.restart_target]
-                        if len(restart_targets) != 1:
-                            raise RuntimeError("復元後に再起動するアプリを特定できません。")
-                        if not host.open_application(restart_targets[0].application_id):
-                            return STARTUP_FAILURE
-                    elif deps.application_selector is not None:
+                    if restart_notice is None and deps.application_selector is not None:
                         selected_application = deps.application_selector(
                             choices,
                             last_application=settings.last_application,
@@ -638,29 +650,30 @@ def run_host(
                                 restart_notice
                             ),
                         )
+                    event_loop_error: Exception | None = None
                     try:
                         if deps.event_loop_runner is None:
                             loop_result = application.exec()
                         else:
                             loop_result = deps.event_loop_runner(application)
                     except Exception as error:
-                        if pending_bundle_restore is not None:
-                            service, session = pending_bundle_restore
-                            try:
-                                service.discard_preview(session)
-                            except Exception:
-                                logger.exception("イベントループ異常後に復元候補を破棄できません")
-                        logger.exception("アプリケーションの実行に失敗しました")
-                        if deps.application_error_notifier is not None:
-                            deps.application_error_notifier(error)
-                        elif isinstance(QApplication.instance(), QApplication):
-                            _report_application_error(host, error, None)
-                        else:
-                            (deps.startup_error_reporter or _report_startup_error)(
-                                f"アプリケーションの起動に失敗しました: {error}",
-                                gui_message="予期しないエラーが発生しました。詳細はログを確認してください。",
-                            )
-                        return STARTUP_FAILURE
+                        if pending_bundle_restore is None:
+                            logger.exception("アプリケーションの実行に失敗しました")
+                            if deps.application_error_notifier is not None:
+                                deps.application_error_notifier(error)
+                            elif isinstance(QApplication.instance(), QApplication):
+                                _report_application_error(host, error, None)
+                            else:
+                                (deps.startup_error_reporter or _report_startup_error)(
+                                    f"アプリケーションの起動に失敗しました: {error}",
+                                    gui_message=(
+                                        "予期しないエラーが発生しました。詳細はログを確認してください。"
+                                    ),
+                                )
+                            return STARTUP_FAILURE
+                        logger.exception("復元確認中にイベントループが異常終了しました")
+                        event_loop_error = error
+                        loop_result = STARTUP_FAILURE
                     if pending_bundle_restore is None:
                         return loop_result
                     if loop_result != STARTUP_SUCCESS:
@@ -669,50 +682,27 @@ def run_host(
                             service.discard_preview(session)
                         except Exception:
                             logger.exception("イベントループ異常後に復元候補を破棄できません")
-                        restore_failure = RuntimeError(
+                        restore_failure = event_loop_error or RuntimeError(
                             "イベントループが正常終了しなかったため復元を中止しました。"
-                        )
-                        restore_failure_reporter = next(
-                            (
-                                registrations_by_id[application_id].restore_failure_reporter
-                                for application_id in runtimes
-                                if application_id in runtimes
-                            ),
-                            None,
                         )
                     else:
                         try:
                             for shutdown_runtime in runtime_shutdown_callbacks.values():
                                 shutdown_runtime()
                             service, session = pending_bundle_restore
+                            restore_backup = service.automatic_backup_destination(session)
                             result = service.restore(session)
                             restore_backup = (
                                 result.automatic_backup_path or result.retained_safety_path
                             )
                             restore_completed = True
-                            restart_failure_reporter = next(
-                                (
-                                    registration.restart_failure_reporter
-                                    for registration in registrations
-                                    if registration.restart_target
-                                ),
-                                None,
-                            )
-                            if result.notification is not None:
-                                QMessageBox.warning(
-                                    host,
-                                    "自動保全 ZIP は作成されません",
-                                    result.notification,
-                                )
                         except Exception as error:
                             restore_failure = error
-                            restore_failure_reporter = next(
-                                (
-                                    registration.restore_failure_reporter
-                                    for registration in registrations
-                                ),
-                                None,
-                            )
+                            if isinstance(error, BundleRestoreFailure):
+                                restore_state = error.state
+                                restore_backup = error.backup_path
+                            elif restore_backup is not None and not restore_backup.exists():
+                                restore_backup = None
                             service, session = pending_bundle_restore
                             try:
                                 service.discard_preview(session)
@@ -724,8 +714,10 @@ def run_host(
                 raise
 
             if restore_failure is not None:
-                (deps.restore_error_reporter or restore_failure_reporter or _show_restore_failure)(
-                    restore_failure
+                (deps.restore_error_reporter or _show_restore_failure)(
+                    restore_failure,
+                    restore_state,
+                    restore_backup,
                 )
                 return STARTUP_FAILURE
             if not restore_completed:
@@ -738,9 +730,7 @@ def run_host(
                     timeout=deps.restart_timeout,
                 )
             except Exception as error:
-                (deps.restart_error_reporter or restart_failure_reporter or _show_restart_failure)(
-                    error, restore_backup
-                )
+                (deps.restart_error_reporter or _show_restart_failure)(error, restore_backup)
                 return STARTUP_FAILURE
             return STARTUP_SUCCESS
     except Exception as error:

@@ -58,8 +58,6 @@ def run_meter_host(paths: Any = None, **overrides: Any) -> int:
         restart_ready_notifier=app._announce_restart_ready,
         restart_runner=app.restart_application,
         startup_error_reporter=app._report_startup_error,
-        restore_error_reporter=app._show_restore_failure,
-        restart_error_reporter=app._show_restart_failure,
         app_version="0.3.0",
     )
     return run_host(

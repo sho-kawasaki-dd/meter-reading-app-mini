@@ -15,6 +15,7 @@ from building_manager_mini.core.backup_bundle import (
     BackupBundleError,
     inspect_bundle_archive,
 )
+from building_manager_mini.core.backup_restore_service import BundleRestoreFailure
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_recovery import (
@@ -31,7 +32,11 @@ from building_manager_mini.db.migrations import (
 )
 from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.paths import AppPaths, ensure_dirs
-from building_manager_mini.startup import register_backup_databases
+from building_manager_mini.startup import (
+    StartupDatabaseState,
+    inspect_startup_databases,
+    register_backup_databases,
+)
 from meter_reading_mini.runtime import should_skip_automatic_bundle_backup
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -283,7 +288,7 @@ def test_bundle_restore_snapshots_all_databases_and_can_be_rolled_back(
         _validate_common(paths.common_db_path)
         _validate_meter_database(paths.db_path)
 
-    with pytest.raises(OSError, match="検針 DB 置換"):
+    with pytest.raises(BundleRestoreFailure, match="検針 DB 置換") as failure:
         apply_prepared_bundle_restore(
             prepared,
             databases,
@@ -301,6 +306,8 @@ def test_bundle_restore_snapshots_all_databases_and_can_be_rolled_back(
             validate_set=validate_set,
         )
 
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == paths.backup_root / f"automatic-{'c' * 32}.zip"
     assert failed
     assert not pending.exists()
     assert not (safety_root / ("c" * 32)).exists()
@@ -333,7 +340,7 @@ def test_bundle_restore_rolls_back_after_final_set_validation_failure(tmp_path: 
         _validate_common(paths.common_db_path)
         _validate_meter_database(paths.db_path)
 
-    with pytest.raises(PendingRecoveryError, match="完了検査"):
+    with pytest.raises(BundleRestoreFailure, match="完了検査") as failure:
         apply_prepared_bundle_restore(
             _prepare(source, databases, paths.data_dir),
             databases,
@@ -351,11 +358,63 @@ def test_bundle_restore_rolls_back_after_final_set_validation_failure(tmp_path: 
             validate_set=validate_set,
         )
 
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == paths.backup_root / f"automatic-{'9' * 32}.zip"
     assert calls == 2
     assert not paths.recovery_pending_path.exists()
     assert not (paths.safety_backup_root / ("9" * 32)).exists()
     assert _common_timezone(paths.common_db_path) == before_timezone
     assert _read_meter_database(paths.db_path) == before_meter
+
+
+def test_bundle_restore_reports_pending_when_rollback_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    source = tmp_path / "restore.zip"
+    _create_source_bundle(source, databases, ("common", "meter-reading"))
+    prepared = _prepare(source, databases, paths.data_dir)
+
+    import building_manager_mini.db.backup_bundle_recovery as recovery_module
+
+    monkeypatch.setattr(
+        recovery_module,
+        "recover_pending",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PendingRecoveryError("復旧失敗")),
+    )
+    replace = os.replace
+
+    def fail_meter_replace(source_path, destination_path) -> None:
+        if Path(destination_path) == paths.db_path:
+            raise OSError("検針 DB 置換の失敗")
+        replace(source_path, destination_path)
+
+    monkeypatch.setattr(recovery_module.os, "replace", fail_meter_replace)
+    with pytest.raises(BundleRestoreFailure, match="復旧処理にも失敗") as failure:
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="8" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies={"meter-reading": lambda: False},
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=lambda: None,
+        )
+
+    assert failure.value.state == "recovery_pending"
+    backup_path = failure.value.backup_path
+    assert backup_path == paths.safety_backup_root / ("8" * 32)
+    assert backup_path is not None
+    assert paths.recovery_pending_path.is_file()
+    assert backup_path.joinpath("common.db").is_file()
 
 
 def test_successful_bundle_restore_returns_automatic_backup_location(tmp_path: Path) -> None:
@@ -388,7 +447,6 @@ def test_successful_bundle_restore_returns_automatic_backup_location(tmp_path: P
     expected_backup = paths.backup_root / f"automatic-{'2' * 32}.zip"
     assert result.automatic_backup_path == expected_backup
     assert result.retained_safety_path is None
-    assert result.notification is None
     assert expected_backup.is_file()
     assert not (paths.safety_backup_root / ("2" * 32)).exists()
     assert not paths.recovery_pending_path.exists()
@@ -437,12 +495,17 @@ def test_meter_only_restore_retains_safety_snapshot_and_returns_notice(
     assert result.automatic_backup_path is None
     expected_safety = paths.safety_backup_root / ("f" * 32)
     assert result.retained_safety_path == expected_safety
-    assert result.notification is not None
-    assert "自動保全 ZIP は作成できません" in result.notification
-    assert str(expected_safety) in result.notification
     assert expected_safety.joinpath("meter-reading.db").exists()
     assert not paths.recovery_pending_path.exists()
     assert _read_meter_database(paths.db_path) == "復元候補"
+    assert (
+        inspect_startup_databases(
+            paths,
+            None,
+            meter_requires_migration=lambda _path: False,
+        )
+        == StartupDatabaseState.READY
+    )
 
 
 def _common_timezone(path: Path) -> str:

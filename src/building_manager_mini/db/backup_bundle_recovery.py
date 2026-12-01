@@ -14,7 +14,10 @@ from building_manager_mini.core.backup_bundle import (
     COMMON_DATABASE_ID,
     BackupBundleError,
 )
-from building_manager_mini.core.backup_restore_service import BundleRestoreResult
+from building_manager_mini.core.backup_restore_service import (
+    BundleRestoreFailure,
+    BundleRestoreResult,
+)
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_restore import (
     BusinessDateDependencies,
@@ -193,18 +196,21 @@ def apply_prepared_bundle_restore(
                 disk_usage=disk_usage,
             )
 
-        record = prepare_operation(
-            pending_path,
-            safety_root,
-            recovery_databases,
-            replacement_ids,
-            operation_id=operation_id,
-            operation_kind="restore_bundle",
-            copy_database=copy_database,
-            create_and_verify_backup=create_backup,
-        )
+        record = None
+        applying = False
         try:
+            record = prepare_operation(
+                pending_path,
+                safety_root,
+                recovery_databases,
+                replacement_ids,
+                operation_id=operation_id,
+                operation_kind="restore_bundle",
+                copy_database=copy_database,
+                create_and_verify_backup=create_backup,
+            )
             mark_operation_applying(pending_path, safety_root, recovery_databases)
+            applying = True
             for identifier in replacement_ids:
                 database_path = recovery_databases[identifier].path
                 _require_checkpointed_database(database_path)
@@ -218,16 +224,40 @@ def apply_prepared_bundle_restore(
             ):
                 raise BackupBundleError("復元の中断記録が完了前に失われました。")
         except Exception as error:
+            if record is None:
+                raise BundleRestoreFailure(
+                    str(error),
+                    state="unchanged",
+                    backup_path=None,
+                ) from error
             try:
-                recover_pending(
+                recovered = recover_pending(
                     pending_path,
                     safety_root,
                     recovery_databases,
                     validate_set=validate_set,
                 )
+                if applying and not recovered:
+                    raise RuntimeError("復元を巻き戻す中断記録がありません。")
             except Exception as recovery_error:
-                raise recovery_error from error
-            raise
+                recovery_backup = safety_root / operation_id
+                raise BundleRestoreFailure(
+                    f"{error}\n復旧処理にも失敗しました: {recovery_error}",
+                    state="recovery_pending",
+                    backup_path=recovery_backup,
+                ) from recovery_error
+            automatic_backup = (
+                Path(record.automatic_backup_path)
+                if record.automatic_backup_path is not None
+                else None
+            )
+            if automatic_backup is not None and not automatic_backup.is_file():
+                automatic_backup = None
+            raise BundleRestoreFailure(
+                str(error),
+                state="rolled_back" if applying else "unchanged",
+                backup_path=automatic_backup,
+            ) from error
 
         automatic_backup = (
             Path(record.automatic_backup_path) if record.automatic_backup_path else None

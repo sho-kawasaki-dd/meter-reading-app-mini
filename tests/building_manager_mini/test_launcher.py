@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,9 +22,8 @@ def _registration(
             del page
             return True
 
-        def shutdown(self, *, allow_restart: bool = True) -> Path | None:
-            del allow_restart
-            return None
+        def shutdown(self) -> None:
+            return
 
     runtime = Runtime()
     return ApplicationRegistration(
@@ -37,10 +35,7 @@ def _registration(
         initialize_application=lambda _paths, _application: None,
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, page: runtime.can_leave(page),
-        shutdown=lambda runtime, **kwargs: runtime.shutdown(**kwargs),
-        restore_failure_reporter=lambda error: None,
-        restart_failure_reporter=lambda error, backup_path: None,
-        restart_target=False,
+        shutdown=lambda runtime: runtime.shutdown(),
         has_business_date_dependencies=lambda _paths: False,
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
@@ -156,9 +151,6 @@ def test_registration_load_does_not_invoke_database_registrar(
         screen_opener=registration.screen_opener,
         leave_confirmation=registration.leave_confirmation,
         shutdown=registration.shutdown,
-        restore_failure_reporter=registration.restore_failure_reporter,
-        restart_failure_reporter=registration.restart_failure_reporter,
-        restart_target=False,
         has_business_date_dependencies=registration.has_business_date_dependencies,
         reload_common_settings=registration.reload_common_settings,
         prepare_common_settings=registration.prepare_common_settings,

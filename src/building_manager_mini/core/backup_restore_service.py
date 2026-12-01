@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import uuid4
 
 from building_manager_mini.core.application_contracts import (
@@ -19,22 +19,26 @@ type AutomaticBackupSkip = Callable[[Mapping[str, Path]], bool]
 type BusinessDateDependencies = Mapping[str, Callable[[], bool]]
 type BackupCreator = Callable[[Path, str, Callable[[], datetime]], None]
 type RestorePreparer = Callable[[Path, str, Callable[[], datetime]], BackupRestoreSession]
+type RestoreDatabaseState = Literal["unchanged", "rolled_back", "recovery_pending"]
+
+
+class BundleRestoreFailure(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        state: RestoreDatabaseState,
+        backup_path: Path | None,
+    ) -> None:
+        super().__init__(message)
+        self.state = state
+        self.backup_path = backup_path
 
 
 @dataclass(frozen=True, slots=True)
 class BundleRestoreResult:
     automatic_backup_path: Path | None
     retained_safety_path: Path | None
-
-    @property
-    def notification(self) -> str | None:
-        if self.retained_safety_path is None:
-            return None
-        return (
-            "自動保全 ZIP は作成できません。操作前の DB は安全保全先に保持しました。\n"
-            f"保全先: {self.retained_safety_path}\n"
-            "復元可能な一式が必要な場合は、状態を確認してから操作してください。"
-        )
 
 
 @dataclass(slots=True)

@@ -42,12 +42,6 @@ from meter_reading_mini.runtime import (
     register_application,
 )
 from meter_reading_mini.runtime import (
-    report_restart_failure as _show_restart_failure,
-)
-from meter_reading_mini.runtime import (
-    report_restore_failure as _show_restore_failure,
-)
-from meter_reading_mini.runtime import (
     validate_meter_reading_database as _validate_meter_reading_database,
 )
 from meter_reading_mini.ui.error_handling import show_domain_error, show_unexpected_error
@@ -131,8 +125,6 @@ __all__ = [
     "_announce_restart_ready",
     "_initialize_ui",
     "_report_startup_error",
-    "_show_restart_failure",
-    "_show_restore_failure",
     "_validate_meter_reading_database",
     "validate_meter_reading_database",
 ]

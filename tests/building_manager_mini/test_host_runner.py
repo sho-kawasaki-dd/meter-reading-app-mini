@@ -12,18 +12,32 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
+    ApplicationRuntime,
     RegisteredDatabase,
+)
+from building_manager_mini.core.backup_bundle import BundleRestorePreview
+from building_manager_mini.core.backup_restore_service import (
+    BackupRestoreService,
+    BackupRestoreSession,
+    BundleRestoreFailure,
+    RestoreDatabaseState,
 )
 from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
 from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from building_manager_mini.entrypoint import create_backup_restore_service
 from building_manager_mini.paths import AppPaths, StartupPaths
+from building_manager_mini.restart import RestartNotice
 from building_manager_mini.startup import StartupDatabaseError
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from building_manager_mini.ui.application_selection import ApplicationChoice
 from building_manager_mini.ui.backup_restore_dialog import BackupRestoreDialog
-from building_manager_mini.ui.host_runner import HostDependencies, run_host
+from building_manager_mini.ui.host_runner import (
+    HostDependencies,
+    _show_restore_failure,
+    announce_restart_ready,
+    run_host,
+)
 
 
 class _Lock:
@@ -53,8 +67,8 @@ def _registration(
             events.append("screen.leave")
             return True
 
-        def shutdown(self, *, allow_restart: bool = True) -> None:
-            events.append(f"runtime.shutdown:{allow_restart}")
+        def shutdown(self) -> None:
+            events.append("runtime.shutdown")
             page.close()
 
     return ApplicationRegistration(
@@ -70,12 +84,7 @@ def _registration(
         initialize_application=lambda _paths, _application: events.append("application.initialize"),
         screen_opener=lambda runtime: runtime.open_screen(),
         leave_confirmation=lambda runtime, current_page: runtime.can_leave(current_page),
-        shutdown=lambda runtime, *, allow_restart=True: runtime.shutdown(
-            allow_restart=allow_restart
-        ),
-        restore_failure_reporter=lambda error: pytest.fail(str(error)),
-        restart_failure_reporter=lambda error, backup_path: pytest.fail(f"{error}: {backup_path}"),
-        restart_target=True,
+        shutdown=lambda runtime: runtime.shutdown(),
         has_business_date_dependencies=lambda _paths: False,
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
@@ -168,7 +177,7 @@ def test_host_runs_registered_callbacks_and_persists_selection(
         "runtime.create",
         "screen.open",
         "event-loop",
-        "runtime.shutdown:False",
+        "runtime.shutdown",
         "lock.release",
         "guard.release",
     ]
@@ -204,6 +213,228 @@ def test_unknown_selected_application_fails_and_releases_both_locks(
         "guard.release",
     ]
     assert errors and "not-registered" in errors[0]
+
+
+def test_restart_notice_shows_selection_without_opening_an_application(
+    tmp_path: Path,
+    qapp: QApplication,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    events: list[str] = []
+    hosts: list[ApplicationHostWindow] = []
+    notice = RestartNotice(
+        ready_path=paths.data_dir / ".meter-reading-restart-test" / "ready",
+        token="a" * 32,
+        backup_path=paths.backup_root / "automatic-test.zip",
+        log_dir=paths.log_dir,
+    )
+    registration = _registration(events, QWidget())
+
+    def create_host(
+        applications: Sequence[ApplicationChoice],
+        *,
+        opener: Callable[[str], QWidget],
+        on_selected: Callable[[str], None],
+        on_error: Callable[[Exception], None],
+        can_leave: Callable[[str, QWidget], bool],
+        last_application: str | None = None,
+    ) -> ApplicationHostWindow:
+        host = ApplicationHostWindow(
+            applications,
+            opener=opener,
+            on_selected=on_selected,
+            on_error=on_error,
+            can_leave=can_leave,
+            last_application=last_application,
+        )
+        hosts.append(host)
+        return host
+
+    def run_loop(_application: QApplication) -> int:
+        assert hosts and hosts[0].current_application is None
+        assert hosts[0].selection.isVisible()
+        loop = QEventLoop()
+        QTimer.singleShot(0, loop.quit)
+        return loop.exec()
+
+    def announce(ready_notice: RestartNotice) -> None:
+        assert ready_notice is notice
+        assert hosts[0].current_application is None
+        assert hosts[0].isVisible()
+        events.append("ready")
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            lock_factory=lambda _path: _Lock(events, "lock"),
+            installation_guard_factory=lambda: _Lock(events, "guard"),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=lambda *_args, **_kwargs: pytest.fail(
+                "再起動後にアプリを自動選択しました。"
+            ),
+            event_loop_runner=run_loop,
+            application_window_factory=create_host,
+            restart_notice_reader=lambda _environment, _data_dir: notice,
+            restart_ready_notifier=announce,
+        ),
+    )
+
+    assert result == 0
+    assert events.count("ready") == 1
+    assert hosts[0].current_application is None
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ("unchanged", "現行 DB は変更されていません。"),
+        ("rolled_back", "現行 DB を操作前の状態へ戻しました。"),
+        ("recovery_pending", "復旧が完了していません。"),
+    ],
+)
+def test_restore_failure_notice_includes_database_state_and_safety_path(
+    monkeypatch: pytest.MonkeyPatch,
+    state: RestoreDatabaseState,
+    expected: str,
+) -> None:
+    messages: list[str] = []
+    backup_path = Path("safety/automatic.zip")
+    monkeypatch.setattr(
+        QMessageBox,
+        "critical",
+        lambda _parent, _title, message: messages.append(message),
+    )
+
+    _show_restore_failure(
+        BundleRestoreFailure("復元処理の失敗", state=state, backup_path=backup_path),
+        state,
+        backup_path,
+    )
+
+    assert len(messages) == 1
+    assert expected in messages[0]
+    assert str(backup_path) in messages[0]
+
+
+def test_restart_notice_explains_when_only_safety_snapshot_is_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restart_directory = tmp_path / ".meter-reading-restart-test"
+    restart_directory.mkdir()
+    notice = RestartNotice(
+        ready_path=restart_directory / "ready",
+        token="b" * 32,
+        backup_path=tmp_path / "safety" / ("c" * 32),
+        log_dir=tmp_path / "logs",
+    )
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, message: messages.append(message),
+    )
+
+    announce_restart_ready(notice)
+
+    assert notice.ready_path.read_text(encoding="ascii") == notice.token
+    assert len(messages) == 1
+    assert "自動保全 ZIP は作成されず" in messages[0]
+    assert str(notice.backup_path) in messages[0]
+
+
+def test_event_loop_failure_during_restore_uses_host_restore_reporter(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    events: list[str] = []
+    restore_callbacks: list[Callable[[], None]] = []
+    failures: list[tuple[str, Path | None, str]] = []
+    session = BackupRestoreSession(
+        preview=BundleRestorePreview(
+            kind="user",
+            created_at="2026-12-01 00:00:00",
+            app_version="0.3.0",
+            databases=(),
+            replacement_database_ids=("common",),
+            preserved_database_ids=(),
+            will_create_automatic_backup=False,
+            archive_sha256="0" * 64,
+        ),
+        operation_id="d" * 32,
+        _discard=lambda: events.append("preview.discard"),
+        _restore=lambda: pytest.fail("イベントループ異常後に復元を実行しました。"),
+    )
+    service = BackupRestoreService(
+        paths,
+        {},
+        skip_automatic_backup=lambda _snapshots: False,
+        create_backup=lambda *_args: None,
+        prepare_restore=lambda *_args: session,
+        app_version="0.3.0",
+    )
+    registration = _registration(events, QWidget())
+    create_runtime = registration.create_runtime
+
+    def create_runtime_with_restore_callback(
+        runtime_paths: AppPaths,
+        legacy_path: Path | None,
+        *,
+        open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
+    ) -> ApplicationRuntime:
+        del open_common_settings
+        restore_callbacks.append(open_backup_restore)
+        return create_runtime(
+            runtime_paths,
+            legacy_path,
+            open_common_settings=lambda: None,
+            open_backup_restore=open_backup_restore,
+        )
+
+    registration = replace(registration, create_runtime=create_runtime_with_restore_callback)
+
+    def execute_dialog(dialog: BackupRestoreDialog) -> int:
+        dialog._request_restore(session)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(BackupRestoreDialog, "exec", execute_dialog)
+
+    def run_loop(application: QApplication) -> int:
+        loop = QEventLoop()
+        monkeypatch.setattr(application, "quit", loop.quit)
+        QTimer.singleShot(0, restore_callbacks[0])
+        loop.exec()
+        raise RuntimeError("event-loop-failure")
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            lock_factory=lambda _path: _Lock(events, "lock"),
+            installation_guard_factory=lambda: _Lock(events, "guard"),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=lambda applications, *, last_application=None: "example",
+            event_loop_runner=run_loop,
+            backup_restore_service_factory=lambda *_args, **_kwargs: service,
+            restore_error_reporter=lambda error, state, backup: failures.append(
+                (state, backup, str(error))
+            ),
+        ),
+    )
+
+    assert result == 1
+    assert failures == [("unchanged", None, "event-loop-failure")]
+    assert events.count("preview.discard") == 1
 
 
 def test_common_bundle_restore_closes_runtime_before_apply_and_restarts(
@@ -244,8 +475,7 @@ def test_common_bundle_restore_closes_runtime_before_apply_and_restarts(
             del page
             return True
 
-        def shutdown(self, *, allow_restart: bool = True) -> None:
-            del allow_restart
+        def shutdown(self) -> None:
             events.append("runtime.shutdown")
             page.close()
 
@@ -273,12 +503,7 @@ def test_common_bundle_restore_closes_runtime_before_apply_and_restarts(
         leave_confirmation=lambda current_runtime, current_page: current_runtime.can_leave(
             current_page
         ),
-        shutdown=lambda runtime, *, allow_restart=True: runtime.shutdown(
-            allow_restart=allow_restart
-        ),
-        restore_failure_reporter=lambda error: pytest.fail(str(error)),
-        restart_failure_reporter=lambda error, backup_path: pytest.fail(f"{error}: {backup_path}"),
-        restart_target=True,
+        shutdown=lambda runtime: runtime.shutdown(),
         has_business_date_dependencies=lambda _paths: False,
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
