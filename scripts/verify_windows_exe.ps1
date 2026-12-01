@@ -474,14 +474,19 @@ function Get-StaffCellEditor(
     [System.Windows.Automation.ControlType]$Type
 ) {
     # Qt は表の UIA ツリーにセル内の編集部品を出さないため、セルからフォーカスを取得する。
-    Send-Click $Window $Cell
-    $rectangle = $Cell.Current.BoundingRectangle
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $rectangle = $Cell.Current.BoundingRectangle
+    do {
+        Start-Sleep -Milliseconds 200
+        $previousRectangle = $rectangle
+        $rectangle = $Cell.Current.BoundingRectangle
+    } while ($rectangle -ne $previousRectangle -and [DateTime]::UtcNow -lt $deadline)
+    Send-Click $Window $Cell
     do {
         $editor = [System.Windows.Automation.AutomationElement]::FocusedElement
         if (
             $null -ne $editor -and $editor.Current.ProcessId -eq $Cell.Current.ProcessId -and
-            $editor.Current.ControlType -eq $Type -and $rectangle.Contains($editor.Current.BoundingRectangle)
+            $editor.Current.ControlType -eq $Type -and $rectangle.IntersectsWith($editor.Current.BoundingRectangle)
         ) {
             return $editor
         }
@@ -1125,7 +1130,7 @@ else:
     $backup = Open-SelectionBackup $restartedId
     $corruptBundle = Join-Path $runDirectory 'corrupt.zip'
     Set-Content -LiteralPath $corruptBundle -Value 'not a ZIP'
-    Assert-RestoreRejected $backup $corruptBundle 'バックアップ ZIP を検査できません'
+    Assert-RestoreRejected $backup $corruptBundle '拡張子は ZIP ですが、ZIP ヘッダーがありません。'
     Assert-RestoreRejected $backup $abnormalDatabase '単体復元の対象外です。v7 以降は ZIP を使用してください。'
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
     $backup.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
