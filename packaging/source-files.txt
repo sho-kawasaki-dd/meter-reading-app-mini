@@ -41,6 +41,7 @@ packaging/licenses/libffi-LICENSE.txt
 packaging/licenses/packaging-BSD.txt
 packaging/licenses/packaging-LICENSE.txt
 packaging/licenses/platformdirs-LICENSE.txt
+packaging/licenses/Pillow-LICENSE.txt
 packaging/licenses/pydantic-LICENSE.txt
 packaging/licenses/pydantic-core-LICENSE.txt
 packaging/licenses/python-build-standalone-bzip2.txt

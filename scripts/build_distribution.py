@@ -58,6 +58,7 @@ AUDITED_MODULES = frozenset(
         "shiboken6",
         "pydantic",
         "pydantic_core",
+        "PIL",
         "annotated_types",
         "typing_extensions",
         "typing_inspection",

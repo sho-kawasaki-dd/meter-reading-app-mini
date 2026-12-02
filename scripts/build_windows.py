@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
 import platform
 import re
 import shutil
@@ -31,6 +32,7 @@ APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
 WORK_LOG_SCHEMA = Path("db") / "schema.sql"
+PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
     *(
@@ -61,6 +63,10 @@ REQUIRED_FILES = (
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
     INTERNAL / "PySide6" / "Qt6Charts.dll",
     INTERNAL / "PySide6" / "plugins" / "platforms" / "qwindows.dll",
+    *(
+        INTERNAL / "PIL" / f"{name}{PIL_EXTENSION_SUFFIX}"
+        for name in ("_avif", "_imaging", "_imagingcms", "_imagingtk", "_webp")
+    ),
 )
 REQUIRED_BACKUP_MODULES = frozenset(
     {

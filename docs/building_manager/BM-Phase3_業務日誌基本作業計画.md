@@ -1,6 +1,6 @@
 # BM-Phase 3 業務日誌の基本 作業計画
 
-- 作成日: 2026-12-02 ／ 状態: PR ⓪〜④ のローカル検証完了、必須 CI は未確認。PR ⑤ 作業中 (A・B の一部完了)、PR ⑥ 未着手
+- 作成日: 2026-12-02 ／ 状態: PR ⓪〜④ のローカル検証完了、必須 CI は未確認。PR ⑤ 作業中 (A 完了、B の一部完了)、PR ⑥ 未着手
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 2](implemented/BM-Phase2_共通設定DB作業計画.md) 完了 (2026-12-02、PR #88 で凍結済み)。共通 DB・中断復旧・ZIP 作成／復元・旧単体復元・登録契約・アプリ選択画面を前提とする。
 - 関連: [定期作業記録アプリ要件定義](../periodic_work/定期作業記録アプリ要件定義.md) P5・Q1・Q9、[シフト管理アプリ要件定義](../shift/シフト管理アプリ要件定義.md) Q8
@@ -263,17 +263,19 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 
 ### PR ⑤ 写真の添付
 
-作業途中 (2026-12-03): Pillow の依存追加と写真変換 [process_photo](../../src/work_log_mini/core/photos.py) の基礎実装・焦点テスト (7 件成功) まで完了した。内容ハッシュ・事項保存・設定・画面・候補検査・配布物の対応は未実装であり、PR ⑤ は完了していない。進め方の目安は A → B → C → D・E → F → G とし、A のライセンス・配布物は G の exe 検証までに終える。
+作業途中 (2026-12-03): PR ⑤ A の Pillow 依存・ライセンス・ソース候補・Windows 配布収録を実装・検証した。写真変換 [process_photo](../../src/work_log_mini/core/photos.py) の基礎実装・焦点テスト (7 件成功) も完了している。内容ハッシュ・事項保存・設定・画面・候補検査は未実装であり、PR ⑤ は完了していない。進め方の目安は A → B → C → D・E → F → G。
 
 #### A. 依存・ライセンス・配布物
 
 - [x] Pillow を `pyproject.toml` の依存に追加し、`uv lock` で更新する (`uv lock --check` で一致を確認)。
 - [x] `photos.py`・`test_photos.py` を `source-files.txt` に追加し、`test_distribution_build.py` が成功することを確認する。
-- [ ] 採用する Pillow wheel (Windows・Linux) に同梱される画像ライブラリ (libjpeg-turbo・libpng・libwebp・zlib・Little CMS・FreeType 等) を実物で洗い出し、版とライセンスを記録する。
-- [ ] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt) に Pillow (MIT-CMU) と同梱ライブラリの通知本文を追加する。
-- [ ] [依存ソース一覧](../../packaging/dependency-sources/manifest.json) に Pillow の sdist と同梱ライブラリの対応ソースを追加し、[fetch_dependency_sources.py](../../scripts/fetch_dependency_sources.py) で取得・SHA256 照合できることを確認する。
-- [ ] [ライセンス監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) に Pillow wheel の同梱ライブラリと対応ソースの照合手順を追加する。
-- [ ] [spec](../../packaging/meter_reading_mini.spec) と [bundle-files.txt](../../packaging/bundle-files.txt) に PIL の拡張モジュール・DLL を追加し、`scripts/build_windows.py` の収録照合を通す。
+- [x] 採用する Pillow wheel (Windows・Linux) に同梱される画像ライブラリ (libjpeg-turbo・libpng・libwebp・zlib・Little CMS・FreeType 等) を実物で洗い出し、版とライセンスを記録する。
+- [x] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt) に Pillow (MIT-CMU) と同梱ライブラリの通知本文を追加する。
+- [x] [依存ソース一覧](../../packaging/dependency-sources/manifest.json) に Pillow の sdist と同梱ライブラリのソース候補を追加し、[fetch_dependency_sources.py](../../scripts/fetch_dependency_sources.py) で取得・SHA256 照合できることを確認する。
+- [x] [ライセンス監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) に Pillow wheel の同梱ライブラリと対応ソースの照合手順を追加する。
+- [x] [spec](../../packaging/meter_reading_mini.spec) と [bundle-files.txt](../../packaging/bundle-files.txt) に PIL の拡張モジュールを追加する (Windows wheel に個別 DLL はなし)。`scripts/build_windows.py` の収録照合を通す。
+
+2026-12-03 の Windows 検証: Windows CPython 3.13 wheel、Linux x86_64 manylinux wheel を取得元と SHA256 で識別し、内包共有ライブラリとライセンスを記録した。Pillow sdist を含むソース候補 18 件 (既存 bzip2 を含む) の SHA256 検証に成功。`uv run --locked pytest tests\meter_reading_mini\test_distribution_build.py -q` は 32 件成功、Ruff・整形・Pyright・`uv lock --check` 成功。`scripts/build_windows.py` は Windows CPython 3.14.4 環境で PIL 拡張の収録を検証した。CPython 3.13.12 の検証用インストーラー作成と wheel バイナリ・ソースのビルド対応監査は未実施。
 
 #### B. 写真変換 (`core/photos.py`、3.5 節)
 
