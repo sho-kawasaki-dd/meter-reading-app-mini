@@ -120,6 +120,16 @@ def test_current_history_plan_is_included_in_source_snapshot() -> None:
     )
 
 
+def test_building_manager_documents_are_in_source_snapshot() -> None:
+    snapshot = builder.snapshot_source_files()
+    assert "docs/building_manager/BM-Phase3_業務日誌基本作業計画.md" in snapshot
+    assert "docs/building_manager/BM-Phase8_メール送付作業計画.md" in snapshot
+    assert "docs/building_manager/業務日誌アプリ要件定義.md" in snapshot
+    assert "docs/periodic_work/定期作業記録アプリ要件定義.md" in snapshot
+    assert "docs/shift/シフト管理アプリ要件定義.md" in snapshot
+    assert "docs/work_log/業務日誌開発計画書.md" in snapshot
+
+
 def test_current_sheet_datetime_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針シート予定日表示・日付時刻分類計画.md"
