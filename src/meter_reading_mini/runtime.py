@@ -15,6 +15,7 @@ from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
+    LegacyRestoreDatabase,
     confirm_registered_leave,
     open_registered_screen,
     shutdown_registered_application,
@@ -62,8 +63,11 @@ from meter_reading_mini.db.migrations import (
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.initial_migration import (
     APPLICATION_ID,
+    migrate_legacy_meter_restore_candidate,
+    prepare_legacy_meter_restore_source,
     require_correction_staff_in_common,
     run_initial_migration,
+    validate_meter_common_references,
 )
 from meter_reading_mini.ui.display_settings import (
     DisplaySettings,
@@ -195,6 +199,14 @@ def _read_meter_schema_version(path: Path) -> int:
         return _inspect_meter_schema(connection)
 
 
+def _read_legacy_meter_schema_version(path: Path) -> int:
+    with closing(connect_readonly(path)) as connection:
+        version_row = connection.execute("PRAGMA user_version").fetchone()
+    if version_row is None or type(version_row[0]) is not int:
+        raise ValueError("旧検針 DB のスキーマ版を確認できません。")
+    return version_row[0]
+
+
 def migrate_meter_backup_candidate(path: Path) -> None:
     version = _read_meter_schema_version(path)
     if version != SCHEMA_VERSION:
@@ -247,6 +259,53 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
                     raise ValueError("共通 DB の担当者対応表で同じ担当者 UUID が重複しています。")
     except DomainError as error:
         raise ValueError(error.message) from error
+
+
+def validate_legacy_meter_restore_set(
+    meter_path: Path,
+    common_path: Path,
+    source_series_id: str,
+    staff_id_map: Mapping[int, str],
+    legacy_staff_ids: tuple[int, ...],
+) -> None:
+    """旧単体復元候補の業務状態・系統・全担当者対応表を検査する。"""
+    validate_meter_reading_database(meter_path)
+    with (
+        inspect_database_readonly(common_path.absolute()) as common,
+        inspect_database_readonly(meter_path.absolute()) as meter,
+    ):
+        try:
+            validate_meter_common_references(
+                common,
+                meter,
+                source_series_id=source_series_id,
+                staff_id_map=staff_id_map,
+                legacy_staff_ids=legacy_staff_ids,
+            )
+        except DomainError as error:
+            raise ValueError(error.message) from error
+
+
+def read_meter_series_id(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    with inspect_database_readonly(path.absolute()) as meter:
+        row = meter.execute(
+            "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+        ).fetchone()
+    if row is None:
+        return None
+    return str(row[0])
+
+
+def meter_legacy_restore_database() -> LegacyRestoreDatabase:
+    return LegacyRestoreDatabase(
+        read_schema_version=_read_legacy_meter_schema_version,
+        prepare_candidate=prepare_legacy_meter_restore_source,
+        migrate_candidate=migrate_legacy_meter_restore_candidate,
+        validate_set=validate_legacy_meter_restore_set,
+        read_series_id=read_meter_series_id,
+    )
 
 
 def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
@@ -372,6 +431,7 @@ def register_application(
         skip_automatic_backup=lambda paths, snapshots: should_skip_automatic_bundle_backup(
             snapshots, meter_backup_databases(paths.data_dir)
         ),
+        legacy_restore_database=meter_legacy_restore_database(),
     )
 
 

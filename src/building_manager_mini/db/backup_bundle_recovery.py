@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from building_manager_mini.core.application_contracts import BackupDatabase
 from building_manager_mini.core.backup_bundle import (
@@ -17,6 +17,7 @@ from building_manager_mini.core.backup_bundle import (
 from building_manager_mini.core.backup_restore_service import (
     BundleRestoreFailure,
     BundleRestoreResult,
+    LegacyRestoreResult,
 )
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_restore import (
@@ -268,3 +269,215 @@ def apply_prepared_bundle_restore(
             else None
         )
         return BundleRestoreResult(automatic_backup, retained_safety)
+
+
+def apply_prepared_legacy_restore(
+    source_path: Path,
+    legacy_database_path: Path | None,
+    replacement_database_ids: Sequence[str],
+    candidate_paths: Mapping[str, Path],
+    revalidate: Callable[[], tuple[Sequence[str], Mapping[str, Path]]],
+    backup_databases: Mapping[str, BackupDatabase],
+    recovery_databases: Mapping[str, RegisteredDatabase],
+    pending_path: Path,
+    safety_root: Path,
+    backup_root: Path,
+    data_root: Path,
+    *,
+    operation_id: str,
+    app_version: str,
+    now: Callable[[], datetime],
+    skip_automatic_backup: AutomaticBackupSkip,
+    copy_database: _DatabaseCopier,
+    validate_startup_state: Callable[[bool, int | None, bool, bool], None],
+    validate_set: Callable[[], None],
+    series_choice: Literal["same", "separate"],
+    added_staff_count: int,
+) -> LegacyRestoreResult:
+    """再検証済みの旧単体候補を、共通 DB・検針 DB の順に復元する。
+
+    再検証コールバックは復元元の識別情報と照合計画を再確認し、候補パスを返す。
+    """
+    replacement_ids = tuple(replacement_database_ids)
+    if replacement_ids not in {("meter-reading",), ("common", "meter-reading")}:
+        raise BackupBundleError("旧単体復元の置換対象が不正です。")
+    if (
+        series_choice not in {"same", "separate"}
+        or type(added_staff_count) is not int
+        or added_staff_count < 0
+    ):
+        raise BackupBundleError("旧単体復元の照合結果が不正です。")
+    if set(candidate_paths) != set(replacement_ids):
+        raise BackupBundleError("旧単体復元の候補と置換対象が一致しません。")
+
+    refreshed_ids, refreshed_candidates = revalidate()
+    if tuple(refreshed_ids) != replacement_ids or set(refreshed_candidates) != set(replacement_ids):
+        raise BackupBundleError("再検証後に旧単体復元の照合計画が変わりました。")
+    if any(
+        refreshed_candidates[identifier].absolute() != candidate_paths[identifier].absolute()
+        for identifier in replacement_ids
+    ):
+        raise BackupBundleError("再検証後に旧単体復元の候補が変わりました。")
+    candidate_paths_resolved = [path.absolute() for path in refreshed_candidates.values()]
+    if len(set(candidate_paths_resolved)) != len(candidate_paths_resolved) or any(
+        candidate.absolute() == recovery_databases[identifier].path.absolute()
+        for identifier, candidate in refreshed_candidates.items()
+        if identifier in recovery_databases
+    ):
+        raise BackupBundleError("旧単体復元の候補 DB パスが不正です。")
+    if set(recovery_databases) < {"common", "meter-reading"} or set(backup_databases) < {
+        "common",
+        "meter-reading",
+    }:
+        raise BackupBundleError("共通 DB と検針 DB の復元登録が必要です。")
+
+    meter_path = recovery_databases["meter-reading"].path
+    try:
+        meter_version = (
+            backup_databases["meter-reading"].read_schema_version(meter_path)
+            if meter_path.is_file()
+            else None
+        )
+    except Exception as error:
+        raise BundleRestoreFailure(
+            f"現行の検針 DB の状態を判定できません: {error}",
+            state="unchanged",
+            backup_path=None,
+        ) from error
+    common_exists = recovery_databases["common"].path.is_file()
+    legacy_exists = legacy_database_path is not None and legacy_database_path.is_file()
+    restoring_legacy_database = (
+        legacy_database_path is not None
+        and source_path.absolute() == legacy_database_path.absolute()
+    )
+    try:
+        validate_startup_state(
+            common_exists,
+            meter_version,
+            legacy_exists,
+            restoring_legacy_database,
+        )
+    except Exception as error:
+        raise BundleRestoreFailure(
+            str(error),
+            state="unchanged",
+            backup_path=None,
+        ) from error
+
+    for identifier, backup_database in backup_databases.items():
+        recovery_database = recovery_databases.get(identifier)
+        if (
+            recovery_database is not None
+            and recovery_database.path.absolute() != backup_database.path.absolute()
+        ):
+            raise BackupBundleError(f"バックアップ・復旧対象の DB パスが一致しません: {identifier}")
+
+    current_common = recovery_databases["common"].path
+    candidate_common = refreshed_candidates.get("common", current_common)
+    candidate_meter = refreshed_candidates["meter-reading"]
+    try:
+        for identifier, candidate in refreshed_candidates.items():
+            if not candidate.is_file():
+                raise BackupBundleError(f"旧単体復元の候補 DB がありません: {candidate}")
+            _require_checkpointed_database(candidate)
+            backup_databases[identifier].validate_candidate(candidate)
+        backup_databases["meter-reading"].validate_against_common(candidate_meter, candidate_common)
+    except Exception as error:
+        raise BundleRestoreFailure(
+            str(error),
+            state="unchanged",
+            backup_path=None,
+        ) from error
+
+    def create_backup(snapshots: Mapping[str, Path]) -> Path | None:
+        return create_verified_automatic_backup(
+            snapshots,
+            backup_databases,
+            backup_root,
+            data_root,
+            operation_id=operation_id,
+            app_version=app_version,
+            now=now,
+            skip=skip_automatic_backup,
+        )
+
+    def validate_restored_set() -> None:
+        validate_set()
+        backup_databases["meter-reading"].validate_against_common(
+            recovery_databases["meter-reading"].path,
+            recovery_databases["common"].path,
+        )
+
+    record = None
+    applying = False
+    try:
+        record = prepare_operation(
+            pending_path,
+            safety_root,
+            recovery_databases,
+            replacement_ids,
+            operation_id=operation_id,
+            operation_kind="restore_legacy",
+            copy_database=copy_database,
+            create_and_verify_backup=create_backup,
+        )
+        mark_operation_applying(pending_path, safety_root, recovery_databases)
+        applying = True
+        for identifier in replacement_ids:
+            database_path = recovery_databases[identifier].path
+            _require_checkpointed_database(database_path)
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(refreshed_candidates[identifier], database_path)
+
+        if not complete_operation(
+            pending_path,
+            safety_root,
+            recovery_databases,
+            validate_set=validate_restored_set,
+        ):
+            raise BackupBundleError("旧単体復元の中断記録が完了前に失われました。")
+    except Exception as error:
+        if record is None:
+            raise BundleRestoreFailure(
+                str(error),
+                state="unchanged",
+                backup_path=None,
+            ) from error
+        try:
+            recovered = recover_pending(
+                pending_path,
+                safety_root,
+                recovery_databases,
+                validate_set=validate_restored_set,
+            )
+            if applying and not recovered:
+                raise RuntimeError("旧単体復元を巻き戻す中断記録がありません。")
+        except Exception as recovery_error:
+            raise BundleRestoreFailure(
+                f"{error}\n復旧処理にも失敗しました: {recovery_error}",
+                state="recovery_pending",
+                backup_path=safety_root / operation_id,
+            ) from recovery_error
+        automatic_backup = (
+            Path(record.automatic_backup_path) if record.automatic_backup_path is not None else None
+        )
+        if automatic_backup is not None and not automatic_backup.is_file():
+            automatic_backup = None
+        raise BundleRestoreFailure(
+            str(error),
+            state="rolled_back" if applying else "unchanged",
+            backup_path=automatic_backup,
+        ) from error
+
+    automatic_backup = Path(record.automatic_backup_path) if record.automatic_backup_path else None
+    retained_safety = (
+        safety_root / operation_id
+        if automatic_backup is None and any(target.existed for target in record.targets)
+        else None
+    )
+    return LegacyRestoreResult(
+        automatic_backup,
+        retained_safety,
+        series_choice,
+        added_staff_count,
+    )

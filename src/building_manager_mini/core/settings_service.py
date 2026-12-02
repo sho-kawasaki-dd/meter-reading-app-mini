@@ -95,6 +95,83 @@ class SettingsService:
                 names.add(staff.display_name)
             self._set_timezone(zone)
 
+    def apply_legacy_restore(
+        self,
+        *,
+        source_application: str,
+        source_database_id: str,
+        staff_to_add: tuple[Staff, ...],
+        mapping_additions: tuple[tuple[int, str], ...],
+        timezone: str | None,
+    ) -> None:
+        """復元で必要な担当者・対応表・タイムゾーンを候補 DB に一括反映する。"""
+        if not source_application.strip():
+            raise CommonSettingsError("取得元アプリは必須です。")
+        database_id = _validate_id(source_database_id, label="取得元 DB の UUID")
+        normalized_staff = tuple(
+            Staff(
+                _validate_id(staff.staff_id),
+                _validate_name(staff.display_name),
+                staff.is_active,
+                _validate_address(staff.sender_address),
+            )
+            for staff in staff_to_add
+        )
+        if any(type(staff.is_active) is not bool for staff in normalized_staff):
+            raise CommonSettingsError("担当者の有効状態が不正です。")
+        if len({staff.staff_id for staff in normalized_staff}) != len(normalized_staff):
+            raise CommonSettingsError("追加する担当者 ID が重複しています。")
+        if len({staff.display_name for staff in normalized_staff}) != len(normalized_staff):
+            raise CommonSettingsError(_DUPLICATE_STAFF_NAME)
+        normalized_timezone = _validate_timezone(timezone) if timezone is not None else None
+
+        normalized_mappings: tuple[tuple[int, str], ...] = tuple(
+            (
+                _validate_legacy_id(legacy_id),
+                _validate_id(staff_id, label="担当者 ID"),
+            )
+            for legacy_id, staff_id in mapping_additions
+        )
+        if len({legacy_id for legacy_id, _ in normalized_mappings}) != len(
+            normalized_mappings
+        ) or len({staff_id for _, staff_id in normalized_mappings}) != len(normalized_mappings):
+            raise CommonSettingsError("旧担当者の対応表が 1 対 1 ではありません。")
+
+        with self._transaction_factory():
+            current_staff = self._repository.list_staff(include_inactive=True)
+            staff_by_id = {staff.staff_id: staff for staff in current_staff}
+            names = {staff.display_name for staff in current_staff}
+            for staff in normalized_staff:
+                if staff.staff_id in staff_by_id:
+                    raise CommonSettingsError("追加する担当者 ID が既存担当者と重複しています。")
+                if staff.display_name in names:
+                    raise CommonSettingsError(_DUPLICATE_STAFF_NAME)
+                staff_by_id[staff.staff_id] = staff
+                names.add(staff.display_name)
+
+            existing_mappings = self._repository.list_legacy_staff_id_map(
+                source_application, database_id
+            )
+            existing_staff_ids = set(existing_mappings.values())
+            if len(existing_staff_ids) != len(existing_mappings):
+                raise CommonSettingsError("既存の旧担当者対応表が 1 対 1 ではありません。")
+            for legacy_id, staff_id in normalized_mappings:
+                if legacy_id in existing_mappings or staff_id in existing_staff_ids:
+                    raise CommonSettingsError("既存の旧担当者対応表と重複しています。")
+                if staff_id not in staff_by_id:
+                    raise CommonSettingsError("対応先の共通担当者が見つかりません。")
+                existing_mappings[legacy_id] = staff_id
+                existing_staff_ids.add(staff_id)
+
+            for staff in normalized_staff:
+                self._repository.insert_staff(staff)
+            for legacy_id, staff_id in normalized_mappings:
+                self._repository.insert_legacy_staff_mapping(
+                    source_application, database_id, legacy_id, staff_id
+                )
+            if normalized_timezone is not None:
+                self._set_timezone(normalized_timezone)
+
     def get_timezone(self) -> ZoneInfo:
         return _validate_timezone(self._repository.get_timezone())
 
@@ -116,6 +193,12 @@ def _validate_id(value: str, *, label: str = "担当者 ID") -> str:
             raise ValueError("UUID の表記が不正です。")
     except ValueError as error:
         raise CommonSettingsError(f"{label} が不正です。") from error
+    return value
+
+
+def _validate_legacy_id(value: int) -> int:
+    if type(value) is not int or value <= 0:
+        raise CommonSettingsError("旧担当者 ID が不正です。")
     return value
 
 

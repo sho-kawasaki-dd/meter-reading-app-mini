@@ -37,12 +37,12 @@ _DEFAULT_MARGIN_BYTES = 1024 * 1024
 _DEFAULT_MARGIN_RATIO = 0.1
 
 
-class _DiskUsageResult(Protocol):
+class DiskUsageResult(Protocol):
     @property
     def free(self) -> int: ...
 
 
-type DiskUsage = Callable[[Path], _DiskUsageResult]
+type DiskUsage = Callable[[Path], DiskUsageResult]
 type BusinessDateDependencies = Mapping[str, Callable[[], bool]]
 
 
@@ -127,6 +127,33 @@ def _database_size(path: Path) -> int:
     return total
 
 
+def database_size(path: Path) -> int:
+    """DB 本体と SQLite 関連ファイルの合計サイズを返す。"""
+    return _database_size(path)
+
+
+def require_available_space(
+    data_root: Path,
+    required_bytes: int,
+    *,
+    disk_usage: DiskUsage = shutil.disk_usage,
+    safety_margin_bytes: int = _DEFAULT_MARGIN_BYTES,
+    safety_margin_ratio: float = _DEFAULT_MARGIN_RATIO,
+) -> int:
+    """候補・保全・バックアップ用の空き容量を確認し、必要量を返す。"""
+    if required_bytes < 0 or safety_margin_bytes < 0 or not 0 <= safety_margin_ratio < 1:
+        raise ValueError("空き容量の必要量または安全マージンが不正です。")
+    if not data_root.is_dir():
+        raise BackupBundleError(f"一時候補の保存先がありません: {data_root}")
+    required = required_bytes + max(safety_margin_bytes, int(required_bytes * safety_margin_ratio))
+    available = disk_usage(data_root).free
+    if type(available) is not int or available < required:
+        raise BackupBundleError(
+            f"復元に必要な空き容量がありません (必要: {required} bytes、空き: {available} bytes)。"
+        )
+    return required
+
+
 def _file_signature(path: Path) -> tuple[int, int, int, int] | None:
     try:
         info = path.lstat()
@@ -180,8 +207,7 @@ def _required_space(
     automatic_bundle = (
         sum(current_sizes.values()) if _file_exists(databases[COMMON_DATABASE_ID].path) else 0
     )
-    estimated = extraction + preserved_snapshots + safety_copies + automatic_bundle
-    return estimated + max(margin_bytes, int(estimated * margin_ratio))
+    return extraction + preserved_snapshots + safety_copies + automatic_bundle
 
 
 def _extract_database(archive: zipfile.ZipFile, item: BundleDatabase, destination: Path) -> None:
@@ -305,14 +331,13 @@ def prepare_restore_bundle(
             margin_bytes=safety_margin_bytes,
             margin_ratio=safety_margin_ratio,
         )
-        if not data_root.is_dir():
-            raise BackupBundleError(f"一時候補の保存先がありません: {data_root}")
-        available = disk_usage(data_root).free
-        if type(available) is not int or available < required:
-            raise BackupBundleError(
-                "復元に必要な空き容量がありません "
-                f"(必要: {required} bytes、空き: {available} bytes)。"
-            )
+        require_available_space(
+            data_root,
+            required,
+            disk_usage=disk_usage,
+            safety_margin_bytes=safety_margin_bytes,
+            safety_margin_ratio=safety_margin_ratio,
+        )
 
         temporary_directory = TemporaryDirectory(prefix=".restore-bundle-", dir=data_root)
         workspace = Path(temporary_directory.name)

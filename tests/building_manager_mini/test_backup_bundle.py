@@ -22,6 +22,7 @@ from building_manager_mini.core.backup_bundle import (
     BundleDatabase,
     BundleManifest,
     bundle_archive_path,
+    classify_restore_source,
     format_manifest_datetime,
     inspect_bundle_archive,
     parse_manifest,
@@ -129,6 +130,37 @@ def test_manifest_round_trips_with_fixed_archive_paths() -> None:
     assert manifest.database("common") == manifest.databases[0]
     assert manifest.database("example") is None
     assert bundle_archive_path("meter-reading") == "meter-reading.db"
+
+
+def test_classifies_restore_sources_from_extension_and_file_header(tmp_path: Path) -> None:
+    database = tmp_path / "old.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE item (value TEXT)")
+    archive = tmp_path / "backup.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("payload", "backup")
+
+    assert classify_restore_source(database) == "legacy_database"
+    assert classify_restore_source(archive) == "bundle"
+
+
+@pytest.mark.parametrize(
+    ("name", "contents", "message"),
+    [
+        ("wrong.zip", b"SQLite format 3\x00", "内容は SQLite DB"),
+        ("wrong.db", b"PK\x03\x04", "内容は ZIP"),
+        ("broken.db", b"not a database", "SQLite ヘッダーがありません"),
+        ("backup.txt", b"PK\x03\x04", "ZIP または旧検針 DB"),
+    ],
+)
+def test_restore_source_rejects_extension_and_header_mismatches(
+    tmp_path: Path, name: str, contents: bytes, message: str
+) -> None:
+    source = tmp_path / name
+    source.write_bytes(contents)
+
+    with pytest.raises(BackupBundleError, match=message):
+        classify_restore_source(source)
 
 
 @pytest.mark.parametrize(

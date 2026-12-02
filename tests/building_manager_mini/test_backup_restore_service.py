@@ -2,9 +2,17 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
-from building_manager_mini.core.application_contracts import RegisteredDatabase
+import pytest
+
+from building_manager_mini.core.application_contracts import (
+    LegacyRestoreDatabase,
+    RegisteredDatabase,
+)
 from building_manager_mini.core.backup_restore_service import BackupRestoreService
+from building_manager_mini.core.legacy_restore import LegacyRestoreSource, LegacyStaffRecord
+from building_manager_mini.core.settings_contracts import Staff
 from building_manager_mini.db.backup_bundle import common_backup_database
 from building_manager_mini.db.migrations import open_database, open_database_readonly
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
@@ -77,3 +85,59 @@ def test_common_only_bundle_restore_creates_automatic_backup(tmp_path: Path) -> 
             "SELECT timezone FROM common_settings WHERE singleton = 1"
         ).fetchone()
     assert row == ("America/New_York",)
+
+
+def test_legacy_restore_inspection_reads_context_and_excludes_replaced_meter_dependency(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    paths.common_db_path.parent.mkdir()
+    with closing(open_database(paths.common_db_path)) as common:
+        repository = SQLiteSettingsRepository(common)
+        staff_id = str(uuid4())
+        series_id = str(uuid4())
+        with transaction(common):
+            repository.insert_staff(Staff(staff_id, "現在担当", True, ""))
+            repository.insert_legacy_staff_mapping("meter-reading", series_id, 1, staff_id)
+            repository.set_timezone("UTC")
+    paths.db_path.parent.mkdir(parents=True)
+    paths.db_path.touch()
+    source = tmp_path / "legacy.db"
+    source.write_bytes(b"SQLite format 3\x00")
+    legacy_source = LegacyRestoreSource(
+        source_schema_version=6,
+        candidate_path=tmp_path / "candidate.db",
+        legacy_staff=(LegacyStaffRecord(1, "旧担当", False, 3),),
+        legacy_timezone="Asia/Tokyo",
+    )
+    legacy_database = LegacyRestoreDatabase(
+        read_schema_version=lambda _path: 6,
+        prepare_candidate=lambda _source, _candidate: legacy_source,
+        migrate_candidate=lambda *_args: None,
+        validate_set=lambda *_args: None,
+        read_series_id=lambda _path: series_id,
+    )
+    service = create_backup_restore_service(
+        paths,
+        {"common": common_backup_database(paths.common_db_path)},
+        {},
+        business_date_dependencies={
+            "meter-reading": lambda: pytest.fail("the replaced DB must be excluded"),
+            "other-app": lambda: False,
+        },
+        skip_automatic_backup=lambda _items: False,
+        validate_set=lambda: None,
+        app_version="0.3.0",
+        legacy_restore_database=legacy_database,
+    )
+
+    context = service.inspect_legacy_restore_source(source)
+
+    assert context.meter_database_exists
+    assert context.current_series_id == series_id
+    assert context.current_timezone == "UTC"
+    assert context.business_date_dependencies is False
+    assert context.legacy_staff == legacy_source.legacy_staff
+    assert context.common_staff == (Staff(staff_id, "現在担当", True, ""),)
+    assert dict(context.legacy_staff_id_map) == {1: staff_id}

@@ -16,11 +16,13 @@ from building_manager_mini.core.backup_bundle import (
     inspect_bundle_archive,
 )
 from building_manager_mini.core.backup_restore_service import BundleRestoreFailure
+from building_manager_mini.core.legacy_restore import validate_legacy_restore_startup_state
 from building_manager_mini.core.recovery import PendingRecoveryError
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_recovery import (
     BundleRestoreResult,
     apply_prepared_bundle_restore,
+    apply_prepared_legacy_restore,
     create_verified_automatic_backup,
 )
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
@@ -129,6 +131,20 @@ def _prepare(path: Path, databases, data_root: Path):
         business_date_dependencies={"meter-reading": lambda: False},
         safety_margin_bytes=0,
         safety_margin_ratio=0,
+    )
+
+
+def _validate_legacy_state(
+    common_exists: bool,
+    meter_version: int | None,
+    legacy_exists: bool,
+    restoring_legacy: bool,
+) -> None:
+    validate_legacy_restore_startup_state(
+        common_database_exists=common_exists,
+        meter_database_schema_version=meter_version,
+        legacy_database_exists=legacy_exists,
+        restoring_legacy_database=restoring_legacy,
     )
 
 
@@ -450,6 +466,288 @@ def test_successful_bundle_restore_returns_automatic_backup_location(tmp_path: P
     assert expected_backup.is_file()
     assert not (paths.safety_backup_root / ("2" * 32)).exists()
     assert not paths.recovery_pending_path.exists()
+
+
+def test_legacy_meter_only_restore_keeps_common_db_and_creates_automatic_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    candidate = tmp_path / "legacy-meter.db"
+    _create_meter_database(candidate, "旧単体の検針")
+    before_timezone = _common_timezone(paths.common_db_path)
+    target_ids = ("meter-reading",)
+    captured_records = []
+    import building_manager_mini.db.backup_bundle_recovery as recovery_module
+
+    original_prepare = recovery_module.prepare_operation
+
+    def capture_record(*args, **kwargs):
+        record = original_prepare(*args, **kwargs)
+        captured_records.append(record)
+        return record
+
+    monkeypatch.setattr(recovery_module, "prepare_operation", capture_record)
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    result = apply_prepared_legacy_restore(
+        tmp_path / "legacy-source.db",
+        None,
+        target_ids,
+        {"meter-reading": candidate},
+        lambda: (target_ids, {"meter-reading": candidate}),
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="3" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        skip_automatic_backup=lambda _snapshots: False,
+        copy_database=_copy_database,
+        validate_startup_state=_validate_legacy_state,
+        validate_set=validate_set,
+        series_choice="separate",
+        added_staff_count=1,
+    )
+
+    expected_backup = paths.backup_root / f"automatic-{'3' * 32}.zip"
+    assert result.automatic_backup_path == expected_backup
+    assert result.retained_safety_path is None
+    assert result.series_choice == "separate"
+    assert result.added_staff_count == 1
+    assert len(captured_records) == 1
+    assert captured_records[0].operation_kind == "restore_legacy"
+    assert {target.database_id for target in captured_records[0].targets if target.modified} == {
+        "meter-reading"
+    }
+    assert (
+        next(
+            target.modified
+            for target in captured_records[0].targets
+            if target.database_id == "common"
+        )
+        is False
+    )
+    assert _read_meter_database(paths.db_path) == "旧単体の検針"
+    assert _common_timezone(paths.common_db_path) == before_timezone
+    manifest = inspect_bundle_archive(expected_backup)
+    assert manifest.kind == "automatic"
+    assert {item.database_id for item in manifest.databases} == {
+        "common",
+        "meter-reading",
+    }
+
+
+def test_legacy_meter_only_restore_rolls_back_after_final_validation_failure(
+    tmp_path: Path,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    candidate = tmp_path / "legacy-meter.db"
+    _create_meter_database(candidate, "旧単体の検針")
+    before_meter = _read_meter_database(paths.db_path)
+    target_ids = ("meter-reading",)
+    validation_calls = 0
+
+    def validate_set() -> None:
+        nonlocal validation_calls
+        validation_calls += 1
+        if validation_calls == 1:
+            raise ValueError("最終検査に失敗しました")
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    with pytest.raises(BundleRestoreFailure, match="完了検査") as failure:
+        apply_prepared_legacy_restore(
+            tmp_path / "legacy-source.db",
+            None,
+            target_ids,
+            {"meter-reading": candidate},
+            lambda: (target_ids, {"meter-reading": candidate}),
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="5" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_startup_state=_validate_legacy_state,
+            validate_set=validate_set,
+            series_choice="same",
+            added_staff_count=0,
+        )
+
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == paths.backup_root / f"automatic-{'5' * 32}.zip"
+    assert validation_calls == 2
+    assert not paths.recovery_pending_path.exists()
+    assert _read_meter_database(paths.db_path) == before_meter
+
+
+def test_legacy_restore_refuses_unapproved_migration_state_without_changes(
+    tmp_path: Path,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    candidate = tmp_path / "legacy-meter.db"
+    _create_meter_database(candidate, "旧単体の検針")
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
+        connection.execute("PRAGMA user_version = 6")
+    before_meter = _read_meter_database(paths.db_path)
+    target_ids = ("meter-reading",)
+
+    with pytest.raises(BundleRestoreFailure) as failure:
+        apply_prepared_legacy_restore(
+            tmp_path / "legacy-source.db",
+            None,
+            target_ids,
+            {"meter-reading": candidate},
+            lambda: (target_ids, {"meter-reading": candidate}),
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="6" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_startup_state=_validate_legacy_state,
+            validate_set=lambda: pytest.fail("異常状態では置換後検査に進みません"),
+            series_choice="separate",
+            added_staff_count=1,
+        )
+
+    assert failure.value.state == "unchanged"
+    assert "現行版ではない" in str(failure.value)
+    assert not paths.recovery_pending_path.exists()
+    assert _read_meter_database(paths.db_path) == before_meter
+
+
+def test_legacy_restore_allows_only_selected_old_source_for_missing_meter_anomaly(
+    tmp_path: Path,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    paths.db_path.unlink()
+    legacy_source = tmp_path / "old-data" / "meter_reading.db"
+    candidate = tmp_path / "legacy-meter-candidate.db"
+    _create_meter_database(legacy_source, "旧保存先の検針")
+    _create_meter_database(candidate, "旧保存先の検針")
+    target_ids = ("meter-reading",)
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    result = apply_prepared_legacy_restore(
+        legacy_source,
+        legacy_source,
+        target_ids,
+        {"meter-reading": candidate},
+        lambda: (target_ids, {"meter-reading": candidate}),
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="7" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        skip_automatic_backup=lambda _snapshots: False,
+        copy_database=_copy_database,
+        validate_startup_state=_validate_legacy_state,
+        validate_set=validate_set,
+        series_choice="separate",
+        added_staff_count=1,
+    )
+
+    assert result.automatic_backup_path is not None
+    assert result.automatic_backup_path == paths.backup_root / f"automatic-{'7' * 32}.zip"
+    assert _read_meter_database(paths.db_path) == "旧保存先の検針"
+    assert legacy_source.is_file()
+    manifest = inspect_bundle_archive(result.automatic_backup_path)
+    assert {item.database_id for item in manifest.databases} == {"common"}
+
+
+def test_legacy_restore_rolls_back_both_databases_after_partial_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, databases, recovery_databases = _environment(tmp_path)
+    common_candidate = tmp_path / "legacy-common.db"
+    meter_candidate = tmp_path / "legacy-meter.db"
+    with closing(sqlite3.connect(paths.common_db_path)) as source:
+        _copy_database(source, common_candidate)
+    with closing(open_database(common_candidate)) as connection:
+        connection.execute(
+            "UPDATE common_settings SET timezone = 'America/New_York' WHERE singleton = 1"
+        )
+    _create_meter_database(meter_candidate, "旧単体の検針")
+    before_timezone = _common_timezone(paths.common_db_path)
+    before_meter = _read_meter_database(paths.db_path)
+    target_ids = ("common", "meter-reading")
+    candidates = {"common": common_candidate, "meter-reading": meter_candidate}
+    original_replace = os.replace
+    failed = False
+
+    def fail_meter_once(source_path, destination_path) -> None:
+        nonlocal failed
+        if Path(destination_path) == paths.db_path and not failed:
+            failed = True
+            raise OSError("検針 DB の置換に失敗しました")
+        original_replace(source_path, destination_path)
+
+    monkeypatch.setattr(
+        "building_manager_mini.db.backup_bundle_recovery.os.replace", fail_meter_once
+    )
+
+    def validate_set() -> None:
+        _validate_common(paths.common_db_path)
+        _validate_meter_database(paths.db_path)
+
+    with pytest.raises(BundleRestoreFailure, match="検針 DB の置換") as failure:
+        apply_prepared_legacy_restore(
+            tmp_path / "legacy-source.db",
+            None,
+            target_ids,
+            candidates,
+            lambda: (target_ids, candidates),
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="4" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_startup_state=_validate_legacy_state,
+            validate_set=validate_set,
+            series_choice="separate",
+            added_staff_count=1,
+        )
+
+    automatic_backup = paths.backup_root / f"automatic-{'4' * 32}.zip"
+    assert failure.value.state == "rolled_back"
+    assert failure.value.backup_path == automatic_backup
+    assert failed
+    assert not paths.recovery_pending_path.exists()
+    assert not (paths.safety_backup_root / ("4" * 32)).exists()
+    assert _common_timezone(paths.common_db_path) == before_timezone
+    assert _read_meter_database(paths.db_path) == before_meter
+    assert inspect_bundle_archive(automatic_backup).kind == "automatic"
 
 
 def test_meter_only_restore_retains_safety_snapshot_and_returns_notice(

@@ -11,7 +11,7 @@ import time
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from building_manager_mini.paths import DATA_DIR_ENV, AppPaths, resolve_paths
 
@@ -19,6 +19,8 @@ _READY_PATH_ENV = "_BUILDING_MANAGER_MINI_RESTART_READY"
 _READY_TOKEN_ENV = "_BUILDING_MANAGER_MINI_RESTART_TOKEN"
 _BACKUP_PATH_ENV = "_BUILDING_MANAGER_MINI_RESTART_BACKUP"
 _LOG_DIR_ENV = "_BUILDING_MANAGER_MINI_RESTART_LOG_DIR"
+_RESTORE_SERIES_ENV = "_BUILDING_MANAGER_MINI_RESTART_SERIES"
+_RESTORE_ADDED_STAFF_ENV = "_BUILDING_MANAGER_MINI_RESTART_ADDED_STAFF"
 _RESTART_DIR_PREFIX = ".meter-reading-restart-"
 
 
@@ -28,6 +30,8 @@ class RestartNotice:
     token: str
     backup_path: Path | None
     log_dir: Path
+    series_choice: Literal["same", "separate"] | None = None
+    added_staff_count: int | None = None
 
 
 class RestartProcess(Protocol):
@@ -49,11 +53,18 @@ def take_restart_notice(
 ) -> RestartNotice | None:
     values = tuple(
         environment.pop(key, None)
-        for key in (_READY_PATH_ENV, _READY_TOKEN_ENV, _BACKUP_PATH_ENV, _LOG_DIR_ENV)
+        for key in (
+            _READY_PATH_ENV,
+            _READY_TOKEN_ENV,
+            _BACKUP_PATH_ENV,
+            _LOG_DIR_ENV,
+            _RESTORE_SERIES_ENV,
+            _RESTORE_ADDED_STAFF_ENV,
+        )
     )
     if all(value is None for value in values):
         return None
-    ready, token, backup, log_dir = values
+    ready, token, backup, log_dir, series_choice, added_staff_count = values
     if (
         ready is None
         or token is None
@@ -74,7 +85,35 @@ def take_restart_notice(
         or any(character not in "0123456789abcdef" for character in token)
     ):
         raise RuntimeError("再起動の確認情報が不正です。")
-    return RestartNotice(ready_path, token, Path(backup) if backup else None, Path(log_dir))
+    if series_choice in {None, ""} and added_staff_count in {None, ""}:
+        restored_series: Literal["same", "separate"] | None = None
+        restored_staff_count = None
+    elif (
+        series_choice == "same"
+        and added_staff_count is not None
+        and added_staff_count.isascii()
+        and added_staff_count.isdecimal()
+    ):
+        restored_series = "same"
+        restored_staff_count = int(added_staff_count)
+    elif (
+        series_choice == "separate"
+        and added_staff_count is not None
+        and added_staff_count.isascii()
+        and added_staff_count.isdecimal()
+    ):
+        restored_series = "separate"
+        restored_staff_count = int(added_staff_count)
+    else:
+        raise RuntimeError("旧単体復元の再起動情報が不正です。")
+    return RestartNotice(
+        ready_path,
+        token,
+        Path(backup) if backup else None,
+        Path(log_dir),
+        restored_series,
+        restored_staff_count,
+    )
 
 
 def signal_restart_ready(notice: RestartNotice) -> None:
@@ -92,9 +131,20 @@ def restart_application(
     *,
     launcher: RestartLauncher | None = None,
     timeout: float = 30.0,
+    series_choice: Literal["same", "separate"] | None = None,
+    added_staff_count: int | None = None,
 ) -> None:
     if timeout <= 0:
         raise ValueError("再起動の確認時間は正の値にしてください。")
+    if (
+        (series_choice is None) != (added_staff_count is None)
+        or (series_choice is not None and series_choice not in {"same", "separate"})
+        or (
+            added_staff_count is not None
+            and (type(added_staff_count) is not int or added_staff_count < 0)
+        )
+    ):
+        raise ValueError("旧単体復元の完了情報が不正です。")
     environment = os.environ.copy()
     configured_paths = resolve_paths(environment)
     if (
@@ -114,6 +164,10 @@ def restart_application(
                 _READY_TOKEN_ENV: token,
                 _BACKUP_PATH_ENV: str(backup_path.resolve()) if backup_path is not None else "",
                 _LOG_DIR_ENV: str(paths.log_dir.resolve()),
+                _RESTORE_SERIES_ENV: series_choice or "",
+                _RESTORE_ADDED_STAFF_ENV: (
+                    str(added_staff_count) if added_staff_count is not None else ""
+                ),
             }
         )
         process = (launcher or _launch_process)(restart_command(), env=environment)

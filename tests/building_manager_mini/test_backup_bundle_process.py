@@ -25,6 +25,7 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from building_manager_mini.paths import DATA_DIR_ENV, LEGACY_DATA_DIR_ENV, AppPaths, ensure_dirs
 from building_manager_mini.startup import register_backup_databases
 from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import open_database as open_meter_database
 from meter_reading_mini.runtime import meter_backup_databases
 from tests.meter_reading_mini.test_initial_migration import (
     _create_v6_database,
@@ -39,17 +40,22 @@ import json
 import os
 import runpy
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from building_manager_mini import entrypoint
+from building_manager_mini.core.application_contracts import BackupDatabase
 from building_manager_mini.db import backup_bundle, backup_bundle_recovery, recovery
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.ui import host_runner
 from building_manager_mini.ui.application_host import ApplicationHostWindow
-from building_manager_mini.ui.backup_restore_dialog import BackupRestoreDialog
+from building_manager_mini.ui.backup_restore_dialog import (
+    BackupRestoreDialog,
+    LegacyRestoreDialog,
+)
 from building_manager_mini.ui.host_runner import HostDependencies
 from meter_reading_mini.runtime import MeterRuntimeDependencies, register_application
 
@@ -114,14 +120,69 @@ def application_factory():
 def drive_restore_dialog(dialog):
     (marker_dir / "restore-dialog-opened").write_text("1")
     dialog.source_edit.setText(os.environ["BM_BUNDLE_PATH"])
-    dialog._inspect_source()
+    dialog._run_guarded(dialog._inspect_source)
+    if os.environ.get("BM_RESTORE_KIND") == "legacy":
+        if not (marker_dir / "legacy-restore-confirmed").exists():
+            QApplication.instance().quit()
+        return QDialog.DialogCode.Accepted
     QMessageBox.question = lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
     dialog._confirm_restore()
     return QDialog.DialogCode.Accepted
 
 
+def drive_legacy_wizard(dialog):
+    (marker_dir / "legacy-dialog-opened").write_text("1")
+    series_choice = os.environ.get("BM_LEGACY_SERIES", "separate")
+    dialog.series_combo.setCurrentIndex(dialog.series_combo.findData(series_choice))
+    dialog.next_button.click()
+
+    resolutions = json.loads(os.environ.get("BM_LEGACY_RESOLUTIONS", "{}"))
+    for row in range(dialog.staff_table.rowCount()):
+        legacy_id = dialog.staff_table.item(row, 0).text()
+        resolution = resolutions.get(legacy_id, f"new:復元担当{legacy_id}")
+        combo = dialog.staff_table.cellWidget(row, 4)
+        name_edit = dialog.staff_table.cellWidget(row, 5)
+        if resolution.startswith("match:"):
+            combo.setCurrentIndex(combo.findText(resolution.removeprefix("match:")))
+        else:
+            combo.setCurrentIndex(combo.findData("new"))
+            name_edit.setText(resolution.removeprefix("new:"))
+    dialog.next_button.click()
+
+    if dialog.pages.currentIndex() == 2:
+        if os.environ.get("BM_LEGACY_BLOCK_TIMEZONE") == "1":
+            (marker_dir / "timezone-dependency-blocked").write_text("1")
+            assert not dialog.timezone_checkbox.isEnabled()
+            assert not dialog.next_button.isEnabled()
+            dialog.reject()
+            return QDialog.DialogCode.Rejected
+        if os.environ.get("BM_LEGACY_CONFIRM_TIMEZONE") == "1":
+            dialog.timezone_checkbox.setChecked(True)
+        dialog.next_button.click()
+
+    assert dialog.pages.currentIndex() == 3
+    if os.environ.get("BM_LEGACY_CANCEL") == "1":
+        dialog.reject()
+        return QDialog.DialogCode.Rejected
+
+    if os.environ.get("BM_LEGACY_CANCEL_CONFIRMATION") == "1":
+        QMessageBox.question = lambda *_args, **_kwargs: QMessageBox.StandardButton.No
+        dialog.restore_button.click()
+        dialog.reject()
+        return QDialog.DialogCode.Rejected
+
+    QMessageBox.question = lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
+    dialog.restore_button.click()
+    (marker_dir / "legacy-restore-confirmed").write_text("1")
+    return QDialog.DialogCode.Accepted
+
+
 if mode == "restore":
     BackupRestoreDialog.exec = drive_restore_dialog
+    if os.environ.get("BM_RESTORE_KIND") == "legacy":
+        LegacyRestoreDialog.exec = drive_legacy_wizard
+QMessageBox.warning = lambda *_args, **_kwargs: None
+QMessageBox.critical = lambda *_args, **_kwargs: None
 
 
 def run_loop(application):
@@ -145,6 +206,25 @@ registration = register_application(
     ),
     initialize_ui=False,
 )
+if os.environ.get("BM_EXTRA_DEPENDENCY") == "1":
+    original_backup_databases = registration.backup_databases
+
+    def backup_databases_with_other_application(data_root):
+        databases = dict(original_backup_databases(data_root))
+        databases["other-application"] = BackupDatabase(
+            data_root / "other-application.db",
+            lambda _path: 1,
+            lambda _path: None,
+            lambda _path: None,
+            lambda _candidate, _common: None,
+        )
+        return databases
+
+    registration = replace(
+        registration,
+        backup_databases=backup_databases_with_other_application,
+        has_business_date_dependencies=lambda _paths: True,
+    )
 entrypoint.main = lambda: entrypoint.run_host(
     (registration,),
     dependencies=HostDependencies(
@@ -168,6 +248,9 @@ class ChildResult:
     stderr: str
     application_created: bool
     restore_dialog_opened: bool
+    legacy_dialog_opened: bool
+    legacy_restore_confirmed: bool
+    timezone_dependency_blocked: bool
 
     @property
     def screen(self) -> dict[str, object]:
@@ -182,6 +265,15 @@ class PairState:
     bundle_path: Path
     common_dump: list[str]
     meter_dump: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyState:
+    paths: AppPaths
+    source_path: Path
+    common_dump: list[str]
+    meter_dump: list[str]
+    original_series_id: str | None
 
 
 def _dump(path: Path) -> list[str]:
@@ -247,6 +339,62 @@ def _prepare_pair(data_dir: Path, bundle_path: Path) -> PairState:
     return PairState(paths, bundle_path, common_dump, meter_dump)
 
 
+def _prepare_legacy_state(
+    data_dir: Path,
+    source_path: Path,
+    *,
+    source_timezone: str = "America/Los_Angeles",
+    use_initial_backup: bool = False,
+    with_business_date_dependencies: bool = False,
+    pure_new_environment: bool = False,
+) -> LegacyState:
+    paths = AppPaths.from_root(data_dir)
+    ensure_dirs(paths)
+    migration = None
+    if pure_new_environment:
+        create_database(paths.common_db_path)
+        with closing(
+            open_meter_database(
+                paths.db_path,
+                paths.backup_root,
+                backup_timestamp=lambda: "20261201-000000",
+            )
+        ):
+            pass
+    else:
+        _create_v6_database(paths.db_path)
+        migration = _migrate_current(paths)
+    if use_initial_backup:
+        assert migration is not None
+        assert migration.automatic_backup_path is not None
+        source_path = migration.automatic_backup_path
+    else:
+        _create_v6_database(source_path)
+        with closing(sqlite3.connect(source_path, autocommit=True)) as connection:
+            connection.execute(
+                "UPDATE meter_app_settings SET setting_value = ? "
+                "WHERE setting_key = 'app.timezone.v1'",
+                (source_timezone,),
+            )
+    if with_business_date_dependencies:
+        with closing(connect(paths.db_path)) as connection:
+            connection.execute(
+                "INSERT INTO reading_cycle_schedule_defaults "
+                "(reading_cycle, effective_from_date, schedule_json, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("daily_1x", "2026-01-01", "{}", "2026-01-01"),
+            )
+    with closing(connect(paths.db_path)) as connection:
+        series_row = connection.execute(
+            "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+        ).fetchone()
+        series_id = str(series_row[0]) if series_row is not None else None
+    common_dump = _dump(paths.common_db_path)
+    meter_dump = _dump(paths.db_path)
+    _close_test_databases(paths)
+    return LegacyState(paths, source_path, common_dump, meter_dump, series_id)
+
+
 def _run(
     tmp_path: Path,
     data_dir: Path,
@@ -254,10 +402,18 @@ def _run(
     mode: Literal["restore", "startup"],
     bundle_path: Path | None = None,
     kill_point: str = "",
+    legacy_restore: bool = False,
+    legacy_options: dict[str, str] | None = None,
 ) -> ChildResult:
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir(exist_ok=True)
-    for marker in ("application-created", "restore-dialog-opened"):
+    for marker in (
+        "application-created",
+        "restore-dialog-opened",
+        "legacy-dialog-opened",
+        "legacy-restore-confirmed",
+        "timezone-dependency-blocked",
+    ):
         (marker_dir / marker).unlink(missing_ok=True)
     legacy_data_dir = tmp_path / "legacy-empty"
     legacy_data_dir.mkdir(exist_ok=True)
@@ -269,11 +425,14 @@ def _run(
             "BM_MODE": mode,
             "BM_KILL_POINT": kill_point,
             "BM_MARKER_DIR": str(marker_dir),
+            "BM_RESTORE_KIND": "legacy" if legacy_restore else "bundle",
             "PYTHONIOENCODING": "utf-8",
         }
     )
     if bundle_path is not None:
         environment["BM_BUNDLE_PATH"] = str(bundle_path)
+    if legacy_options:
+        environment.update(legacy_options)
     if os.name != "nt":
         environment["QT_QPA_PLATFORM"] = "offscreen"
     try:
@@ -305,6 +464,9 @@ def _run(
         completed.stderr,
         (marker_dir / "application-created").exists(),
         (marker_dir / "restore-dialog-opened").exists(),
+        (marker_dir / "legacy-dialog-opened").exists(),
+        (marker_dir / "legacy-restore-confirmed").exists(),
+        (marker_dir / "timezone-dependency-blocked").exists(),
     )
 
 
@@ -316,6 +478,287 @@ def _mutate_common(paths: AppPaths) -> None:
 def _assert_clean_sidecars(paths: AppPaths) -> None:
     assert not _sidecars(paths.common_db_path)
     assert not _sidecars(paths.db_path)
+
+
+def _common_state(
+    paths: AppPaths, series_id: str
+) -> tuple[str, set[tuple[str, bool]], dict[int, str]]:
+    with closing(open_database(paths.common_db_path)) as connection:
+        repository = SQLiteSettingsRepository(connection)
+        timezone = repository.get_timezone()
+        staff = {
+            (item.display_name, item.is_active)
+            for item in repository.list_staff(include_inactive=True)
+        }
+        mapping = repository.list_legacy_staff_id_map("meter-reading", series_id)
+    return timezone, staff, mapping
+
+
+def _assert_original_legacy_state(state: LegacyState) -> None:
+    paths = state.paths
+    assert paths.common_db_path.is_file()
+    assert paths.db_path.is_file()
+    assert not paths.recovery_pending_path.exists()
+    assert _dump(paths.common_db_path) == state.common_dump
+    assert _dump(paths.db_path) == state.meter_dump
+    assert state.original_series_id is not None
+    timezone, staff, mapping = _common_state(paths, state.original_series_id)
+    assert timezone == "America/Los_Angeles"
+    assert staff == {("担当A", True), ("無効担当", False)}
+    assert set(mapping) == {1, 5}
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
+
+
+@pytest.mark.parametrize(
+    "kill_point",
+    ["before_backup_finalize", "applying", "common_replaced", "meter_replaced"],
+)
+def test_killed_legacy_restore_is_rolled_back_by_the_next_common_entry(
+    tmp_path: Path, kill_point: str
+) -> None:
+    state = _prepare_legacy_state(
+        tmp_path / "data",
+        tmp_path / "legacy-v6.db",
+        source_timezone="Asia/Tokyo",
+    )
+    paths = state.paths
+    source_identity = (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns)
+
+    killed = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.source_path,
+        kill_point=kill_point,
+        legacy_restore=True,
+        legacy_options={"BM_LEGACY_CONFIRM_TIMEZONE": "1"},
+    )
+
+    assert killed.returncode == KILL_EXIT_CODE, killed.stderr
+    assert killed.application_created
+    assert killed.restore_dialog_opened
+    assert killed.legacy_dialog_opened
+    assert killed.legacy_restore_confirmed
+    assert paths.common_db_path.exists()
+    assert paths.db_path.exists()
+    assert paths.recovery_pending_path.exists() is (kill_point != "before_backup_finalize")
+    assert (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns) == source_identity
+
+    _close_test_databases(paths)
+    if kill_point == "meter_replaced":
+        recovery_killed = _run(
+            tmp_path, paths.data_dir, mode="startup", kill_point="recovery_midway"
+        )
+        assert recovery_killed.returncode == KILL_EXIT_CODE, recovery_killed.stderr
+        assert not recovery_killed.application_created
+        assert not recovery_killed.restore_dialog_opened
+        assert not recovery_killed.legacy_dialog_opened
+        assert paths.recovery_pending_path.exists()
+
+    restarted = _run(tmp_path, paths.data_dir, mode="startup")
+
+    assert restarted.returncode == 0, restarted.stderr
+    assert restarted.screen == {"visible": True, "current": None}
+    assert restarted.application_created
+    assert not restarted.restore_dialog_opened
+    assert not restarted.legacy_dialog_opened
+    _assert_original_legacy_state(state)
+
+
+@pytest.mark.parametrize(
+    (
+        "scenario",
+        "series_choice",
+        "resolutions",
+        "source_timezone",
+        "use_initial_backup",
+        "expected_added",
+        "expected_timezone",
+        "meter_only",
+    ),
+    [
+        ("same-series", "same", {}, "America/Los_Angeles", False, 0, "America/Los_Angeles", False),
+        (
+            "existing-and-new-staff",
+            "separate",
+            {"1": "match:担当A", "5": "new:追加担当"},
+            "America/Los_Angeles",
+            False,
+            1,
+            "America/Los_Angeles",
+            False,
+        ),
+        ("adopt-timezone", "separate", {}, "Asia/Tokyo", False, 2, "Asia/Tokyo", False),
+        ("meter-only", "same", {}, "America/Los_Angeles", False, 0, "America/Los_Angeles", True),
+        (
+            "new-v7-environment",
+            "separate",
+            {},
+            "Asia/Tokyo",
+            False,
+            2,
+            "Asia/Tokyo",
+            False,
+        ),
+        (
+            "initial-migration-backup",
+            "same",
+            {},
+            "America/Los_Angeles",
+            True,
+            0,
+            "America/Los_Angeles",
+            False,
+        ),
+    ],
+)
+def test_legacy_restore_succeeds_through_common_entry(
+    tmp_path: Path,
+    scenario: str,
+    series_choice: str,
+    resolutions: dict[str, str],
+    source_timezone: str,
+    use_initial_backup: bool,
+    expected_added: int,
+    expected_timezone: str,
+    meter_only: bool,
+) -> None:
+    state = _prepare_legacy_state(
+        tmp_path / "data",
+        tmp_path / f"{scenario}.db",
+        source_timezone=source_timezone,
+        use_initial_backup=use_initial_backup,
+        pure_new_environment=scenario == "new-v7-environment",
+    )
+    paths = state.paths
+    source_identity = (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns)
+    original_common = _dump(paths.common_db_path)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.source_path,
+        legacy_restore=True,
+        legacy_options={
+            "BM_LEGACY_SERIES": series_choice,
+            "BM_LEGACY_RESOLUTIONS": json.dumps(resolutions, ensure_ascii=False),
+            "BM_LEGACY_CONFIRM_TIMEZONE": "1" if source_timezone != "America/Los_Angeles" else "0",
+        },
+    )
+
+    assert restored.returncode == 0, restored.stderr
+    assert restored.application_created
+    assert restored.restore_dialog_opened
+    assert restored.legacy_dialog_opened
+    assert restored.legacy_restore_confirmed
+    assert not paths.recovery_pending_path.exists()
+    assert (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns) == source_identity
+
+    if meter_only:
+        assert _dump(paths.common_db_path) == original_common
+    with closing(connect(paths.db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        restored_series_id = str(
+            connection.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()[0]
+        )
+    if series_choice == "same":
+        assert restored_series_id == state.original_series_id
+    else:
+        assert restored_series_id != state.original_series_id
+    timezone, staff, mapping = _common_state(paths, restored_series_id)
+    assert timezone == expected_timezone
+    expected_existing_staff = 0 if scenario == "new-v7-environment" else 2
+    assert len(staff) == expected_existing_staff + expected_added
+    assert set(mapping) == {1, 5}
+    if scenario == "existing-and-new-staff":
+        assert ("追加担当", False) in staff
+    if scenario in {"adopt-timezone", "new-v7-environment"}:
+        assert ("復元担当1", True) in staff
+        assert ("復元担当5", False) in staff
+    automatic_backups = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_backups) == 1
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
+
+
+@pytest.mark.parametrize("cancel_kind", ["user-cancel", "timezone-dependency"])
+def test_cancelled_legacy_restore_keeps_both_databases_unchanged(
+    tmp_path: Path, cancel_kind: str
+) -> None:
+    state = _prepare_legacy_state(
+        tmp_path / "data",
+        tmp_path / "legacy-v6.db",
+        source_timezone=(
+            "Asia/Tokyo" if cancel_kind == "timezone-dependency" else "America/Los_Angeles"
+        ),
+        with_business_date_dependencies=cancel_kind == "timezone-dependency",
+    )
+    source_identity = (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns)
+    options = (
+        {"BM_LEGACY_BLOCK_TIMEZONE": "1", "BM_EXTRA_DEPENDENCY": "1"}
+        if cancel_kind == "timezone-dependency"
+        else {"BM_LEGACY_CANCEL": "1"}
+    )
+
+    cancelled = _run(
+        tmp_path,
+        state.paths.data_dir,
+        mode="restore",
+        bundle_path=state.source_path,
+        legacy_restore=True,
+        legacy_options=options,
+    )
+
+    assert cancelled.returncode == 0, cancelled.stderr
+    assert cancelled.restore_dialog_opened
+    assert cancelled.legacy_dialog_opened
+    assert not cancelled.legacy_restore_confirmed
+    assert cancelled.timezone_dependency_blocked is (cancel_kind == "timezone-dependency")
+    assert (state.source_path.read_bytes(), state.source_path.stat().st_mtime_ns) == source_identity
+    assert not state.paths.recovery_pending_path.exists()
+    assert _dump(state.paths.common_db_path) == state.common_dump
+    assert _dump(state.paths.db_path) == state.meter_dump
+    _close_test_databases(state.paths)
+    _assert_clean_sidecars(state.paths)
+
+
+@pytest.mark.parametrize("source_kind", ["v7", "corrupt"])
+def test_unsupported_legacy_source_is_rejected_through_common_entry(
+    tmp_path: Path, source_kind: str
+) -> None:
+    state = _prepare_legacy_state(
+        tmp_path / "data",
+        tmp_path / "unused-v6.db",
+    )
+    source = tmp_path / f"{source_kind}.db"
+    if source_kind == "v7":
+        source.write_bytes(state.paths.db_path.read_bytes())
+    else:
+        source.write_bytes(b"not a SQLite database")
+    source_identity = (source.read_bytes(), source.stat().st_mtime_ns)
+
+    rejected = _run(
+        tmp_path,
+        state.paths.data_dir,
+        mode="restore",
+        bundle_path=source,
+        legacy_restore=True,
+    )
+
+    assert rejected.returncode == 0, rejected.stderr
+    assert rejected.restore_dialog_opened
+    assert not rejected.legacy_dialog_opened
+    assert not rejected.legacy_restore_confirmed
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == source_identity
+    assert _dump(state.paths.common_db_path) == state.common_dump
+    assert _dump(state.paths.db_path) == state.meter_dump
+    assert not state.paths.recovery_pending_path.exists()
+    _close_test_databases(state.paths)
+    _assert_clean_sidecars(state.paths)
 
 
 @pytest.mark.parametrize(

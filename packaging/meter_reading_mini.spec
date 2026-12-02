@@ -108,7 +108,7 @@ def included(entry):
 
 analysis.binaries = [entry for entry in analysis.binaries if included(entry)]
 analysis.datas = [entry for entry in analysis.datas if included(entry)]
-# 共通 ZIP バックアップ・復元の通常 import は PYZ に収録し、build_windows.py で照合する。
+# ZIP・旧単体のバックアップ／復元モジュールは通常 import で PYZ に収録し、build_windows.py で照合する。
 pyz = PYZ(analysis.pure)
 exe = EXE(
     pyz,

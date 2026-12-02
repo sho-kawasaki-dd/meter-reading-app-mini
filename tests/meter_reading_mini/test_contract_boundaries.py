@@ -5,6 +5,8 @@ import re
 from dataclasses import fields
 from pathlib import Path
 
+import pytest
+
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionUpdateRequest,
     PlannedReadingCloseReason,
@@ -175,8 +177,9 @@ def test_application_registration_contract_does_not_import_qt_or_meter_reading()
         assert not _is_module_or_submodule(module, "meter_reading_mini")
 
 
-def test_backup_bundle_format_contract_does_not_import_sqlite_or_qt() -> None:
-    path = BUILDING_MANAGER_ROOT / "core" / "backup_bundle.py"
+@pytest.mark.parametrize("filename", ["backup_bundle.py", "legacy_restore.py"])
+def test_restore_contracts_do_not_import_sqlite_or_qt(filename: str) -> None:
+    path = BUILDING_MANAGER_ROOT / "core" / filename
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for module in _absolute_imported_modules(tree):
         assert not _is_module_or_submodule(module, "sqlite3")
@@ -246,6 +249,7 @@ def test_meter_ui_uses_host_callbacks_for_common_settings_and_backup_restore() -
         "building_manager_mini.db",
         "building_manager_mini.core.backup_bundle",
         "building_manager_mini.core.backup_restore_service",
+        "building_manager_mini.core.legacy_restore",
         "building_manager_mini.core.settings_service",
         "building_manager_mini.settings_context",
         "building_manager_mini.ui.backup_restore_dialog",

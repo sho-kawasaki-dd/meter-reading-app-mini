@@ -28,3 +28,6 @@ class SettingsRepository(Protocol):
     def insert_legacy_staff_mapping(
         self, source_application: str, source_database_id: str, legacy_staff_id: int, staff_id: str
     ) -> None: ...
+    def list_legacy_staff_id_map(
+        self, source_application: str, source_database_id: str
+    ) -> dict[int, str]: ...

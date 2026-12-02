@@ -62,10 +62,12 @@ REQUIRED_BACKUP_MODULES = frozenset(
     {
         "building_manager_mini.core.backup_bundle",
         "building_manager_mini.core.backup_restore_service",
+        "building_manager_mini.core.legacy_restore",
         "building_manager_mini.core.timeutil",
         "building_manager_mini.db.backup_bundle",
         "building_manager_mini.db.backup_bundle_recovery",
         "building_manager_mini.db.backup_bundle_restore",
+        "building_manager_mini.db.legacy_restore",
         "building_manager_mini.ui.backup_restore_dialog",
     }
 )

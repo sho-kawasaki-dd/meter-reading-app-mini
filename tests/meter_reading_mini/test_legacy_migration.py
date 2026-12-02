@@ -13,7 +13,7 @@ from meter_reading_mini import initial_migration
 from meter_reading_mini.core.errors import MigrationError
 from meter_reading_mini.db import legacy_migration, migrations
 from meter_reading_mini.db.connection import connect, connect_readonly
-from meter_reading_mini.db.legacy_migration import migrate_legacy_database
+from meter_reading_mini.db.legacy_migration import migrate_legacy_database, read_legacy_settings
 from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION
 from meter_reading_mini.initial_migration import prepare_initial_migration_candidates
 
@@ -55,6 +55,30 @@ def _migrate(new_path: Path, old_path: Path | None, **options: object) -> bool:
 
 def _common_path(new_path: Path) -> Path:
     return new_path.parent.parent / "common" / "common.db"
+
+
+def test_read_legacy_settings_counts_correction_references_and_defaults_timezone() -> None:
+    with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
+        connection.execute("PRAGMA user_version = 6")
+        connection.execute("CREATE TABLE staff (id INTEGER, name TEXT, is_active INTEGER)")
+        connection.execute("CREATE TABLE assignment_calculation_corrections (staff_id INTEGER)")
+        connection.execute("CREATE TABLE meter_app_settings (setting_key TEXT, setting_value TEXT)")
+        connection.executemany(
+            "INSERT INTO staff (id, name, is_active) VALUES (?, ?, ?)",
+            [(3, "参照あり", 1), (8, "未参照", 0)],
+        )
+        connection.executemany(
+            "INSERT INTO assignment_calculation_corrections (staff_id) VALUES (?)",
+            [(3,), (3,)],
+        )
+
+        settings = read_legacy_settings(connection)
+
+    assert settings.timezone == "Asia/Tokyo"
+    assert [(staff.staff_id, staff.correction_reference_count) for staff in settings.staff] == [
+        (3, 2),
+        (8, 0),
+    ]
 
 
 def _paths(tmp_path: Path) -> tuple[Path, Path]:

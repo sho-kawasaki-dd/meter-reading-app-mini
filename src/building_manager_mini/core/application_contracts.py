@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from building_manager_mini.core.legacy_restore import LegacyRestoreSource
 from building_manager_mini.paths import AppPaths
 
 
@@ -45,6 +46,30 @@ class BackupDatabase:
             )
         ):
             raise TypeError("バックアップ対象 DB の処理はすべて呼び出し可能である必要があります。")
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyRestoreDatabase:
+    """旧単体復元で検針固有の候補作成・移行・DB 間検査を提供する。"""
+
+    read_schema_version: Callable[[Path], int]
+    prepare_candidate: Callable[[Path, Path], LegacyRestoreSource]
+    migrate_candidate: Callable[[Path, str, Mapping[int, str]], None]
+    validate_set: Callable[[Path, Path, str, Mapping[int, str], tuple[int, ...]], None]
+    read_series_id: Callable[[Path], str | None]
+
+    def __post_init__(self) -> None:
+        if not all(
+            callable(callback)
+            for callback in (
+                self.read_schema_version,
+                self.prepare_candidate,
+                self.migrate_candidate,
+                self.validate_set,
+                self.read_series_id,
+            )
+        ):
+            raise TypeError("旧単体復元の候補処理はすべて呼び出し可能である必要があります。")
 
 
 def validate_backup_databases(
@@ -107,6 +132,7 @@ class ApplicationRegistration:
     reload_common_settings: Callable[[ApplicationRuntime], None]
     prepare_common_settings: Callable[[AppPaths, Path | None], None]
     skip_automatic_backup: Callable[[AppPaths, Mapping[str, Path]], bool]
+    legacy_restore_database: LegacyRestoreDatabase | None = None
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
