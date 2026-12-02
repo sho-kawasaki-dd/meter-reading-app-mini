@@ -249,7 +249,7 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 - [x] 日誌一覧・検索を選択中のクライアントに限定する (業務日の期間・版数・最終変更者を表示)。未保存の編集がある場合のアプリ切替・クライアント切替・終了で、保存・破棄・取消を確認する。
 - [x] 業務日はローカル暦日とし、時刻列を UTC で保持する。業務タイムゾーンの固定 (操作開始時の値の使用) とサマータイムのあるタイムゾーンでの日付境界をテストする。個別対応事項のローカル日時変換は共通の時刻補助に集約し、存在しない時刻・重複する時刻を拒否する。
 
-2026-12-02 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2363 件成功・1 件スキップ、全体 coverage 93%、業務日誌 core 96%・db 94%。必須 CI は未確認。
+2026-12-02 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2363 件成功・1 件スキップ、全体 coverage 93%、業務日誌 core 96%・db 94%。
 
 ### PR ④ 個別対応事項
 
@@ -259,7 +259,7 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 - [x] 版上げの途中 (事項の保存後・一部の日誌の版上げ後) や COMMIT で失敗した場合に、事項と全日誌がロールバックされることをテストする。
 - [x] 削除は確認後に行う (写真の削除の確認は PR ⑤ で追加する)。
 
-2026-12-03 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2375 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可)、全体 coverage 92%、業務日誌 core 94%・db 94%。個別対応事項の期間・DST・複数担当者・内容ハッシュ・日誌版上げ、途中更新と COMMIT 失敗時のロールバック、UI 表示・削除確認、配布マニフェスト検査を確認した。必須 CI は未確認。
+2026-12-03 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2375 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可)、全体 coverage 92%、業務日誌 core 94%・db 94%。個別対応事項の期間・DST・複数担当者・内容ハッシュ・日誌版上げ、途中更新と COMMIT 失敗時のロールバック、UI 表示・削除確認、配布マニフェスト検査を確認した。
 
 ### PR ⑤ 写真の添付
 
