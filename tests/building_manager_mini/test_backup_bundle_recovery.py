@@ -248,8 +248,16 @@ def test_meter_policy_skips_only_the_two_confirmed_unrestorable_states(
     tmp_path: Path,
 ) -> None:
     meter_path = tmp_path / "meter.db"
+    work_log_path = tmp_path / "work-log.db"
     _create_meter_database(meter_path, "検針")
     meter = _meter_backup_database(meter_path)
+    work_log = BackupDatabase(
+        path=work_log_path,
+        read_schema_version=lambda _path: 1,
+        migrate_candidate=lambda _path: None,
+        validate_candidate=lambda _path: None,
+        validate_against_common=lambda _candidate, _common: None,
+    )
     common = BackupDatabase(
         path=tmp_path / "common.db",
         read_schema_version=lambda _path: 1,
@@ -260,6 +268,14 @@ def test_meter_policy_skips_only_the_two_confirmed_unrestorable_states(
 
     assert should_skip_automatic_bundle_backup(
         {"meter-reading": meter_path}, {"meter-reading": meter}
+    )
+    assert should_skip_automatic_bundle_backup(
+        {"meter-reading": meter_path, "work-log": work_log_path},
+        {"meter-reading": meter, "work-log": work_log},
+    )
+    assert should_skip_automatic_bundle_backup(
+        {"work-log": work_log_path},
+        {"meter-reading": meter, "work-log": work_log},
     )
     assert not should_skip_automatic_bundle_backup(
         {"common": tmp_path / "common.db", "meter-reading": meter_path},

@@ -63,6 +63,7 @@ class PreparedBundleRestore:
     workspace_parent: Path
     preview: BundleRestorePreview
     candidate_paths: Mapping[str, Path]
+    preserved_database_digests: Mapping[str, tuple[int, str]]
     archive_identity: _ArchiveIdentity
     _temporary_directory: TemporaryDirectory[str]
 
@@ -125,6 +126,22 @@ def _database_size(path: Path) -> int:
         if _file_exists(sidecar):
             total += _regular_file(sidecar).st_size
     return total
+
+
+def _database_digest(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    for suffix in ("", *_SIDECARS):
+        candidate = path if not suffix else Path(f"{path}{suffix}")
+        if not _file_exists(candidate):
+            continue
+        info = _regular_file(candidate)
+        digest.update(suffix.encode("ascii") + b"\0" + str(info.st_size).encode("ascii") + b"\0")
+        with candidate.open("rb") as stream:
+            while chunk := stream.read(_CHUNK_BYTES):
+                size += len(chunk)
+                digest.update(chunk)
+    return size, digest.hexdigest()
 
 
 def database_size(path: Path) -> int:
@@ -389,6 +406,7 @@ def prepare_restore_bundle(
 
         preserved_ids = sorted(set(databases) - {item.database_id for item in manifest.databases})
         preserved_snapshots: dict[str, Path] = {}
+        preserved_database_digests: dict[str, tuple[int, str]] = {}
         dependent_preserved: list[str] = []
         for identifier in preserved_ids:
             database = databases[identifier]
@@ -404,6 +422,7 @@ def prepare_restore_bundle(
             preserved_snapshots[identifier] = snapshot
             database.validate_candidate(snapshot)
             database.validate_against_common(snapshot, common_candidate)
+            preserved_database_digests[identifier] = _database_digest(snapshot)
             dependency_check = business_date_dependencies.get(identifier)
             if dependency_check is None:
                 raise BackupBundleError(f"復元対象外 DB の業務日依存を判定できません: {identifier}")
@@ -478,6 +497,7 @@ def prepare_restore_bundle(
             workspace_parent=data_root,
             preview=preview,
             candidate_paths=MappingProxyType(candidate_paths),
+            preserved_database_digests=MappingProxyType(preserved_database_digests),
             archive_identity=archive_identity,
             _temporary_directory=temporary_directory,
         )
@@ -520,6 +540,11 @@ def revalidate_restore_bundle(
         if refreshed.preview != prepared.preview:
             refreshed.close()
             raise BackupBundleError("復元候補がプレビュー時と異なります。再選択してください。")
+        if refreshed.preserved_database_digests != prepared.preserved_database_digests:
+            refreshed.close()
+            raise BackupBundleError(
+                "プレビュー後に復元対象外 DB が変更されました。再選択してください。"
+            )
     except Exception:
         prepared.close()
         raise
