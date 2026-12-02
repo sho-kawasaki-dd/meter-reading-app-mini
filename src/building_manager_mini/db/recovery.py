@@ -378,21 +378,8 @@ def prepare_operation(
         automatic_backup_path: Path | None = None
         if any(existing.values()):
             legacy_only = "common" not in snapshots
-            if legacy_only:
-                if operation_kind == "restore_bundle" and set(snapshots) == {"meter-reading"}:
-                    with closing(
-                        sqlite3.connect(
-                            f"{snapshots['meter-reading'].as_uri()}?mode=ro",
-                            uri=True,
-                            autocommit=True,
-                        )
-                    ) as current:
-                        version = current.execute("PRAGMA user_version").fetchone()
-                    if version != (7,):
-                        raise ValueError(
-                            "共通 DB がない復元で自動保全を省略できるのは検針 v7 のみです。"
-                        )
-                elif operation_kind != "initial_migration" or set(snapshots) != {"meter-reading"}:
+            if legacy_only and operation_kind != "restore_bundle":
+                if operation_kind != "initial_migration" or set(snapshots) != {"meter-reading"}:
                     raise ValueError("共通 DB のない環境では旧検針 DB の初回移行のみ保全できます。")
                 else:
                     with closing(

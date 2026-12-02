@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -29,6 +31,16 @@ finally:
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def test_windows_exe_verification_embedded_python_syntax() -> None:
+    script = (SCRIPTS / "verify_windows_exe.ps1").read_text(encoding="utf-8")
+    snippets = dict(re.findall(r"(?m)^\s*\$(\w+)\s*=\s*@'\n(.*?)\n'@", script, re.DOTALL))
+    names = set(re.findall(r"Invoke-ProjectPython\s+@\(\s*'-c',\s*\$(\w+)", script))
+    assert names
+    for name in sorted(names):
+        assert name in snippets
+        ast.parse(snippets[name], filename=f"verify_windows_exe.ps1:{name}")
 
 
 def _file(path: Path, content: bytes = b"content") -> None:
@@ -97,6 +109,10 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
         builder.BUNDLE_ALLOWLIST
     )
     assert "_internal/building_manager_mini/db/schema_v1.sql" in builder.read_allowlist(
+        builder.BUNDLE_ALLOWLIST
+    )
+    assert "src/work_log_mini/db/schema.sql" in snapshot
+    assert "_internal/work_log_mini/db/schema.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
     assert "src/meter_reading_mini/db/schema_v4.sql" in snapshot

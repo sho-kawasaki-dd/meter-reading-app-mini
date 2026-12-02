@@ -702,6 +702,7 @@ $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
 $commonOnlyDirectory = Join-Path $runDirectory 'common-only-data'
+$threeDbDirectory = Join-Path $runDirectory 'three-db-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
 $phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
@@ -1169,11 +1170,16 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 7}
-live_paths = {"common": "common/common.db", "meter-reading": "meter_reading/meter_reading.db"}
+versions = {"common": 2, "meter-reading": 7, "work-log": 1}
+live_paths = {
+    "common": "common/common.db",
+    "meter-reading": "meter_reading/meter_reading.db",
+    "work-log": "work_log/work_log.db",
+}
 queries = {
     "common": "SELECT COUNT(*) FROM staff WHERE display_name = '復元前変更'",
     "meter-reading": "SELECT COUNT(*) FROM meter_app_settings WHERE setting_key = 'verify.restore.marker'",
+    "work-log": "SELECT COUNT(*) FROM work_log_settings WHERE max_photo_count = 11",
 }
 
 def check_database(db_path, identifier):
@@ -1249,7 +1255,7 @@ else:
 
     $preparePhase2Bundle = @'
 import hashlib
-    import sqlite3
+import sqlite3
 import sys
 from contextlib import closing
 from datetime import UTC, datetime
@@ -1333,6 +1339,82 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
     Close-Host $phase2Id
     Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v7 への移行を確認しました。'
 
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
+    $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $threeDb.Id
+    $threeDbId = Wait-LockProcess $threeDbDirectory
+    Register-Process $threeDbId
+    Open-MeterReading $threeDbId
+    Close-Host $threeDbId
+
+    $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $threeDb.Id
+    $threeDbId = Wait-LockProcess $threeDbDirectory
+    Register-Process $threeDbId
+    $selection = Wait-Window $threeDbId '建物管理 mini'
+    $comboCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ComboBox
+    )
+    $appCombo = $selection.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $comboCondition)
+    if ($null -eq $appCombo) {
+        throw 'アプリ選択欄が見つかりません。'
+    }
+    Select-LastComboItem $selection $appCombo '業務日誌'
+    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $workLogDatabase = Join-Path $threeDbDirectory 'work_log\work_log.db'
+    while (
+        (-not (Test-Path -LiteralPath $workLogDatabase -PathType Leaf) -or
+         -not (Has-Name $selection 'クライアントが登録されていません。共通設定から登録してください。' ([System.Windows.Automation.ControlType]::Text))) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $workLogDatabase -PathType Leaf) -or
+        -not (Has-Name $selection 'クライアントが登録されていません。共通設定から登録してください。' ([System.Windows.Automation.ControlType]::Text))) {
+        throw '業務日誌画面または業務日誌 DB を確認できませんでした。'
+    }
+    Close-Host $threeDbId
+
+    $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $threeDb.Id
+    $threeDbId = Wait-LockProcess $threeDbDirectory
+    Register-Process $threeDbId
+    $backup = Open-SelectionBackup $threeDbId
+    $threeDbBackup = Join-Path $runDirectory 'three-db.zip'
+    Save-Bundle $backup $threeDbBackup
+    Invoke-ProjectPython @('-c', $checkRestore, $threeDbBackup, 'user', '0', 'common', 'meter-reading', 'work-log')
+    Invoke-ProjectPython @('-c', $changeRestoreData, $threeDbDirectory)
+    $changeWorkLog = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=True) as connection:
+    connection.execute("UPDATE work_log_settings SET max_photo_count = 11 WHERE singleton = 1")
+'@
+    Invoke-ProjectPython @('-c', $changeWorkLog, $threeDbDirectory)
+    Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '1', 'common', 'meter-reading', 'work-log')
+    $threeDbPreview = @(
+        'common: 置換', 'スキーマ: v2 → v2',
+        'meter-reading: 置換', 'スキーマ: v7 → v7',
+        'work-log: 置換', 'スキーマ: v1 → v1'
+    )
+    $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
+    Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')
+    $threeDbPreserved = @(Get-ChildItem -LiteralPath (Join-Path $threeDbDirectory 'backups') -Filter 'automatic-*.zip' -File)
+    if ($threeDbPreserved.Count -ne 1) {
+        throw '3 DB 復元前の自動保全 ZIP を特定できません。'
+    }
+    Invoke-ProjectPython @('-c', $checkRestore, $threeDbPreserved[0].FullName, 'automatic', '1', 'common', 'meter-reading', 'work-log')
+    $backup = Open-SelectionBackup $threeDbId
+    $threeDbId = Restore-Bundle $backup $threeDbPreserved[0].FullName $threeDbDirectory (@('種別: 自動保全') + $threeDbPreview)
+    Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '1', 'common', 'meter-reading', 'work-log')
+    Close-Host $threeDbId
+    Write-Output '業務日誌 DB の作成と 3 DB ZIP・自動保全 ZIP の作成・復元を確認しました。'
+
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonOnlyDirectory
     $commonOnly = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $commonOnly.Id
@@ -1382,8 +1464,9 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
     if ($button.Current.IsEnabled) {
         throw '共通 DB が欠損した状態で ZIP 作成が有効です。'
     }
-    $restartedId = Restore-Bundle $backup $backupPath $abnormalDirectory $expectedPreview -WithoutAutomaticBackup
-    Invoke-ProjectPython @('-c', $checkRestore, $abnormalDirectory, 'live', '0', 'common', 'meter-reading')
+    Assert-RestoreRejected $backup $backupPath '完全なバックアップ ZIP のみ復元できます。'
+    $restartedId = Restore-Bundle $backup $threeDbBackup $abnormalDirectory $threeDbPreview -WithoutAutomaticBackup
+    Invoke-ProjectPython @('-c', $checkRestore, $abnormalDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')
     $abnormalBackups = Join-Path $abnormalDirectory 'backups'
     $safety = @(Get-ChildItem -LiteralPath (Join-Path $abnormalBackups 'safety') -Directory)
     if (
@@ -1394,7 +1477,7 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
         throw '共通 DB 欠損時の安全保全が期待値と一致しません。'
     }
     Close-Host $restartedId
-    Write-Output '共通 DB 欠損時は ZIP 作成を無効にし、復元後は安全保全先を通知することを確認しました。'
+    Write-Output '共通 DB 欠損時は ZIP 作成と不完全な ZIP の復元を拒否し、3 DB 復元後は安全保全先を通知することを確認しました。'
 
     $otherData = Join-Path $runDirectory 'new-york'
     $prepareTimezone = @'
@@ -1492,6 +1575,7 @@ catch {
     foreach ($directory in @(
         $dataDirectory,
         $commonOnlyDirectory,
+        $threeDbDirectory,
         $migrationDataDirectory,
         (Join-Path $runDirectory 'current-root-data'),
         (Join-Path $runDirectory 'abnormal-data'),

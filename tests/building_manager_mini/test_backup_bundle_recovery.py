@@ -40,6 +40,13 @@ from building_manager_mini.startup import (
     register_backup_databases,
 )
 from meter_reading_mini.runtime import should_skip_automatic_bundle_backup
+from work_log_mini.db.connection import connect as connect_work_log
+from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.runtime import (
+    work_log_backup_databases,
+    work_log_recovery_databases,
+)
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -241,8 +248,16 @@ def test_meter_policy_skips_only_the_two_confirmed_unrestorable_states(
     tmp_path: Path,
 ) -> None:
     meter_path = tmp_path / "meter.db"
+    work_log_path = tmp_path / "work-log.db"
     _create_meter_database(meter_path, "検針")
     meter = _meter_backup_database(meter_path)
+    work_log = BackupDatabase(
+        path=work_log_path,
+        read_schema_version=lambda _path: 1,
+        migrate_candidate=lambda _path: None,
+        validate_candidate=lambda _path: None,
+        validate_against_common=lambda _candidate, _common: None,
+    )
     common = BackupDatabase(
         path=tmp_path / "common.db",
         read_schema_version=lambda _path: 1,
@@ -253,6 +268,14 @@ def test_meter_policy_skips_only_the_two_confirmed_unrestorable_states(
 
     assert should_skip_automatic_bundle_backup(
         {"meter-reading": meter_path}, {"meter-reading": meter}
+    )
+    assert should_skip_automatic_bundle_backup(
+        {"meter-reading": meter_path, "work-log": work_log_path},
+        {"meter-reading": meter, "work-log": work_log},
+    )
+    assert should_skip_automatic_bundle_backup(
+        {"work-log": work_log_path},
+        {"meter-reading": meter, "work-log": work_log},
     )
     assert not should_skip_automatic_bundle_backup(
         {"common": tmp_path / "common.db", "meter-reading": meter_path},
@@ -541,6 +564,70 @@ def test_legacy_meter_only_restore_keeps_common_db_and_creates_automatic_bundle(
         "common",
         "meter-reading",
     }
+
+
+def test_legacy_restore_validates_preserved_work_log_against_candidate_common(
+    tmp_path: Path,
+) -> None:
+    paths, backup_databases, recovery_databases = _environment(tmp_path)
+    work_log_path = paths.work_log_db_path
+    create_work_log_database(work_log_path)
+    client_id = "00000000-0000-4000-8000-000000000001"
+    with closing(open_database(paths.common_db_path)) as common:
+        common.execute("INSERT INTO clients VALUES (?, ?, ?, ?)", (client_id, "建物", 0, 1))
+    with closing(connect_work_log(work_log_path)) as work_log, work_log_transaction(work_log):
+        work_log.execute(
+            "INSERT INTO client_template_fields "
+            "(field_id, client_id, label, input_type, display_order) "
+            "VALUES ('field', ?, '欄', 'text', 0)",
+            (client_id,),
+        )
+    backup_databases["work-log"] = work_log_backup_databases(paths.data_dir)["work-log"]
+    recovery_databases.update(work_log_recovery_databases(paths.data_dir))
+
+    candidate_common = tmp_path / "legacy-common.db"
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        _copy_database(common, candidate_common)
+    with closing(sqlite3.connect(candidate_common, autocommit=True)) as common:
+        common.execute("DELETE FROM clients WHERE client_id = ?", (client_id,))
+        common.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        common.execute("PRAGMA journal_mode = DELETE")
+    candidate_meter = tmp_path / "legacy-meter.db"
+    _create_meter_database(candidate_meter, "旧単体の検針")
+    target_ids = ("common", "meter-reading")
+    before_work_log = work_log_path.read_bytes()
+
+    with pytest.raises(BundleRestoreFailure) as failure:
+        apply_prepared_legacy_restore(
+            tmp_path / "legacy-source.db",
+            None,
+            target_ids,
+            {"common": candidate_common, "meter-reading": candidate_meter},
+            lambda: (
+                target_ids,
+                {"common": candidate_common, "meter-reading": candidate_meter},
+            ),
+            backup_databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="8" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_startup_state=_validate_legacy_state,
+            validate_set=lambda: None,
+            series_choice="separate",
+            added_staff_count=1,
+        )
+
+    assert failure.value.state == "unchanged"
+    assert "存在しないクライアント" in str(failure.value)
+    assert work_log_path.read_bytes() == before_work_log
+    assert not paths.recovery_pending_path.exists()
 
 
 def test_legacy_meter_only_restore_rolls_back_after_final_validation_failure(

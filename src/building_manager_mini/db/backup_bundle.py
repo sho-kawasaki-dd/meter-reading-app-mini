@@ -32,6 +32,11 @@ from building_manager_mini.core.backup_bundle import (
     serialize_manifest,
 )
 from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.db.backup_bundle_restore import (
+    DiskUsage,
+    database_size,
+    require_available_space,
+)
 from building_manager_mini.db.migrations import (
     SCHEMA_VERSION,
     migrate_schema,
@@ -41,6 +46,8 @@ from building_manager_mini.db.migrations import (
 _SIDECARS = ("-wal", "-shm", "-journal")
 _COPY_CHUNK_BYTES = 1024 * 1024
 _BUSY_TIMEOUT_MS = 5000
+_ARCHIVE_OVERHEAD_BYTES = 1024 * 1024
+_ARCHIVE_ENTRY_OVERHEAD_BYTES = 1024
 
 
 def common_backup_database(path: Path) -> BackupDatabase:
@@ -135,6 +142,18 @@ def _file_digest(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def _backup_required_space(databases: Mapping[str, BackupDatabase]) -> int:
+    sizes = {identifier: database_size(database.path) for identifier, database in databases.items()}
+    snapshot_bytes = sum(sizes.values())
+    validation_snapshot_bytes = sizes[COMMON_DATABASE_ID] if len(databases) > 1 else 0
+    archive_overhead = max(
+        _ARCHIVE_OVERHEAD_BYTES + _ARCHIVE_ENTRY_OVERHEAD_BYTES * (len(databases) + 1),
+        snapshot_bytes // 100,
+    )
+    archive_bytes = snapshot_bytes + archive_overhead
+    return snapshot_bytes + validation_snapshot_bytes + archive_bytes
+
+
 def _write_archive(
     partial: Path,
     manifest: BundleManifest,
@@ -168,6 +187,7 @@ def create_backup_bundle(
     app_version: str,
     now: Callable[[], datetime],
     verify: Callable[[Path], BundleManifest] = inspect_bundle_archive,
+    disk_usage: DiskUsage = shutil.disk_usage,
 ) -> BundleManifest:
     """共通 DB (必須) と作成済みのアプリ DB を 1 つの ZIP に収める。
 
@@ -188,6 +208,14 @@ def create_backup_bundle(
             raise BackupBundleError(
                 f"保存先に同名のファイルがあるため上書きしません: {destination}"
             )
+        if not _exists(databases[COMMON_DATABASE_ID].path):
+            raise BackupBundleError(f"共通 DB がありません: {databases[COMMON_DATABASE_ID].path}")
+        required_space = _backup_required_space(databases)
+        require_available_space(
+            destination.parent,
+            required_space,
+            disk_usage=disk_usage,
+        )
 
         created = now()
         created_at = format_manifest_datetime(created)
@@ -229,8 +257,17 @@ def create_backup_bundle(
                     )
                 )
             common_snapshot = snapshots[COMMON_DATABASE_ID]
+            common_validation_snapshot = common_snapshot
+            if len(snapshots) > 1:
+                common_validation_snapshot = workspace / ".common-validation.db"
+                _capture_database(common_snapshot, common_validation_snapshot)
+                databases[COMMON_DATABASE_ID].migrate_candidate(common_validation_snapshot)
+                databases[COMMON_DATABASE_ID].validate_candidate(common_validation_snapshot)
             for identifier, snapshot in snapshots.items():
-                databases[identifier].validate_against_common(snapshot, common_snapshot)
+                databases[identifier].validate_against_common(
+                    snapshot,
+                    common_validation_snapshot,
+                )
 
             manifest = BundleManifest(
                 format=BUNDLE_FORMAT,

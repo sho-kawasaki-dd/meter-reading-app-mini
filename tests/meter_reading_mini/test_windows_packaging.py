@@ -31,7 +31,9 @@ def _populate_distribution(directory: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         if relative == build_windows.APP_ENTRY_POINTS:
             target.write_text(
-                f"[building_manager_mini.application]\n{build_windows.METER_READING_ENTRY_POINT}\n",
+                f"[building_manager_mini.application]\n"
+                f"{build_windows.METER_READING_ENTRY_POINT}\n"
+                f"{build_windows.WORK_LOG_ENTRY_POINT}\n",
                 encoding="utf-8",
             )
         elif relative == build_windows.APP_METADATA:
@@ -54,6 +56,10 @@ def _populate_distribution(directory: Path) -> None:
     common_schema_v1 = build_windows.INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql"
     (directory / common_schema_v1).write_bytes(
         (build_windows.COMMON_PACKAGE / "db" / "schema_v1.sql").read_bytes()
+    )
+    work_log_schema = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA
+    (directory / work_log_schema).write_bytes(
+        (build_windows.ROOT / "src" / "work_log_mini" / build_windows.WORK_LOG_SCHEMA).read_bytes()
     )
 
 

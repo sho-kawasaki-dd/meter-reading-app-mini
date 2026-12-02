@@ -16,9 +16,11 @@ from typing import Literal
 import pytest
 
 from building_manager_mini.core.application_contracts import BackupDatabase
+from building_manager_mini.db import migrations as common_migrations
 from building_manager_mini.db.backup_bundle import (
     common_backup_database,
     create_backup_bundle,
+    inspect_bundle_archive,
 )
 from building_manager_mini.db.migrations import create_database, open_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
@@ -31,6 +33,10 @@ from tests.meter_reading_mini.test_initial_migration import (
     _create_v6_database,
     _migrate_current,
 )
+from work_log_mini.db.connection import connect as connect_work_log
+from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.runtime import work_log_backup_databases
 
 KILL_EXIT_CODE = 77
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -58,6 +64,7 @@ from building_manager_mini.ui.backup_restore_dialog import (
 )
 from building_manager_mini.ui.host_runner import HostDependencies
 from meter_reading_mini.runtime import MeterRuntimeDependencies, register_application
+from work_log_mini.runtime import register_application as register_work_log_application
 
 KILL_EXIT_CODE = 77
 mode = os.environ["BM_MODE"]
@@ -92,7 +99,7 @@ if kill_point == "applying":
 
     backup_bundle_recovery.mark_operation_applying = mark_operation_applying
 
-if kill_point in {"common_replaced", "meter_replaced", "recovery_midway"}:
+if kill_point in {"common_replaced", "meter_replaced", "work_log_replaced", "recovery_midway"}:
     original_replace = os.replace
 
     def replace_database(source, destination):
@@ -102,6 +109,8 @@ if kill_point in {"common_replaced", "meter_replaced", "recovery_midway"}:
             kill("common_replaced")
         if kill_point == "meter_replaced" and destination == paths.db_path:
             kill("meter_replaced")
+        if kill_point == "work_log_replaced" and destination == paths.work_log_db_path:
+            kill("work_log_replaced")
         if kill_point == "recovery_midway" and destination == paths.common_db_path:
             kill("recovery_midway")
         return result
@@ -206,6 +215,9 @@ registration = register_application(
     ),
     initialize_ui=False,
 )
+registrations = (registration,)
+if os.environ.get("BM_INCLUDE_WORK_LOG") == "1":
+    registrations += (register_work_log_application(),)
 if os.environ.get("BM_EXTRA_DEPENDENCY") == "1":
     original_backup_databases = registration.backup_databases
 
@@ -226,7 +238,7 @@ if os.environ.get("BM_EXTRA_DEPENDENCY") == "1":
         has_business_date_dependencies=lambda _paths: True,
     )
 entrypoint.main = lambda: entrypoint.run_host(
-    (registration,),
+    registrations,
     dependencies=HostDependencies(
         application_factory=application_factory,
         event_loop_runner=run_loop,
@@ -276,6 +288,14 @@ class LegacyState:
     original_series_id: str | None
 
 
+@dataclass(frozen=True)
+class ThreeDatabaseState:
+    paths: AppPaths
+    bundle_path: Path
+    backup_dumps: dict[Path, list[str]]
+    current_dumps: dict[Path, list[str]]
+
+
 def _dump(path: Path) -> list[str]:
     with closing(
         sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, autocommit=True)
@@ -292,7 +312,7 @@ def _sidecars(path: Path) -> list[Path]:
 
 
 def _close_test_databases(paths: AppPaths) -> None:
-    for database in (paths.common_db_path, paths.db_path):
+    for database in (paths.common_db_path, paths.db_path, paths.work_log_db_path):
         if not database.exists():
             continue
         with closing(sqlite3.connect(database, autocommit=True)) as connection:
@@ -302,8 +322,13 @@ def _close_test_databases(paths: AppPaths) -> None:
             sidecar.unlink()
 
 
-def _registered_databases(paths: AppPaths) -> dict[str, BackupDatabase]:
-    return register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+def _registered_databases(
+    paths: AppPaths, *, include_work_log: bool = False
+) -> dict[str, BackupDatabase]:
+    applications = dict(meter_backup_databases(paths.data_dir))
+    if include_work_log:
+        applications.update(work_log_backup_databases(paths.data_dir))
+    return register_backup_databases(paths, applications)
 
 
 def _prepare_pair(data_dir: Path, bundle_path: Path) -> PairState:
@@ -337,6 +362,62 @@ def _prepare_pair(data_dir: Path, bundle_path: Path) -> PairState:
         )
     _close_test_databases(paths)
     return PairState(paths, bundle_path, common_dump, meter_dump)
+
+
+def _prepare_three_database_state(data_dir: Path, bundle_path: Path) -> ThreeDatabaseState:
+    pair = _prepare_pair(data_dir, bundle_path)
+    paths = pair.paths
+    create_work_log_database(paths.work_log_db_path)
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 12")
+
+    backup_dumps = {
+        path: _dump(path) for path in (paths.common_db_path, paths.db_path, paths.work_log_db_path)
+    }
+    bundle_path.unlink()
+    create_backup_bundle(
+        bundle_path,
+        _registered_databases(paths, include_work_log=True),
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: _NOW,
+    )
+
+    with closing(open_database(paths.common_db_path)) as common:
+        SQLiteSettingsRepository(common).set_timezone("Asia/Tokyo")
+    with closing(connect(paths.db_path)) as meter:
+        meter.execute(
+            "UPDATE meter_app_settings SET setting_value = ? "
+            "WHERE setting_key = 'test.restore.marker'",
+            ("changed-after-backup",),
+        )
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 30")
+    current_dumps = {
+        path: _dump(path) for path in (paths.common_db_path, paths.db_path, paths.work_log_db_path)
+    }
+    _close_test_databases(paths)
+    return ThreeDatabaseState(paths, bundle_path, backup_dumps, current_dumps)
+
+
+def _replace_with_common_v1(path: Path) -> None:
+    candidate = path.with_name("common-v1.db")
+    with closing(sqlite3.connect(candidate, autocommit=True)) as connection:
+        for statement in common_migrations._statements(common_migrations._schema_ddl(1)):
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO common_settings (singleton, timezone) VALUES (1, ?)",
+            (common_migrations.DEFAULT_TIMEZONE,),
+        )
+        connection.execute("PRAGMA user_version = 1")
+    path.unlink()
+    candidate.replace(path)
 
 
 def _prepare_legacy_state(
@@ -404,6 +485,7 @@ def _run(
     kill_point: str = "",
     legacy_restore: bool = False,
     legacy_options: dict[str, str] | None = None,
+    include_work_log: bool = False,
 ) -> ChildResult:
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir(exist_ok=True)
@@ -426,6 +508,7 @@ def _run(
             "BM_KILL_POINT": kill_point,
             "BM_MARKER_DIR": str(marker_dir),
             "BM_RESTORE_KIND": "legacy" if legacy_restore else "bundle",
+            "BM_INCLUDE_WORK_LOG": "1" if include_work_log else "0",
             "PYTHONIOENCODING": "utf-8",
         }
     )
@@ -478,6 +561,7 @@ def _mutate_common(paths: AppPaths) -> None:
 def _assert_clean_sidecars(paths: AppPaths) -> None:
     assert not _sidecars(paths.common_db_path)
     assert not _sidecars(paths.db_path)
+    assert not _sidecars(paths.work_log_db_path)
 
 
 def _common_state(
@@ -817,6 +901,163 @@ def test_killed_bundle_restore_is_recovered_by_the_next_common_entry(
     assert not paths.recovery_pending_path.exists()
     _assert_clean_sidecars(paths)
     assert (_dump(paths.common_db_path), _dump(paths.db_path)) == original
+
+
+@pytest.mark.parametrize(
+    "kill_point",
+    [
+        "before_backup_finalize",
+        "applying",
+        "common_replaced",
+        "meter_replaced",
+        "work_log_replaced",
+    ],
+)
+def test_killed_three_database_restore_is_recovered_as_a_complete_set(
+    tmp_path: Path,
+    kill_point: str,
+) -> None:
+    state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    paths = state.paths
+
+    killed = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        kill_point=kill_point,
+        include_work_log=True,
+    )
+
+    assert killed.returncode == KILL_EXIT_CODE, killed.stderr
+    assert paths.recovery_pending_path.exists() is (kill_point != "before_backup_finalize")
+    expected_partial_state = state.current_dumps.copy()
+    if kill_point in {"common_replaced", "meter_replaced", "work_log_replaced"}:
+        expected_partial_state[paths.common_db_path] = state.backup_dumps[paths.common_db_path]
+    if kill_point in {"meter_replaced", "work_log_replaced"}:
+        expected_partial_state[paths.db_path] = state.backup_dumps[paths.db_path]
+    if kill_point == "work_log_replaced":
+        expected_partial_state[paths.work_log_db_path] = state.backup_dumps[paths.work_log_db_path]
+    assert {path: _dump(path) for path in state.current_dumps} == expected_partial_state
+    _close_test_databases(paths)
+
+    if kill_point == "work_log_replaced":
+        recovery_killed = _run(
+            tmp_path,
+            paths.data_dir,
+            mode="startup",
+            kill_point="recovery_midway",
+            include_work_log=True,
+        )
+
+        assert recovery_killed.returncode == KILL_EXIT_CODE, recovery_killed.stderr
+        assert not recovery_killed.application_created
+        assert paths.recovery_pending_path.exists()
+    restarted = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="startup",
+        include_work_log=True,
+    )
+
+    assert restarted.returncode == 0, restarted.stderr
+    assert restarted.application_created
+    assert paths.recovery_pending_path.exists() is False
+    _close_test_databases(paths)
+    assert {path: _dump(path) for path in state.current_dumps} == state.current_dumps
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
+
+
+def test_missing_common_database_restores_three_database_bundle_with_safety_copy(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    paths = state.paths
+    paths.common_db_path.unlink()
+    _close_test_databases(paths)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        include_work_log=True,
+    )
+
+    assert restored.returncode == 0, restored.stderr
+    assert paths.common_db_path.is_file()
+    assert {path: _dump(path) for path in state.backup_dumps} == state.backup_dumps
+    assert not list(paths.backup_root.glob("automatic-*.zip"))
+    safety_copies = [path for path in paths.safety_backup_root.iterdir() if path.is_dir()]
+    assert len(safety_copies) == 1
+    assert (safety_copies[0] / "meter-reading.db").is_file()
+    assert (safety_copies[0] / "work-log.db").is_file()
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
+
+
+def test_common_v1_anomaly_restores_complete_three_database_bundle(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    paths = state.paths
+    _replace_with_common_v1(paths.common_db_path)
+    _close_test_databases(paths)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        include_work_log=True,
+    )
+
+    assert restored.returncode == 0, restored.stderr
+    assert {path: _dump(path) for path in state.backup_dumps} == state.backup_dumps
+    assert not paths.recovery_pending_path.exists()
+    automatic_backups = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_backups) == 1
+    common = inspect_bundle_archive(automatic_backups[0]).database("common")
+    assert common is not None
+    assert common.schema_version == 1
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
+
+
+def test_interrupted_restore_from_missing_common_recovers_to_safe_original_state(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    paths = state.paths
+    paths.common_db_path.unlink()
+    before = {path: state.current_dumps[path] for path in (paths.db_path, paths.work_log_db_path)}
+
+    killed = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        kill_point="work_log_replaced",
+        include_work_log=True,
+    )
+
+    assert killed.returncode == KILL_EXIT_CODE, killed.stderr
+    assert paths.recovery_pending_path.exists()
+    _close_test_databases(paths)
+    restarted = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="startup",
+        include_work_log=True,
+    )
+
+    assert restarted.returncode == 0, restarted.stderr
+    assert not paths.common_db_path.exists()
+    assert not paths.recovery_pending_path.exists()
+    assert {path: _dump(path) for path in before} == before
+    _close_test_databases(paths)
+    _assert_clean_sidecars(paths)
 
 
 def test_bundle_restore_round_trip_and_automatic_backup_restore(tmp_path: Path) -> None:

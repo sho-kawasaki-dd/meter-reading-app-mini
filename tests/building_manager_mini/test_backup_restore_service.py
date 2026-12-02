@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +12,12 @@ from building_manager_mini.core.application_contracts import (
     RegisteredDatabase,
 )
 from building_manager_mini.core.backup_restore_service import BackupRestoreService
-from building_manager_mini.core.legacy_restore import LegacyRestoreSource, LegacyStaffRecord
+from building_manager_mini.core.legacy_restore import (
+    LegacyRestorePlan,
+    LegacyRestorePreview,
+    LegacyRestoreSource,
+    LegacyStaffRecord,
+)
 from building_manager_mini.core.settings_contracts import Staff
 from building_manager_mini.db.backup_bundle import common_backup_database
 from building_manager_mini.db.migrations import open_database, open_database_readonly
@@ -141,3 +147,69 @@ def test_legacy_restore_inspection_reads_context_and_excludes_replaced_meter_dep
     assert context.legacy_staff == legacy_source.legacy_staff
     assert context.common_staff == (Staff(staff_id, "現在担当", True, ""),)
     assert dict(context.legacy_staff_id_map) == {1: staff_id}
+
+
+def test_legacy_restore_timezone_check_includes_every_registered_application(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    calls: list[str] = []
+    plan = LegacyRestorePlan(
+        "separate",
+        "79a3d786-bb36-42fa-80ef-fef2d4d8c1f3",
+        (),
+        (),
+        (),
+        (),
+        "America/New_York",
+        True,
+        ("common", "meter-reading"),
+    )
+    preview = LegacyRestorePreview(6, "a" * 64, "America/New_York", (), plan, False)
+
+    class Prepared:
+        def __init__(self) -> None:
+            self.candidate_paths: Mapping[str, Path] = {}
+            self.preview = preview
+
+        def verify(self, _source: Path, _plan: LegacyRestorePlan) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    prepared = Prepared()
+
+    def prepare_candidate(*_args, has_business_date_dependencies, **_kwargs):
+        dependency_result = has_business_date_dependencies()
+        assert dependency_result is True
+        return prepared
+
+    monkeypatch.setattr(
+        "building_manager_mini.entrypoint.prepare_legacy_restore_candidate",
+        prepare_candidate,
+    )
+    service = create_backup_restore_service(
+        paths,
+        {"common": common_backup_database(paths.common_db_path)},
+        {},
+        business_date_dependencies={
+            "meter-reading": lambda: calls.append("meter-reading") or False,
+            "work-log": lambda: calls.append("work-log") or True,
+            "other-app": lambda: calls.append("other-app") or False,
+        },
+        skip_automatic_backup=lambda _items: False,
+        validate_set=lambda: None,
+        app_version="0.3.0",
+        legacy_restore_database=LegacyRestoreDatabase(
+            read_schema_version=lambda _path: 6,
+            prepare_candidate=lambda _source, candidate: pytest.fail(str(candidate)),
+            migrate_candidate=lambda *_args: None,
+            validate_set=lambda *_args: None,
+            read_series_id=lambda _path: None,
+        ),
+    )
+
+    session = service.prepare_legacy_restore(tmp_path / "source.db", plan)
+    assert calls == ["meter-reading", "work-log", "other-app"]
+    session.discard()

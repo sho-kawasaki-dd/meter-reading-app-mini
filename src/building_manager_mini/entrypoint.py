@@ -154,6 +154,13 @@ def create_backup_restore_service(
     ) -> LegacyRestoreSession:
         if legacy_restore_database is None:
             raise ValueError("旧検針 DB の単体復元は登録されていません。")
+
+        def has_any_business_date_dependencies() -> object:
+            results = [checker() for checker in business_date_dependencies.values()]
+            if any(type(result) is not bool for result in results):
+                return None
+            return any(results)
+
         prepared = prepare_legacy_restore_candidate(
             source,
             plan,
@@ -161,9 +168,8 @@ def create_backup_restore_service(
             common_database_path=paths.common_db_path,
             meter_database_path=paths.db_path,
             meter_restore=legacy_restore_database,
-            has_business_date_dependencies=business_date_dependencies.get(
-                "meter-reading", lambda: None
-            ),
+            backup_databases=backup_databases,
+            has_business_date_dependencies=has_any_business_date_dependencies,
             skip_automatic_backup=skip_automatic_backup,
         )
 

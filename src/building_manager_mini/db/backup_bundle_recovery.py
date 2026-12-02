@@ -325,10 +325,9 @@ def apply_prepared_legacy_restore(
         if identifier in recovery_databases
     ):
         raise BackupBundleError("旧単体復元の候補 DB パスが不正です。")
-    if set(recovery_databases) < {"common", "meter-reading"} or set(backup_databases) < {
-        "common",
-        "meter-reading",
-    }:
+    if set(recovery_databases) != set(backup_databases):
+        raise BackupBundleError("復旧対象 DB とバックアップ対象 DB の登録が一致しません。")
+    if not {"common", "meter-reading"}.issubset(backup_databases):
         raise BackupBundleError("共通 DB と検針 DB の復元登録が必要です。")
 
     meter_path = recovery_databases["meter-reading"].path
@@ -372,16 +371,24 @@ def apply_prepared_legacy_restore(
         ):
             raise BackupBundleError(f"バックアップ・復旧対象の DB パスが一致しません: {identifier}")
 
-    current_common = recovery_databases["common"].path
-    candidate_common = refreshed_candidates.get("common", current_common)
-    candidate_meter = refreshed_candidates["meter-reading"]
+    candidate_common = refreshed_candidates.get("common", recovery_databases["common"].path)
     try:
         for identifier, candidate in refreshed_candidates.items():
             if not candidate.is_file():
                 raise BackupBundleError(f"旧単体復元の候補 DB がありません: {candidate}")
             _require_checkpointed_database(candidate)
             backup_databases[identifier].validate_candidate(candidate)
-        backup_databases["meter-reading"].validate_against_common(candidate_meter, candidate_common)
+            if identifier != COMMON_DATABASE_ID:
+                backup_databases[identifier].validate_against_common(candidate, candidate_common)
+        for identifier, database in backup_databases.items():
+            if identifier in replacement_ids or identifier == COMMON_DATABASE_ID:
+                continue
+            recovery_database = recovery_databases.get(identifier)
+            if recovery_database is None:
+                raise BackupBundleError(f"復元対象外 DB の登録がありません: {identifier}")
+            if recovery_database.path.is_file():
+                database.validate_candidate(recovery_database.path)
+                database.validate_against_common(recovery_database.path, candidate_common)
     except Exception as error:
         raise BundleRestoreFailure(
             str(error),
@@ -403,10 +410,13 @@ def apply_prepared_legacy_restore(
 
     def validate_restored_set() -> None:
         validate_set()
-        backup_databases["meter-reading"].validate_against_common(
-            recovery_databases["meter-reading"].path,
-            recovery_databases["common"].path,
-        )
+        common_path = recovery_databases[COMMON_DATABASE_ID].path
+        for identifier, database in backup_databases.items():
+            if identifier == COMMON_DATABASE_ID:
+                continue
+            recovery_database = recovery_databases.get(identifier)
+            if recovery_database is not None and recovery_database.path.is_file():
+                database.validate_against_common(recovery_database.path, common_path)
 
     record = None
     applying = False

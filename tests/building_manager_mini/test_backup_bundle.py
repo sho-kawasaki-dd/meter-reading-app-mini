@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -270,6 +271,73 @@ def test_creates_common_only_zip_when_application_database_is_not_created(tmp_pa
 
     assert [item.database_id for item in manifest.databases] == ["common"]
     assert inspect_bundle_archive(output / "common-only.zip") == manifest
+
+
+def test_insufficient_backup_space_is_rejected_before_temporary_files_are_created(
+    tmp_path: Path,
+) -> None:
+    _paths, databases, output = _setup(tmp_path)
+    destination = output / "backup.zip"
+
+    with pytest.raises(BackupBundleError, match="空き容量"):
+        _create(
+            databases,
+            destination,
+            disk_usage=lambda _path: SimpleNamespace(free=0),
+        )
+
+    assert not destination.exists()
+    assert list(output.iterdir()) == []
+
+
+def test_backup_space_estimate_includes_sqlite_sidecars_and_zip_overhead(
+    tmp_path: Path,
+) -> None:
+    _paths, databases, output = _setup(tmp_path)
+    connections: list[sqlite3.Connection] = []
+    try:
+        for identifier, database in databases.items():
+            connection = sqlite3.connect(database.path, autocommit=True)
+            connections.append(connection)
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA wal_autocheckpoint = 0")
+            if identifier == "common":
+                connection.execute(
+                    "INSERT INTO staff (staff_id, display_name, is_active) "
+                    "VALUES (?, '容量確認', 1)",
+                    (STAFF_ID,),
+                )
+            else:
+                connection.execute("INSERT INTO item VALUES ('WAL 内の容量確認')")
+
+        snapshot_bytes = sum(backup_bundle.database_size(item.path) for item in databases.values())
+        validation_snapshot_bytes = backup_bundle.database_size(databases["common"].path)
+        archive_overhead = max(
+            backup_bundle._ARCHIVE_OVERHEAD_BYTES
+            + backup_bundle._ARCHIVE_ENTRY_OVERHEAD_BYTES * (len(databases) + 1),
+            snapshot_bytes // 100,
+        )
+        archive_bytes = snapshot_bytes + archive_overhead
+        required_bytes = snapshot_bytes + validation_snapshot_bytes + archive_bytes
+        expected_free = required_bytes + max(1024 * 1024, int(required_bytes * 0.1))
+        checked_paths: list[Path] = []
+
+        def enough_space(path: Path) -> SimpleNamespace:
+            checked_paths.append(path)
+            return SimpleNamespace(free=expected_free)
+
+        manifest = _create(
+            databases,
+            output / "backup.zip",
+            disk_usage=enough_space,
+        )
+
+        assert [item.database_id for item in manifest.databases] == ["common", "example"]
+        assert checked_paths == [output]
+        assert inspect_bundle_archive(output / "backup.zip") == manifest
+    finally:
+        for connection in connections:
+            connection.close()
 
 
 def test_includes_committed_wal_content_without_changing_current_databases(

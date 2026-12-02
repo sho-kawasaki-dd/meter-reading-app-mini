@@ -18,14 +18,24 @@ from building_manager_mini.core.backup_bundle import (
     BundleManifest,
     inspect_bundle_archive,
 )
-from building_manager_mini.db.backup_bundle import create_backup_bundle
+from building_manager_mini.db.backup_bundle import (
+    common_backup_database,
+    create_backup_bundle,
+)
+from building_manager_mini.db.backup_bundle_recovery import apply_prepared_bundle_restore
 from building_manager_mini.db.backup_bundle_restore import (
     prepare_restore_bundle,
     revalidate_restore_bundle,
 )
 from building_manager_mini.db.migrations import create_database, open_database
+from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.paths import AppPaths, ensure_dirs
 from building_manager_mini.startup import register_backup_databases
+from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.db.connection import connect as connect_work_log
+from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.runtime import work_log_backup_databases
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -58,16 +68,27 @@ def _create_example(path: Path, value: str = "現行") -> None:
         connection.execute("PRAGMA user_version = 7")
 
 
-def _environment(tmp_path: Path, *, with_meter: bool = True):
+def _environment(
+    tmp_path: Path,
+    *,
+    with_meter: bool = True,
+    with_work_log: bool = False,
+    register_work_log: bool = False,
+):
     data_root = tmp_path / "data"
     paths = AppPaths.from_root(data_root)
     ensure_dirs(paths)
     create_database(paths.common_db_path)
     if with_meter:
         _create_example(paths.db_path)
+    if with_work_log:
+        create_work_log_database(paths.work_log_db_path)
+    applications = {"meter-reading": _example_database(paths.db_path)}
+    if with_work_log or register_work_log:
+        applications.update(work_log_backup_databases(data_root))
     databases = register_backup_databases(
         paths,
-        {"meter-reading": _example_database(paths.db_path)},
+        applications,
     )
     return paths, databases
 
@@ -87,17 +108,124 @@ def _archive_identity(path: Path) -> str:
 
 
 def _prepare(path: Path, databases, data_root: Path, *, dependencies=None, **kwargs):
+    if dependencies is None:
+        dependencies = {
+            identifier: lambda: False for identifier in databases if identifier != "common"
+        }
     return prepare_restore_bundle(
         path,
         databases,
         data_root,
-        business_date_dependencies=(
-            {"meter-reading": lambda: False} if dependencies is None else dependencies
-        ),
+        business_date_dependencies=dependencies,
         safety_margin_bytes=0,
         safety_margin_ratio=0,
         **kwargs,
     )
+
+
+def _dump_database(path: Path) -> list[str]:
+    with closing(
+        sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, autocommit=True)
+    ) as connection:
+        return list(connection.iterdump())
+
+
+def _copy_database(source: sqlite3.Connection, destination: Path) -> None:
+    with closing(sqlite3.connect(destination, autocommit=True)) as output:
+        source.backup(output)
+
+
+def _insert_work_log_client_reference(
+    paths: AppPaths,
+    *,
+    include_timezone_dependent_content: bool = False,
+) -> str:
+    client_id = "00000000-0000-4000-8000-000000000001"
+    staff_id = "00000000-0000-4000-8000-000000000002"
+    with closing(open_database(paths.common_db_path)) as common:
+        common.execute(
+            "INSERT INTO clients (client_id, display_name, display_order, is_active) "
+            "VALUES (?, '復元対象', 0, 1)",
+            (client_id,),
+        )
+        if include_timezone_dependent_content:
+            common.execute(
+                "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, '担当', 1)",
+                (staff_id,),
+            )
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute(
+            "INSERT INTO client_template_fields "
+            "(field_id, client_id, label, input_type, display_order) "
+            "VALUES ('field', ?, '欄', 'text', 0)",
+            (client_id,),
+        )
+        if include_timezone_dependent_content:
+            content = {
+                "business_date": "2026-01-01",
+                "fields": [],
+                "incidents": [
+                    {
+                        "starts_at": "2025-12-31 16:00:00",
+                        "ends_at": "2025-12-31 17:00:00",
+                        "content": "日付境界の対応",
+                        "staff_names": ["担当"],
+                    }
+                ],
+            }
+            content_hash = calculate_content_hash(content)
+            work_log.execute(
+                "INSERT INTO incidents "
+                "(incident_id, client_id, starts_at, ends_at, content, created_order, "
+                "saved_by_staff_id, saved_by_name, created_at, updated_at) "
+                "VALUES ('incident', ?, '2025-12-31 16:00:00', '2025-12-31 17:00:00', "
+                "'日付境界の対応', 1, ?, '担当', '2025-12-31 16:00:00', "
+                "'2025-12-31 16:00:00')",
+                (client_id, staff_id),
+            )
+            work_log.execute(
+                "INSERT INTO incident_staff "
+                "(incident_id, staff_id, staff_name, display_order) "
+                "VALUES ('incident', ?, '担当', 0)",
+                (staff_id,),
+            )
+            work_log.execute(
+                "INSERT INTO journals "
+                "(journal_id, client_id, business_date, revision, content_hash, "
+                "content_hash_version, created_at, updated_at, updated_by_staff_id, "
+                "updated_by_name) "
+                "VALUES ('journal', ?, '2026-01-01', 1, ?, 1, '2026-01-01 00:00:00', "
+                "'2026-01-01 00:00:00', ?, '担当')",
+                (client_id, content_hash, staff_id),
+            )
+            work_log.execute(
+                "INSERT INTO journal_revisions "
+                "(journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
+                "content_hash, content_hash_version, reason) "
+                "VALUES ('journal', 1, '2026-01-01 00:00:00', ?, '担当', ?, 1, 'journal_saved')",
+                (staff_id, content_hash),
+            )
+    return client_id
+
+
+def _work_log_restore_databases(paths: AppPaths, databases):
+    recovery_databases = {
+        identifier: RegisteredDatabase(database.path, database.validate_candidate)
+        for identifier, database in databases.items()
+    }
+
+    def validate_set() -> None:
+        for database in databases.values():
+            database.validate_candidate(database.path)
+        databases["work-log"].validate_against_common(
+            paths.work_log_db_path,
+            paths.common_db_path,
+        )
+
+    return recovery_databases, validate_set
 
 
 def test_prepares_verified_candidates_and_preview_without_changing_current_databases(
@@ -138,6 +266,31 @@ def test_prepares_verified_candidates_and_preview_without_changing_current_datab
         prepared.close()
 
     assert not workspace.exists()
+
+
+@pytest.mark.parametrize(
+    ("with_meter", "expected_ids"),
+    [
+        (True, ("common", "meter-reading")),
+        (False, ("common",)),
+    ],
+)
+def test_backup_omits_uncreated_registered_work_log_database(
+    tmp_path: Path,
+    with_meter: bool,
+    expected_ids: tuple[str, ...],
+) -> None:
+    paths, databases = _environment(
+        tmp_path,
+        with_meter=with_meter,
+        register_work_log=True,
+    )
+    assert not paths.work_log_db_path.exists()
+
+    manifest = _create_bundle(tmp_path / "without-work-log.zip", databases)
+
+    assert tuple(item.database_id for item in manifest.databases) == expected_ids
+    assert "work-log" not in {item.database_id for item in manifest.databases}
 
 
 def test_common_only_bundle_preserves_meter_database_and_checks_its_timezone(
@@ -304,9 +457,9 @@ def test_revalidation_discards_preview_when_preserved_database_changes(
     prepared = _prepare(source, databases, paths.data_dir)
     workspace = prepared.candidate_paths["common"].parent
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
-        connection.execute("INSERT INTO item VALUES ('追加後のデータ')")
+        connection.execute("UPDATE item SET value = '同じ件数の変更'")
 
-    with pytest.raises(BackupBundleError, match="プレビュー時と異なります"):
+    with pytest.raises(BackupBundleError, match="対象外 DB が変更"):
         revalidate_restore_bundle(
             prepared,
             databases,
@@ -415,3 +568,152 @@ def test_rejects_payload_hash_mismatch_without_leaving_temporary_files(
         _prepare(source, databases, paths.data_dir)
 
     assert not list(paths.data_dir.glob(".restore-bundle-*"))
+
+
+def test_three_database_bundle_round_trips_and_automatic_backup_restores(
+    tmp_path: Path,
+) -> None:
+    paths, databases = _environment(tmp_path, with_work_log=True)
+    _insert_work_log_client_reference(paths)
+    database_paths = [database.path for database in databases.values()]
+    original_state = {path: _dump_database(path) for path in database_paths}
+    source = tmp_path / "three-database.zip"
+    _create_bundle(source, databases)
+
+    with closing(open_database(paths.common_db_path)) as common:
+        common.execute(
+            "UPDATE clients SET display_name = '現行名' WHERE client_id = ?",
+            ("00000000-0000-4000-8000-000000000001",),
+        )
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
+        meter.execute("UPDATE item SET value = '現行の検針'")
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 20")
+    before_restore = {path: _dump_database(path) for path in database_paths}
+
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+    recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
+
+    def apply(source_path: Path, operation_id: str):
+        prepared = _prepare(source_path, databases, paths.data_dir, dependencies=dependencies)
+        return apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id=operation_id,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    result = apply(source, "a" * 32)
+
+    assert {path: _dump_database(path) for path in database_paths} == original_state
+    assert result.automatic_backup_path is not None
+    assert {
+        item.database_id for item in inspect_bundle_archive(result.automatic_backup_path).databases
+    } == {"common", "meter-reading", "work-log"}
+
+    apply(result.automatic_backup_path, "b" * 32)
+
+    assert {path: _dump_database(path) for path in database_paths} == before_restore
+
+
+@pytest.mark.parametrize("include_meter", [False, True])
+def test_phase_two_bundles_preserve_work_log_and_reject_broken_client_references(
+    tmp_path: Path,
+    include_meter: bool,
+) -> None:
+    paths, databases = _environment(tmp_path, with_work_log=True)
+    _insert_work_log_client_reference(paths)
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+    preserved_before = _dump_database(paths.work_log_db_path)
+    matching_ids = ("common", "meter-reading") if include_meter else ("common",)
+    matching_path = tmp_path / "matching-phase-two.zip"
+    _create_bundle(
+        matching_path,
+        {identifier: databases[identifier] for identifier in matching_ids},
+    )
+
+    with _prepare(
+        matching_path,
+        databases,
+        paths.data_dir,
+        dependencies=dependencies,
+    ) as prepared:
+        assert prepared.preview.replacement_database_ids == matching_ids
+        assert "work-log" in prepared.preview.preserved_database_ids
+    assert _dump_database(paths.work_log_db_path) == preserved_before
+
+    common_without_client = tmp_path / "common-without-client.db"
+    create_database(common_without_client)
+    incompatible_path = tmp_path / "incompatible-phase-two.zip"
+    incompatible_databases = {
+        "common": common_backup_database(common_without_client),
+        **({"meter-reading": databases["meter-reading"]} if include_meter else {}),
+    }
+    _create_bundle(incompatible_path, incompatible_databases)
+    before = {
+        identifier: _dump_database(database.path) for identifier, database in databases.items()
+    }
+
+    with pytest.raises(BackupBundleError, match="存在しないクライアント"):
+        _prepare(
+            incompatible_path,
+            databases,
+            paths.data_dir,
+            dependencies=dependencies,
+        )
+
+    assert {
+        identifier: _dump_database(database.path) for identifier, database in databases.items()
+    } == before
+
+
+@pytest.mark.parametrize("include_meter", [False, True])
+def test_phase_two_bundle_rejects_timezone_changed_work_log_hashes(
+    tmp_path: Path,
+    include_meter: bool,
+) -> None:
+    paths, databases = _environment(tmp_path, with_work_log=True)
+    _insert_work_log_client_reference(paths, include_timezone_dependent_content=True)
+    candidate_common = tmp_path / "common-with-different-timezone.db"
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as source:
+        _copy_database(source, candidate_common)
+    with closing(open_database(candidate_common)) as common:
+        common.execute("UPDATE common_settings SET timezone = 'UTC' WHERE singleton = 1")
+
+    included_ids = ("common", "meter-reading") if include_meter else ("common",)
+    source_databases = {
+        "common": common_backup_database(candidate_common),
+        **({"meter-reading": databases["meter-reading"]} if include_meter else {}),
+    }
+    source = tmp_path / "timezone-mismatch.zip"
+    _create_bundle(source, source_databases)
+    before = {
+        identifier: _dump_database(database.path) for identifier, database in databases.items()
+    }
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+
+    assert set(included_ids) == set(source_databases)
+    with pytest.raises(BackupBundleError, match="内容ハッシュを再計算"):
+        _prepare(
+            source,
+            databases,
+            paths.data_dir,
+            dependencies=dependencies,
+        )
+
+    assert {
+        identifier: _dump_database(database.path) for identifier, database in databases.items()
+    } == before

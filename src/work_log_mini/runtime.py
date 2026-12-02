@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import sqlite3
+import stat
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication, QWidget
+
+from building_manager_mini.core.application_contracts import (
+    ApplicationRegistration,
+    ApplicationRuntime,
+    BackupDatabase,
+    RegisteredDatabase,
+    confirm_registered_leave,
+    open_registered_screen,
+    shutdown_registered_application,
+)
+from building_manager_mini.db.migrations import open_database_readonly
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
+from building_manager_mini.paths import AppPaths
+from work_log_mini.core.contracts import ClientRecord, CommonSettingsReader
+from work_log_mini.core.service import WorkLogService
+from work_log_mini.db.connection import connect_readonly
+from work_log_mini.db.integrity import validate_against_common, validate_database
+from work_log_mini.db.migrations import SCHEMA_VERSION, open_database
+from work_log_mini.db.repositories import SQLiteJournalRepository
+from work_log_mini.ui.work_log_page import WorkLogPage
+
+_APPLICATION_ID = "work-log"
+
+
+class _CommonSettingsAdapter(CommonSettingsReader):
+    def __init__(self, repository: SQLiteSettingsRepository) -> None:
+        self._repository = repository
+
+    def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]:
+        return [
+            ClientRecord(
+                item.client_id,
+                item.display_name,
+                item.display_order,
+                item.is_active,
+            )
+            for item in self._repository.list_clients(include_inactive=include_inactive)
+        ]
+
+    def get_timezone(self) -> str:
+        return self._repository.get_timezone()
+
+
+def _read_schema_version(path: Path) -> int:
+    with closing(connect_readonly(path)) as connection:
+        row = connection.execute("PRAGMA user_version").fetchone()
+    if row is None or type(row[0]) is not int:
+        raise ValueError(f"業務日誌 DB のスキーマ版を確認できません: {path}")
+    return row[0]
+
+
+def _require_schema_v1(path: Path) -> None:
+    version = _read_schema_version(path)
+    if version != SCHEMA_VERSION:
+        raise ValueError(
+            f"ZIP で収録・復元できる業務日誌 DB はスキーマ版 {SCHEMA_VERSION} のみです: {version}"
+        )
+
+
+def _validate_candidate(path: Path) -> None:
+    _require_schema_v1(path)
+    validate_database(path)
+
+
+def _validate_candidate_against_common(work_log_path: Path, common_path: Path) -> None:
+    validate_against_common(work_log_path, common_path)
+
+
+def work_log_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
+    paths = AppPaths.from_root(data_root)
+    return {_APPLICATION_ID: RegisteredDatabase(paths.work_log_db_path, validate_database)}
+
+
+def work_log_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
+    paths = AppPaths.from_root(data_root)
+    return {
+        _APPLICATION_ID: BackupDatabase(
+            path=paths.work_log_db_path,
+            read_schema_version=_read_schema_version,
+            migrate_candidate=_require_schema_v1,
+            validate_candidate=_validate_candidate,
+            validate_against_common=_validate_candidate_against_common,
+        )
+    }
+
+
+def has_business_date_dependencies(paths: AppPaths) -> bool:
+    path = paths.work_log_db_path
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(f"{path}{suffix}")
+            if sidecar.exists():
+                raise ValueError(
+                    f"業務日誌 DB がなく関連ファイルだけが残っています: {sidecar}"
+                ) from None
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"業務日誌 DB が通常の単独ファイルではありません: {path}")
+    with closing(connect_readonly(path)) as connection:
+        _require_schema_v1(path)
+        return connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM journals UNION ALL SELECT 1 FROM incidents)"
+        ).fetchone() == (1,)
+
+
+@dataclass(slots=True)
+class WorkLogRuntimeDependencies:
+    common_database_opener: Callable[[Path], sqlite3.Connection] = open_database_readonly
+    work_log_database_opener: Callable[[Path], sqlite3.Connection] = open_database
+    page_factory: Callable[[WorkLogService], QWidget] = WorkLogPage
+
+
+class WorkLogRuntime(ApplicationRuntime):
+    def __init__(
+        self,
+        paths: AppPaths,
+        *,
+        dependencies: WorkLogRuntimeDependencies,
+        open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
+    ) -> None:
+        self.paths = paths
+        self.dependencies = dependencies
+        self.open_common_settings = open_common_settings
+        self.open_backup_restore = open_backup_restore
+        self._resources: ExitStack | None = None
+        self._page: QWidget | None = None
+        self._closed = False
+
+    def open_screen(self) -> QWidget:
+        if self._closed:
+            raise RuntimeError("終了済みの業務日誌アプリは再利用できません。")
+        if self._page is not None:
+            reload_page = getattr(self._page, "reload", None)
+            if callable(reload_page):
+                reload_page()
+            return self._page
+
+        resources = ExitStack()
+        try:
+            common = self.dependencies.common_database_opener(self.paths.common_db_path)
+            resources.callback(common.close)
+            if common.execute("PRAGMA query_only").fetchone() != (1,):
+                raise RuntimeError("共通 DB の接続が読取専用ではありません。")
+
+            work_log = self.dependencies.work_log_database_opener(self.paths.work_log_db_path)
+            resources.callback(work_log.close)
+            common_repository = SQLiteSettingsRepository(common)
+            service = WorkLogService(
+                _CommonSettingsAdapter(common_repository),
+                SQLiteJournalRepository(work_log),
+            )
+            page = self.dependencies.page_factory(service)
+            resources.callback(page.close)
+            self._page = page
+            self._resources = resources
+            return page
+        except BaseException:
+            resources.close()
+            raise
+
+    def can_leave(self, page: object) -> bool:
+        del page
+        return True
+
+    def reload_common_settings(self) -> None:
+        if self._page is not None:
+            reload_page = getattr(self._page, "reload", None)
+            if callable(reload_page):
+                reload_page()
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        resources = self._resources
+        self._resources = None
+        if resources is not None:
+            resources.close()
+
+
+def register_application(
+    runtime_dependencies: WorkLogRuntimeDependencies | None = None,
+) -> ApplicationRegistration:
+    dependencies = runtime_dependencies or WorkLogRuntimeDependencies()
+
+    def create_runtime(
+        paths: AppPaths,
+        legacy_path: Path | None,
+        *,
+        open_common_settings: Callable[[], None],
+        open_backup_restore: Callable[[], None],
+    ) -> WorkLogRuntime:
+        if not isinstance(paths, AppPaths):
+            raise TypeError("業務日誌アプリの保存先が不正です。")
+        del legacy_path
+        return WorkLogRuntime(
+            paths,
+            dependencies=dependencies,
+            open_common_settings=open_common_settings,
+            open_backup_restore=open_backup_restore,
+        )
+
+    def prepare_common_settings(paths: AppPaths, legacy_path: Path | None) -> None:
+        del legacy_path
+        if not paths.common_db_path.is_file():
+            return
+        with closing(open_database_readonly(paths.common_db_path)):
+            pass
+
+    def reload_runtime_settings(runtime: ApplicationRuntime) -> None:
+        if not isinstance(runtime, WorkLogRuntime):
+            raise TypeError("業務日誌アプリの実行時情報が不正です。")
+        runtime.reload_common_settings()
+
+    def initialize_application(paths: AppPaths, application: object) -> None:
+        del paths
+        if not isinstance(application, QApplication):
+            raise RuntimeError("業務日誌を初期化できません: QApplication がありません。")
+
+    return ApplicationRegistration(
+        application_id=_APPLICATION_ID,
+        display_name="業務日誌",
+        recovery_databases=work_log_recovery_databases,
+        backup_databases=work_log_backup_databases,
+        create_runtime=create_runtime,
+        initialize_application=initialize_application,
+        screen_opener=open_registered_screen,
+        leave_confirmation=confirm_registered_leave,
+        shutdown=shutdown_registered_application,
+        has_business_date_dependencies=has_business_date_dependencies,
+        reload_common_settings=reload_runtime_settings,
+        prepare_common_settings=prepare_common_settings,
+        skip_automatic_backup=lambda _paths, _snapshots: False,
+    )

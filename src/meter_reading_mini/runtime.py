@@ -160,7 +160,7 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
 
 
 def validate_meter_reading_database(path: Path) -> None:
-    with closing(connect_readonly(path)) as connection:
+    with inspect_database_readonly(path.absolute()) as connection:
         version = _inspect_meter_schema(connection)
         integrity_reasons = check_sqlite_integrity(connection)
         if integrity_reasons:
@@ -231,6 +231,8 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
             inspect_database_readonly(common_path.absolute()) as common,
             inspect_database_readonly(meter_path.absolute()) as meter,
         ):
+            if _inspect_meter_schema(meter) != SCHEMA_VERSION:
+                return
             require_correction_staff_in_common(meter, common)
             series_row = meter.execute(
                 "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
@@ -330,6 +332,8 @@ def should_skip_automatic_bundle_backup(
     snapshots: Mapping[str, Path], databases: Mapping[str, BackupDatabase]
 ) -> bool:
     """復元未対応の既知異常状態では自動 ZIP を作らず、安全保全だけを残す。"""
+    if "common" not in snapshots:
+        return True
     meter = snapshots.get(_APPLICATION_ID)
     if meter is None:
         return False
@@ -337,8 +341,6 @@ def should_skip_automatic_bundle_backup(
     if meter_database is None:
         raise ValueError("検針 DB のバックアップ登録がありません。")
     version = meter_database.read_schema_version(meter)
-    if "common" not in snapshots:
-        return set(snapshots) == {_APPLICATION_ID} and version == SCHEMA_VERSION
     return 1 <= version <= LEGACY_SCHEMA_VERSION
 
 

@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from PySide6.QtWidgets import QApplication, QWidget
+
+from building_manager_mini.core.settings_contracts import Client, CommonSettingsError, Staff
+from building_manager_mini.db.migrations import (
+    _schema_ddl,
+    _statements,
+)
+from building_manager_mini.db.migrations import (
+    open_database as open_common_writable_database,
+)
+from building_manager_mini.db.migrations import (
+    open_database_readonly as open_common_readonly_database,
+)
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
+from building_manager_mini.entrypoint import load_registered_applications
+from building_manager_mini.paths import AppPaths
+from building_manager_mini.settings_context import open_settings_service
+from building_manager_mini.startup import (
+    StartupDatabaseError,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_registered_database_state,
+)
+from work_log_mini.db.connection import connect
+from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import create_database
+from work_log_mini.runtime import (
+    WorkLogRuntime,
+    WorkLogRuntimeDependencies,
+    has_business_date_dependencies,
+    register_application,
+)
+
+CLIENT_ID = "00000000-0000-4000-8000-000000000001"
+STAFF_ID = "00000000-0000-4000-8000-000000000002"
+
+
+def _create_common(paths: AppPaths) -> None:
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_writable_database(paths.common_db_path)) as connection:
+        repository = SQLiteSettingsRepository(connection)
+        with transaction(connection):
+            repository.insert_client(Client(CLIENT_ID, "建物", 0, True))
+            repository.insert_staff(Staff(STAFF_ID, "担当", True, "staff@example.com"))
+
+
+def _validate_startup(paths: AppPaths) -> None:
+    registration = register_application()
+    recovery = register_recovery_databases(paths, registration.recovery_databases(paths.data_dir))
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+    validate_registered_database_state(paths, (registration,), recovery, backups)
+
+
+def test_registration_is_lazy_and_exposes_work_log_backup_and_recovery() -> None:
+    opened: list[Path] = []
+    dependencies = WorkLogRuntimeDependencies(
+        common_database_opener=lambda path: opened.append(path) or _connection_error(),
+        work_log_database_opener=lambda path: opened.append(path) or _connection_error(),
+    )
+
+    registration = register_application(dependencies)
+
+    assert registration.application_id == "work-log"
+    assert registration.display_name == "業務日誌"
+    assert registration.legacy_restore_database is None
+    assert set(registration.recovery_databases(Path("data"))) == {"work-log"}
+    assert set(registration.backup_databases(Path("data"))) == {"work-log"}
+    assert opened == []
+
+
+def test_work_log_is_an_installed_application_entrypoint() -> None:
+    registrations = load_registered_applications()
+    assert {registration.application_id for registration in registrations} == {
+        "meter-reading",
+        "work-log",
+    }
+
+
+def test_runtime_factory_ignores_meter_legacy_path(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    runtime = register_application().create_runtime(
+        paths,
+        tmp_path / "legacy-meter.db",
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    assert isinstance(runtime, WorkLogRuntime)
+    runtime.shutdown()
+
+
+def _connection_error() -> sqlite3.Connection:
+    raise AssertionError("登録時に DB を開いてはいけません。")
+
+
+def test_runtime_opens_common_database_readonly_and_releases_resources(
+    tmp_path: Path, qapp: QApplication
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    common_connections: list[sqlite3.Connection] = []
+    work_log_connections: list[sqlite3.Connection] = []
+
+    def open_common(path: Path) -> sqlite3.Connection:
+        connection = open_common_readonly_database(path)
+        common_connections.append(connection)
+        return connection
+
+    def open_work_log(path: Path) -> sqlite3.Connection:
+        from work_log_mini.db.migrations import open_database
+
+        connection = open_database(path)
+        work_log_connections.append(connection)
+        return connection
+
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(
+            common_database_opener=open_common,
+            work_log_database_opener=open_work_log,
+            page_factory=lambda _service: QWidget(),
+        ),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+
+    page = runtime.open_screen()
+
+    assert isinstance(page, QWidget)
+    assert common_connections[0].execute("PRAGMA query_only").fetchone() == (1,)
+    assert paths.work_log_db_path.is_file()
+    assert runtime.open_screen() is page
+    runtime.shutdown()
+    with pytest.raises(sqlite3.ProgrammingError):
+        common_connections[0].execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        work_log_connections[0].execute("SELECT 1")
+    with pytest.raises(RuntimeError, match="終了済み"):
+        runtime.open_screen()
+
+
+def test_runtime_closes_common_connection_if_work_log_setup_fails(
+    tmp_path: Path, qapp: QApplication
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    opened: list[sqlite3.Connection] = []
+
+    def open_common(path: Path) -> sqlite3.Connection:
+        connection = open_common_readonly_database(path)
+        opened.append(connection)
+        return connection
+
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(
+            common_database_opener=open_common,
+            work_log_database_opener=lambda _path: (_ for _ in ()).throw(OSError("failed")),
+        ),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+
+    with pytest.raises(OSError, match="failed"):
+        runtime.open_screen()
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+    runtime.shutdown()
+
+
+def test_business_date_dependency_requires_a_journal_or_incident(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    assert not has_business_date_dependencies(paths)
+    create_database(paths.work_log_db_path)
+    assert not has_business_date_dependencies(paths)
+    with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                CLIENT_ID,
+                "2026-04-01",
+                1,
+                "a" * 64,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                STAFF_ID,
+                "担当",
+            ),
+        )
+    assert has_business_date_dependencies(paths)
+
+
+def test_work_log_records_block_timezone_changes(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    registration = register_application()
+    create_database(paths.work_log_db_path)
+    with closing(connect(paths.work_log_db_path)) as connection, work_log_transaction(connection):
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                CLIENT_ID,
+                "2026-04-01",
+                1,
+                "a" * 64,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                STAFF_ID,
+                "担当",
+            ),
+        )
+    with (
+        open_settings_service(paths, None, (registration,)) as service,
+        pytest.raises(CommonSettingsError, match="変更できません"),
+    ):
+        service.save_timezone("America/New_York")
+
+
+def test_work_log_database_without_common_database_is_recovery_only(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    create_database(paths.work_log_db_path)
+
+    with pytest.raises(StartupDatabaseError, match="共通 DB がありません"):
+        _validate_startup(paths)
+
+
+def test_common_v1_with_work_log_database_is_recovery_only(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    create_database(paths.work_log_db_path)
+    paths.common_db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as connection:
+        for statement in _statements(_schema_ddl(1)):
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO common_settings (singleton, timezone) VALUES (1, ?)", ("Asia/Tokyo",)
+        )
+        connection.execute("PRAGMA user_version = 1")
+
+    with pytest.raises(StartupDatabaseError, match="復元できない"):
+        _validate_startup(paths)
+
+
+def test_matching_common_and_work_log_databases_pass_registered_state_check(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    create_database(paths.work_log_db_path)
+
+    _validate_startup(paths)
