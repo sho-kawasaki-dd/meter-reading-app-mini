@@ -1,6 +1,6 @@
 # BM-Phase 3 業務日誌の基本 作業計画
 
-- 作成日: 2026-12-02 ／ 状態: PR ⓪・PR ① A〜C 完了。PR ① D・PR ②〜⑥ 未着手
+- 作成日: 2026-12-02 ／ 状態: PR ⓪・PR ① A〜D のローカル検証完了、必須 CI 未確認。PR ②〜⑥ 未着手
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 2](implemented/BM-Phase2_共通設定DB作業計画.md) 完了 (2026-12-02、PR #88 で凍結済み)。共通 DB・中断復旧・ZIP 作成／復元・旧単体復元・登録契約・アプリ選択画面を前提とする。
 - 関連: [定期作業記録アプリ要件定義](../periodic_work/定期作業記録アプリ要件定義.md) P5・Q1・Q9、[シフト管理アプリ要件定義](../shift/シフト管理アプリ要件定義.md) Q8
@@ -187,8 +187,9 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 
 #### D. 品質ゲート・PR
 
-- [ ] 層境界・配布許可リスト ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新し、Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲートを確認する。共通設定画面・移行入口・異常時の復元専用モードを対象とする UI テストも追加する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で共通 DB v1 からの移行 (自動保全 ZIP の作成)・クライアントの編集・Phase 2 ZIP の復元を確認する。必須 CI の成功を確認する。
+- [x] 層境界・配布許可リスト ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新し、Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲートを確認する。共通設定画面・移行入口・異常時の復元専用モードを対象とする UI テストも追加する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で共通 DB v1 からの移行 (自動保全 ZIP の作成)・クライアント登録・Phase 2 ZIP (共通 v1・検針 v7) の復元を確認する。クライアントの改名を含む画面操作は UI テストで確認する。
+- [ ] 必須 CI の成功を確認する (現ブランチに PR と Actions 実行がなく、未確認)。
 
 ### PR ② 業務日誌の骨格・DB・登録・3 DB バックアップ
 

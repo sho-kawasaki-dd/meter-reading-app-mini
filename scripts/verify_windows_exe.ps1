@@ -697,12 +697,14 @@ Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認し
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
+$commonV1Directory = Join-Path $runDirectory 'common-v1-data'
 $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
 $commonOnlyDirectory = Join-Path $runDirectory 'common-only-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
+$phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
 $sheetPath = Join-Path $runDirectory 'sheet.html'
 $chartPath = Join-Path $runDirectory 'chart.png'
 $processes = [System.Collections.Generic.Dictionary[int, DateTime]]::new()
@@ -727,6 +729,103 @@ try {
     New-Item -ItemType Directory -Path $emptyTimezoneDirectory | Out-Null
     $env:PYTHONTZPATH = $emptyTimezoneDirectory
     [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $null, 'Process')
+
+    $commonV1Database = Join-Path $commonV1Directory 'common\common.db'
+    $prepareCommonV1 = @'
+import sqlite3
+import sys
+from pathlib import Path
+from building_manager_mini.db.migrations import _schema_ddl, _statements
+
+path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(path, autocommit=True) as connection:
+    for statement in _statements(_schema_ddl(1)):
+        connection.execute(statement)
+    connection.execute(
+        "INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')"
+    )
+    connection.execute("PRAGMA user_version = 1")
+'@
+    Invoke-ProjectPython @('-c', $prepareCommonV1, $commonV1Database)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonV1Directory
+    $commonV1 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $commonV1.Id
+    $commonV1Id = Wait-LockProcess $commonV1Directory
+    Register-Process $commonV1Id
+    $selection = Wait-Window $commonV1Id '建物管理 mini'
+    $settingsButton = Find-Name $selection '共通設定' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $settingsButton
+    $settings = Wait-Window $commonV1Id '共通設定'
+    $commonV1MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "common" / "common.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 2:
+        raise RuntimeError("共通 DB v1 の移行後スキーマが v2 ではありません。")
+    connection.execute("SELECT COUNT(*) FROM clients").fetchone()
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+if len(archives) != 1:
+    raise RuntimeError(f"共通 DB 移行前の自動保全 ZIP 数が不正です: {len(archives)}")
+with ZipFile(archives[0]) as archive:
+    manifest = json.loads(archive.read("manifest.json"))
+    databases = {item["database_id"]: item for item in manifest["databases"]}
+    if (
+        sorted(archive.namelist()) != ["common.db", "manifest.json"]
+        or databases["common"]["schema_version"] != 1
+    ):
+        raise RuntimeError("共通 DB v1 の自動保全 ZIP が移行前の版を保持していません。")
+'@
+    Invoke-ProjectPython @('-c', $commonV1MigrationCheck, $commonV1Directory)
+    $clientTab = Find-Name $settings 'クライアント' ([System.Windows.Automation.ControlType]::TabItem)
+    $clientTab.GetCurrentPattern(
+        [System.Windows.Automation.SelectionItemPattern]::Pattern
+    ).Select()
+    $editCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Edit
+    )
+    $visibleEdits = @(
+        $settings.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCondition) |
+            Where-Object { -not $_.Current.IsOffscreen }
+    )
+    if ($visibleEdits.Count -lt 3) {
+        throw "クライアント設定の入力欄が不足しています: $($visibleEdits.Count)"
+    }
+    $visibleEdits[1].GetCurrentPattern(
+        [System.Windows.Automation.ValuePattern]::Pattern
+    ).SetValue('exe検証クライアント')
+    $visibleEdits[2].GetCurrentPattern(
+        [System.Windows.Automation.ValuePattern]::Pattern
+    ).SetValue('1')
+    $saveClient = Find-Name $settings 'クライアントを保存' (
+        [System.Windows.Automation.ControlType]::Button
+    )
+    Send-Click ([IntPtr]$settings.Current.NativeWindowHandle) $saveClient
+    $clientCheck = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+database = Path(sys.argv[1]) / "common" / "common.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    clients = connection.execute(
+        "SELECT display_name, display_order, is_active FROM clients"
+    ).fetchall()
+if clients != [("exe検証クライアント", 1, 1)]:
+    raise RuntimeError(f"exe 共通設定画面のクライアント保存が不正です: {clients}")
+'@
+    Invoke-ProjectPython @('-c', $clientCheck, $commonV1Directory)
+    $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    Close-Host $commonV1Id
+    Write-Output '共通 DB v1 の exe 移行・移行前自動保全 ZIP・クライアント登録を確認しました。'
+
     $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
     New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
     $prepareLegacy = @'
@@ -1070,7 +1169,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 1, "meter-reading": 7}
+versions = {"common": 2, "meter-reading": 7}
 live_paths = {"common": "common/common.db", "meter-reading": "meter_reading/meter_reading.db"}
 queries = {
     "common": "SELECT COUNT(*) FROM staff WHERE display_name = '復元前変更'",
@@ -1122,7 +1221,7 @@ else:
     Invoke-ProjectPython @('-c', $checkRestore, $backupPath, 'user', '0', 'common', 'meter-reading')
     Invoke-ProjectPython @('-c', $changeRestoreData, $dataDirectory)
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
-    $expectedPreview = @('common: 置換', 'スキーマ: v1 → v1', 'meter-reading: 置換', 'スキーマ: v7 → v7')
+    $expectedPreview = @('common: 置換', 'スキーマ: v2 → v2', 'meter-reading: 置換', 'スキーマ: v7 → v7')
     $restartedId = Restore-Bundle $backup $backupPath $dataDirectory $expectedPreview
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading')
     $preserved = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'backups') -Filter 'automatic-*.zip' -File)
@@ -1147,6 +1246,92 @@ else:
     Check-DatabasePath $restartedId (Join-Path $dataDirectory 'meter_reading\meter_reading.db')
     Close-Host $restartedId
     Write-Output '破損 ZIP と v7 単体 DB の拒否を確認しました。'
+
+    $preparePhase2Bundle = @'
+import hashlib
+    import sqlite3
+import sys
+from contextlib import closing
+from datetime import UTC, datetime
+from importlib.metadata import version
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+from building_manager_mini.core.backup_bundle import (
+    BUNDLE_FORMAT,
+    BundleDatabase,
+    BundleManifest,
+    serialize_manifest,
+)
+from building_manager_mini.db.migrations import _schema_ddl, _statements
+from meter_reading_mini.db.migrations import open_database
+
+root = Path(sys.argv[1])
+common_path = root / "phase2-common.db"
+meter_path = root / "phase2-meter.db"
+common_path.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(common_path, autocommit=True) as connection:
+    for statement in _statements(_schema_ddl(1)):
+        connection.execute(statement)
+    connection.execute(
+        "INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')"
+    )
+    connection.execute("PRAGMA user_version = 1")
+with closing(
+    open_database(
+        meter_path,
+        root / "phase2-meter-backups",
+        backup_timestamp=lambda: "2026-12-01 00:00:00",
+    )
+):
+    pass
+
+entries = []
+for identifier, path, schema_version in (
+    ("common", common_path, 1),
+    ("meter-reading", meter_path, 7),
+):
+    payload = path.read_bytes()
+    entries.append(
+        BundleDatabase(
+            database_id=identifier,
+            archive_path=f"{identifier}.db",
+            schema_version=schema_version,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+        )
+    )
+manifest = BundleManifest(
+    format=BUNDLE_FORMAT,
+    format_version=1,
+    kind="user",
+    created_at=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+    app_version=version("building-manager-mini"),
+    databases=entries,
+)
+with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
+    archive.writestr("manifest.json", serialize_manifest(manifest))
+    archive.write(common_path, "common.db")
+    archive.write(meter_path, "meter-reading.db")
+'@
+    Invoke-ProjectPython @('-c', $preparePhase2Bundle, $runDirectory, $phase2Bundle)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $dataDirectory
+    $phase2 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $phase2.Id
+    $phase2Id = Wait-LockProcess $dataDirectory
+    Register-Process $phase2Id
+    $backup = Open-SelectionBackup $phase2Id
+    $phase2Preview = @(
+        'common: 置換',
+        'スキーマ: v1 → v2',
+        'meter-reading: 置換',
+        'スキーマ: v7 → v7'
+    )
+    $phase2Id = Restore-Bundle $backup $phase2Bundle $dataDirectory $phase2Preview
+    Invoke-ProjectPython @(
+        '-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading'
+    )
+    Close-Host $phase2Id
+    Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v7 への移行を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonOnlyDirectory
     $commonOnly = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
