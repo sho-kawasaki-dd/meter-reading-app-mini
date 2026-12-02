@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 
-from building_manager_mini.core.settings_contracts import CommonSettingsError, Staff
+from building_manager_mini.core.settings_contracts import Client, CommonSettingsError, Staff
 
 
 def _execute(
@@ -80,6 +80,49 @@ class SQLiteSettingsRepository:
         )
         if cursor.rowcount != 1:
             raise CommonSettingsError("担当者が見つかりません。")
+
+    def list_clients(self, *, include_inactive: bool) -> list[Client]:
+        rows = _execute(
+            self._conn,
+            "SELECT client_id, display_name, display_order, is_active FROM clients "
+            "WHERE (? = 1 OR is_active = 1) ORDER BY display_order, display_name, client_id",
+            (int(include_inactive),),
+        )
+        return [Client(str(row[0]), str(row[1]), int(row[2]), bool(row[3])) for row in rows]
+
+    def get_client(self, client_id: str) -> Client | None:
+        row = _execute(
+            self._conn,
+            "SELECT client_id, display_name, display_order, is_active FROM clients "
+            "WHERE client_id = ?",
+            (client_id,),
+        ).fetchone()
+        return None if row is None else Client(str(row[0]), str(row[1]), int(row[2]), bool(row[3]))
+
+    def insert_client(self, client: Client) -> None:
+        _execute(
+            self._conn,
+            "INSERT INTO clients (client_id, display_name, display_order, is_active) "
+            "VALUES (?, ?, ?, ?)",
+            (client.client_id, client.display_name, client.display_order, int(client.is_active)),
+            integrity_message="クライアントを保存できません。名前の重複等を確認してください。",
+        )
+
+    def update_client(self, client: Client) -> None:
+        cursor = _execute(
+            self._conn,
+            "UPDATE clients SET display_name = ?, display_order = ?, is_active = ? "
+            "WHERE client_id = ?",
+            (
+                client.display_name,
+                client.display_order,
+                int(client.is_active),
+                client.client_id,
+            ),
+            integrity_message="クライアントを保存できません。名前の重複等を確認してください。",
+        )
+        if cursor.rowcount != 1:
+            raise CommonSettingsError("クライアントが見つかりません。")
 
     def get_timezone(self) -> str:
         row = _execute(
