@@ -53,6 +53,7 @@ AUDITED_MODULES = frozenset(
     {
         "building_manager_mini",
         "meter_reading_mini",
+        "work_log_mini",
         "PySide6",
         "shiboken6",
         "pydantic",

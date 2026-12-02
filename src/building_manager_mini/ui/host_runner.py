@@ -63,6 +63,7 @@ from building_manager_mini.startup import (
     register_recovery_databases,
     validate_common_migration_rollback,
     validate_recovery_databases,
+    validate_registered_database_state,
 )
 from building_manager_mini.ui.application_host import (
     ApplicationHostWindow,
@@ -398,6 +399,14 @@ def run_host(
                             resolved_paths, application_backup_databases
                         )
 
+                    def inspect_registered_database_state() -> None:
+                        validate_registered_database_state(
+                            resolved_paths,
+                            tuple(registrations),
+                            recovery_databases,
+                            collect_registered_backup_databases(),
+                        )
+
                     def recover_interrupted_operation() -> None:
                         def validate_common_migration() -> None:
                             validate_common_migration_rollback(
@@ -492,6 +501,7 @@ def run_host(
 
                     def open_common_settings() -> None:
                         try:
+                            inspect_registered_database_state()
                             migrate_common_database_if_needed()
                             with open_settings_service(
                                 resolved_paths, legacy_database_path, registrations
@@ -513,18 +523,19 @@ def run_host(
                         prepare_databases: bool,
                     ) -> None:
                         restore_only_reason: str | None = None
-                        if prepare_databases:
-                            try:
+                        try:
+                            inspect_registered_database_state()
+                            if prepare_databases:
                                 migrate_common_database_if_needed()
                                 for registration in registrations:
                                     registration.prepare_common_settings(
                                         resolved_paths, legacy_database_path
                                     )
-                            except StartupDatabaseError as error:
-                                restore_only_reason = str(error)
-                            except Exception as error:
-                                report_error(error)
-                                return
+                        except StartupDatabaseError as error:
+                            restore_only_reason = str(error)
+                        except Exception as error:
+                            report_error(error)
+                            return
 
                         app_backup_databases: dict[str, BackupDatabase] = {}
                         business_date_dependencies: dict[str, Callable[[], bool]] = {}
@@ -578,6 +589,18 @@ def run_host(
                             ),
                             legacy_database_path=legacy_database_path,
                         )
+                        restore_only_required_database_ids: frozenset[str] | None = None
+                        if restore_only_reason is not None:
+                            required_ids = {"common"}
+                            if "work-log" in recovery_databases:
+                                required_ids.add("work-log")
+                            required_ids.update(
+                                identifier
+                                for identifier, database in recovery_databases.items()
+                                if identifier not in {"common", "work-log"}
+                                and database.path.is_file()
+                            )
+                            restore_only_required_database_ids = frozenset(required_ids)
 
                         def request_restore(session: RestoreSession) -> None:
                             nonlocal pending_bundle_restore
@@ -592,6 +615,7 @@ def run_host(
                             service,
                             request_restore=request_restore,
                             restore_only_reason=restore_only_reason,
+                            restore_only_required_database_ids=restore_only_required_database_ids,
                             parent=dialog_parent,
                         )
                         try:
@@ -621,7 +645,10 @@ def run_host(
                             registration = registrations_by_id[application_id]
                         except KeyError as error:
                             raise LookupError(f"未登録のアプリです: {application_id}") from error
+                        inspect_registered_database_state()
                         migrate_common_database_if_needed()
+                        for item in registrations:
+                            item.prepare_common_settings(resolved_paths, legacy_database_path)
                         runtime = runtimes.get(application_id)
                         shutdown_runtime_callback: Callable[[], None] | None = None
                         if runtime is None:

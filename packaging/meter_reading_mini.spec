@@ -5,6 +5,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy
 root = Path(SPECPATH).parent
 package = root / "src" / "meter_reading_mini"
 common_package = root / "src" / "building_manager_mini"
+work_log_package = root / "src" / "work_log_mini"
 entry_point = root / "src" / "building_manager_mini" / "__main__.py"
 
 datas = [
@@ -15,6 +16,10 @@ datas = [
     (
         str(common_package / "db" / "schema_v1.sql"),
         str(Path("building_manager_mini") / "db"),
+    ),
+    (
+        str(work_log_package / "db" / "schema.sql"),
+        str(Path("work_log_mini") / "db"),
     ),
     (
         str(package / "assets" / "meter-reading-mini.ico"),
@@ -61,6 +66,7 @@ analysis = Analysis(
         "building_manager_mini.db.migrations",
         "building_manager_mini.db.settings_repository",
         "meter_reading_mini.app",
+        "work_log_mini.app",
         *collect_submodules("tzdata.zoneinfo"),
     ],
     hookspath=[],

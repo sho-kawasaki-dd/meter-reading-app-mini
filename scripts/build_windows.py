@@ -29,6 +29,8 @@ INTERNAL = Path("_internal")
 APP_ENTRY_POINTS = INTERNAL / f"building_manager_mini-{APP_VERSION}.dist-info" / "entry_points.txt"
 APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
+WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
+WORK_LOG_SCHEMA = Path("db") / "schema.sql"
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
     *(
@@ -53,6 +55,7 @@ REQUIRED_FILES = (
     APP_METADATA,
     INTERNAL / "building_manager_mini" / "db" / "schema.sql",
     INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql",
+    INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA,
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -105,6 +108,7 @@ def _validate_distribution(directory: Path) -> None:
     if (
         "[building_manager_mini.application]" not in entry_points
         or METER_READING_ENTRY_POINT not in entry_points
+        or WORK_LOG_ENTRY_POINT not in entry_points
     ):
         raise RuntimeError("検針アプリの起動登録が実行時メタデータにありません。")
 
@@ -138,6 +142,12 @@ def _validate_distribution(directory: Path) -> None:
     common_schema_v1 = directory / INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql"
     if common_schema_v1.read_bytes() != (COMMON_PACKAGE / "db" / "schema_v1.sql").read_bytes():
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {common_schema_v1}")
+    work_log_schema = directory / INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA
+    if (
+        work_log_schema.read_bytes()
+        != (ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA).read_bytes()
+    ):
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

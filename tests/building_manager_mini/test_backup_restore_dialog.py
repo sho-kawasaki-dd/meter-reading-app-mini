@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -7,8 +8,10 @@ import pytest
 from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QLineEdit, QMessageBox
 
 from building_manager_mini.core.application_contracts import RegisteredDatabase
+from building_manager_mini.core.backup_bundle import BundleDatabasePreview, BundleRestorePreview
 from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
+    BackupRestoreSession,
     LegacyRestorePlan,
     LegacyRestorePreview,
     LegacyRestoreResult,
@@ -50,7 +53,7 @@ def _validate_common(path: Path) -> None:
         pass
 
 
-def test_dialog_saves_a_zip_and_only_offers_restore_when_database_state_is_abnormal(
+def test_dialog_refuses_backup_creation_when_database_state_is_abnormal(
     tmp_path: Path,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
@@ -63,6 +66,7 @@ def test_dialog_saves_a_zip_and_only_offers_restore_when_database_state_is_abnor
         pass
     destination = tmp_path / "user-backup.zip"
     messages: list[str] = []
+    warnings: list[str] = []
     monkeypatch.setattr(
         QFileDialog,
         "getSaveFileName",
@@ -73,6 +77,7 @@ def test_dialog_saves_a_zip_and_only_offers_restore_when_database_state_is_abnor
         "information",
         lambda _parent, _title, text: messages.append(text),
     )
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
     requested: list[object] = []
     dialog = BackupRestoreDialog(
         _service(paths),
@@ -82,10 +87,120 @@ def test_dialog_saves_a_zip_and_only_offers_restore_when_database_state_is_abnor
 
     assert not dialog.backup_button.isEnabled()
     assert dialog.inspect_button.isEnabled()
-    dialog._save_backup()
+    dialog._run_guarded(dialog._save_backup)
 
-    assert destination.is_file()
-    assert messages == [f"ZIP を保存しました。\n{destination}"]
+    assert not destination.exists()
+    assert messages == []
+    assert warnings == ["DB 異常時はバックアップを作成できません。"]
+    dialog.close()
+
+
+@pytest.mark.parametrize(
+    ("database_ids", "accepted"),
+    [
+        (("common",), False),
+        (("common", "work-log", "meter-reading"), True),
+    ],
+)
+def test_restore_only_requires_a_complete_phase3_bundle(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    database_ids: tuple[str, ...],
+    accepted: bool,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    source = tmp_path / "restore.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("payload", "test")
+    discarded: list[bool] = []
+    session = BackupRestoreSession(
+        BundleRestorePreview(
+            kind="user",
+            created_at="2026-12-01 00:00:00",
+            app_version="0.3.0",
+            databases=tuple(
+                BundleDatabasePreview(
+                    database_id=database_id,
+                    source_schema_version=1,
+                    candidate_schema_version=1,
+                    size=1,
+                    record_counts=(),
+                    warnings=(),
+                    will_replace=True,
+                )
+                for database_id in database_ids
+            ),
+            replacement_database_ids=database_ids,
+            preserved_database_ids=(),
+            will_create_automatic_backup=False,
+            archive_sha256="a" * 64,
+        ),
+        operation_id="operation",
+        _discard=lambda: discarded.append(True),
+        _restore=lambda: pytest.fail("The dialog must not restore during inspection"),
+    )
+    service = BackupRestoreService(
+        paths,
+        {},
+        skip_automatic_backup=lambda _items: False,
+        create_backup=lambda *_args: None,
+        prepare_restore=lambda *_args: session,
+        app_version="0.3.0",
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    dialog = BackupRestoreDialog(
+        service,
+        request_restore=lambda _session: None,
+        restore_only_reason="DB の状態を確認できません。",
+        restore_only_required_database_ids=frozenset({"common", "work-log", "meter-reading"}),
+    )
+    dialog.source_edit.setText(str(source))
+    dialog._run_guarded(dialog._inspect_source)
+
+    assert dialog.restore_button.isEnabled() is accepted
+    assert warnings == (
+        []
+        if accepted
+        else [
+            "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
+            "完全なバックアップ ZIP のみ復元できます。"
+        ]
+    )
+    if accepted:
+        dialog.close()
+        assert discarded == [True]
+    else:
+        assert discarded == [True]
+        dialog.close()
+
+
+def test_restore_only_rejects_legacy_database_sources(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    source = tmp_path / "legacy.db"
+    source.write_bytes(b"SQLite format 3\x00")
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    dialog = BackupRestoreDialog(
+        _service(paths),
+        request_restore=lambda _session: None,
+        restore_only_reason="DB の状態に異常があります。",
+        restore_only_required_database_ids=frozenset({"common", "work-log"}),
+    )
+    dialog.source_edit.setText(str(source))
+    dialog._run_guarded(dialog._inspect_source)
+
+    assert warnings == [
+        "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
+        "完全なバックアップ ZIP のみ復元できます。"
+    ]
     dialog.close()
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 
-from building_manager_mini.core.application_contracts import LegacyRestoreDatabase
+from building_manager_mini.core.application_contracts import BackupDatabase, LegacyRestoreDatabase
 from building_manager_mini.core.backup_bundle import (
     BackupBundleError,
     classify_restore_source,
@@ -121,6 +121,7 @@ def prepare_legacy_restore(
     common_database_path: Path,
     meter_database_path: Path,
     meter_restore: LegacyRestoreDatabase,
+    backup_databases: Mapping[str, BackupDatabase] | None = None,
     has_business_date_dependencies: Callable[[], object],
     skip_automatic_backup: Callable[[Mapping[str, Path]], object],
     disk_usage: DiskUsage = shutil.disk_usage,
@@ -137,6 +138,14 @@ def prepare_legacy_restore(
         COMMON_DATABASE_ID: common_database_path.absolute(),
         METER_DATABASE_ID: meter_database_path.absolute(),
     }
+    registered_databases = backup_databases or {}
+    for identifier, database in registered_databases.items():
+        path = database.path.absolute()
+        if identifier in database_paths:
+            if database_paths[identifier] != path:
+                raise BackupBundleError(f"復元対象 DB のパスが一致しません: {identifier}")
+        else:
+            database_paths[identifier] = path
     initial_identities = {
         identifier: _database_identity(path) for identifier, path in database_paths.items()
     }
@@ -240,6 +249,14 @@ def prepare_legacy_restore(
             staff_id_map,
             legacy_ids,
         )
+        for identifier, database in registered_databases.items():
+            if (
+                identifier in {COMMON_DATABASE_ID, METER_DATABASE_ID}
+                or initial_identities[identifier][0] is None
+            ):
+                continue
+            database.validate_candidate(database_paths[identifier])
+            database.validate_against_common(database_paths[identifier], common_candidate)
         _ensure_standalone(meter_candidate)
         source_identity_after = _source_identity(source_path)
         current_identities_after = {

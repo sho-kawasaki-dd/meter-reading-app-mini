@@ -10,6 +10,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationRegistration,
     BackupDatabase,
     validate_backup_databases,
 )
@@ -22,6 +23,7 @@ from building_manager_mini.db.backup_bundle_recovery import (
     create_verified_automatic_backup,
 )
 from building_manager_mini.db.migrations import (
+    SCHEMA_VERSION,
     SQLITE_SIDECARS,
     create_database,
     inspect_database_readonly,
@@ -372,6 +374,49 @@ def register_backup_databases(
         "common": common_backup_database(paths.common_db_path),
         **application_databases,
     }
+
+
+def validate_registered_database_state(
+    paths: AppPaths,
+    registrations: tuple[ApplicationRegistration, ...],
+    recovery_databases: Mapping[str, RegisteredDatabase],
+    backup_databases: Mapping[str, BackupDatabase],
+) -> None:
+    """登録済み全 DB を読取専用で検査し、共通 DB との整合を確認する。"""
+    common_present = _database_present(paths.common_db_path)
+    common_version: int | None = None
+    if common_present:
+        with inspect_database_readonly(paths.common_db_path) as connection:
+            common_version = validate_supported_schema(connection)
+
+    legacy_paths = {
+        database.path.absolute()
+        for registration in registrations
+        if registration.legacy_restore_database is not None
+        for database in registration.recovery_databases(paths.data_dir).values()
+    }
+    if common_version != SCHEMA_VERSION:
+        for identifier, database in recovery_databases.items():
+            if identifier == COMMON_DATABASE_ID or not _database_present(database.path):
+                continue
+            if not common_present and database.path.absolute() not in legacy_paths:
+                raise StartupDatabaseError(
+                    f"共通 DB がありませんが登録アプリの DB が存在します: {database.path}\n"
+                    + _RECOVERY_GUIDANCE
+                )
+            if common_version == 1 and database.path.absolute() not in legacy_paths:
+                raise StartupDatabaseError(
+                    f"共通 DB v1 と同時に復元できない登録アプリ DB が存在します: "
+                    f"{database.path}\n{_RECOVERY_GUIDANCE}"
+                )
+            database.validate(database.path)
+        return
+
+    validate_recovery_databases(recovery_databases)
+    for identifier, database in backup_databases.items():
+        if identifier == COMMON_DATABASE_ID or not _database_present(database.path):
+            continue
+        database.validate_against_common(database.path, paths.common_db_path)
 
 
 def validate_common_migration_rollback(

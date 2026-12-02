@@ -115,16 +115,19 @@ def _create_meter_database(path: Path, version: int) -> None:
         create_schema(connection, schema, version=version)
 
 
-def _create_common_database(path: Path, *, source_application: str | None = None) -> None:
+def _create_common_database(path: Path, *, source_application: str | None = None) -> str | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(open_common_database(path)) as connection:
         if source_application is not None:
             staff_id = str(uuid4())
+            source_database_id = str(uuid4())
             connection.execute("INSERT INTO staff VALUES (?, '旧担当者', 1, '')", (staff_id,))
             connection.execute(
                 "INSERT INTO staff_legacy_id_map VALUES (?, ?, ?, ?)",
-                (source_application, str(uuid4()), 42, staff_id),
+                (source_application, source_database_id, 42, staff_id),
             )
+            return source_database_id
+    return None
 
 
 def test_pending_recovery_blocks_before_ui_and_database_open(
@@ -1109,11 +1112,20 @@ def test_meter_selection_preserves_common_staff_and_migration_records_on_reopen(
         lambda env: StartupPaths(paths, old_database_path),
     )
     source = "meter-reading" if with_current_database else "other-app"
-    _create_common_database(paths.common_db_path, source_application=source)
+    source_database_id = _create_common_database(paths.common_db_path, source_application=source)
     if with_current_database:
+        assert source_database_id is not None
+        expected_metadata = [(1, source_database_id)]
         _create_meter_database(paths.db_path, SCHEMA_VERSION)
+        with closing(connect(paths.db_path)) as meter:
+            meter.execute(
+                "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+                (source_database_id,),
+            )
         old_database_path.parent.mkdir()
         old_database_path.write_bytes(b"old database must not be inspected")
+    else:
+        expected_metadata = []
     original_common = paths.common_db_path.read_bytes()
 
     for _ in range(2):
@@ -1131,7 +1143,7 @@ def test_meter_selection_preserves_common_staff_and_migration_records_on_reopen(
     assert paths.common_db_path.read_bytes() == original_common
     with closing(connect_readonly(paths.db_path)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert conn.execute("SELECT * FROM meter_app_metadata").fetchall() == []
+        assert conn.execute("SELECT * FROM meter_app_metadata").fetchall() == expected_metadata
 
 
 def test_meter_creation_failure_keeps_only_valid_common_database_and_allows_retry(

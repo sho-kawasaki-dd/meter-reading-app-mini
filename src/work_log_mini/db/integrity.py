@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from building_manager_mini.core.timeutil import local_date_utc_range
+from work_log_mini.core.content_hash import calculate_content_hash, is_content_hash
+from work_log_mini.db.connection import connect_readonly
+from work_log_mini.db.migrations import SCHEMA_VERSION, validate_schema
+
+_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_UTC_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _read_schema_version(connection: sqlite3.Connection) -> int:
+    row = connection.execute("PRAGMA user_version").fetchone()
+    if row is None or type(row[0]) is not int:
+        raise ValueError(f"業務日誌 DB のスキーマ版が不正です: {row}")
+    return row[0]
+
+
+def _parse_utc(value: object, label: str) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} が不正です。")
+    try:
+        parsed = datetime.strptime(value, _UTC_FORMAT)
+    except ValueError as error:
+        raise ValueError(f"{label} が UTC 形式ではありません。") from error
+    if parsed.strftime(_UTC_FORMAT) != value:
+        raise ValueError(f"{label} が UTC 形式ではありません。")
+    return parsed
+
+
+def _validate_date(value: object, label: str) -> date:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} が不正です。")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(f"{label} が YYYY-MM-DD 形式ではありません。") from error
+    if parsed.isoformat() != value:
+        raise ValueError(f"{label} が YYYY-MM-DD 形式ではありません。")
+    return parsed
+
+
+def _validate_field_value(input_type: str, value: object, field_id: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"日誌欄の値が文字列ではありません: {field_id}")
+    if input_type == "time" and _TIME.fullmatch(value) is None:
+        raise ValueError(f"日誌の時刻欄が不正です: {field_id}")
+    if input_type == "number":
+        if _DECIMAL.fullmatch(value) is None:
+            raise ValueError(f"日誌の数値欄が plain decimal ではありません: {field_id}")
+        if value.startswith("-") and value[1:].replace(".", "").strip("0") == "":
+            raise ValueError(f"日誌の数値欄に負のゼロがあります: {field_id}")
+
+
+def _validate_rows(connection: sqlite3.Connection) -> None:
+    journals = {
+        str(row[0]): row
+        for row in connection.execute(
+            "SELECT journal_id, business_date, revision, content_hash, content_hash_version "
+            "FROM journals"
+        )
+    }
+    for journal_id, row in journals.items():
+        _validate_date(row[1], "日誌の業務日")
+        if not is_content_hash(row[3]) or row[4] != 1:
+            raise ValueError(f"日誌の内容ハッシュが不正です: {journal_id}")
+        revisions = connection.execute(
+            "SELECT revision, content_hash, content_hash_version FROM journal_revisions "
+            "WHERE journal_id = ? ORDER BY revision",
+            (journal_id,),
+        ).fetchall()
+        if [item[0] for item in revisions] != list(range(1, int(row[2]) + 1)):
+            raise ValueError(f"日誌の版履歴が連続していません: {journal_id}")
+        if not revisions or (revisions[-1][1], revisions[-1][2]) != (row[3], row[4]):
+            raise ValueError(f"日誌の最新版と履歴が一致しません: {journal_id}")
+        for revision in revisions:
+            if not is_content_hash(revision[1]) or revision[2] != 1:
+                raise ValueError(f"日誌の版履歴ハッシュが不正です: {journal_id}")
+
+    for row in connection.execute(
+        "SELECT journal_id, field_id, input_type, value FROM journal_fields"
+    ):
+        _validate_field_value(str(row[2]), row[3], str(row[1]))
+
+    for row in connection.execute("SELECT incident_id, starts_at, ends_at FROM incidents"):
+        start = _parse_utc(row[1], "個別対応事項の開始日時")
+        end = _parse_utc(row[2], "個別対応事項の終了日時")
+        if start >= end or end - start > timedelta(days=31):
+            raise ValueError(f"個別対応事項の期間が不正です: {row[0]}")
+        if (
+            connection.execute(
+                "SELECT 1 FROM incident_staff WHERE incident_id = ? LIMIT 1", (row[0],)
+            ).fetchone()
+            is None
+        ):
+            raise ValueError(f"個別対応事項の担当者がありません: {row[0]}")
+
+    for row in connection.execute(
+        "SELECT note_id, due_date, state, content_version FROM handover_notes"
+    ):
+        if row[1] is not None:
+            _validate_date(row[1], "申し送り期限")
+        if (
+            connection.execute(
+                "SELECT 1 FROM handover_note_reads "
+                "WHERE note_id = ? AND read_content_version > ? LIMIT 1",
+                (row[0], row[3]),
+            ).fetchone()
+            is not None
+        ):
+            raise ValueError(f"申し送りの既読版が不正です: {row[0]}")
+        history = connection.execute(
+            "SELECT revision FROM handover_note_history WHERE note_id = ? ORDER BY revision",
+            (row[0],),
+        ).fetchall()
+        if history and [item[0] for item in history] != list(range(1, len(history) + 1)):
+            raise ValueError(f"申し送りの変更履歴が連続していません: {row[0]}")
+
+    if connection.execute("SELECT 1 FROM incident_photos LIMIT 1").fetchone() is not None:
+        raise ValueError("写真を含む業務日誌 DB は現バージョンでは検査できません。")
+
+
+def validate_database(path: Path) -> None:
+    with closing(connect_readonly(path)) as connection:
+        version = _read_schema_version(connection)
+        if version != SCHEMA_VERSION:
+            raise ValueError(f"業務日誌 DB のスキーマ版が未対応です: {version}")
+        validate_schema(connection)
+        _validate_rows(connection)
+
+
+def _common_reference_values(common_path: Path) -> tuple[set[str], set[str], ZoneInfo]:
+    uri = f"{common_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        staff_ids = {str(row[0]) for row in connection.execute("SELECT staff_id FROM staff")}
+        client_ids = {str(row[0]) for row in connection.execute("SELECT client_id FROM clients")}
+        timezone_row = connection.execute(
+            "SELECT timezone FROM common_settings WHERE singleton = 1"
+        ).fetchone()
+    if timezone_row is None:
+        raise ValueError("共通 DB の業務タイムゾーンがありません。")
+    try:
+        timezone = ZoneInfo(str(timezone_row[0]))
+    except (ValueError, ZoneInfoNotFoundError) as error:
+        raise ValueError("共通 DB の業務タイムゾーンが不正です。") from error
+    return staff_ids, client_ids, timezone
+
+
+def _used_ids(connection: sqlite3.Connection, query: str) -> set[str]:
+    return {str(row[0]) for row in connection.execute(query) if row[0] is not None}
+
+
+def _journal_content(
+    connection: sqlite3.Connection, journal_id: str, business_date: date, timezone: ZoneInfo
+) -> dict[str, object]:
+    start, end = local_date_utc_range(business_date, timezone)
+    start_text, end_text = start.strftime(_UTC_FORMAT), end.strftime(_UTC_FORMAT)
+    fields = [
+        {
+            "label": str(row[0]),
+            "input_type": str(row[1]),
+            "display_order": int(row[2]),
+            "value": row[3],
+            "note": row[4],
+        }
+        for row in connection.execute(
+            "SELECT label, input_type, display_order, value, note FROM journal_fields "
+            "WHERE journal_id = ? ORDER BY display_order",
+            (journal_id,),
+        )
+    ]
+    client_row = connection.execute(
+        "SELECT client_id FROM journals WHERE journal_id = ?", (journal_id,)
+    ).fetchone()
+    if client_row is None:
+        raise ValueError(f"日誌が見つかりません: {journal_id}")
+    incidents: list[dict[str, object]] = []
+    for row in connection.execute(
+        "SELECT incident_id, starts_at, ends_at, content, created_order FROM incidents "
+        "WHERE client_id = ? AND starts_at < ? AND ends_at > ? "
+        "ORDER BY starts_at, created_order",
+        (client_row[0], end_text, start_text),
+    ):
+        staff = [
+            str(staff_row[0])
+            for staff_row in connection.execute(
+                "SELECT staff_name FROM incident_staff WHERE incident_id = ? "
+                "ORDER BY display_order",
+                (row[0],),
+            )
+        ]
+        incidents.append(
+            {
+                "starts_at": str(row[1]),
+                "ends_at": str(row[2]),
+                "content": str(row[3]),
+                "staff_names": staff,
+            }
+        )
+    return {"business_date": business_date.isoformat(), "fields": fields, "incidents": incidents}
+
+
+def validate_against_common(work_log_path: Path, common_path: Path) -> None:
+    validate_database(work_log_path)
+    staff_ids, client_ids, timezone = _common_reference_values(common_path)
+    with closing(connect_readonly(work_log_path)) as connection:
+        client_queries = (
+            "SELECT client_id FROM client_template_fields",
+            "SELECT client_id FROM journals",
+            "SELECT client_id FROM incidents",
+        )
+        referenced_clients: set[str] = set()
+        for query in client_queries:
+            referenced_clients.update(_used_ids(connection, query))
+        if missing := referenced_clients - client_ids:
+            raise ValueError(
+                f"業務日誌が存在しないクライアントを参照しています: {sorted(missing)[0]}"
+            )
+
+        staff_queries = (
+            "SELECT updated_by_staff_id FROM journals",
+            "SELECT saved_by_staff_id FROM journal_revisions",
+            "SELECT saved_by_staff_id FROM incidents",
+            "SELECT staff_id FROM incident_staff",
+            "SELECT created_by_staff_id FROM handover_notes",
+            "SELECT completed_by_staff_id FROM handover_notes",
+            "SELECT deleted_by_staff_id FROM handover_notes",
+            "SELECT changed_by_staff_id FROM handover_note_history",
+            "SELECT staff_id FROM handover_note_reads",
+        )
+        referenced_staff: set[str] = set()
+        for query in staff_queries:
+            referenced_staff.update(_used_ids(connection, query))
+        if missing := referenced_staff - staff_ids:
+            raise ValueError(f"業務日誌が存在しない担当者を参照しています: {sorted(missing)[0]}")
+
+        for journal_id, date_text, content_hash in connection.execute(
+            "SELECT journal_id, business_date, content_hash FROM journals"
+        ):
+            business_date = _validate_date(date_text, "日誌の業務日")
+            content = _journal_content(connection, str(journal_id), business_date, timezone)
+            if calculate_content_hash(content) != content_hash:
+                raise ValueError(f"日誌の内容ハッシュを再計算できません: {journal_id}")

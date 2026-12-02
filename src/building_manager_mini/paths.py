@@ -26,6 +26,7 @@ class AppPaths:
     meter_reading_dir: Path
     db_path: Path
     work_log_db_path: Path
+    work_log_dir: Path
     backup_root: Path
     backup_dir: Path
     safety_backup_root: Path
@@ -46,6 +47,7 @@ class AppPaths:
             meter_reading_dir=root / "meter_reading",
             db_path=root / "meter_reading" / "meter_reading.db",
             work_log_db_path=root / "work_log" / "work_log.db",
+            work_log_dir=root / "work_log",
             backup_root=backup_root,
             backup_dir=backup_root / "meter_reading",
             safety_backup_root=backup_root / "safety",
@@ -128,6 +130,7 @@ def ensure_dirs(paths: AppPaths) -> None:
     for directory in (
         paths.data_dir,
         paths.meter_reading_dir,
+        paths.work_log_dir,
         paths.backup_root,
         paths.backup_dir,
         paths.log_dir,

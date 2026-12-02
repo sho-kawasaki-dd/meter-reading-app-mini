@@ -99,6 +99,10 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/building_manager_mini/db/schema_v1.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
+    assert "src/work_log_mini/db/schema.sql" in snapshot
+    assert "_internal/work_log_mini/db/schema.sql" in builder.read_allowlist(
+        builder.BUNDLE_ALLOWLIST
+    )
     assert "src/meter_reading_mini/db/schema_v4.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v5.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v6.sql" in snapshot

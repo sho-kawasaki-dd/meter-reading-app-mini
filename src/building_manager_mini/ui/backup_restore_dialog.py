@@ -57,6 +57,7 @@ class BackupRestoreDialog(QDialog):
         *,
         request_restore: Callable[[RestoreSession], None],
         restore_only_reason: str | None = None,
+        restore_only_required_database_ids: frozenset[str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -64,11 +65,12 @@ class BackupRestoreDialog(QDialog):
         self._request_restore = request_restore
         self._session: BackupRestoreSession | None = None
         self._restore_only = restore_only_reason is not None
+        self._restore_only_required_database_ids = restore_only_required_database_ids
         self.setWindowTitle("バックアップ・復元")
         self.resize(760, 580)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("共通設定 DB と検針 DB のバックアップ・復元を行います。"))
+        layout.addWidget(QLabel("共通設定 DB と登録アプリ DB のバックアップ・復元を行います。"))
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
         if restore_only_reason is not None:
@@ -144,6 +146,8 @@ class BackupRestoreDialog(QDialog):
             QApplication.restoreOverrideCursor()
 
     def _save_backup(self) -> None:
+        if self._restore_only:
+            raise BackupBundleError("DB 異常時はバックアップを作成できません。")
         default_path = self._service.backup_root / self._service.default_backup_filename()
         selected, _ = QFileDialog.getSaveFileName(
             self,
@@ -192,7 +196,13 @@ class BackupRestoreDialog(QDialog):
         if not source_text:
             raise BackupBundleError("復元元の ZIP または旧検針 DB を選択してください。")
         source = Path(source_text)
-        if classify_restore_source(source) == "legacy_database":
+        source_kind = classify_restore_source(source)
+        if self._restore_only and source_kind == "legacy_database":
+            raise BackupBundleError(
+                "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
+                "完全なバックアップ ZIP のみ復元できます。"
+            )
+        if source_kind == "legacy_database":
             wizard = LegacyRestoreDialog(
                 self._service,
                 source,
@@ -206,6 +216,16 @@ class BackupRestoreDialog(QDialog):
             session = self._service.prepare_restore(source)
         finally:
             self._set_busy(False)
+        if self._restore_only and (
+            self._restore_only_required_database_ids is None
+            or set(session.preview.replacement_database_ids)
+            != set(self._restore_only_required_database_ids)
+        ):
+            self._service.discard_preview(session)
+            raise BackupBundleError(
+                "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
+                "完全なバックアップ ZIP のみ復元できます。"
+            )
         self._session = session
         preview = session.preview
         rows: list[str] = [
