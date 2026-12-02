@@ -57,9 +57,11 @@ from building_manager_mini.startup import (
     StartupLockUnavailable,
     acquire_startup_locks,
     initialize_shared_startup,
+    migrate_common_database_v1,
     recover_pending_at_startup,
     register_backup_databases,
     register_recovery_databases,
+    validate_common_migration_rollback,
     validate_recovery_databases,
 )
 from building_manager_mini.ui.application_host import (
@@ -381,13 +383,40 @@ def run_host(
                         resolved_paths, application_databases
                     )
 
+                    def collect_registered_backup_databases() -> dict[str, BackupDatabase]:
+                        application_backup_databases: dict[str, BackupDatabase] = {}
+                        for item in registrations:
+                            registered = item.backup_databases(resolved_paths.data_dir)
+                            overlap = set(application_backup_databases) & set(registered)
+                            if overlap:
+                                raise ValueError(
+                                    f"バックアップ対象 DB の識別名が重複しています: "
+                                    f"{sorted(overlap)[0]}"
+                                )
+                            application_backup_databases.update(registered)
+                        return register_backup_databases(
+                            resolved_paths, application_backup_databases
+                        )
+
                     def recover_interrupted_operation() -> None:
+                        def validate_common_migration() -> None:
+                            validate_common_migration_rollback(
+                                resolved_paths,
+                                recovery_databases,
+                                collect_registered_backup_databases(),
+                            )
+
                         if deps.recovery_handler is None:
-                            recover_pending_at_startup(resolved_paths, recovery_databases)
+                            recover_pending_at_startup(
+                                resolved_paths,
+                                recovery_databases,
+                                validate_common_migration=validate_common_migration,
+                            )
                         else:
                             recover_pending_at_startup(
                                 resolved_paths,
                                 recovery_databases,
+                                validate_common_migration=validate_common_migration,
                                 recovery_handler=deps.recovery_handler,
                             )
 
@@ -447,8 +476,23 @@ def run_host(
                             ]
                         )
 
+                    def migrate_common_database_if_needed() -> None:
+                        backup_databases = collect_registered_backup_databases()
+
+                        migrate_common_database_v1(
+                            resolved_paths,
+                            recovery_databases,
+                            backup_databases,
+                            app_version=deps.app_version or version("building-manager-mini"),
+                            validate_set=lambda: validate_recovery_databases(recovery_databases),
+                            validate_rollback_set=lambda: validate_common_migration_rollback(
+                                resolved_paths, recovery_databases, backup_databases
+                            ),
+                        )
+
                     def open_common_settings() -> None:
                         try:
+                            migrate_common_database_if_needed()
                             with open_settings_service(
                                 resolved_paths, legacy_database_path, registrations
                             ) as service:
@@ -471,6 +515,7 @@ def run_host(
                         restore_only_reason: str | None = None
                         if prepare_databases:
                             try:
+                                migrate_common_database_if_needed()
                                 for registration in registrations:
                                     registration.prepare_common_settings(
                                         resolved_paths, legacy_database_path
@@ -576,6 +621,7 @@ def run_host(
                             registration = registrations_by_id[application_id]
                         except KeyError as error:
                             raise LookupError(f"未登録のアプリです: {application_id}") from error
+                        migrate_common_database_if_needed()
                         runtime = runtimes.get(application_id)
                         shutdown_runtime_callback: Callable[[], None] | None = None
                         if runtime is None:

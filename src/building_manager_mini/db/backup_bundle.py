@@ -34,7 +34,8 @@ from building_manager_mini.core.backup_bundle import (
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 from building_manager_mini.db.migrations import (
     SCHEMA_VERSION,
-    open_database_readonly,
+    migrate_schema,
+    validate_supported_schema,
 )
 
 _SIDECARS = ("-wal", "-shm", "-journal")
@@ -50,13 +51,18 @@ def common_backup_database(path: Path) -> BackupDatabase:
             return _user_version(connection)
 
     def migrate_candidate(candidate: Path) -> None:
-        version = read_schema_version(candidate)
-        if version != SCHEMA_VERSION:
-            raise ValueError(f"共通 DB のスキーマ版 {version} は復元に対応していません。")
+        with closing(sqlite3.connect(candidate, autocommit=True)) as connection:
+            row = connection.execute("PRAGMA user_version").fetchone()
+            version = None if row is None else row[0]
+            if type(version) is not int or version not in {1, SCHEMA_VERSION}:
+                raise ValueError(f"共通 DB のスキーマ版 {version} は復元に対応していません。")
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            migrate_schema(connection)
 
     def validate_candidate(candidate: Path) -> None:
-        with closing(open_database_readonly(candidate)):
-            pass
+        with closing(_open_readonly(candidate)) as connection:
+            validate_supported_schema(connection)
 
     return BackupDatabase(
         path=path,

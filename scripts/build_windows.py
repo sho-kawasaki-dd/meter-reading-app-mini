@@ -52,6 +52,7 @@ REQUIRED_FILES = (
     APP_ENTRY_POINTS,
     APP_METADATA,
     INTERNAL / "building_manager_mini" / "db" / "schema.sql",
+    INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql",
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -134,6 +135,9 @@ def _validate_distribution(directory: Path) -> None:
     common_schema = directory / INTERNAL / "building_manager_mini" / "db" / "schema.sql"
     if common_schema.read_bytes() != (COMMON_PACKAGE / "db" / "schema.sql").read_bytes():
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {common_schema}")
+    common_schema_v1 = directory / INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql"
+    if common_schema_v1.read_bytes() != (COMMON_PACKAGE / "db" / "schema_v1.sql").read_bytes():
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {common_schema_v1}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

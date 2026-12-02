@@ -343,3 +343,33 @@ def test_startup_checks_migration_records_in_wal_without_creating_shm(tmp_path: 
         prepare_common_database(paths, None, meter_requires_migration=_unexpected_meter_inspection)
     assert {path: path.read_bytes() for path in paths.common_db_path.parent.iterdir()} == before
     assert not paths.db_path.exists()
+
+
+def test_startup_marks_common_v1_for_migration_and_rejects_future_versions(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.common_db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        for statement in migrations._statements(migrations._schema_ddl(1)):
+            conn.execute(statement)
+        conn.execute("INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')")
+        conn.execute("PRAGMA user_version = 1")
+
+    assert (
+        inspect_startup_databases(
+            paths, None, meter_requires_migration=_unexpected_meter_inspection
+        )
+        == StartupDatabaseState.COMMON_MIGRATION_REQUIRED
+    )
+    before = paths.common_db_path.read_bytes()
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        conn.execute("PRAGMA user_version = 3")
+
+    unsupported = paths.common_db_path.read_bytes()
+    with pytest.raises(StartupDatabaseError, match="未対応"):
+        inspect_startup_databases(
+            paths, None, meter_requires_migration=_unexpected_meter_inspection
+        )
+    assert paths.common_db_path.read_bytes() == unsupported
+    assert before != unsupported

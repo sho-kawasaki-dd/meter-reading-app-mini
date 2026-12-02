@@ -7,22 +7,34 @@ from contextlib import closing
 from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 from building_manager_mini.core.application_contracts import (
     BackupDatabase,
     validate_backup_databases,
 )
+from building_manager_mini.core.backup_bundle import COMMON_DATABASE_ID
 from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.core.timeutil import utc_now
 from building_manager_mini.db.backup_bundle import common_backup_database
+from building_manager_mini.db.backup_bundle_recovery import (
+    copy_database,
+    create_verified_automatic_backup,
+)
 from building_manager_mini.db.migrations import (
     SQLITE_SIDECARS,
     create_database,
     inspect_database_readonly,
-    open_database_readonly,
+    migrate_schema,
     validate_schema,
+    validate_supported_schema,
 )
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
+    complete_operation,
+    mark_operation_applying,
+    pending_operation_kind,
+    prepare_operation,
     recover_pending,
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
@@ -76,6 +88,7 @@ class StartupDatabaseState(Enum):
     NEW = auto()
     COMMON_ONLY = auto()
     READY = auto()
+    COMMON_MIGRATION_REQUIRED = auto()
     LEGACY_AT_CURRENT_PATH = auto()
     LEGACY_AT_OLD_PATH = auto()
 
@@ -113,6 +126,13 @@ def inspect_startup_databases(
 ) -> StartupDatabaseState:
     try:
         common_present = _database_present(paths.common_db_path)
+        common_version: int | None = None
+        if common_present:
+            with inspect_database_readonly(paths.common_db_path) as conn:
+                common_version = validate_supported_schema(conn)
+            if common_version == 1:
+                return StartupDatabaseState.COMMON_MIGRATION_REQUIRED
+
         if _database_present(paths.db_path):
             if meter_requires_migration(paths.db_path):
                 if not common_present:
@@ -126,8 +146,6 @@ def inspect_startup_databases(
                     "移行済みの検針 DB がありますが、共通 DB がありません: "
                     f"{paths.common_db_path}\n" + _RECOVERY_GUIDANCE
                 )
-            with inspect_database_readonly(paths.common_db_path) as conn:
-                validate_schema(conn)
             return StartupDatabaseState.READY
 
         if legacy_database_path is not None and _database_present(legacy_database_path):
@@ -147,7 +165,6 @@ def inspect_startup_databases(
         if not common_present:
             return StartupDatabaseState.NEW
         with inspect_database_readonly(paths.common_db_path) as conn:
-            validate_schema(conn)
             if SQLiteSettingsRepository(conn).has_staff_migration("meter-reading"):
                 raise StartupDatabaseError(
                     f"検針の担当者移行記録がありますが、検針 DB がありません: {paths.db_path}\n"
@@ -168,17 +185,113 @@ class InitialMigrationHandler(Protocol):
     def __call__(self, state: StartupDatabaseState, /) -> None: ...
 
 
+def migrate_common_database_v1(
+    paths: AppPaths,
+    recovery_databases: Mapping[str, RegisteredDatabase],
+    backup_databases: Mapping[str, BackupDatabase],
+    *,
+    app_version: str,
+    validate_set: Callable[[], None],
+    validate_rollback_set: Callable[[], None],
+) -> bool:
+    """共通 DB v1 を全登録 DB の保全・自動 ZIP 確定後に v2 へ移行する。"""
+    operation_prepared = False
+    try:
+        if not _database_present(paths.common_db_path):
+            return False
+        with inspect_database_readonly(paths.common_db_path) as conn:
+            if validate_supported_schema(conn) != 1:
+                return False
+
+        operation_id = uuid4().hex
+
+        def create_backup(snapshots: Mapping[str, Path]) -> Path | None:
+            return create_verified_automatic_backup(
+                snapshots,
+                backup_databases,
+                paths.backup_root,
+                paths.data_dir,
+                operation_id=operation_id,
+                app_version=app_version,
+                now=utc_now,
+                skip=lambda _snapshots: False,
+            )
+
+        prepare_operation(
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            recovery_databases,
+            [COMMON_DATABASE_ID],
+            operation_id=operation_id,
+            operation_kind="common_migration",
+            copy_database=copy_database,
+            create_and_verify_backup=create_backup,
+        )
+        operation_prepared = True
+        mark_operation_applying(
+            paths.recovery_pending_path, paths.safety_backup_root, recovery_databases
+        )
+        with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            migrate_schema(conn)
+
+        def validate_completed_set() -> None:
+            validate_common_migration_complete(paths, recovery_databases, backup_databases)
+            validate_set()
+
+        if not complete_operation(
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            recovery_databases,
+            validate_set=validate_completed_set,
+        ):
+            raise StartupDatabaseError("共通 DB v1 移行の中断記録が完了前に失われました。")
+        return True
+    except Exception as error:
+        try:
+            if operation_prepared and Path(paths.recovery_pending_path).exists():
+                recover_pending(
+                    paths.recovery_pending_path,
+                    paths.safety_backup_root,
+                    recovery_databases,
+                    validate_set=validate_rollback_set,
+                )
+        except Exception as recovery_error:
+            raise StartupDatabaseError(
+                "共通 DB の移行に失敗し、移行前の状態へ復旧できませんでした。"
+                f"\n中断記録: {paths.recovery_pending_path}\n"
+                f"安全保全先: {paths.safety_backup_root}\n{recovery_error}"
+            ) from error
+        raise StartupDatabaseError(
+            "共通 DB v1 から v2 への移行を完了できませんでした。"
+            "移行前の DB 状態へ戻しました。"
+            f"\n自動保全 ZIP: {paths.backup_root}\n{error}"
+        ) from error
+
+
 def prepare_common_database(
     paths: AppPaths,
     legacy_database_path: Path | None,
     *,
     meter_requires_migration: Callable[[Path], bool],
     initial_migration: InitialMigrationHandler | None = None,
+    common_migration: Callable[[], None] | None = None,
 ) -> None:
     """全体ロック取得・中断復旧後に、状態に応じて共通 DB の準備と初回移行を行う。"""
     state = inspect_startup_databases(
         paths, legacy_database_path, meter_requires_migration=meter_requires_migration
     )
+    if state == StartupDatabaseState.COMMON_MIGRATION_REQUIRED:
+        if common_migration is None:
+            raise StartupDatabaseError(
+                "共通 DB v1 の移行が必要ですが、全登録 DB を保全する移行処理がありません。"
+                "\nDB は変更していません。"
+            )
+        common_migration()
+        state = inspect_startup_databases(
+            paths, legacy_database_path, meter_requires_migration=meter_requires_migration
+        )
     if state in (
         StartupDatabaseState.LEGACY_AT_CURRENT_PATH,
         StartupDatabaseState.LEGACY_AT_OLD_PATH,
@@ -261,6 +374,45 @@ def register_backup_databases(
     }
 
 
+def validate_common_migration_rollback(
+    paths: AppPaths,
+    recovery_databases: Mapping[str, RegisteredDatabase],
+    backup_databases: Mapping[str, BackupDatabase],
+) -> None:
+    """共通 DB v1 への巻き戻し時に旧版と全登録 DB 組を検査する。"""
+    common = recovery_databases.get(COMMON_DATABASE_ID)
+    if common is None or common.path != paths.common_db_path:
+        raise ValueError("共通 DB の復旧登録が不正です。")
+    for database in recovery_databases.values():
+        if _database_present(database.path):
+            database.validate(database.path)
+    with inspect_database_readonly(paths.common_db_path) as conn:
+        if validate_supported_schema(conn) != 1:
+            raise ValueError("共通 DB の巻き戻し結果が v1 ではありません。")
+
+    for identifier, database in backup_databases.items():
+        if identifier == COMMON_DATABASE_ID or not _database_present(database.path):
+            continue
+        database.validate_candidate(database.path)
+        database.validate_against_common(database.path, paths.common_db_path)
+
+
+def validate_common_migration_complete(
+    paths: AppPaths,
+    recovery_databases: Mapping[str, RegisteredDatabase],
+    backup_databases: Mapping[str, BackupDatabase],
+) -> None:
+    """共通 DB v2 と各登録アプリ DB のスキーマ・DB 間参照を検査する。"""
+    validate_recovery_databases(recovery_databases)
+    with inspect_database_readonly(paths.common_db_path) as conn:
+        validate_schema(conn)
+    for identifier, database in backup_databases.items():
+        if identifier == COMMON_DATABASE_ID or not _database_present(database.path):
+            continue
+        database.validate_candidate(database.path)
+        database.validate_against_common(database.path, paths.common_db_path)
+
+
 def validate_recovery_databases(databases: Mapping[str, RegisteredDatabase]) -> None:
     for database in databases.values():
         try:
@@ -270,19 +422,37 @@ def validate_recovery_databases(databases: Mapping[str, RegisteredDatabase]) -> 
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"DB が通常の単独ファイルではありません: {database.path}")
         database.validate(database.path)
+    common = databases.get("common")
+    if common is not None and _database_present(common.path):
+        with inspect_database_readonly(common.path) as conn:
+            validate_schema(conn)
 
 
 def recover_pending_at_startup(
     paths: AppPaths,
     databases: Mapping[str, RegisteredDatabase],
     *,
+    validate_common_migration: Callable[[], None] | None = None,
     recovery_handler: RecoveryHandler = recover_pending,
 ) -> bool:
+    def validate_set() -> None:
+        try:
+            operation_kind = pending_operation_kind(paths.recovery_pending_path)
+        except FileNotFoundError:
+            validate_recovery_databases(databases)
+            return
+        if operation_kind == "common_migration":
+            if validate_common_migration is None:
+                raise ValueError("共通 DB v1 移行の復旧検査が登録されていません。")
+            validate_common_migration()
+            return
+        validate_recovery_databases(databases)
+
     return recovery_handler(
         paths.recovery_pending_path,
         paths.safety_backup_root,
         databases,
-        validate_set=lambda: validate_recovery_databases(databases),
+        validate_set=validate_set,
     )
 
 
@@ -301,5 +471,5 @@ def initialize_shared_startup(
 
 
 def _validate_common_database(path: Path) -> None:
-    with closing(open_database_readonly(path)):
-        pass
+    with inspect_database_readonly(path) as conn:
+        validate_supported_schema(conn)

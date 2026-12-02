@@ -14,7 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from building_manager_mini.core.sender_address import normalize_sender_address
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MIN_SUPPORTED_SCHEMA_VERSION = 1
 DEFAULT_TIMEZONE = "Asia/Tokyo"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
@@ -23,8 +24,11 @@ class CommonSchemaError(CommonSettingsError):
     pass
 
 
-def _schema_ddl() -> str:
-    return files("building_manager_mini.db").joinpath("schema.sql").read_text(encoding="utf-8")
+def _schema_ddl(version: int = SCHEMA_VERSION) -> str:
+    if version not in {1, SCHEMA_VERSION}:
+        raise CommonSchemaError(f"共通 DB のスキーマ版が未対応です: {version}")
+    name = "schema.sql" if version == SCHEMA_VERSION else f"schema_v{version}.sql"
+    return files("building_manager_mini.db").joinpath(name).read_text(encoding="utf-8")
 
 
 def _statements(ddl: str) -> list[str]:
@@ -50,21 +54,43 @@ def _schema_objects(conn: sqlite3.Connection) -> list[tuple[str, str, str, str]]
     ]
 
 
-def _expected_schema() -> list[tuple[str, str, str, str]]:
+def _expected_schema(version: int) -> list[tuple[str, str, str, str]]:
     conn = sqlite3.connect(":memory:", autocommit=True)
     try:
-        for statement in _statements(_schema_ddl()):
+        for statement in _statements(_schema_ddl(version)):
             conn.execute(statement)
         return _schema_objects(conn)
     finally:
         conn.close()
 
 
-def validate_schema(conn: sqlite3.Connection) -> None:
-    version = conn.execute("PRAGMA user_version").fetchone()
-    if version is None or version[0] != SCHEMA_VERSION:
-        raise CommonSchemaError(f"共通 DB のスキーマ版が未対応です: {version}")
-    if _schema_objects(conn) != _expected_schema():
+SCHEMA_SPECS = {
+    version: _expected_schema(version)
+    for version in range(MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION + 1)
+}
+
+
+def _migration_steps() -> dict[int, list[str]]:
+    source = _statements(_schema_ddl(MIN_SUPPORTED_SCHEMA_VERSION))
+    target = _statements(_schema_ddl(SCHEMA_VERSION))
+    if target[: len(source)] != source or len(target) == len(source):
+        raise CommonSchemaError("共通 DB の v2 スキーマに v1 からの移行差分がありません。")
+    return {SCHEMA_VERSION: target[len(source) :]}
+
+
+MIGRATION_STEPS = _migration_steps()
+
+
+def validate_schema_version(conn: sqlite3.Connection, expected_version: int) -> None:
+    row = conn.execute("PRAGMA user_version").fetchone()
+    if row is None or type(row[0]) is not int or row[0] not in SCHEMA_SPECS:
+        raise CommonSchemaError(f"共通 DB のスキーマ版が未対応です: {row}")
+    actual_version = row[0]
+    if actual_version != expected_version:
+        raise CommonSchemaError(
+            f"共通 DB のスキーマ版が一致しません: 期待={expected_version}、実際={actual_version}"
+        )
+    if _schema_objects(conn) != SCHEMA_SPECS[actual_version]:
         raise CommonSchemaError("共通 DB のスキーマが版の定義と一致しません。")
     if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
         raise CommonSchemaError("共通 DB の整合性検査に失敗しました。")
@@ -85,6 +111,52 @@ def validate_schema(conn: sqlite3.Connection) -> None:
                 raise ValueError("差出人アドレスが正規化されていません。")
         except ValueError as error:
             raise CommonSchemaError("共通 DB の差出人アドレスが不正です。") from error
+    if actual_version >= 2:
+        for (name,) in conn.execute("SELECT display_name FROM clients"):
+            if not name.strip() or name.strip() != name:
+                raise CommonSchemaError("共通 DB のクライアント名が不正です。")
+
+
+def validate_supported_schema(conn: sqlite3.Connection) -> int:
+    version = conn.execute("PRAGMA user_version").fetchone()
+    if version is None or type(version[0]) is not int:
+        raise CommonSchemaError(f"共通 DB のスキーマ版が不正です: {version}")
+    validate_schema_version(conn, version[0])
+    return version[0]
+
+
+def validate_schema(conn: sqlite3.Connection) -> None:
+    validate_schema_version(conn, SCHEMA_VERSION)
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        raise CommonSchemaError("共通 DB の移行はトランザクション外で開始してください。")
+    row = conn.execute("PRAGMA user_version").fetchone()
+    if row is None or type(row[0]) is not int:
+        raise CommonSchemaError(f"共通 DB のスキーマ版が不正です: {row}")
+    current_version = row[0]
+    if current_version == SCHEMA_VERSION:
+        validate_schema(conn)
+        return
+    if current_version != 1:
+        raise CommonSchemaError(f"共通 DB のスキーマ版が未対応です: {current_version}")
+
+    validate_schema_version(conn, current_version)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone() != (current_version,):
+            raise CommonSchemaError("共通 DB のスキーマ版が移行中に変更されました。")
+        for target_version in range(current_version + 1, SCHEMA_VERSION + 1):
+            for statement in MIGRATION_STEPS[target_version]:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {target_version}")
+            validate_schema_version(conn, target_version)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
@@ -100,7 +172,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     try:
         if conn.execute("PRAGMA user_version").fetchone() != (0,) or _schema_objects(conn):
             raise CommonSchemaError("版が未設定の共通 DB に既存のスキーマがあります。")
-        for statement in _statements(_schema_ddl()):
+        for statement in _statements(_schema_ddl(SCHEMA_VERSION)):
             conn.execute(statement)
         conn.execute(
             "INSERT INTO common_settings (singleton, timezone) VALUES (1, ?)",

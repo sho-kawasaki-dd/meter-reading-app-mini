@@ -84,6 +84,7 @@ _internal/base_library.zip
 _internal/building_manager_mini-0.3.0.dist-info/METADATA
 _internal/building_manager_mini-0.3.0.dist-info/entry_points.txt
 _internal/building_manager_mini/db/schema.sql
+_internal/building_manager_mini/db/schema_v1.sql
 _internal/libcrypto-3-x64.dll
 _internal/libffi-8.dll
 _internal/libssl-3-x64.dll

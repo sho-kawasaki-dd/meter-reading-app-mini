@@ -29,3 +29,18 @@ CREATE TABLE common_settings (
     singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
     timezone TEXT NOT NULL CHECK (length(trim(timezone)) > 0)
 ) STRICT;
+
+CREATE TABLE clients (
+    client_id TEXT NOT NULL PRIMARY KEY CHECK (
+        length(client_id) = 36 AND substr(client_id, 9, 1) = '-' AND
+        substr(client_id, 14, 1) = '-' AND substr(client_id, 19, 1) = '-' AND
+        substr(client_id, 24, 1) = '-' AND
+        length(replace(client_id, '-', '')) = 32 AND
+        replace(client_id, '-', '') NOT GLOB '*[^0-9a-f]*'
+    ),
+    display_name TEXT NOT NULL UNIQUE CHECK (
+        length(trim(display_name)) > 0 AND trim(display_name) = display_name
+    ),
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1))
+) STRICT;

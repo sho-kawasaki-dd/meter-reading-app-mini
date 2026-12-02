@@ -7,12 +7,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from building_manager_mini.core.sender_address import normalize_sender_address
 from building_manager_mini.core.settings_contracts import (
+    Client,
     CommonSettingsError,
     SettingsRepository,
     Staff,
 )
 
 _DUPLICATE_STAFF_NAME = "担当者名が重複しています。別の氏名を指定してください。"
+_DUPLICATE_CLIENT_NAME = "クライアント名が重複しています。別の名前を指定してください。"
 
 
 class SettingsService:
@@ -56,12 +58,53 @@ class SettingsService:
             self._repository.update_staff(staff)
         return staff
 
+    def list_clients(self, *, include_inactive: bool = False) -> list[Client]:
+        return self._repository.list_clients(include_inactive=include_inactive)
+
+    def get_client(self, client_id: str) -> Client | None:
+        return self._repository.get_client(_validate_id(client_id, label="クライアント ID"))
+
+    def create_client(self, display_name: str, *, display_order: int | None = None) -> Client:
+        name = _validate_client_name(display_name)
+        with self._transaction_factory():
+            clients = self._repository.list_clients(include_inactive=True)
+            order = (
+                max((item.display_order for item in clients), default=-1) + 1
+                if display_order is None
+                else _validate_client_order(display_order)
+            )
+            client = Client(str(uuid4()), name, order, True)
+            self._check_unique_client_name(client)
+            self._repository.insert_client(client)
+        return client
+
+    def update_client(
+        self, client_id: str, display_name: str, *, display_order: int, is_active: bool
+    ) -> Client:
+        client = Client(
+            _validate_id(client_id, label="クライアント ID"),
+            _validate_client_name(display_name),
+            _validate_client_order(display_order),
+            _validate_active(is_active, "クライアント"),
+        )
+        with self._transaction_factory():
+            self._check_unique_client_name(client)
+            self._repository.update_client(client)
+        return client
+
     def _check_unique_name(self, staff: Staff) -> None:
         if any(
             item.display_name == staff.display_name and item.staff_id != staff.staff_id
             for item in self._repository.list_staff(include_inactive=True)
         ):
             raise CommonSettingsError(_DUPLICATE_STAFF_NAME)
+
+    def _check_unique_client_name(self, client: Client) -> None:
+        if any(
+            item.display_name == client.display_name and item.client_id != client.client_id
+            for item in self._repository.list_clients(include_inactive=True)
+        ):
+            raise CommonSettingsError(_DUPLICATE_CLIENT_NAME)
 
     def register_legacy_settings(
         self,
@@ -207,6 +250,27 @@ def _validate_name(value: str) -> str:
     if not name:
         raise CommonSettingsError("担当者名は必須です。")
     return name
+
+
+def _validate_client_name(value: str) -> str:
+    name = value.strip()
+    if not name:
+        raise CommonSettingsError("クライアント名は必須です。")
+    return name
+
+
+def _validate_client_order(value: int) -> int:
+    if type(value) is not int:
+        raise CommonSettingsError("クライアントの表示順は整数で指定してください。")
+    if not -(2**63) <= value < 2**63:
+        raise CommonSettingsError("クライアントの表示順が保存可能な範囲を超えています。")
+    return value
+
+
+def _validate_active(value: bool, label: str) -> bool:
+    if type(value) is not bool:
+        raise CommonSettingsError(f"{label}の有効状態が不正です。")
+    return value
 
 
 def _validate_address(value: str) -> str:

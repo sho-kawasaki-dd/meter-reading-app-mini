@@ -13,6 +13,10 @@ datas = [
         str(Path("building_manager_mini") / "db"),
     ),
     (
+        str(common_package / "db" / "schema_v1.sql"),
+        str(Path("building_manager_mini") / "db"),
+    ),
+    (
         str(package / "assets" / "meter-reading-mini.ico"),
         str(Path("meter_reading_mini") / "assets"),
     ),

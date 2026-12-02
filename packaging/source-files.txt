@@ -100,6 +100,7 @@ src/building_manager_mini/db/legacy_restore.py
 src/building_manager_mini/db/migrations.py
 src/building_manager_mini/db/recovery.py
 src/building_manager_mini/db/schema.sql
+src/building_manager_mini/db/schema_v1.sql
 src/building_manager_mini/db/settings_repository.py
 src/building_manager_mini/entrypoint.py
 src/building_manager_mini/installation_guard.py
