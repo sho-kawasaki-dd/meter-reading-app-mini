@@ -21,6 +21,7 @@ from building_manager_mini.db.migrations import (
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from building_manager_mini.entrypoint import load_registered_applications
 from building_manager_mini.paths import AppPaths
+from building_manager_mini.settings import load_ui_settings
 from building_manager_mini.settings_context import open_settings_service
 from building_manager_mini.startup import (
     StartupDatabaseError,
@@ -37,6 +38,7 @@ from work_log_mini.runtime import (
     has_business_date_dependencies,
     register_application,
 )
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 STAFF_ID = "00000000-0000-4000-8000-000000000002"
@@ -143,6 +145,29 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
         work_log_connections[0].execute("SELECT 1")
     with pytest.raises(RuntimeError, match="終了済み"):
         runtime.open_screen()
+
+
+def test_runtime_persists_last_saved_staff_in_work_log_settings(
+    tmp_path: Path, qapp: QApplication
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    runtime = register_application().create_runtime(
+        paths,
+        None,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = runtime.open_screen()
+    assert isinstance(page, WorkLogPage)
+    service = page._service
+
+    service.set_last_saved_staff_id(STAFF_ID)
+
+    assert load_ui_settings(paths.ui_settings_path).applications["work-log"] == {
+        "last_saved_staff_id": STAFF_ID
+    }
+    runtime.shutdown()
 
 
 def test_runtime_closes_common_connection_if_work_log_setup_fails(

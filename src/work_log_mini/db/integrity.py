@@ -8,7 +8,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from building_manager_mini.core.timeutil import local_date_utc_range
-from work_log_mini.core.content_hash import calculate_content_hash, is_content_hash
+from work_log_mini.core.content_hash import (
+    build_journal_content,
+    calculate_content_hash,
+    is_content_hash,
+)
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_VERSION, validate_schema
 
@@ -208,7 +212,7 @@ def _journal_content(
                 "staff_names": staff,
             }
         )
-    return {"business_date": business_date.isoformat(), "fields": fields, "incidents": incidents}
+    return build_journal_content(business_date.isoformat(), fields, incidents)
 
 
 def validate_against_common(work_log_path: Path, common_path: Path) -> None:

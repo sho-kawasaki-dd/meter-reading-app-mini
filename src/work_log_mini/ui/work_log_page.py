@@ -1,71 +1,434 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import logging
+from datetime import date
+
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QComboBox,
+    QDateEdit,
+    QFormLayout,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from work_log_mini.core.contracts import WorkLogPageService
+from work_log_mini.core.contracts import (
+    JournalFieldInput,
+    JournalFieldRecord,
+    JournalRecord,
+    WorkLogPageService,
+)
+from work_log_mini.core.errors import WorkLogError
+from work_log_mini.ui.template_dialog import TemplateEditorDialog
+
+logger = logging.getLogger(__name__)
+_CLIENT_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 1
+_JOURNAL_DATE_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
 class WorkLogPage(QWidget):
     def __init__(self, service: WorkLogPageService) -> None:
         super().__init__()
         self._service = service
+        self._journal: JournalRecord | None = None
+        self._baseline: dict[str, tuple[str | None, str | None]] = {}
+        self._value_edits: dict[str, QLineEdit | QPlainTextEdit] = {}
+        self._note_edits: dict[str, QPlainTextEdit] = {}
+        self._previous_client_id: str | None = None
+
         self.setWindowTitle("業務日誌")
         self.client_combo = QComboBox(self)
+        self.business_date_edit = QDateEdit(self)
+        self.business_date_edit.setCalendarPopup(True)
+        self.business_date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.list_start_date_edit = QDateEdit(self)
+        self.list_end_date_edit = QDateEdit(self)
+        for date_edit in (self.list_start_date_edit, self.list_end_date_edit):
+            date_edit.setCalendarPopup(True)
+            date_edit.setDisplayFormat("yyyy-MM-dd")
+            date_edit.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
+        self.list_start_date_edit.setDate(QDate(1, 1, 1))
+        self.list_end_date_edit.setDate(QDate(9999, 12, 31))
+        self.search_journals_button = QPushButton("期間で検索", self)
+        business_date = service.business_date_today()
+        self.business_date_edit.setDate(
+            QDate(business_date.year, business_date.month, business_date.day)
+        )
+        self.staff_combo = QComboBox(self)
+        self.open_button = QPushButton("表示・作成", self)
+        self.template_button = QPushButton("テンプレート設定", self)
+        self.save_button = QPushButton("保存", self)
         self.journal_list = QListWidget(self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
-        self.client_combo.currentIndexChanged.connect(self._reload_journals)
+
+        self.field_container = QWidget(self)
+        self.field_form = QFormLayout(self.field_container)
+        self.field_scroll = QScrollArea(self)
+        self.field_scroll.setWidgetResizable(True)
+        self.field_scroll.setWidget(self.field_container)
+
+        self.client_combo.currentIndexChanged.connect(self._client_changed)
+        self.business_date_edit.dateChanged.connect(self._business_date_changed)
+        self.search_journals_button.clicked.connect(self._refresh_journal_list)
+        self.open_button.clicked.connect(self._open_selected_date)
+        self.template_button.clicked.connect(self._edit_template)
+        self.save_button.clicked.connect(self._save_clicked)
+        self.journal_list.itemActivated.connect(self._open_listed_journal)
+
+        selectors = QHBoxLayout()
+        selectors.addWidget(QLabel("クライアント", self))
+        selectors.addWidget(self.client_combo, 1)
+        selectors.addWidget(QLabel("業務日", self))
+        selectors.addWidget(self.business_date_edit)
+        selectors.addWidget(self.open_button)
+
+        saver_layout = QHBoxLayout()
+        saver_layout.addWidget(QLabel("保存担当者 (値・備考は提出対象)", self))
+        saver_layout.addWidget(self.staff_combo)
+        saver_layout.addStretch(1)
+        saver_layout.addWidget(self.template_button)
+        saver_layout.addWidget(self.save_button)
+
+        journal_search = QHBoxLayout()
+        journal_search.addWidget(QLabel("業務日", self))
+        journal_search.addWidget(self.list_start_date_edit)
+        journal_search.addWidget(QLabel("〜", self))
+        journal_search.addWidget(self.list_end_date_edit)
+        journal_search.addWidget(self.search_journals_button)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("クライアント", self))
-        layout.addWidget(self.client_combo)
-        layout.addWidget(QLabel("業務日誌", self))
-        layout.addWidget(self.journal_list)
+        layout.addLayout(selectors)
+        layout.addLayout(saver_layout)
+        layout.addWidget(QLabel("日誌一覧", self))
+        layout.addLayout(journal_search)
+        layout.addWidget(self.journal_list, 1)
+        layout.addWidget(self.field_scroll, 2)
         layout.addWidget(self.status_label)
         self.reload()
 
     def reload(self) -> None:
+        selected_client_id = self.client_combo.currentData()
         clients = self._service.list_clients()
-        selected_id = self.client_combo.currentData()
         self.client_combo.blockSignals(True)
         self.client_combo.clear()
         for client in clients:
-            self.client_combo.addItem(client.display_name, client.client_id)
-        selected_index = self.client_combo.findData(selected_id)
-        if selected_index >= 0:
-            self.client_combo.setCurrentIndex(selected_index)
+            label = client.display_name if client.is_active else f"{client.display_name} (無効)"
+            self.client_combo.addItem(label, client.client_id)
+            index = self.client_combo.count() - 1
+            self.client_combo.setItemData(index, client.is_active, _CLIENT_ACTIVE_ROLE)
+        selected_index = self.client_combo.findData(selected_client_id)
+        if selected_index < 0 and self.client_combo.count():
+            selected_index = 0
+        self.client_combo.setCurrentIndex(selected_index)
         self.client_combo.blockSignals(False)
+        self._previous_client_id = self.client_combo.currentData()
+
+        selected_staff_id = self.staff_combo.currentData()
+        staff = self._service.list_staff()
+        self.staff_combo.clear()
+        for item in staff:
+            self.staff_combo.addItem(item.display_name, item.staff_id)
+        preferred_staff_id = self._service.get_last_saved_staff_id()
+        staff_index = self.staff_combo.findData(
+            selected_staff_id if selected_staff_id is not None else preferred_staff_id
+        )
+        self.staff_combo.setCurrentIndex(staff_index)
+
         if not clients:
+            self._clear_journal()
             self.client_combo.setEnabled(False)
-            self.journal_list.clear()
+            self.template_button.setEnabled(False)
+            self.open_button.setEnabled(False)
             self.status_label.setText(
                 "クライアントが登録されていません。共通設定から登録してください。"
             )
             return
         self.client_combo.setEnabled(True)
-        self._reload_journals()
+        self.open_button.setEnabled(True)
+        self._refresh_client_view()
 
-    def _reload_journals(self, _index: int = -1) -> None:
+    def has_unsaved_changes(self) -> bool:
+        if self._journal is None:
+            return False
+        return any(
+            self._current_field_value(field_id) != values
+            for field_id, values in self._baseline.items()
+        )
+
+    def save_changes(self) -> None:
+        if not self.has_unsaved_changes():
+            return
+        if self._journal is None:
+            raise WorkLogError("保存する日誌がありません。")
+        staff_id = self.staff_combo.currentData()
+        if not isinstance(staff_id, str):
+            raise WorkLogError("保存担当者を選択してください。")
+        self._service.set_last_saved_staff_id(staff_id)
+        fields = [
+            JournalFieldInput(
+                field_id,
+                self._editor_text(self._value_edits[field_id]) or None,
+                self._editor_text(self._note_edits[field_id]) or None,
+            )
+            for field_id in self._value_edits
+        ]
+        self._journal = self._service.save_journal(self._journal.journal_id, fields, staff_id)
+        self._populate_journal(self._journal)
+        self._refresh_journal_list()
+        self.status_label.setText(f"版 {self._journal.revision} を保存しました。")
+
+    def _client_changed(self, _index: int) -> None:
+        new_client_id = self.client_combo.currentData()
+        if new_client_id == self._previous_client_id:
+            return
+        if not self._confirm_pending_changes():
+            self.client_combo.blockSignals(True)
+            old_index = self.client_combo.findData(self._previous_client_id)
+            self.client_combo.setCurrentIndex(old_index)
+            self.client_combo.blockSignals(False)
+            return
+        self._previous_client_id = new_client_id
+        self._refresh_client_view()
+
+    def _business_date_changed(self, selected: QDate) -> None:
+        if self._journal is None or self._date_from_qdate(selected) == self._journal.business_date:
+            return
+        if not self._confirm_pending_changes():
+            self.business_date_edit.blockSignals(True)
+            self.business_date_edit.setDate(
+                QDate(
+                    self._journal.business_date.year,
+                    self._journal.business_date.month,
+                    self._journal.business_date.day,
+                )
+            )
+            self.business_date_edit.blockSignals(False)
+            return
+        self._clear_journal()
+        self.status_label.setText("選択した業務日を表示・作成してください。")
+
+    def _confirm_pending_changes(self) -> bool:
+        if not self.has_unsaved_changes():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "未保存の変更",
+            "変更を保存しますか？\n「破棄」を選ぶと編集内容は失われます。",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            try:
+                self.save_changes()
+            except WorkLogError as error:
+                QMessageBox.warning(self, "保存できません", error.message)
+                return False
+            except Exception:
+                logger.exception("業務日誌を保存できませんでした")
+                QMessageBox.critical(self, "保存できません", "業務日誌の保存に失敗しました。")
+                return False
+            return True
+        return answer == QMessageBox.StandardButton.Discard
+
+    def _open_selected_date(self) -> None:
+        if not self._confirm_pending_changes():
+            return
         client_id = self.client_combo.currentData()
-        self.journal_list.clear()
         if not isinstance(client_id, str):
             self.status_label.setText("クライアントを選択してください。")
             return
-        journals = self._service.list_journals(client_id)
-        for journal in journals:
-            list_item = QListWidgetItem(
-                f"{journal.business_date.isoformat()}　版 {journal.revision}"
-            )
-            list_item.setData(Qt.ItemDataRole.UserRole, journal.journal_id)
-            self.journal_list.addItem(list_item)
-        self.status_label.setText(
-            "日誌はありません。" if not journals else f"{len(journals)} 件の日誌があります。"
+        business_date = self._selected_date()
+        try:
+            journal = self._service.get_journal(client_id, business_date)
+            if journal is None:
+                if not self._selected_client_is_active():
+                    raise WorkLogError("無効化済みクライアントに新しい日誌は作成できません。")
+                staff_id = self.staff_combo.currentData()
+                if not isinstance(staff_id, str):
+                    raise WorkLogError("保存担当者を選択してください。")
+                self._service.set_last_saved_staff_id(staff_id)
+                journal = self._service.create_journal(client_id, business_date, staff_id)
+                self.status_label.setText("日誌を作成しました。")
+            self._populate_journal(journal)
+            self._refresh_journal_list(select_date=business_date)
+        except WorkLogError as error:
+            QMessageBox.warning(self, "日誌を開けません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("業務日誌を開けませんでした")
+            QMessageBox.critical(self, "日誌を開けません", "業務日誌の読み込みに失敗しました。")
+
+    def _open_listed_journal(self, item: QListWidgetItem) -> None:
+        business_date = item.data(_JOURNAL_DATE_ROLE)
+        if not isinstance(business_date, date) or not self._confirm_pending_changes():
+            return
+        self._clear_journal()
+        self.business_date_edit.blockSignals(True)
+        self.business_date_edit.setDate(
+            QDate(business_date.year, business_date.month, business_date.day)
         )
+        self.business_date_edit.blockSignals(False)
+        self._open_selected_date()
+
+    def _edit_template(self) -> None:
+        client_id = self.client_combo.currentData()
+        if not isinstance(client_id, str) or not self._selected_client_is_active():
+            return
+        try:
+            dialog = TemplateEditorDialog(
+                self._service.list_template_fields(client_id),
+                self,
+            )
+            if dialog.exec() != TemplateEditorDialog.DialogCode.Accepted:
+                return
+            self._service.replace_template_fields(client_id, dialog.fields())
+            self.status_label.setText(
+                "テンプレートを保存しました。作成済みの日誌には反映されません。"
+            )
+            self._refresh_journal_list()
+        except WorkLogError as error:
+            QMessageBox.warning(self, "保存できません", error.message)
+        except Exception:
+            logger.exception("テンプレートを保存できませんでした")
+            QMessageBox.critical(self, "保存できません", "テンプレートの保存に失敗しました。")
+
+    def _save_clicked(self) -> None:
+        try:
+            self.save_changes()
+        except WorkLogError as error:
+            QMessageBox.warning(self, "保存できません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("業務日誌を保存できませんでした")
+            QMessageBox.critical(self, "保存できません", "業務日誌の保存に失敗しました。")
+
+    def _refresh_client_view(self) -> None:
+        client_id = self.client_combo.currentData()
+        if not isinstance(client_id, str):
+            self.journal_list.clear()
+            self.template_button.setEnabled(False)
+            return
+        self.template_button.setEnabled(self._selected_client_is_active())
+        self._refresh_journal_list()
+        current_date = self._selected_date()
+        self._journal = self._service.get_journal(client_id, current_date)
+        if self._journal is None:
+            self._clear_journal()
+            self.status_label.setText("業務日を選択して「表示・作成」を押してください。")
+        else:
+            self._populate_journal(self._journal)
+
+    def _refresh_journal_list(self, *, select_date: date | None = None) -> None:
+        client_id = self.client_combo.currentData()
+        self.journal_list.clear()
+        if not isinstance(client_id, str):
+            return
+        start_date = self._date_from_qdate(self.list_start_date_edit.date())
+        end_date = self._date_from_qdate(self.list_end_date_edit.date())
+        if start_date > end_date:
+            self.status_label.setText("検索期間の開始日は終了日以前にしてください。")
+            return
+        selected_item: QListWidgetItem | None = None
+        for journal in self._service.list_journals(client_id):
+            if not start_date <= journal.business_date <= end_date:
+                continue
+            item = QListWidgetItem(
+                f"{journal.business_date.isoformat()}　版 {journal.revision}　"
+                f"最終変更: {journal.updated_by_name}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, journal.journal_id)
+            item.setData(_JOURNAL_DATE_ROLE, journal.business_date)
+            item.setToolTip(f"最終変更日時: {journal.updated_at}")
+            self.journal_list.addItem(item)
+            if select_date == journal.business_date:
+                selected_item = item
+        if selected_item is not None:
+            self.journal_list.setCurrentItem(selected_item)
+
+    def _populate_journal(self, journal: JournalRecord) -> None:
+        self._journal = journal
+        self.business_date_edit.setDate(
+            QDate(
+                journal.business_date.year,
+                journal.business_date.month,
+                journal.business_date.day,
+            )
+        )
+        self._clear_field_widgets()
+        editable = self._selected_client_is_active()
+        for field in journal.fields:
+            self._add_journal_field(field, editable)
+        self._baseline = {field.field_id: (field.value, field.note) for field in journal.fields}
+        self.staff_combo.setEnabled(editable)
+        self.save_button.setEnabled(editable and bool(journal.fields))
+        self.status_label.setText(
+            f"{journal.business_date.isoformat()}　版 {journal.revision}　"
+            f"最終変更: {journal.updated_by_name} ({journal.updated_at} UTC)"
+        )
+
+    def _add_journal_field(self, field: JournalFieldRecord, editable: bool) -> None:
+        if field.input_type == "text":
+            value_edit: QLineEdit | QPlainTextEdit = QPlainTextEdit(
+                field.value or "", self.field_container
+            )
+            value_edit.setMaximumHeight(90)
+        else:
+            value_edit = QLineEdit(field.value or "", self.field_container)
+        note_edit = QPlainTextEdit(field.note or "", self.field_container)
+        note_edit.setMaximumHeight(70)
+        value_edit.setReadOnly(not editable)
+        note_edit.setReadOnly(not editable)
+        value_label = f"{field.label} ({self._input_type_name(field.input_type)})"
+        self.field_form.addRow(value_label, value_edit)
+        self.field_form.addRow("備考 (提出対象)", note_edit)
+        self._value_edits[field.field_id] = value_edit
+        self._note_edits[field.field_id] = note_edit
+
+    def _clear_journal(self) -> None:
+        self._journal = None
+        self._baseline.clear()
+        self._clear_field_widgets()
+        self.staff_combo.setEnabled(True)
+        self.save_button.setEnabled(False)
+
+    def _clear_field_widgets(self) -> None:
+        while self.field_form.rowCount():
+            self.field_form.removeRow(0)
+        self._value_edits.clear()
+        self._note_edits.clear()
+
+    def _current_field_value(self, field_id: str) -> tuple[str | None, str | None]:
+        value = self._editor_text(self._value_edits[field_id]) or None
+        note = self._editor_text(self._note_edits[field_id]) or None
+        return value, note
+
+    @staticmethod
+    def _editor_text(editor: QLineEdit | QPlainTextEdit) -> str:
+        return editor.text() if isinstance(editor, QLineEdit) else editor.toPlainText()
+
+    def _selected_date(self) -> date:
+        return self._date_from_qdate(self.business_date_edit.date())
+
+    @staticmethod
+    def _date_from_qdate(selected: QDate) -> date:
+        return date(selected.year(), selected.month(), selected.day())
+
+    def _selected_client_is_active(self) -> bool:
+        index = self.client_combo.currentIndex()
+        return index >= 0 and bool(self.client_combo.itemData(index, _CLIENT_ACTIVE_ROLE))
+
+    @staticmethod
+    def _input_type_name(input_type: str) -> str:
+        return {"time": "時刻", "text": "テキスト", "number": "数値"}.get(input_type, input_type)
