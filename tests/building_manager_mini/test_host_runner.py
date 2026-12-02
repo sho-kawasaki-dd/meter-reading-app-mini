@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -25,6 +26,7 @@ from building_manager_mini.core.backup_restore_service import (
     RestoreDatabaseState,
 )
 from building_manager_mini.core.legacy_restore import LegacyRestorePlan, LegacyRestorePreview
+from building_manager_mini.db import migrations
 from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
 from building_manager_mini.db.migrations import open_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
@@ -184,6 +186,38 @@ def test_host_runs_registered_callbacks_and_persists_selection(
         "lock.release",
         "guard.release",
     ]
+
+
+def test_host_migrates_common_v1_before_opening_selected_application(
+    tmp_path: Path,
+    qapp: QApplication,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.common_db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        for statement in migrations._statements(migrations._schema_ddl(1)):
+            conn.execute(statement)
+        conn.execute("INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')")
+        conn.execute("PRAGMA user_version = 1")
+    registration = _registration([], QWidget())
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=lambda applications, **_kwargs: applications[0][0],
+            event_loop_runner=lambda _application: 0,
+        ),
+    )
+
+    assert result == 0
+    with closing(sqlite3.connect(paths.common_db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
 
 
 def test_unknown_selected_application_fails_and_releases_both_locks(

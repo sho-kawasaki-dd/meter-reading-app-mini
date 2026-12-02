@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Protocol
 
@@ -34,9 +35,13 @@ from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import (
     RecoveryHandler,
     StartupDatabaseState,
+    migrate_common_database_v1,
     prepare_common_database,
     recover_pending_at_startup,
+    register_backup_databases,
     register_recovery_databases,
+    validate_common_migration_rollback,
+    validate_recovery_databases,
 )
 from meter_reading_mini.app_context import (
     AppContext,
@@ -356,11 +361,28 @@ def prepare_meter_common_database(
             notify_completed=dependencies.migration_notifier,
         )
 
+    def migrate_common() -> None:
+        recovery_databases = register_recovery_databases(
+            paths, meter_recovery_databases(paths.data_dir)
+        )
+        backup_databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+        migrate_common_database_v1(
+            paths,
+            recovery_databases,
+            backup_databases,
+            app_version=version("building-manager-mini"),
+            validate_set=lambda: validate_recovery_databases(recovery_databases),
+            validate_rollback_set=lambda: validate_common_migration_rollback(
+                paths, recovery_databases, backup_databases
+            ),
+        )
+
     prepare_common_database(
         paths,
         legacy_database_path,
         meter_requires_migration=dependencies.meter_requires_migration,
         initial_migration=migrate,
+        common_migration=migrate_common,
     )
 
 
@@ -475,6 +497,11 @@ class MeterReadingRuntime(ApplicationRuntime):
         recover_pending_at_startup(
             self.paths,
             databases,
+            validate_common_migration=lambda: validate_common_migration_rollback(
+                self.paths,
+                databases,
+                register_backup_databases(self.paths, meter_backup_databases(self.paths.data_dir)),
+            ),
             recovery_handler=self.dependencies.recovery_handler,
         )
         prepare_meter_common_database(self.paths, self.legacy_database_path, self.dependencies)

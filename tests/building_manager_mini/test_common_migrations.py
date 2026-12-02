@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,20 +11,30 @@ from uuid import uuid4
 
 import pytest
 
-from building_manager_mini.core.backup_bundle import COMMON_DATABASE_ID
+from building_manager_mini.core.application_contracts import BackupDatabase
+from building_manager_mini.core.backup_bundle import COMMON_DATABASE_ID, inspect_bundle_archive
 from building_manager_mini.db import migrations
 from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
 from building_manager_mini.db.recovery import (
+    RegisteredDatabase,
     mark_operation_applying,
     prepare_operation,
     recover_pending,
 )
 from building_manager_mini.paths import AppPaths
-from building_manager_mini.startup import register_recovery_databases, validate_recovery_databases
+from building_manager_mini.startup import (
+    StartupDatabaseError,
+    migrate_common_database_v1,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_common_migration_rollback,
+    validate_recovery_databases,
+)
 
 
 def _create_v1_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
         for statement in migrations._statements(migrations._schema_ddl(1)):
             conn.execute(statement)
@@ -30,6 +43,34 @@ def _create_v1_database(path: Path) -> None:
             (migrations.DEFAULT_TIMEZONE,),
         )
         conn.execute("PRAGMA user_version = 1")
+
+
+def _create_example_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, autocommit=True)) as conn:
+        conn.execute("CREATE TABLE item (value TEXT NOT NULL)")
+        conn.execute("INSERT INTO item VALUES ('before')")
+        conn.execute("PRAGMA user_version = 1")
+
+
+def _example_database(path: Path) -> BackupDatabase:
+    def read_version(candidate: Path) -> int:
+        with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as conn:
+            return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def validate(candidate: Path) -> None:
+        with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as conn:
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("例示 DB が不正です")
+            conn.execute("SELECT value FROM item").fetchall()
+
+    return BackupDatabase(
+        path=path,
+        read_schema_version=read_version,
+        migrate_candidate=lambda _candidate: None,
+        validate_candidate=validate,
+        validate_against_common=lambda _candidate, _common: None,
+    )
 
 
 def test_creation_never_replaces_existing_database(tmp_path: Path) -> None:
@@ -493,3 +534,220 @@ def test_recovery_restores_v1_without_current_schema_validation(tmp_path: Path) 
             is None
         )
     assert not pending_path.exists()
+
+
+def test_common_v1_migration_preserves_all_databases_in_verified_automatic_bundle(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_v1_database(paths.common_db_path)
+    example_path = paths.data_dir / "example" / "example.db"
+    _create_example_database(example_path)
+    example_backup = _example_database(example_path)
+    recovery_databases = register_recovery_databases(
+        paths,
+        {"example": RegisteredDatabase(example_path, example_backup.validate_candidate)},
+    )
+    backup_databases = register_backup_databases(paths, {"example": example_backup})
+
+    assert migrate_common_database_v1(
+        paths,
+        recovery_databases,
+        backup_databases,
+        app_version="0.3.0",
+        validate_set=lambda: validate_recovery_databases(recovery_databases),
+        validate_rollback_set=lambda: validate_common_migration_rollback(
+            paths, recovery_databases, backup_databases
+        ),
+    )
+
+    with closing(sqlite3.connect(paths.common_db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert _example_database(example_path).read_schema_version(example_path) == 1
+    bundles = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(bundles) == 1
+    manifest = inspect_bundle_archive(bundles[0])
+    assert {item.database_id for item in manifest.databases} == {"common", "example"}
+    assert manifest.database("common").schema_version == 1  # type: ignore[union-attr]
+    assert manifest.database("example").schema_version == 1  # type: ignore[union-attr]
+    assert not paths.recovery_pending_path.exists()
+
+
+def test_common_v1_migration_stops_before_change_if_registered_database_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_v1_database(paths.common_db_path)
+    common_before = paths.common_db_path.read_bytes()
+    example_path = paths.data_dir / "example" / "example.db"
+    example_path.parent.mkdir(parents=True)
+    example_path.write_bytes(b"not a database")
+    example_backup = _example_database(example_path)
+    recovery_databases = register_recovery_databases(
+        paths,
+        {"example": RegisteredDatabase(example_path, example_backup.validate_candidate)},
+    )
+    backup_databases = register_backup_databases(paths, {"example": example_backup})
+
+    with pytest.raises(StartupDatabaseError, match="移行前の DB 状態へ戻しました"):
+        migrate_common_database_v1(
+            paths,
+            recovery_databases,
+            backup_databases,
+            app_version="0.3.0",
+            validate_set=lambda: validate_recovery_databases(recovery_databases),
+            validate_rollback_set=lambda: validate_common_migration_rollback(
+                paths, recovery_databases, backup_databases
+            ),
+        )
+
+    assert paths.common_db_path.read_bytes() == common_before
+    assert example_path.read_bytes() == b"not a database"
+    assert not paths.recovery_pending_path.exists()
+
+
+_COMMON_MIGRATION_CHILD = r"""
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from building_manager_mini.core.application_contracts import BackupDatabase
+from building_manager_mini import startup
+from building_manager_mini.db import backup_bundle, backup_bundle_recovery
+from building_manager_mini.paths import AppPaths
+from building_manager_mini.startup import (
+    migrate_common_database_v1,
+    recover_pending_at_startup,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_common_migration_rollback,
+    validate_recovery_databases,
+)
+from building_manager_mini.db.recovery import RegisteredDatabase
+
+paths = AppPaths.from_root(Path(os.environ["BM_DATA_DIR"]))
+kill_point = os.environ.get("BM_KILL_POINT", "")
+example_path = paths.data_dir / "example" / "example.db"
+
+def validate_example(path):
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("例示 DB が不正です")
+        conn.execute("SELECT value FROM item").fetchall()
+
+def read_version(path):
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+example_backup = BackupDatabase(
+    path=example_path,
+    read_schema_version=read_version,
+    migrate_candidate=lambda _path: None,
+    validate_candidate=validate_example,
+    validate_against_common=lambda _candidate, _common: None,
+)
+recovery_databases = register_recovery_databases(
+    paths, {"example": RegisteredDatabase(example_path, validate_example)}
+)
+backup_databases = register_backup_databases(paths, {"example": example_backup})
+
+def validate_set():
+    validate_recovery_databases(recovery_databases)
+
+def validate_rollback():
+    validate_common_migration_rollback(paths, recovery_databases, backup_databases)
+
+if not kill_point:
+    recover_pending_at_startup(
+        paths,
+        recovery_databases,
+        validate_common_migration=validate_rollback,
+    )
+
+if kill_point == "before_backup_finalize":
+    original_replace = backup_bundle.os.replace
+    def replace_before_backup_finalize(source, destination):
+        destination = Path(destination)
+        if destination.parent == paths.backup_root and destination.name.startswith("automatic-"):
+            os._exit(77)
+        return original_replace(source, destination)
+    backup_bundle.os.replace = replace_before_backup_finalize
+
+if kill_point == "after_pending":
+    original_mark = startup.mark_operation_applying
+    def mark_then_kill(*args, **kwargs):
+        result = original_mark(*args, **kwargs)
+        os._exit(77)
+    startup.mark_operation_applying = mark_then_kill
+
+if kill_point == "after_commit":
+    original_migrate = startup.migrate_schema
+    def migrate_then_kill(connection):
+        original_migrate(connection)
+        os._exit(77)
+    startup.migrate_schema = migrate_then_kill
+
+migrate_common_database_v1(
+    paths,
+    recovery_databases,
+    backup_databases,
+    app_version="0.3.0",
+    validate_set=validate_set,
+    validate_rollback_set=validate_rollback,
+)
+"""
+
+
+@pytest.mark.parametrize(
+    ("kill_point", "pending_exists", "version_before_restart"),
+    [
+        ("before_backup_finalize", False, 1),
+        ("after_pending", True, 1),
+        ("after_commit", True, 2),
+    ],
+)
+def test_interrupted_common_migration_recovers_and_retries(
+    tmp_path: Path,
+    kill_point: str,
+    pending_exists: bool,
+    version_before_restart: int,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_v1_database(paths.common_db_path)
+    example_path = paths.data_dir / "example" / "example.db"
+    _create_example_database(example_path)
+    environment = os.environ.copy()
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    environment["PYTHONPATH"] = os.pathsep.join(
+        (str(source_root), environment.get("PYTHONPATH", ""))
+    )
+    environment["BM_DATA_DIR"] = str(paths.data_dir)
+    environment["BM_KILL_POINT"] = kill_point
+
+    interrupted = subprocess.run(
+        [sys.executable, "-c", _COMMON_MIGRATION_CHILD],
+        capture_output=True,
+        text=True,
+        env=environment,
+        check=False,
+    )
+    assert interrupted.returncode == 77, interrupted.stderr
+    assert paths.recovery_pending_path.exists() is pending_exists
+    with closing(sqlite3.connect(paths.common_db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (version_before_restart,)
+
+    environment["BM_KILL_POINT"] = ""
+    restarted = subprocess.run(
+        [sys.executable, "-c", _COMMON_MIGRATION_CHILD],
+        capture_output=True,
+        text=True,
+        env=environment,
+        check=False,
+    )
+    assert restarted.returncode == 0, restarted.stderr
+    assert not paths.recovery_pending_path.exists()
+    with closing(sqlite3.connect(paths.common_db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert _example_database(example_path).read_schema_version(example_path) == 1

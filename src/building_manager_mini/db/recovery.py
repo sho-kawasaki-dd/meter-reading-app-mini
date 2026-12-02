@@ -43,10 +43,17 @@ class RecoveryRecord(BaseModel):
 
     format_version: Literal[1]
     operation_id: str
-    operation_kind: Literal["initial_migration", "restore_bundle", "restore_legacy"]
+    operation_kind: Literal[
+        "initial_migration", "common_migration", "restore_bundle", "restore_legacy"
+    ]
     stage: Literal["prepared", "applying", "recovering"]
     automatic_backup_path: str | None
     targets: list[RecoveryTargetRecord]
+
+
+def pending_operation_kind(pending_path: Path) -> str:
+    """有効な中断記録の操作種別を返す。"""
+    return _load_record(pending_path).operation_kind
 
 
 def _regular_file(path: Path) -> os.stat_result:
@@ -270,7 +277,9 @@ def prepare_operation(
     target_ids: Sequence[str],
     *,
     operation_id: str,
-    operation_kind: Literal["initial_migration", "restore_bundle", "restore_legacy"],
+    operation_kind: Literal[
+        "initial_migration", "common_migration", "restore_bundle", "restore_legacy"
+    ],
     copy_database: Callable[[sqlite3.Connection, Path], None],
     create_and_verify_backup: Callable[[Mapping[str, Path]], Path | None],
 ) -> RecoveryRecord:
