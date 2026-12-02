@@ -21,7 +21,9 @@ from building_manager_mini.core.application_contracts import (
 from building_manager_mini.db.migrations import open_database_readonly
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
-from work_log_mini.core.contracts import ClientRecord, CommonSettingsReader
+from building_manager_mini.settings import load_ui_settings, set_application_settings
+from building_manager_mini.ui.application_host import confirm_leave_application
+from work_log_mini.core.contracts import ClientRecord, CommonSettingsReader, StaffRecord
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.integrity import validate_against_common, validate_database
@@ -45,6 +47,12 @@ class _CommonSettingsAdapter(CommonSettingsReader):
                 item.is_active,
             )
             for item in self._repository.list_clients(include_inactive=include_inactive)
+        ]
+
+    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+        return [
+            StaffRecord(item.staff_id, item.display_name, item.is_active)
+            for item in self._repository.list_staff(include_inactive=include_inactive)
         ]
 
     def get_timezone(self) -> str:
@@ -158,9 +166,25 @@ class WorkLogRuntime(ApplicationRuntime):
             work_log = self.dependencies.work_log_database_opener(self.paths.work_log_db_path)
             resources.callback(work_log.close)
             common_repository = SQLiteSettingsRepository(common)
+            settings = load_ui_settings(self.paths.ui_settings_path)
+            application_settings = settings.applications.get(_APPLICATION_ID, {})
+            saved_staff_id = application_settings.get("last_saved_staff_id")
+
+            def save_last_staff_id(staff_id: str) -> None:
+                updated_settings = load_ui_settings(self.paths.ui_settings_path)
+                values = dict(updated_settings.applications.get(_APPLICATION_ID, {}))
+                values["last_saved_staff_id"] = staff_id
+                set_application_settings(
+                    self.paths.ui_settings_path,
+                    _APPLICATION_ID,
+                    values,
+                )
+
             service = WorkLogService(
                 _CommonSettingsAdapter(common_repository),
                 SQLiteJournalRepository(work_log),
+                last_saved_staff_id=(saved_staff_id if isinstance(saved_staff_id, str) else None),
+                save_last_staff_id=save_last_staff_id,
             )
             page = self.dependencies.page_factory(service)
             resources.callback(page.close)
@@ -172,8 +196,13 @@ class WorkLogRuntime(ApplicationRuntime):
             raise
 
     def can_leave(self, page: object) -> bool:
-        del page
-        return True
+        if not isinstance(page, WorkLogPage):
+            return True
+        return confirm_leave_application(
+            page,
+            has_unsaved_changes=page.has_unsaved_changes,
+            save_changes=page.save_changes,
+        )
 
     def reload_common_settings(self) -> None:
         if self._page is not None:

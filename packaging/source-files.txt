@@ -245,6 +245,7 @@ src/work_log_mini/db/repositories.py
 src/work_log_mini/db/schema.sql
 src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
+src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
@@ -354,6 +355,7 @@ tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
+tests/work_log_mini/test_journal_service.py
 tests/work_log_mini/test_migrations.py
 tests/work_log_mini/test_repositories.py
 tests/work_log_mini/test_service.py
