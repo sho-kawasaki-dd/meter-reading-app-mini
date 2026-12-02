@@ -263,6 +263,8 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 
 ### PR ⑤ 写真の添付
 
+作業途中: Pillow の依存追加と画像変換の基礎・焦点テストを追加した。事項保存・画面・候補検査・配布物の対応は未実装であり、PR ⑤ は完了していない。
+
 - [ ] Pillow を依存に追加し、`uv lock` で更新する。[THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・対応ソースの取得 ([fetch_dependency_sources.py](../../scripts/fetch_dependency_sources.py))・[ライセンス監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) に Pillow (MIT-CMU) と wheel に同梱される画像ライブラリを加え、PyInstaller の収録一覧を更新する。
 - [ ] 写真処理 (3.5 節) を実装する。形式判定・アニメーション・破損・HEIC・サイズ超過・画素数超過・展開爆弾の拒否、EXIF の向きの反映、透過の白背景合成、sRGB 変換、縮小 (拡大しない)、メタデータの除去 (EXIF・XMP・コメント・ICC)、撮影日時の読取をテストする。テスト画像はテスト内で生成し、実写真をリポジトリに含めない。
 - [ ] EXIF 撮影日時はタイムゾーンを推測せず、値を正規化できない場合は `NULL` とする。保存形式は JPEG 固定とし、画像プレビューには元画像でなく変換後の JPEG バイト列を使う。ICC プロファイルがない画像は sRGB として扱うが、埋込みプロファイルが不正または変換に失敗した画像は明示的なエラーで取込を拒否し、事項の他の入力を保持することをテストする。

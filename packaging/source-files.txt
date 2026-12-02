@@ -236,6 +236,7 @@ src/work_log_mini/core/__init__.py
 src/work_log_mini/core/content_hash.py
 src/work_log_mini/core/contracts.py
 src/work_log_mini/core/errors.py
+src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
 src/work_log_mini/db/__init__.py
 src/work_log_mini/db/connection.py
@@ -357,6 +358,7 @@ tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
 tests/work_log_mini/test_journal_service.py
+tests/work_log_mini/test_photos.py
 tests/work_log_mini/test_migrations.py
 tests/work_log_mini/test_repositories.py
 tests/work_log_mini/test_service.py
