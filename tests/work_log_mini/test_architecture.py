@@ -48,12 +48,37 @@ def test_common_base_does_not_import_work_log() -> None:
 
 
 def test_work_log_wall_clock_access_is_confined_to_time_helpers() -> None:
-    forbidden = {"now", "today", "utcnow", "time"}
     for layer in ("core", "db", "ui"):
         for path in _python_files(WORK_LOG / layer):
             if path.name in {"timeutil.py", "timezone_settings.py"}:
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            time_modules = {"time"}
+            time_functions = set()
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    assert node.func.attr not in forbidden, f"壁時計の直接呼出し: {path}"
+                if isinstance(node, ast.Import):
+                    time_modules.update(
+                        alias.asname or alias.name for alias in node.names if alias.name == "time"
+                    )
+                elif isinstance(node, ast.ImportFrom) and node.module == "time":
+                    time_functions.update(
+                        alias.asname or alias.name for alias in node.names if alias.name == "time"
+                    )
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Name):
+                    is_time_function_clock = node.func.id in time_functions
+                    assert not is_time_function_clock, f"壁時計の直接呼出し: {path}"
+                    continue
+                if not isinstance(node.func, ast.Attribute):
+                    continue
+                is_datetime_clock = node.func.attr in {"now", "today", "utcnow"}
+                is_time_module_clock = (
+                    node.func.attr == "time"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in time_modules
+                )
+                assert not (is_datetime_clock or is_time_module_clock), (
+                    f"壁時計の直接呼出し: {path}"
+                )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -12,11 +12,13 @@ from building_manager_mini.db.migrations import open_database as open_common_dat
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from work_log_mini.core.contracts import (
     ClientRecord,
+    IncidentInput,
+    IncidentStaffRecord,
     JournalFieldInput,
     StaffRecord,
     TemplateFieldRecord,
 )
-from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import validate_against_common, validate_database
@@ -26,6 +28,7 @@ from work_log_mini.db.repositories import SQLiteJournalRepository
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 INACTIVE_CLIENT_ID = "00000000-0000-4000-8000-000000000003"
 STAFF_ID = "00000000-0000-4000-8000-000000000002"
+SECOND_STAFF_ID = "00000000-0000-4000-8000-000000000004"
 
 
 class CommonSettings:
@@ -77,6 +80,16 @@ def _template() -> list[TemplateFieldRecord]:
         TemplateFieldRecord("text-field", "作業内容", "text", 1),
         TemplateFieldRecord("number-field", "数量", "number", 2),
     ]
+
+
+def _incident(
+    starts_at: datetime,
+    ends_at: datetime,
+    *,
+    content: str = "設備点検",
+    staff_ids: tuple[str, ...] = (STAFF_ID,),
+) -> IncidentInput:
+    return IncidentInput(starts_at, ends_at, content, staff_ids)
 
 
 def test_template_snapshot_does_not_change_existing_journal(tmp_path: Path) -> None:
@@ -248,6 +261,11 @@ def test_service_hash_matches_database_integrity_and_uses_local_dst_boundaries(
             repository.set_timezone("America/New_York")
     try:
         service.replace_template_fields(CLIENT_ID, _template())
+        service.create_incident(
+            CLIENT_ID,
+            _incident(datetime(2026, 3, 8, 9), datetime(2026, 3, 8, 10)),
+            STAFF_ID,
+        )
         journal = service.create_journal(CLIENT_ID, date(2026, 3, 8), STAFF_ID)
         assert recording_repository.incident_periods == [
             ("2026-03-08 05:00:00", "2026-03-09 04:00:00")
@@ -256,6 +274,9 @@ def test_service_hash_matches_database_integrity_and_uses_local_dst_boundaries(
         assert connection.execute(
             "SELECT business_date FROM journals WHERE journal_id = ?", (journal.journal_id,)
         ).fetchone() == ("2026-03-08",)
+        connection.execute("UPDATE incidents SET content = '改変' ")
+        with pytest.raises(ValueError, match="内容ハッシュ"):
+            validate_against_common(tmp_path / "work_log.db", common_path)
     finally:
         connection.close()
 
@@ -279,5 +300,292 @@ def test_service_reads_timezone_once_when_creating_journal(tmp_path: Path) -> No
         assert common.timezone_reads == 1
         assert repository.incident_periods == [("2026-03-08 00:00:00", "2026-03-09 00:00:00")]
         assert connection.execute("SELECT count(*) FROM journals").fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_incident_crosses_business_dates_and_updates_only_existing_journals(
+    tmp_path: Path,
+) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journals = {
+            day: service.create_journal(CLIENT_ID, date(2026, 4, day), STAFF_ID)
+            for day in (1, 2, 3)
+        }
+        incident = service.create_incident(
+            CLIENT_ID,
+            _incident(datetime(2026, 4, 1, 23), datetime(2026, 4, 2, 1)),
+            STAFF_ID,
+        )
+
+        assert incident.starts_at == datetime(2026, 4, 1, 23)
+        assert incident.ends_at == datetime(2026, 4, 2, 1)
+        assert [item.revision for item in service.list_journals(CLIENT_ID)] == [1, 2, 2]
+        assert [
+            item.incident_id for item in service.list_incidents(CLIENT_ID, date(2026, 4, 1))
+        ] == [incident.incident_id]
+        assert [
+            item.incident_id for item in service.list_incidents(CLIENT_ID, date(2026, 4, 2))
+        ] == [incident.incident_id]
+        assert service.list_incidents(CLIENT_ID, date(2026, 4, 3)) == []
+
+        updated = service.update_incident(
+            incident.incident_id,
+            _incident(datetime(2026, 4, 1, 23), datetime(2026, 4, 2)),
+            STAFF_ID,
+        )
+        assert updated.ends_at == datetime(2026, 4, 2)
+        assert service.list_incidents(CLIENT_ID, date(2026, 4, 2)) == []
+        assert [item.revision for item in service.list_journals(CLIENT_ID)] == [1, 3, 3]
+        assert connection.execute(
+            "SELECT reason FROM journal_revisions WHERE journal_id = ? ORDER BY revision",
+            (journals[1].journal_id,),
+        ).fetchall() == [("journal_saved",), ("incident_changed",), ("incident_changed",)]
+
+        service.delete_incident(incident.incident_id, STAFF_ID)
+        assert service.list_incidents(CLIENT_ID, date(2026, 4, 1)) == []
+        first_day = service.get_journal(CLIENT_ID, date(2026, 4, 1))
+        second_day = service.get_journal(CLIENT_ID, date(2026, 4, 2))
+        assert first_day is not None and first_day.revision == 4
+        assert second_day is not None and second_day.revision == 3
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        validate_database(tmp_path / "work_log.db")
+    finally:
+        connection.close()
+
+
+def test_incident_added_before_journal_is_included_in_later_creation(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        service.create_incident(
+            CLIENT_ID,
+            _incident(datetime(2026, 4, 1, 9), datetime(2026, 4, 1, 10)),
+            STAFF_ID,
+        )
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        assert journal.revision == 1
+        validate_database(tmp_path / "work_log.db")
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("timezone", "starts_at", "ends_at"),
+    [
+        ("America/New_York", datetime(2026, 3, 8, 2, 30), datetime(2026, 3, 8, 3, 30)),
+        ("America/New_York", datetime(2026, 11, 1, 1, 30), datetime(2026, 11, 1, 2, 30)),
+    ],
+)
+def test_incident_rejects_nonexistent_or_ambiguous_wall_times(
+    tmp_path: Path, timezone: str, starts_at: datetime, ends_at: datetime
+) -> None:
+    common = CommonSettings(timezone)
+    service, connection, _ = _create_service(tmp_path / "work_log.db", common)
+    try:
+        with pytest.raises(WorkLogError, match="存在しません|重複しています"):
+            service.create_incident(CLIENT_ID, _incident(starts_at, ends_at), STAFF_ID)
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+    finally:
+        connection.close()
+
+
+def test_incident_duration_confirmation_and_31_day_limit(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        long_incident = _incident(
+            datetime(2026, 4, 1, 9),
+            datetime(2026, 4, 2, 9, 1),
+        )
+        with pytest.raises(IncidentConfirmationRequired):
+            service.create_incident(CLIENT_ID, long_incident, STAFF_ID)
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+
+        saved = service.create_incident(
+            CLIENT_ID, long_incident, STAFF_ID, confirm_long_duration=True
+        )
+        assert saved.content == "設備点検"
+        with pytest.raises(WorkLogError, match="31 日以内"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(datetime(2026, 4, 1), datetime(2026, 5, 2, 0, 1)),
+                STAFF_ID,
+                confirm_long_duration=True,
+            )
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_existing_inactive_incident_staff_is_preserved_but_cannot_be_added(
+    tmp_path: Path,
+) -> None:
+    service, connection, common = _create_service(tmp_path / "work_log.db")
+    try:
+        common.staff.append(StaffRecord(SECOND_STAFF_ID, "退職担当", False))
+        with pytest.raises(WorkLogError, match="有効"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(
+                    datetime(2026, 4, 1, 9),
+                    datetime(2026, 4, 1, 10),
+                    staff_ids=(SECOND_STAFF_ID,),
+                ),
+                STAFF_ID,
+            )
+        incident = service.create_incident(
+            CLIENT_ID,
+            _incident(datetime(2026, 4, 1, 9), datetime(2026, 4, 1, 10)),
+            STAFF_ID,
+        )
+        common.staff[0] = StaffRecord(STAFF_ID, "担当", False)
+        with pytest.raises(WorkLogError, match="担当者が無効"):
+            service.update_incident(
+                incident.incident_id,
+                _incident(
+                    datetime(2026, 4, 1, 9),
+                    datetime(2026, 4, 1, 11),
+                    staff_ids=(STAFF_ID, SECOND_STAFF_ID),
+                ),
+                STAFF_ID,
+            )
+        common.staff[0] = StaffRecord(STAFF_ID, "担当", True)
+        common.staff[1] = StaffRecord(SECOND_STAFF_ID, "退職担当", True)
+        assigned = service.update_incident(
+            incident.incident_id,
+            _incident(
+                datetime(2026, 4, 1, 9),
+                datetime(2026, 4, 1, 11),
+                staff_ids=(STAFF_ID, SECOND_STAFF_ID),
+            ),
+            STAFF_ID,
+        )
+        common.staff[1] = StaffRecord(SECOND_STAFF_ID, "退職担当", False)
+        kept = service.update_incident(
+            incident.incident_id,
+            _incident(
+                datetime(2026, 4, 1, 9),
+                datetime(2026, 4, 1, 12),
+                staff_ids=(STAFF_ID, SECOND_STAFF_ID),
+            ),
+            STAFF_ID,
+        )
+        assert [person.staff_name for person in kept.staff] == ["担当", "退職担当"]
+        assert [person.is_active for person in kept.staff] == [True, False]
+        assert assigned.staff[1].staff_name == "退職担当"
+    finally:
+        connection.close()
+
+
+def test_incident_and_partial_journal_version_updates_roll_back_together(
+    tmp_path: Path,
+) -> None:
+    class FailingRepository(SQLiteJournalRepository):
+        updates = 0
+
+        def update_journal_for_incident(
+            self,
+            *,
+            journal_id: str,
+            saved_at: str,
+            staff_id: str,
+            staff_name: str,
+            content_hash: str,
+        ) -> None:
+            super().update_journal_for_incident(
+                journal_id=journal_id,
+                saved_at=saved_at,
+                staff_id=staff_id,
+                staff_name=staff_name,
+                content_hash=content_hash,
+            )
+            self.updates += 1
+            if self.updates == 1:
+                raise RuntimeError("後続の日誌更新に失敗")
+
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    connection = connect(path)
+    repository = FailingRepository(connection)
+    service = WorkLogService(CommonSettings(), repository)
+    try:
+        service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        service.create_journal(CLIENT_ID, date(2026, 4, 2), STAFF_ID)
+
+        with pytest.raises(RuntimeError, match="後続の日誌更新"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(datetime(2026, 4, 1, 23), datetime(2026, 4, 2, 1)),
+                STAFF_ID,
+            )
+
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT revision FROM journals ORDER BY business_date"
+        ).fetchall() == [(1,), (1,)]
+        assert connection.execute(
+            "SELECT count(*) FROM journal_revisions WHERE reason = 'incident_changed'"
+        ).fetchone() == (0,)
+    finally:
+        connection.close()
+
+
+def test_incident_and_journal_version_roll_back_when_commit_fails(tmp_path: Path) -> None:
+    class FailingCommitRepository(SQLiteJournalRepository):
+        def create_incident(
+            self,
+            *,
+            incident_id: str,
+            client_id: str,
+            starts_at: str,
+            ends_at: str,
+            content: str,
+            saved_by_staff_id: str,
+            saved_by_name: str,
+            saved_at: str,
+            staff: tuple[IncidentStaffRecord, ...],
+        ) -> None:
+            super().create_incident(
+                incident_id=incident_id,
+                client_id=client_id,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                content=content,
+                saved_by_staff_id=saved_by_staff_id,
+                saved_by_name=saved_by_name,
+                saved_at=saved_at,
+                staff=staff,
+            )
+            self._connection.execute("PRAGMA defer_foreign_keys = ON")
+            self._connection.execute(
+                "INSERT INTO journal_revisions "
+                "(journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
+                "content_hash, content_hash_version, reason) "
+                "VALUES ('missing-journal', 1, ?, ?, ?, ?, 1, 'journal_saved')",
+                (saved_at, saved_by_staff_id, saved_by_name, "a" * 64),
+            )
+
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    connection = connect(path)
+    repository = FailingCommitRepository(connection)
+    service = WorkLogService(CommonSettings(), repository)
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(datetime(2026, 4, 1, 9), datetime(2026, 4, 1, 10)),
+                STAFF_ID,
+            )
+
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT revision FROM journals WHERE journal_id = ?", (journal.journal_id,)
+        ).fetchone() == (1,)
+        assert connection.execute(
+            "SELECT count(*) FROM journal_revisions WHERE revision = 2"
+        ).fetchone() == (0,)
     finally:
         connection.close()

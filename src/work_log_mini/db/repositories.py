@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from datetime import date
 
 from work_log_mini.core.contracts import (
+    IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    StoredIncidentRecord,
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
@@ -108,6 +110,123 @@ class SQLiteJournalRepository:
                 }
             )
         return incidents
+
+    def list_incidents(
+        self, client_id: str, start_utc: str, end_utc: str
+    ) -> list[StoredIncidentRecord]:
+        rows = self._connection.execute(
+            "SELECT incident_id, client_id, starts_at, ends_at, content FROM incidents "
+            "WHERE client_id = ? AND starts_at < ? AND ends_at > ? "
+            "ORDER BY starts_at, created_order",
+            (client_id, end_utc, start_utc),
+        )
+        return [self._stored_incident_from_row(row) for row in rows]
+
+    def get_incident_by_id(self, incident_id: str) -> StoredIncidentRecord | None:
+        row = self._connection.execute(
+            "SELECT incident_id, client_id, starts_at, ends_at, content FROM incidents "
+            "WHERE incident_id = ?",
+            (incident_id,),
+        ).fetchone()
+        return None if row is None else self._stored_incident_from_row(row)
+
+    def create_incident(
+        self,
+        *,
+        incident_id: str,
+        client_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(created_order), 0) + 1 FROM incidents WHERE client_id = ?",
+            (client_id,),
+        ).fetchone()
+        if row is None or type(row[0]) is not int:
+            raise WorkLogError("個別対応事項の登録順を取得できません。")
+        self._execute_write(
+            "INSERT INTO incidents "
+            "(incident_id, client_id, starts_at, ends_at, content, created_order, "
+            "saved_by_staff_id, saved_by_name, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                incident_id,
+                client_id,
+                starts_at,
+                ends_at,
+                content,
+                row[0],
+                saved_by_staff_id,
+                saved_by_name,
+                saved_at,
+                saved_at,
+            ),
+        )
+        self._replace_incident_staff(incident_id, staff)
+
+    def update_incident(
+        self,
+        *,
+        incident_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None:
+        self._execute_write(
+            "UPDATE incidents SET starts_at = ?, ends_at = ?, content = ?, "
+            "saved_by_staff_id = ?, saved_by_name = ?, updated_at = ? WHERE incident_id = ?",
+            (
+                starts_at,
+                ends_at,
+                content,
+                saved_by_staff_id,
+                saved_by_name,
+                saved_at,
+                incident_id,
+            ),
+        )
+        self._replace_incident_staff(incident_id, staff)
+
+    def delete_incident(self, incident_id: str) -> None:
+        self._execute_write("DELETE FROM incidents WHERE incident_id = ?", (incident_id,))
+
+    def update_journal_for_incident(
+        self,
+        *,
+        journal_id: str,
+        saved_at: str,
+        staff_id: str,
+        staff_name: str,
+        content_hash: str,
+    ) -> None:
+        current = self._connection.execute(
+            "SELECT revision FROM journals WHERE journal_id = ?", (journal_id,)
+        ).fetchone()
+        if current is None:
+            raise WorkLogError("日誌が見つかりません。")
+        revision = int(current[0]) + 1
+        self._execute_write(
+            "UPDATE journals SET revision = ?, content_hash = ?, content_hash_version = 1, "
+            "updated_at = ?, updated_by_staff_id = ?, updated_by_name = ? "
+            "WHERE journal_id = ?",
+            (revision, content_hash, saved_at, staff_id, staff_name, journal_id),
+        )
+        self._execute_write(
+            "INSERT INTO journal_revisions "
+            "(journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
+            "content_hash, content_hash_version, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, 'incident_changed')",
+            (journal_id, revision, saved_at, staff_id, staff_name, content_hash),
+        )
 
     def create_journal(
         self,
@@ -236,6 +355,38 @@ class SQLiteJournalRepository:
             updated_at=str(row[5]),
             updated_by_name=str(row[6]),
             fields=fields,
+        )
+
+    def _stored_incident_from_row(self, row: tuple[object, ...]) -> StoredIncidentRecord:
+        incident_id = str(row[0])
+        staff = tuple(
+            IncidentStaffRecord(str(staff_row[0]), str(staff_row[1]), False)
+            for staff_row in self._connection.execute(
+                "SELECT staff_id, staff_name FROM incident_staff "
+                "WHERE incident_id = ? ORDER BY display_order",
+                (incident_id,),
+            )
+        )
+        return StoredIncidentRecord(
+            incident_id,
+            str(row[1]),
+            str(row[2]),
+            str(row[3]),
+            str(row[4]),
+            staff,
+        )
+
+    def _replace_incident_staff(
+        self, incident_id: str, staff: tuple[IncidentStaffRecord, ...]
+    ) -> None:
+        self._execute_write("DELETE FROM incident_staff WHERE incident_id = ?", (incident_id,))
+        self._executemany_write(
+            "INSERT INTO incident_staff (incident_id, staff_id, staff_name, display_order) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (incident_id, item.staff_id, item.staff_name, order)
+                for order, item in enumerate(staff)
+            ],
         )
 
     @staticmethod
