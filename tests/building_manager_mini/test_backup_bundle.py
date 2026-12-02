@@ -413,7 +413,7 @@ def test_rejects_orphan_sidecar_of_application_database(tmp_path: Path) -> None:
     assert list(output.iterdir()) == []
 
 
-def test_common_backup_database_accepts_only_the_current_schema(tmp_path: Path) -> None:
+def test_common_backup_database_accepts_supported_schema_versions(tmp_path: Path) -> None:
     path = tmp_path / "common.db"
     create_database(path)
     database = common_backup_database(path)
@@ -428,7 +428,7 @@ def test_common_backup_database_accepts_only_the_current_schema(tmp_path: Path) 
     with pytest.raises(Exception, match="タイムゾーン"):
         database.validate_candidate(path)
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
-        conn.execute("PRAGMA user_version = 2")
+        conn.execute("PRAGMA user_version = 3")
     with pytest.raises(ValueError, match="対応していません"):
         database.migrate_candidate(path)
 

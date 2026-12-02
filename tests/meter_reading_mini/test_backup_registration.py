@@ -4,6 +4,7 @@ import sqlite3
 import zipfile
 from contextlib import closing
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,18 @@ def _create(paths: AppPaths, destination: Path):
     )
 
 
+def _create_common_v1(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.executescript(
+            files("building_manager_mini.db").joinpath("schema_v1.sql").read_text(encoding="utf-8")
+        )
+        connection.execute(
+            "INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')"
+        )
+        connection.execute("PRAGMA user_version = 1")
+
+
 def test_meter_registration_exposes_the_current_database_only(tmp_path: Path) -> None:
     paths = AppPaths.from_root(tmp_path)
 
@@ -83,6 +96,49 @@ def test_zip_contains_only_common_database_before_meter_database_is_created(
     manifest = _create(paths, tmp_path / "backup.zip")
 
     assert [item.database_id for item in manifest.databases] == ["common"]
+
+
+def test_v1_common_backup_keeps_v1_and_migrates_only_restore_candidate(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    _create_common_v1(paths.common_db_path)
+    with closing(open_database(paths.db_path, paths.backup_dir, backup_timestamp=lambda: "t")):
+        pass
+    before = paths.common_db_path.read_bytes()
+    databases = register_backup_databases(
+        paths,
+        meter_backup_databases(paths.data_dir),
+    )
+    destination = tmp_path / "v1-common-backup.zip"
+
+    manifest = create_backup_bundle(
+        destination,
+        databases,
+        kind="automatic",
+        app_version="0.3.0",
+        now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+    common = manifest.database("common")
+    assert common is not None
+    assert common.schema_version == 1
+    assert paths.common_db_path.read_bytes() == before
+
+    with prepare_restore_bundle(
+        destination,
+        databases,
+        paths.data_dir,
+        business_date_dependencies={"meter-reading": lambda: False},
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    ) as prepared:
+        candidate = prepared.preview.databases[0]
+        assert candidate.source_schema_version == 1
+        assert candidate.candidate_schema_version == 2
+        with closing(sqlite3.connect(prepared.candidate_paths["common"])) as connection:
+            assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+
+    assert paths.common_db_path.read_bytes() == before
 
 
 def test_rejects_meter_database_that_references_staff_missing_from_common(

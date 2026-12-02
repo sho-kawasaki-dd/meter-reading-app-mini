@@ -3,7 +3,6 @@ from __future__ import annotations
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping
-from contextlib import closing
 from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
@@ -18,8 +17,8 @@ from building_manager_mini.db.migrations import (
     SQLITE_SIDECARS,
     create_database,
     inspect_database_readonly,
-    open_database_readonly,
     validate_schema,
+    validate_supported_schema,
 )
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
@@ -270,6 +269,10 @@ def validate_recovery_databases(databases: Mapping[str, RegisteredDatabase]) -> 
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"DB が通常の単独ファイルではありません: {database.path}")
         database.validate(database.path)
+    common = databases.get("common")
+    if common is not None and _database_present(common.path):
+        with inspect_database_readonly(common.path) as conn:
+            validate_schema(conn)
 
 
 def recover_pending_at_startup(
@@ -301,5 +304,5 @@ def initialize_shared_startup(
 
 
 def _validate_common_database(path: Path) -> None:
-    with closing(open_database_readonly(path)):
-        pass
+    with inspect_database_readonly(path) as conn:
+        validate_supported_schema(conn)

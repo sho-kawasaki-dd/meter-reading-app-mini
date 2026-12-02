@@ -619,8 +619,8 @@ with read(root / "meter_reading" / "meter_reading.db") as meter:
         raise RuntimeError("検針 DB のスキーマ版が 7 ではありません。")
     series = meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
 with read(root / "common" / "common.db") as common:
-    if common.execute("PRAGMA user_version").fetchone()[0] != 1:
-        raise RuntimeError("共通 DB のスキーマ版が 1 ではありません。")
+    if common.execute("PRAGMA user_version").fetchone()[0] != 2:
+        raise RuntimeError("共通 DB のスキーマ版が 2 ではありません。")
     staff = dict(common.execute("SELECT display_name, is_active FROM staff").fetchall())
     if staff != {"山田": 1, "佐藤": 0}:
         raise RuntimeError(f"移行後の担当者が不正です: {staff}")
@@ -675,13 +675,23 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
 }
 $commonSchema = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema.sql'
 $sourceCommonSchema = Join-Path $projectRoot 'src\building_manager_mini\db\schema.sql'
+$commonSchemaV1 = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema_v1.sql'
+$sourceCommonSchemaV1 = Join-Path $projectRoot 'src\building_manager_mini\db\schema_v1.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
+}
+if (-not (Test-Path -LiteralPath $commonSchemaV1 -PathType Leaf)) {
+    throw "共通 DB v1 スキーマが exe に同梱されていません: $commonSchemaV1"
 }
 $bundledCommonSchemaHash = (Get-FileHash -LiteralPath $commonSchema -Algorithm SHA256).Hash
 $sourceCommonSchemaHash = (Get-FileHash -LiteralPath $sourceCommonSchema -Algorithm SHA256).Hash
 if ($bundledCommonSchemaHash -ne $sourceCommonSchemaHash) {
     throw "exe に同梱された共通 DB スキーマがソースと一致しません: $commonSchema"
+}
+$bundledCommonSchemaV1Hash = (Get-FileHash -LiteralPath $commonSchemaV1 -Algorithm SHA256).Hash
+$sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Algorithm SHA256).Hash
+if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
+    throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
 Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
@@ -1258,7 +1268,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as conne
         raise RuntimeError(f"空の保存先から作成した DB のスキーマ版が不正: {actual}")
 with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
-    if actual != 1:
+    if actual != 2:
         raise RuntimeError(f"共通 DB のスキーマ版が不正: {actual}")
 '@
     Invoke-ProjectPython @(
@@ -1267,7 +1277,7 @@ with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as conne
         (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'),
         (Join-Path $emptyDataDirectory 'common\common.db')
     )
-    Write-Output '空の保存先で exe が検針 DB v7 と共通 DB v1 を作成したことを確認しました。'
+    Write-Output '空の保存先で exe が検針 DB v7 と共通 DB v2 を作成したことを確認しました。'
 
     $invalidDataPath = Join-Path $runDirectory 'not-a-directory'
     Set-Content -LiteralPath $invalidDataPath -Value 'invalid' -NoNewline

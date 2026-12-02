@@ -51,6 +51,10 @@ def _populate_distribution(directory: Path) -> None:
     (directory / common_schema).write_bytes(
         (build_windows.COMMON_PACKAGE / "db" / "schema.sql").read_bytes()
     )
+    common_schema_v1 = build_windows.INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql"
+    (directory / common_schema_v1).write_bytes(
+        (build_windows.COMMON_PACKAGE / "db" / "schema_v1.sql").read_bytes()
+    )
 
 
 @pytest.mark.parametrize(
@@ -227,11 +231,13 @@ def test_frozen_v4_schema_is_included_in_pyinstaller_spec() -> None:
     assert '"entry_points.txt"' in spec_source
     assert '"METADATA"' in spec_source
     assert 'common_package / "db" / "schema.sql"' in spec_source
+    assert 'common_package / "db" / "schema_v1.sql"' in spec_source
 
 
-def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
+def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, name: str) -> None:
     _populate_distribution(tmp_path)
-    schema = tmp_path / build_windows.INTERNAL / "building_manager_mini" / "db" / "schema.sql"
+    schema = tmp_path / build_windows.INTERNAL / "building_manager_mini" / "db" / name
     schema.unlink()
     with pytest.raises(RuntimeError, match="実行時資産が不足"):
         build_windows._validate_distribution(tmp_path)

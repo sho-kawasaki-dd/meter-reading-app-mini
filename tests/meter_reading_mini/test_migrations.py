@@ -504,7 +504,7 @@ def test_initial_migration_builds_unpublished_candidates_for_every_legacy_versio
         closing(connect_readonly(candidate.meter_path, immutable=True)) as meter,
     ):
         assert set(tmp_path.iterdir()) == {source, candidate.common_path.parent}
-        assert common.execute("PRAGMA user_version").fetchone() == (1,)
+        assert common.execute("PRAGMA user_version").fetchone() == (2,)
         assert meter.execute("PRAGMA user_version").fetchone() == (7,)
         assert inspect_schema(meter, 7) == []
         assert check_business_integrity(meter) == []

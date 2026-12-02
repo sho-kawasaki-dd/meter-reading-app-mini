@@ -2,12 +2,34 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from building_manager_mini.core.backup_bundle import COMMON_DATABASE_ID
 from building_manager_mini.db import migrations
+from building_manager_mini.db.backup_bundle import common_backup_database, create_backup_bundle
+from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
+from building_manager_mini.db.recovery import (
+    mark_operation_applying,
+    prepare_operation,
+    recover_pending,
+)
+from building_manager_mini.paths import AppPaths
+from building_manager_mini.startup import register_recovery_databases, validate_recovery_databases
+
+
+def _create_v1_database(path: Path) -> None:
+    with closing(sqlite3.connect(path, autocommit=True)) as conn:
+        for statement in migrations._statements(migrations._schema_ddl(1)):
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO common_settings (singleton, timezone) VALUES (1, ?)",
+            (migrations.DEFAULT_TIMEZONE,),
+        )
+        conn.execute("PRAGMA user_version = 1")
 
 
 def test_creation_never_replaces_existing_database(tmp_path: Path) -> None:
@@ -79,7 +101,7 @@ def test_startup_inspection_detects_sidecar_change_during_read(tmp_path: Path) -
         pytest.raises(OSError, match="検査中に DB または関連ファイルが変更"),
         migrations.inspect_database_readonly(path) as conn,
     ):
-        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
         journal.write_bytes(b"created by another process")
 
     assert path.read_bytes() == original
@@ -94,7 +116,7 @@ def test_new_database_initializes_and_reopens_without_changing_records(tmp_path:
     assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
     assert conn.execute("PRAGMA busy_timeout").fetchone() == (5000,)
-    assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (2,)
     assert conn.execute("SELECT timezone FROM common_settings").fetchone() == ("Asia/Tokyo",)
     conn.execute(
         "INSERT INTO staff VALUES (?, ?, ?, ?)", (staff_id, "担当者", 0, "Test@Example.com")
@@ -170,7 +192,28 @@ def test_schema_enforces_staff_identifiers_names_and_references(tmp_path: Path) 
         conn.close()
 
 
-@pytest.mark.parametrize("version", [2, 100])
+def test_schema_enforces_client_identifiers_names_and_uniqueness(tmp_path: Path) -> None:
+    conn = migrations.open_database(tmp_path / "common.db")
+    try:
+        client_id = str(uuid4())
+        conn.execute(
+            "INSERT INTO clients VALUES (?, 'クライアント', 0, 0)",
+            (client_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO clients VALUES (?, 'クライアント', 1, 1)",
+                (str(uuid4()),),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO clients VALUES ('invalid', '別名', 1, 1)")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO clients VALUES (?, ' クライアント ', 1, 1)", (str(uuid4()),))
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("version", [3, 100])
 def test_unsupported_version_is_rejected_without_changing_schema(
     tmp_path: Path, version: int
 ) -> None:
@@ -293,3 +336,160 @@ def test_initialization_rolls_back_if_validation_fails(
     assert conn.execute("PRAGMA user_version").fetchone() == (0,)
     assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
     conn.close()
+
+
+def test_v1_migration_preserves_data_and_matches_new_v2_schema(tmp_path: Path) -> None:
+    migrated_path = tmp_path / "migrated.db"
+    new_path = tmp_path / "new.db"
+    _create_v1_database(migrated_path)
+    with closing(sqlite3.connect(migrated_path, autocommit=True)) as conn:
+        staff_id = str(uuid4())
+        conn.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (staff_id,))
+        conn.execute(
+            "INSERT INTO staff_legacy_id_map VALUES (?, ?, ?, ?)",
+            ("meter-reading", str(uuid4()), 12, staff_id),
+        )
+        conn.execute("UPDATE common_settings SET timezone = 'UTC'")
+
+    conn = sqlite3.connect(migrated_path, autocommit=True)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        migrations.migrate_schema(conn)
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("SELECT timezone FROM common_settings").fetchone() == ("UTC",)
+        assert conn.execute("SELECT display_name FROM staff").fetchone() == ("担当者",)
+        assert conn.execute("SELECT legacy_staff_id FROM staff_legacy_id_map").fetchone() == (12,)
+        assert conn.execute("SELECT count(*) FROM clients").fetchone() == (0,)
+        migrated_schema = migrations._schema_objects(conn)
+    finally:
+        conn.close()
+
+    with closing(migrations.open_database(new_path)) as new_database:
+        assert new_database.execute("PRAGMA user_version").fetchone() == (2,)
+        assert migrations._schema_objects(new_database) == migrated_schema
+
+
+def test_v1_migration_rolls_back_schema_and_version_on_validation_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "common-v1.db"
+    _create_v1_database(path)
+    conn = sqlite3.connect(path, autocommit=True)
+    before_schema = migrations._schema_objects(conn)
+    validate = migrations.validate_schema_version
+
+    def fail_v2(connection: sqlite3.Connection, version: int) -> None:
+        if version == 2:
+            raise migrations.CommonSchemaError("v2 検査失敗")
+        validate(connection, version)
+
+    monkeypatch.setattr(migrations, "validate_schema_version", fail_v2)
+    try:
+        with pytest.raises(migrations.CommonSchemaError, match="v2 検査失敗"):
+            migrations.migrate_schema(conn)
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        assert migrations._schema_objects(conn) == before_schema
+    finally:
+        conn.close()
+
+
+def test_v1_inspection_does_not_run_v2_schema_queries(tmp_path: Path) -> None:
+    path = tmp_path / "common-v1.db"
+    _create_v1_database(path)
+    with closing(sqlite3.connect(path, autocommit=True)) as conn:
+        migrations.validate_schema_version(conn, 1)
+        with pytest.raises(migrations.CommonSchemaError, match="版が一致しません"):
+            migrations.validate_schema_version(conn, 2)
+        assert (
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'clients'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_v1_backup_is_unchanged_and_restore_migrates_only_its_candidate(tmp_path: Path) -> None:
+    path = tmp_path / "common-v1.db"
+    _create_v1_database(path)
+    before = path.read_bytes()
+    common = common_backup_database(path)
+    archive_path = tmp_path / "v1-backup.zip"
+    manifest = create_backup_bundle(
+        archive_path,
+        {COMMON_DATABASE_ID: common},
+        kind="automatic",
+        app_version="0.3.0",
+        now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    assert manifest.database(COMMON_DATABASE_ID).schema_version == 1  # type: ignore[union-attr]
+    assert path.read_bytes() == before
+
+    with prepare_restore_bundle(
+        archive_path,
+        {COMMON_DATABASE_ID: common},
+        tmp_path,
+        business_date_dependencies={},
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    ) as prepared:
+        assert prepared.preview.databases[0].source_schema_version == 1
+        assert prepared.preview.databases[0].candidate_schema_version == 2
+        with closing(sqlite3.connect(prepared.candidate_paths[COMMON_DATABASE_ID])) as candidate:
+            assert candidate.execute("PRAGMA user_version").fetchone() == (2,)
+            assert candidate.execute("SELECT count(*) FROM clients").fetchone() == (0,)
+
+    assert path.read_bytes() == before
+
+
+def test_recovery_validator_accepts_v1_but_set_validation_requires_v2(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    paths.common_db_path.parent.mkdir(parents=True)
+    _create_v1_database(paths.common_db_path)
+    recovery_databases = register_recovery_databases(paths, {})
+
+    recovery_databases[COMMON_DATABASE_ID].validate(paths.common_db_path)
+    with pytest.raises(migrations.CommonSchemaError, match="版が一致しません"):
+        validate_recovery_databases(recovery_databases)
+
+
+def test_recovery_restores_v1_without_current_schema_validation(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.common_db_path.parent.mkdir(parents=True)
+    _create_v1_database(paths.common_db_path)
+    recovery_databases = register_recovery_databases(paths, {})
+    pending_path = paths.recovery_pending_path
+    safety_root = paths.safety_backup_root
+
+    def copy_database(source: sqlite3.Connection, destination: Path) -> None:
+        with closing(sqlite3.connect(destination, autocommit=True)) as output:
+            source.backup(output)
+
+    prepare_operation(
+        pending_path,
+        safety_root,
+        recovery_databases,
+        ("common",),
+        operation_id="a" * 32,
+        operation_kind="restore_bundle",
+        copy_database=copy_database,
+        create_and_verify_backup=lambda _snapshots: None,
+    )
+    mark_operation_applying(pending_path, safety_root, recovery_databases)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        migrations.migrate_schema(conn)
+
+    assert recover_pending(
+        pending_path,
+        safety_root,
+        recovery_databases,
+        validate_set=lambda: recovery_databases["common"].validate(paths.common_db_path),
+    )
+    with closing(sqlite3.connect(paths.common_db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        assert (
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'clients'"
+            ).fetchone()
+            is None
+        )
+    assert not pending_path.exists()

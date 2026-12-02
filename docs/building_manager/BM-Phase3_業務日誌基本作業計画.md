@@ -1,6 +1,6 @@
 # BM-Phase 3 業務日誌の基本 作業計画
 
-- 作成日: 2026-12-02 ／ 状態: PR ⓪ 完了・PR ①〜⑥ 未着手
+- 作成日: 2026-12-02 ／ 状態: PR ⓪・PR ① A 完了。PR ① B〜D・PR ②〜⑥ 未着手
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 2](implemented/BM-Phase2_共通設定DB作業計画.md) 完了 (2026-12-02、PR #88 で凍結済み)。共通 DB・中断復旧・ZIP 作成／復元・旧単体復元・登録契約・アプリ選択画面を前提とする。
 - 関連: [定期作業記録アプリ要件定義](../periodic_work/定期作業記録アプリ要件定義.md) P5・Q1・Q9、[シフト管理アプリ要件定義](../shift/シフト管理アプリ要件定義.md) Q8
@@ -145,7 +145,7 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ⓪ | `feature/bm-phase3-doc-separation` | D30 の文書分離、形式版の方針の反映 | 完了 |
-| ① | `feature/bm-phase3-common-clients` | 共通 DB v2 (クライアント)・移行と保全・共通設定画面のクライアント編集 | 未着手 |
+| ① | `feature/bm-phase3-common-clients` | 共通 DB v2 (クライアント)・移行と保全・共通設定画面のクライアント編集 | A 完了、B〜D 未着手 |
 | ② | `feature/bm-phase3-work-log-foundation` | 業務日誌の骨格・DB v1・登録・アプリ切替・3 DB バックアップ／復元 | 未着手 |
 | ③ | `feature/bm-phase3-journal-templates` | テンプレート記入欄・日誌の作成／編集・版数 | 未着手 |
 | ④ | `feature/bm-phase3-incidents` | 個別対応事項 (日付またぎ・複数担当者・版上げ) | 未着手 |
@@ -165,11 +165,11 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 
 #### A. スキーマと移行
 
-- [ ] 現行の共通 `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (`clients` 表を追加)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを追加する。
-- [ ] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致することをテストする。
-- [ ] v1 の自動保全 ZIP は v1 をそのまま収録し、ZIP の候補検査では一時コピーのみ v2 に移行することを確認する。中断記録からの巻き戻しは v1 専用の版別検査を使い、v2 専用の共通 DB オープンを経ずに復旧できることを確認する。
-- [ ] DB の単体検査を保全・復旧に使う版別検査と操作完了時の現行 v2 検査に分離する。完了検査・共通 DB の復旧後検査では v2 を必須とし、v1 の復旧検査で v2 固有 SQL を実行しないことをテストする。
-- [ ] 配布物を更新する: spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の共通 DB 版の期待値を 2 にする。
+- [x] 現行の共通 `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (`clients` 表を追加)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを追加する。
+- [x] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致することをテストする。
+- [x] v1 の自動保全 ZIP は v1 をそのまま収録し、ZIP の候補検査では一時コピーのみ v2 に移行することを確認する。中断記録からの巻き戻しは v1 専用の版別検査を使い、v2 専用の共通 DB オープンを経ずに復旧できることを確認する。
+- [x] DB の単体検査を保全・復旧に使う版別検査と操作完了時の現行 v2 検査に分離する。完了検査・共通 DB の復旧後検査では v2 を必須とし、v1 の復旧検査で v2 固有 SQL を実行しないことをテストする。
+- [x] 配布物を更新する: spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の共通 DB 版の期待値を 2 にする。
 
 #### B. 起動時の移行と保全
 
