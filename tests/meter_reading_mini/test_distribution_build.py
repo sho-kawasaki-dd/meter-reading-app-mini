@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -29,6 +31,16 @@ finally:
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def test_windows_exe_verification_embedded_python_syntax() -> None:
+    script = (SCRIPTS / "verify_windows_exe.ps1").read_text(encoding="utf-8")
+    snippets = dict(re.findall(r"(?m)^\s*\$(\w+)\s*=\s*@'\n(.*?)\n'@", script, re.DOTALL))
+    names = set(re.findall(r"Invoke-ProjectPython\s+@\(\s*'-c',\s*\$(\w+)", script))
+    assert names
+    for name in sorted(names):
+        assert name in snippets
+        ast.parse(snippets[name], filename=f"verify_windows_exe.ps1:{name}")
 
 
 def _file(path: Path, content: bytes = b"content") -> None:
