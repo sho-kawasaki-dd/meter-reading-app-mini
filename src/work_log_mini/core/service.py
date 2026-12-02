@@ -3,29 +3,38 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from building_manager_mini.core.timeutil import local_date_utc_range, utc_now
+from building_manager_mini.core.timeutil import (
+    local_date_utc_range,
+    utc_now,
+    wall_datetime_to_utc,
+)
 from work_log_mini.core.content_hash import build_journal_content, calculate_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
     CommonSettingsReader,
+    IncidentInput,
+    IncidentRecord,
+    IncidentStaffRecord,
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
     StaffRecord,
+    StoredIncidentRecord,
     TemplateFieldRecord,
 )
-from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _INPUT_TYPES = frozenset({"time", "text", "number"})
 _UTC_FORMAT = "%Y-%m-%d %H:%M:%S"
+_INCIDENT_CONFIRMATION_MESSAGE = "24 時間を超える個別対応事項を保存します。続行を確認してください。"
 
 
 def _ignore_staff_selection(_staff_id: str) -> None:
@@ -50,6 +59,51 @@ class JournalRepository(Protocol):
     def list_content_incidents(
         self, client_id: str, start_utc: str, end_utc: str
     ) -> list[dict[str, object]]: ...
+
+    def list_incidents(
+        self, client_id: str, start_utc: str, end_utc: str
+    ) -> list[StoredIncidentRecord]: ...
+
+    def get_incident_by_id(self, incident_id: str) -> StoredIncidentRecord | None: ...
+
+    def create_incident(
+        self,
+        *,
+        incident_id: str,
+        client_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None: ...
+
+    def update_incident(
+        self,
+        *,
+        incident_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None: ...
+
+    def delete_incident(self, incident_id: str) -> None: ...
+
+    def update_journal_for_incident(
+        self,
+        *,
+        journal_id: str,
+        saved_at: str,
+        staff_id: str,
+        staff_name: str,
+        content_hash: str,
+    ) -> None: ...
 
     def create_journal(
         self,
@@ -99,6 +153,12 @@ class WorkLogService:
     def list_staff(self) -> list[StaffRecord]:
         return sorted(
             (staff for staff in self._common_settings.list_staff() if staff.is_active),
+            key=lambda staff: (staff.display_name, staff.staff_id),
+        )
+
+    def list_incident_staff(self) -> list[StaffRecord]:
+        return sorted(
+            self._common_settings.list_staff(include_inactive=True),
             key=lambda staff: (staff.display_name, staff.staff_id),
         )
 
@@ -227,6 +287,127 @@ class WorkLogService:
             raise WorkLogError("保存した日誌を読み込めません。")
         return updated
 
+    def list_incidents(self, client_id: str, business_date: date) -> list[IncidentRecord]:
+        self._require_existing_client(client_id)
+        timezone = self._business_timezone()
+        start, end = local_date_utc_range(business_date, timezone)
+        stored = self._journals.list_incidents(
+            client_id,
+            start.strftime(_UTC_FORMAT),
+            end.strftime(_UTC_FORMAT),
+        )
+        return [self._incident_view(item, timezone) for item in stored]
+
+    def create_incident(
+        self,
+        client_id: str,
+        incident: IncidentInput,
+        staff_id: str,
+        *,
+        confirm_long_duration: bool = False,
+    ) -> IncidentRecord:
+        self._require_active_client(client_id)
+        saver = self._require_active_staff(staff_id)
+        timezone = self._business_timezone()
+        starts_at, ends_at, duration, participants = self._normalize_incident(
+            incident, timezone, existing=None
+        )
+        self._require_incident_confirmation(duration, confirm_long_duration)
+        incident_id = str(uuid4())
+        saved_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            affected = self._affected_journals(client_id, ((starts_at, ends_at),), timezone)
+            self._journals.create_incident(
+                incident_id=incident_id,
+                client_id=client_id,
+                starts_at=starts_at.strftime(_UTC_FORMAT),
+                ends_at=ends_at.strftime(_UTC_FORMAT),
+                content=incident.content.strip(),
+                saved_by_staff_id=saver.staff_id,
+                saved_by_name=saver.display_name,
+                saved_at=saved_at,
+                staff=participants,
+            )
+            self._update_affected_journal_revisions(affected, saver, saved_at, timezone)
+        stored = self._journals.get_incident_by_id(incident_id)
+        if stored is None:
+            raise WorkLogError("保存した個別対応事項を読み込めません。")
+        return self._incident_view(stored, timezone)
+
+    def update_incident(
+        self,
+        incident_id: str,
+        incident: IncidentInput,
+        staff_id: str,
+        *,
+        confirm_long_duration: bool = False,
+    ) -> IncidentRecord:
+        saver = self._require_active_staff(staff_id)
+        timezone = self._business_timezone()
+        saved_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            current = self._journals.get_incident_by_id(incident_id)
+            if current is None:
+                raise WorkLogError("個別対応事項が見つかりません。")
+            self._require_active_client(current.client_id)
+            starts_at, ends_at, duration, participants = self._normalize_incident(
+                incident, timezone, existing=current
+            )
+            self._require_incident_confirmation(duration, confirm_long_duration)
+            start_text, end_text = starts_at.strftime(_UTC_FORMAT), ends_at.strftime(_UTC_FORMAT)
+            if (start_text, end_text, incident.content.strip()) == (
+                current.starts_at_utc,
+                current.ends_at_utc,
+                current.content,
+            ) and [(item.staff_id, item.staff_name) for item in participants] == [
+                (item.staff_id, item.staff_name) for item in current.staff
+            ]:
+                return self._incident_view(current, timezone)
+
+            old_client = current.client_id
+            affected = self._affected_journals(
+                old_client,
+                (
+                    (
+                        datetime.strptime(current.starts_at_utc, _UTC_FORMAT).replace(tzinfo=UTC),
+                        datetime.strptime(current.ends_at_utc, _UTC_FORMAT).replace(tzinfo=UTC),
+                    ),
+                ),
+                timezone,
+            )
+            affected.update(self._affected_journals(old_client, ((starts_at, ends_at),), timezone))
+            self._journals.update_incident(
+                incident_id=incident_id,
+                starts_at=start_text,
+                ends_at=end_text,
+                content=incident.content.strip(),
+                saved_by_staff_id=saver.staff_id,
+                saved_by_name=saver.display_name,
+                saved_at=saved_at,
+                staff=participants,
+            )
+            self._update_affected_journal_revisions(affected, saver, saved_at, timezone)
+        updated = self._journals.get_incident_by_id(incident_id)
+        if updated is None:
+            raise WorkLogError("保存した個別対応事項を読み込めません。")
+        return self._incident_view(updated, timezone)
+
+    def delete_incident(self, incident_id: str, staff_id: str) -> None:
+        saver = self._require_active_staff(staff_id)
+        timezone = self._business_timezone()
+        saved_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            current = self._journals.get_incident_by_id(incident_id)
+            if current is None:
+                raise WorkLogError("個別対応事項が見つかりません。")
+            client_id = current.client_id
+            self._require_active_client(client_id)
+            start = datetime.strptime(current.starts_at_utc, _UTC_FORMAT).replace(tzinfo=UTC)
+            end = datetime.strptime(current.ends_at_utc, _UTC_FORMAT).replace(tzinfo=UTC)
+            affected = self._affected_journals(client_id, ((start, end),), timezone)
+            self._journals.delete_incident(incident_id)
+            self._update_affected_journal_revisions(affected, saver, saved_at, timezone)
+
     def get_last_saved_staff_id(self) -> str | None:
         if self._last_saved_staff_id is not None and not any(
             staff.staff_id == self._last_saved_staff_id and staff.is_active
@@ -269,6 +450,141 @@ class WorkLogService:
         return calculate_content_hash(
             build_journal_content(business_date.isoformat(), content_fields, incidents)
         )
+
+    def _normalize_incident(
+        self,
+        incident: IncidentInput,
+        timezone: ZoneInfo,
+        *,
+        existing: StoredIncidentRecord | None,
+    ) -> tuple[datetime, datetime, timedelta, tuple[IncidentStaffRecord, ...]]:
+        if (
+            incident.starts_at.tzinfo is not None
+            or incident.ends_at.tzinfo is not None
+            or incident.starts_at.second != 0
+            or incident.ends_at.second != 0
+            or incident.starts_at.microsecond != 0
+            or incident.ends_at.microsecond != 0
+        ):
+            raise WorkLogError("個別対応事項の日時は分単位で入力してください。")
+        content = incident.content.strip()
+        if not content:
+            raise WorkLogError("個別対応事項の内容を入力してください。")
+        if len(set(incident.staff_ids)) != len(incident.staff_ids):
+            raise WorkLogError("担当者が重複しています。")
+        if not incident.staff_ids:
+            raise WorkLogError("個別対応事項の担当者を 1 名以上選択してください。")
+        try:
+            starts_at = wall_datetime_to_utc(incident.starts_at, timezone)
+            ends_at = wall_datetime_to_utc(incident.ends_at, timezone)
+        except ValueError as error:
+            raise WorkLogError(f"個別対応事項の日時を保存できません: {error}") from error
+        if starts_at >= ends_at:
+            raise WorkLogError("終了日時は開始日時より後にしてください。")
+        duration = ends_at - starts_at
+        if duration > timedelta(days=31):
+            raise WorkLogError("個別対応事項は 31 日以内で入力してください。")
+
+        existing_staff = (
+            {item.staff_id: item for item in existing.staff} if existing is not None else {}
+        )
+        current_staff = {
+            item.staff_id: item for item in self._common_settings.list_staff(include_inactive=True)
+        }
+        participants: list[IncidentStaffRecord] = []
+        for staff_id in incident.staff_ids:
+            saved_participant = existing_staff.get(staff_id)
+            if saved_participant is not None:
+                current = current_staff.get(staff_id)
+                participants.append(
+                    IncidentStaffRecord(
+                        staff_id,
+                        saved_participant.staff_name,
+                        current is not None and current.is_active,
+                    )
+                )
+                continue
+            current = current_staff.get(staff_id)
+            if current is None or not current.is_active:
+                raise WorkLogError("新しく追加する担当者は有効である必要があります。")
+            participants.append(IncidentStaffRecord(current.staff_id, current.display_name, True))
+        return starts_at, ends_at, duration, tuple(participants)
+
+    @staticmethod
+    def _require_incident_confirmation(duration: timedelta, confirmed: bool) -> None:
+        if duration > timedelta(hours=24) and not confirmed:
+            raise IncidentConfirmationRequired(_INCIDENT_CONFIRMATION_MESSAGE)
+
+    def _incident_view(self, incident: StoredIncidentRecord, timezone: ZoneInfo) -> IncidentRecord:
+        staff_status = {
+            item.staff_id: item for item in self._common_settings.list_staff(include_inactive=True)
+        }
+        participants = tuple(
+            IncidentStaffRecord(
+                item.staff_id,
+                item.staff_name,
+                item.staff_id in staff_status and staff_status[item.staff_id].is_active,
+            )
+            for item in incident.staff
+        )
+        starts_at = datetime.strptime(incident.starts_at_utc, _UTC_FORMAT).replace(tzinfo=UTC)
+        ends_at = datetime.strptime(incident.ends_at_utc, _UTC_FORMAT).replace(tzinfo=UTC)
+        return IncidentRecord(
+            incident.incident_id,
+            starts_at.astimezone(timezone).replace(tzinfo=None),
+            ends_at.astimezone(timezone).replace(tzinfo=None),
+            incident.content,
+            participants,
+        )
+
+    def _affected_journals(
+        self,
+        client_id: str,
+        periods: Sequence[tuple[datetime, datetime]],
+        timezone: ZoneInfo,
+    ) -> set[str]:
+        affected: set[str] = set()
+        for journal in self._journals.list_journals(client_id):
+            day_start, day_end = local_date_utc_range(journal.business_date, timezone)
+            if any(start < day_end and end > day_start for start, end in periods):
+                affected.add(journal.journal_id)
+        return affected
+
+    def _update_affected_journal_revisions(
+        self,
+        journal_ids: set[str],
+        saver: StaffRecord,
+        saved_at: str,
+        timezone: ZoneInfo,
+    ) -> None:
+        for journal_id in sorted(journal_ids):
+            journal = self._journals.get_journal_by_id(journal_id)
+            if journal is None:
+                raise WorkLogError("個別対応事項が関連する日誌を読み込めません。")
+            content_hash = self._content_hash(
+                journal.client_id, journal.business_date, journal.fields, timezone
+            )
+            if content_hash != journal.content_hash:
+                self._journals.update_journal_for_incident(
+                    journal_id=journal.journal_id,
+                    saved_at=saved_at,
+                    staff_id=saver.staff_id,
+                    staff_name=saver.display_name,
+                    content_hash=content_hash,
+                )
+
+    def _require_existing_client(self, client_id: str) -> ClientRecord:
+        client = next(
+            (
+                item
+                for item in self._common_settings.list_clients(include_inactive=True)
+                if item.client_id == client_id
+            ),
+            None,
+        )
+        if client is None:
+            raise WorkLogError("クライアントが見つかりません。")
+        return client
 
     def _require_active_client(self, client_id: str) -> ClientRecord:
         client = next(

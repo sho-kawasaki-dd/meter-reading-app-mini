@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol
 
 
@@ -66,6 +66,40 @@ class JournalFieldInput:
     note: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class IncidentStaffRecord:
+    staff_id: str
+    staff_name: str
+    is_active: bool
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentRecord:
+    incident_id: str
+    starts_at: datetime
+    ends_at: datetime
+    content: str
+    staff: tuple[IncidentStaffRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentInput:
+    starts_at: datetime
+    ends_at: datetime
+    content: str
+    staff_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StoredIncidentRecord:
+    incident_id: str
+    client_id: str
+    starts_at_utc: str
+    ends_at_utc: str
+    content: str
+    staff: tuple[IncidentStaffRecord, ...]
+
+
 class CommonSettingsReader(Protocol):
     def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]: ...
 
@@ -86,6 +120,30 @@ class WorkLogPageService(Protocol):
     def list_clients(self) -> list[ClientRecord]: ...
 
     def list_staff(self) -> list[StaffRecord]: ...
+
+    def list_incident_staff(self) -> list[StaffRecord]: ...
+
+    def list_incidents(self, client_id: str, business_date: date) -> list[IncidentRecord]: ...
+
+    def create_incident(
+        self,
+        client_id: str,
+        incident: IncidentInput,
+        staff_id: str,
+        *,
+        confirm_long_duration: bool = False,
+    ) -> IncidentRecord: ...
+
+    def update_incident(
+        self,
+        incident_id: str,
+        incident: IncidentInput,
+        staff_id: str,
+        *,
+        confirm_long_duration: bool = False,
+    ) -> IncidentRecord: ...
+
+    def delete_incident(self, incident_id: str, staff_id: str) -> None: ...
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
 

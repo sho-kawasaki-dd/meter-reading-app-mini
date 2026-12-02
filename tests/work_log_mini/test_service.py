@@ -9,10 +9,12 @@ import pytest
 from work_log_mini.core.content_hash import is_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
+    IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
     StaffRecord,
+    StoredIncidentRecord,
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
@@ -70,6 +72,78 @@ class Journals:
     ) -> list[dict[str, object]]:
         del client_id, start_utc, end_utc
         return []
+
+    def list_incidents(
+        self, client_id: str, start_utc: str, end_utc: str
+    ) -> list[StoredIncidentRecord]:
+        del client_id, start_utc, end_utc
+        return []
+
+    def get_incident_by_id(self, incident_id: str) -> StoredIncidentRecord | None:
+        del incident_id
+        return None
+
+    def create_incident(
+        self,
+        *,
+        incident_id: str,
+        client_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None:
+        del (
+            incident_id,
+            client_id,
+            starts_at,
+            ends_at,
+            content,
+            saved_by_staff_id,
+            saved_by_name,
+            saved_at,
+            staff,
+        )
+
+    def update_incident(
+        self,
+        *,
+        incident_id: str,
+        starts_at: str,
+        ends_at: str,
+        content: str,
+        saved_by_staff_id: str,
+        saved_by_name: str,
+        saved_at: str,
+        staff: tuple[IncidentStaffRecord, ...],
+    ) -> None:
+        del (
+            incident_id,
+            starts_at,
+            ends_at,
+            content,
+            saved_by_staff_id,
+            saved_by_name,
+            saved_at,
+            staff,
+        )
+
+    def delete_incident(self, incident_id: str) -> None:
+        del incident_id
+
+    def update_journal_for_incident(
+        self,
+        *,
+        journal_id: str,
+        saved_at: str,
+        staff_id: str,
+        staff_name: str,
+        content_hash: str,
+    ) -> None:
+        del journal_id, saved_at, staff_id, staff_name, content_hash
 
     def create_journal(
         self,

@@ -9,3 +9,7 @@ class WorkLogError(Exception):
 
 class WorkLogIntegrityError(WorkLogError):
     pass
+
+
+class IncidentConfirmationRequired(WorkLogError):
+    pass

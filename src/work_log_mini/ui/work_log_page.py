@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, time, timedelta
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
@@ -22,17 +22,21 @@ from PySide6.QtWidgets import (
 )
 
 from work_log_mini.core.contracts import (
+    IncidentInput,
+    IncidentRecord,
     JournalFieldInput,
     JournalFieldRecord,
     JournalRecord,
     WorkLogPageService,
 )
-from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 
 logger = logging.getLogger(__name__)
 _CLIENT_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 1
 _JOURNAL_DATE_ROLE = Qt.ItemDataRole.UserRole + 2
+_INCIDENT_ID_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
 class WorkLogPage(QWidget):
@@ -68,6 +72,10 @@ class WorkLogPage(QWidget):
         self.template_button = QPushButton("テンプレート設定", self)
         self.save_button = QPushButton("保存", self)
         self.journal_list = QListWidget(self)
+        self.incident_list = QListWidget(self)
+        self.add_incident_button = QPushButton("追加", self)
+        self.edit_incident_button = QPushButton("編集", self)
+        self.delete_incident_button = QPushButton("削除", self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
 
@@ -84,6 +92,10 @@ class WorkLogPage(QWidget):
         self.template_button.clicked.connect(self._edit_template)
         self.save_button.clicked.connect(self._save_clicked)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
+        self.add_incident_button.clicked.connect(self._add_incident)
+        self.edit_incident_button.clicked.connect(self._edit_incident)
+        self.delete_incident_button.clicked.connect(self._delete_incident)
+        self.incident_list.currentRowChanged.connect(self._incident_selection_changed)
 
         selectors = QHBoxLayout()
         selectors.addWidget(QLabel("クライアント", self))
@@ -106,12 +118,21 @@ class WorkLogPage(QWidget):
         journal_search.addWidget(self.list_end_date_edit)
         journal_search.addWidget(self.search_journals_button)
 
+        incident_actions = QHBoxLayout()
+        incident_actions.addWidget(self.add_incident_button)
+        incident_actions.addWidget(self.edit_incident_button)
+        incident_actions.addWidget(self.delete_incident_button)
+        incident_actions.addStretch(1)
+
         layout = QVBoxLayout(self)
         layout.addLayout(selectors)
         layout.addLayout(saver_layout)
         layout.addWidget(QLabel("日誌一覧", self))
         layout.addLayout(journal_search)
         layout.addWidget(self.journal_list, 1)
+        layout.addWidget(QLabel("個別対応事項 (選択中の業務日と重なる事項)", self))
+        layout.addWidget(self.incident_list, 1)
+        layout.addLayout(incident_actions)
         layout.addWidget(self.field_scroll, 2)
         layout.addWidget(self.status_label)
         self.reload()
@@ -146,9 +167,13 @@ class WorkLogPage(QWidget):
 
         if not clients:
             self._clear_journal()
+            self.incident_list.clear()
             self.client_combo.setEnabled(False)
             self.template_button.setEnabled(False)
             self.open_button.setEnabled(False)
+            self.add_incident_button.setEnabled(False)
+            self.edit_incident_button.setEnabled(False)
+            self.delete_incident_button.setEnabled(False)
             self.status_label.setText(
                 "クライアントが登録されていません。共通設定から登録してください。"
             )
@@ -201,7 +226,10 @@ class WorkLogPage(QWidget):
         self._refresh_client_view()
 
     def _business_date_changed(self, selected: QDate) -> None:
-        if self._journal is None or self._date_from_qdate(selected) == self._journal.business_date:
+        if self._journal is None:
+            self._refresh_incident_list()
+            return
+        if self._date_from_qdate(selected) == self._journal.business_date:
             return
         if not self._confirm_pending_changes():
             self.business_date_edit.blockSignals(True)
@@ -216,6 +244,7 @@ class WorkLogPage(QWidget):
             return
         self._clear_journal()
         self.status_label.setText("選択した業務日を表示・作成してください。")
+        self._refresh_incident_list()
 
     def _confirm_pending_changes(self) -> bool:
         if not self.has_unsaved_changes():
@@ -263,6 +292,7 @@ class WorkLogPage(QWidget):
                 self.status_label.setText("日誌を作成しました。")
             self._populate_journal(journal)
             self._refresh_journal_list(select_date=business_date)
+            self._refresh_incident_list()
         except WorkLogError as error:
             QMessageBox.warning(self, "日誌を開けません", error.message)
             self.status_label.setText(error.message)
@@ -319,9 +349,14 @@ class WorkLogPage(QWidget):
         if not isinstance(client_id, str):
             self.journal_list.clear()
             self.template_button.setEnabled(False)
+            self.incident_list.clear()
+            self.add_incident_button.setEnabled(False)
+            self.edit_incident_button.setEnabled(False)
+            self.delete_incident_button.setEnabled(False)
             return
         self.template_button.setEnabled(self._selected_client_is_active())
         self._refresh_journal_list()
+        self._refresh_incident_list()
         current_date = self._selected_date()
         self._journal = self._service.get_journal(client_id, current_date)
         if self._journal is None:
@@ -356,6 +391,195 @@ class WorkLogPage(QWidget):
                 selected_item = item
         if selected_item is not None:
             self.journal_list.setCurrentItem(selected_item)
+
+    def _refresh_incident_list(self) -> None:
+        self.incident_list.clear()
+        client_id = self.client_combo.currentData()
+        active = isinstance(client_id, str) and self._selected_client_is_active()
+        self.add_incident_button.setEnabled(active)
+        self.edit_incident_button.setEnabled(False)
+        self.delete_incident_button.setEnabled(False)
+        if not isinstance(client_id, str):
+            return
+        try:
+            for incident in self._service.list_incidents(client_id, self._selected_date()):
+                labels: list[str] = []
+                selected_date = self._selected_date()
+                if incident.starts_at.date() < selected_date:
+                    labels.append("前日から継続")
+                if incident.ends_at.date() > selected_date and (
+                    incident.ends_at.date() > selected_date + timedelta(days=1)
+                    or incident.ends_at.time() != time.min
+                ):
+                    labels.append("翌日へ継続")
+                date_label = (
+                    f"{incident.starts_at:%Y-%m-%d %H:%M} ～ {incident.ends_at:%Y-%m-%d %H:%M}"
+                )
+                continuation = f" ({'、'.join(labels)})" if labels else ""
+                staff_names = "、".join(item.staff_name for item in incident.staff)
+                item = QListWidgetItem(
+                    f"{date_label}{continuation}　{incident.content}　担当: {staff_names}"
+                )
+                item.setData(_INCIDENT_ID_ROLE, incident.incident_id)
+                self.incident_list.addItem(item)
+        except WorkLogError as error:
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("個別対応事項を読み込めませんでした")
+            self.status_label.setText("個別対応事項の読み込みに失敗しました。")
+
+    def _incident_selection_changed(self, _row: int) -> None:
+        can_edit = (
+            self.incident_list.currentItem() is not None and self._selected_client_is_active()
+        )
+        self.edit_incident_button.setEnabled(can_edit)
+        self.delete_incident_button.setEnabled(can_edit)
+
+    def _add_incident(self) -> None:
+        if not self._confirm_pending_changes():
+            return
+        try:
+            dialog = IncidentEditorDialog(
+                self._service.list_incident_staff(),
+                business_date=self._selected_date(),
+                parent=self,
+            )
+            if dialog.exec() == IncidentEditorDialog.DialogCode.Accepted:
+                self._save_incident(dialog.incident_input())
+        except WorkLogError as error:
+            QMessageBox.warning(self, "個別対応事項を開けません", error.message)
+        except Exception:
+            logger.exception("個別対応事項を開けませんでした")
+            QMessageBox.critical(
+                self, "個別対応事項を開けません", "個別対応事項の画面を開けませんでした。"
+            )
+
+    def _edit_incident(self) -> None:
+        item = self.incident_list.currentItem()
+        if item is None or not self._confirm_pending_changes():
+            return
+        incident_id = item.data(_INCIDENT_ID_ROLE)
+        client_id = self.client_combo.currentData()
+        if not isinstance(incident_id, str) or not isinstance(client_id, str):
+            return
+        try:
+            incident = next(
+                (
+                    value
+                    for value in self._service.list_incidents(client_id, self._selected_date())
+                    if value.incident_id == incident_id
+                ),
+                None,
+            )
+            if incident is None:
+                self.status_label.setText(
+                    "個別対応事項が見つかりません。画面を再読み込みしてください。"
+                )
+                return
+            dialog = IncidentEditorDialog(
+                self._service.list_incident_staff(),
+                incident=incident,
+                business_date=self._selected_date(),
+                parent=self,
+            )
+            if dialog.exec() == IncidentEditorDialog.DialogCode.Accepted:
+                self._save_incident(dialog.incident_input(), incident_id=incident_id)
+        except WorkLogError as error:
+            QMessageBox.warning(self, "個別対応事項を開けません", error.message)
+        except Exception:
+            logger.exception("個別対応事項を開けませんでした")
+            QMessageBox.critical(
+                self, "個別対応事項を開けません", "個別対応事項の画面を開けませんでした。"
+            )
+
+    def _save_incident(self, incident: IncidentInput, *, incident_id: str | None = None) -> None:
+        client_id = self.client_combo.currentData()
+        staff_id = self.staff_combo.currentData()
+        if not isinstance(client_id, str) or not isinstance(staff_id, str):
+            QMessageBox.warning(self, "保存できません", "保存担当者を選択してください。")
+            return
+        try:
+            self._service.set_last_saved_staff_id(staff_id)
+            saved = self._save_incident_with_confirmation(
+                client_id, incident, staff_id, incident_id=incident_id
+            )
+            if saved is None:
+                return
+            self._refresh_client_view()
+            self.status_label.setText("個別対応事項を保存しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "保存できません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("個別対応事項を保存できませんでした")
+            QMessageBox.critical(self, "保存できません", "個別対応事項の保存に失敗しました。")
+
+    def _save_incident_with_confirmation(
+        self,
+        client_id: str,
+        incident: IncidentInput,
+        staff_id: str,
+        *,
+        incident_id: str | None,
+    ) -> IncidentRecord | None:
+        def save(*, confirmed: bool = False) -> IncidentRecord:
+            if incident_id is None:
+                return self._service.create_incident(
+                    client_id,
+                    incident,
+                    staff_id,
+                    confirm_long_duration=confirmed,
+                )
+            return self._service.update_incident(
+                incident_id,
+                incident,
+                staff_id,
+                confirm_long_duration=confirmed,
+            )
+
+        try:
+            return save()
+        except IncidentConfirmationRequired as error:
+            answer = QMessageBox.question(
+                self,
+                "期間の確認",
+                error.message,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+            return save(confirmed=True)
+
+    def _delete_incident(self) -> None:
+        item = self.incident_list.currentItem()
+        if item is None or not self._confirm_pending_changes():
+            return
+        incident_id = item.data(_INCIDENT_ID_ROLE)
+        staff_id = self.staff_combo.currentData()
+        if not isinstance(incident_id, str) or not isinstance(staff_id, str):
+            QMessageBox.warning(self, "削除できません", "保存担当者を選択してください。")
+            return
+        answer = QMessageBox.question(
+            self,
+            "個別対応事項の削除",
+            "選択した個別対応事項を削除しますか？関連する日誌の内容が変わる場合、版数も更新されます。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._service.set_last_saved_staff_id(staff_id)
+            self._service.delete_incident(incident_id, staff_id)
+            self._refresh_client_view()
+            self.status_label.setText("個別対応事項を削除しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "削除できません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("個別対応事項を削除できませんでした")
+            QMessageBox.critical(self, "削除できません", "個別対応事項の削除に失敗しました。")
 
     def _populate_journal(self, journal: JournalRecord) -> None:
         self._journal = journal
