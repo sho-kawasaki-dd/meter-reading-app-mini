@@ -23,6 +23,58 @@ class JournalListRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class JournalSearchQuery:
+    client_id: str
+    start_date: date | None
+    end_date: date | None
+    search_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSearchMatch:
+    source_type: str
+    display_name: str
+    excerpt: str
+    highlight_ranges: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSearchHit:
+    journal_id: str
+    business_date: date
+    revision: int
+    updated_at: str
+    updated_by_name: str
+    matches: tuple[JournalSearchMatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSearchSourceText:
+    journal_id: str
+    source_type: str
+    display_name: str
+    text: str
+    order_key: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSearchIncidentPhoto:
+    description: str
+    include_in_submission: bool
+    display_order: int
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSearchIncidentRecord:
+    incident_id: str
+    starts_at_utc: str
+    ends_at_utc: str
+    content: str
+    created_order: int
+    photos: tuple[JournalSearchIncidentPhoto, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class StaffRecord:
     staff_id: str
     display_name: str
@@ -175,6 +227,8 @@ class JournalReader(Protocol):
 
 
 class WorkLogPageService(Protocol):
+    def search_journals(self, query: JournalSearchQuery) -> list[JournalSearchHit]: ...
+
     def get_max_photo_count(self) -> int: ...
 
     def set_max_photo_count(self, count: int) -> None: ...
