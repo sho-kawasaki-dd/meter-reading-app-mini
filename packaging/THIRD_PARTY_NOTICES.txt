@@ -4,6 +4,8 @@
 自作コードは MIT、Qt Charts を含む結合後のアプリ全体は GNU GPL v3 です。
 各ライセンスの原文は licenses/、取得元・版・SHA256 は対応ソースの
 packaging/dependency-sources/manifest.json と構成一覧に記録します。
+Pillow の原文は licenses/Pillow-LICENSE.txt、Linux wheel のネイティブ依存の
+ライセンス原文は同梱する対応ソースアーカイブ内にあります。
 
 Qt / PySide6 / shiboken6 6.12.0
 --------------------------------
@@ -30,6 +32,41 @@ PyInstaller は GPL-2.0-or-later と bootloader 例外、hooks は Apache-2.0 �
 
 その他の同梱 Python パッケージ
 -------------------------------
+Pillow 13.0.0 は MIT-CMU License です。原文は licenses/Pillow-LICENSE.txt に
+収録します。採用した Windows x64 CPython 3.13 wheel
+(pillow-13.0.0-cp313-cp313-win_amd64.whl、SHA256
+9dda0788a9932776a75d8bcc020076edc308ce2508b51f6739a45e3158b3fc42) には
+単独 DLL はなく、業務日誌で使う `_avif`・`_imaging`・`_imagingcms`・`_imagingtk`・
+`_webp` 拡張を収録します。採用した Linux x86_64 manylinux wheel
+(pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl、
+SHA256 5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582) の
+`pillow.libs/` には次のライブラリが含まれます。
+
+| ライブラリ | 版 | ライセンス |
+|---|---:|---|
+| libXau | 1.0.9 | MIT |
+| libavif / 静的に含まれる libaom | 1.4.2 / 3.14.1 | BSD-2-Clause |
+| Brotli (common / decoder) | 1.2.0 | MIT |
+| FreeType | 2.14.1 | FTL または GPL-2.0-or-later |
+| HarfBuzz | 14.5.0 | MIT |
+| libjpeg-turbo | 3.2.0 | IJG License、BSD-3-Clause、Zlib |
+| Little CMS | 2.19 | MIT |
+| liblzma (XZ Utils) | 5.8.4 | 0BSD |
+| OpenJPEG | 2.5.4 | BSD-2-Clause |
+| libpng | 1.6.58 | libpng License |
+| libtiff | 4.7.2 | libtiff License |
+| libwebp / SharpYUV | 1.6.0 | BSD-3-Clause |
+| libxcb | 1.17.0 | MIT |
+| zstd | 1.5.7 | BSD-3-Clause または GPL-2.0-or-later |
+| zlib-ng | 2.3.1 | Zlib |
+| bzip2 (FreeType に静的に含まれる) | 1.0.8 | bzip2 License |
+
+上記の版・ライセンスは wheel 内の共有ライブラリ名、バイナリ内の版情報、
+および Pillow 13.0.0 の配布資料から棚卸ししたものです。対応ソース候補は
+manifest.json の `Pillow-*` 項目に固定し、ソースアーカイブに含まれる上流の
+ライセンス文書も対応ソース ZIP に収録します。wheel の個々のバイナリと
+ソースのビルド対応は別途監査中であり、未立証の項目を監査済みとは扱いません。
+
 platformdirs 4.13.5、pydantic 2.14.1、pydantic-core 2.50.1、
 annotated-types 0.8.0、typing-inspection 0.4.4、setuptools 84.2.1 は MIT。
 typing-extensions 4.16.0 は PSF-2.0、tzdata 2026.5 は Apache-2.0、

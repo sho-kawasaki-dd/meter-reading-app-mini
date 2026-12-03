@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -18,6 +19,8 @@ from work_log_mini.core.contracts import (
     ClientRecord,
     CommonSettingsReader,
     IncidentInput,
+    IncidentPhotoInput,
+    IncidentPhotoRecord,
     IncidentRecord,
     IncidentStaffRecord,
     JournalFieldInput,
@@ -65,6 +68,20 @@ class JournalRepository(Protocol):
     ) -> list[StoredIncidentRecord]: ...
 
     def get_incident_by_id(self, incident_id: str) -> StoredIncidentRecord | None: ...
+
+    def get_max_photo_count(self) -> int: ...
+
+    def set_max_photo_count(self, count: int) -> None: ...
+
+    def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]: ...
+
+    def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None: ...
+
+    def update_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None: ...
+
+    def delete_incident_photo(self, incident_id: str, photo_id: str) -> None: ...
+
+    def reorder_incident_photos(self, incident_id: str, photo_ids: tuple[str, ...]) -> None: ...
 
     def create_incident(
         self,
@@ -143,6 +160,18 @@ class WorkLogService:
         self._journals = journals
         self._last_saved_staff_id = last_saved_staff_id
         self._save_last_staff_id = save_last_staff_id or _ignore_staff_selection
+
+    def get_max_photo_count(self) -> int:
+        count = self._journals.get_max_photo_count()
+        if type(count) is not int or not 1 <= count <= 50:
+            raise WorkLogError("写真の上限枚数設定が不正です。")
+        return count
+
+    def set_max_photo_count(self, count: int) -> None:
+        if type(count) is not int or not 1 <= count <= 50:
+            raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
+        with self._journals.transaction():
+            self._journals.set_max_photo_count(count)
 
     def list_clients(self) -> list[ClientRecord]:
         return sorted(
@@ -312,10 +341,12 @@ class WorkLogService:
         starts_at, ends_at, duration, participants = self._normalize_incident(
             incident, timezone, existing=None
         )
+        photos = self._normalize_incident_photos(incident.photos, existing=None)
         self._require_incident_confirmation(duration, confirm_long_duration)
         incident_id = str(uuid4())
         saved_at = utc_now().strftime(_UTC_FORMAT)
         with self._journals.transaction():
+            self._validate_photo_count(photos, existing=())
             affected = self._affected_journals(client_id, ((starts_at, ends_at),), timezone)
             self._journals.create_incident(
                 incident_id=incident_id,
@@ -328,6 +359,7 @@ class WorkLogService:
                 saved_at=saved_at,
                 staff=participants,
             )
+            self._save_incident_photos(incident_id, (), photos)
             self._update_affected_journal_revisions(affected, saver, saved_at, timezone)
         stored = self._journals.get_incident_by_id(incident_id)
         if stored is None:
@@ -353,15 +385,17 @@ class WorkLogService:
             starts_at, ends_at, duration, participants = self._normalize_incident(
                 incident, timezone, existing=current
             )
+            photos = self._normalize_incident_photos(incident.photos, existing=current)
+            self._validate_photo_count(photos, existing=current.photos)
             self._require_incident_confirmation(duration, confirm_long_duration)
             start_text, end_text = starts_at.strftime(_UTC_FORMAT), ends_at.strftime(_UTC_FORMAT)
-            if (start_text, end_text, incident.content.strip()) == (
-                current.starts_at_utc,
-                current.ends_at_utc,
-                current.content,
-            ) and [(item.staff_id, item.staff_name) for item in participants] == [
-                (item.staff_id, item.staff_name) for item in current.staff
-            ]:
+            if (
+                (start_text, end_text, incident.content.strip())
+                == (current.starts_at_utc, current.ends_at_utc, current.content)
+                and [(item.staff_id, item.staff_name) for item in participants]
+                == [(item.staff_id, item.staff_name) for item in current.staff]
+                and photos == current.photos
+            ):
                 return self._incident_view(current, timezone)
 
             old_client = current.client_id
@@ -386,6 +420,7 @@ class WorkLogService:
                 saved_at=saved_at,
                 staff=participants,
             )
+            self._save_incident_photos(incident_id, current.photos, photos)
             self._update_affected_journal_revisions(affected, saver, saved_at, timezone)
         updated = self._journals.get_incident_by_id(incident_id)
         if updated is None:
@@ -535,7 +570,96 @@ class WorkLogService:
             ends_at.astimezone(timezone).replace(tzinfo=None),
             incident.content,
             participants,
+            incident.photos,
         )
+
+    @staticmethod
+    def _normalize_incident_photos(
+        photos: tuple[IncidentPhotoInput, ...],
+        *,
+        existing: StoredIncidentRecord | None,
+    ) -> tuple[IncidentPhotoRecord, ...]:
+        existing_by_id = (
+            {photo.photo_id: photo for photo in existing.photos} if existing is not None else {}
+        )
+        normalized: list[IncidentPhotoRecord] = []
+        photo_ids: set[str] = set()
+        orders: set[int] = set()
+        for photo in photos:
+            processed = photo.processed_photo
+            if (
+                type(processed.width) is not int
+                or type(processed.height) is not int
+                or processed.width <= 0
+                or processed.height <= 0
+                or hashlib.sha256(processed.image_data).hexdigest() != processed.sha256
+            ):
+                raise WorkLogError("変換済み写真の情報が一致しません。")
+            if type(photo.display_order) is not int or photo.display_order < 0:
+                raise WorkLogError("写真の表示順が不正です。")
+            if type(photo.include_in_submission) is not bool:
+                raise WorkLogError("写真の設定が不正です。")
+            if photo.display_order in orders:
+                raise WorkLogError("写真の表示順が重複しています。")
+            orders.add(photo.display_order)
+            photo_id = photo.photo_id
+            if photo_id is None:
+                photo_id = str(uuid4())
+            elif photo_id not in existing_by_id:
+                raise WorkLogError("更新対象の写真が個別対応事項にありません。")
+            if photo_id in photo_ids:
+                raise WorkLogError("写真が重複しています。")
+            photo_ids.add(photo_id)
+            normalized.append(
+                IncidentPhotoRecord(
+                    photo_id=photo_id,
+                    processed_photo=processed,
+                    description=photo.description,
+                    include_in_submission=photo.include_in_submission,
+                    display_order=photo.display_order,
+                )
+            )
+        if orders != set(range(len(photos))):
+            raise WorkLogError("写真の表示順が連続していません。")
+        return tuple(sorted(normalized, key=lambda photo: photo.display_order))
+
+    def _save_incident_photos(
+        self,
+        incident_id: str,
+        existing: tuple[IncidentPhotoRecord, ...],
+        desired: tuple[IncidentPhotoRecord, ...],
+    ) -> None:
+        existing_by_id = {photo.photo_id: photo for photo in existing}
+        desired_by_id = {photo.photo_id: photo for photo in desired}
+        for photo_id in existing_by_id.keys() - desired_by_id.keys():
+            self._journals.delete_incident_photo(incident_id, photo_id)
+        for photo in desired:
+            previous = existing_by_id.get(photo.photo_id)
+            if previous is None:
+                self._journals.add_incident_photo(incident_id, photo)
+            elif (
+                previous.processed_photo != photo.processed_photo
+                or previous.description != photo.description
+                or previous.include_in_submission != photo.include_in_submission
+            ):
+                self._journals.update_incident_photo(incident_id, photo)
+        self._journals.reorder_incident_photos(
+            incident_id, tuple(photo.photo_id for photo in desired)
+        )
+
+    def _validate_photo_count(
+        self,
+        desired: tuple[IncidentPhotoRecord, ...],
+        *,
+        existing: tuple[IncidentPhotoRecord, ...],
+    ) -> None:
+        max_count = self._journals.get_max_photo_count()
+        if type(max_count) is not int or not 1 <= max_count <= 50:
+            raise WorkLogError("写真の上限枚数設定が不正です。")
+        existing_ids = {photo.photo_id for photo in existing}
+        has_additions = any(photo.photo_id not in existing_ids for photo in desired)
+        if has_additions and len(desired) > max_count:
+            raise WorkLogError(f"写真は 1 件の個別対応事項につき {max_count} 枚までです。")
 
     def _affected_journals(
         self,

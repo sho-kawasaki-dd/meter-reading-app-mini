@@ -9,6 +9,7 @@ import pytest
 from work_log_mini.core.content_hash import is_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
+    IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
@@ -82,6 +83,28 @@ class Journals:
     def get_incident_by_id(self, incident_id: str) -> StoredIncidentRecord | None:
         del incident_id
         return None
+
+    def get_max_photo_count(self) -> int:
+        return 10
+
+    def set_max_photo_count(self, count: int) -> None:
+        del count
+
+    def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]:
+        del incident_id
+        return ()
+
+    def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
+        del incident_id, photo
+
+    def update_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
+        del incident_id, photo
+
+    def delete_incident_photo(self, incident_id: str, photo_id: str) -> None:
+        del incident_id, photo_id
+
+    def reorder_incident_photos(self, incident_id: str, photo_ids: tuple[str, ...]) -> None:
+        del incident_id, photo_ids
 
     def create_incident(
         self,

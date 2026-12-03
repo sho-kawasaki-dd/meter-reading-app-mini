@@ -103,6 +103,7 @@ def test_source_snapshot_rejects_unlisted_and_business_files(tmp_path: Path) -> 
 
 def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
+    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
     assert "src/building_manager_mini/db/schema.sql" in snapshot
     assert "src/building_manager_mini/db/schema_v1.sql" in snapshot
     assert "_internal/building_manager_mini/db/schema.sql" in builder.read_allowlist(
@@ -127,10 +128,15 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/meter_reading_mini/db/schema_v6.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
-    assert (
-        "_internal/building_manager_mini-0.3.0.dist-info/entry_points.txt"
-        in builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
-    )
+    assert "_internal/building_manager_mini-0.3.0.dist-info/entry_points.txt" in bundle_files
+    assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
+    extension_suffix = builder.build_windows.PIL_EXTENSION_SUFFIX
+    for extension in ("_avif", "_imaging", "_imagingcms", "_imagingtk", "_webp"):
+        assert f"_internal/PIL/{extension}.cp313-win_amd64.pyd" in bundle_files
+        assert any(
+            path.as_posix().endswith(f"PIL/{extension}{extension_suffix}")
+            for path in builder.build_windows.REQUIRED_FILES
+        )
 
 
 def test_current_history_plan_is_included_in_source_snapshot() -> None:

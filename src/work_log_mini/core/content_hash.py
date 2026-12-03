@@ -33,5 +33,23 @@ def build_journal_content(
     }
 
 
+def build_incident_content(
+    starts_at: str,
+    ends_at: str,
+    content: str,
+    staff_names: Sequence[str],
+    submitted_photos: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
+    incident: dict[str, object] = {
+        "starts_at": starts_at,
+        "ends_at": ends_at,
+        "content": content,
+        "staff_names": list(staff_names),
+    }
+    if submitted_photos:
+        incident["photos"] = [dict(photo) for photo in submitted_photos]
+    return incident
+
+
 def is_content_hash(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None

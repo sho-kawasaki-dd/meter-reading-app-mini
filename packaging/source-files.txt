@@ -41,6 +41,7 @@ packaging/licenses/libffi-LICENSE.txt
 packaging/licenses/packaging-BSD.txt
 packaging/licenses/packaging-LICENSE.txt
 packaging/licenses/platformdirs-LICENSE.txt
+packaging/licenses/Pillow-LICENSE.txt
 packaging/licenses/pydantic-LICENSE.txt
 packaging/licenses/pydantic-core-LICENSE.txt
 packaging/licenses/python-build-standalone-bzip2.txt
@@ -76,6 +77,7 @@ pyproject.toml
 scripts/build_distribution.py
 scripts/build_windows.py
 scripts/create_manual_test_data.py
+scripts/create_work_log_photo_test_data.py
 scripts/fetch_dependency_sources.py
 scripts/verify_windows_exe.ps1
 src/building_manager_mini/__init__.py
@@ -236,6 +238,7 @@ src/work_log_mini/core/__init__.py
 src/work_log_mini/core/content_hash.py
 src/work_log_mini/core/contracts.py
 src/work_log_mini/core/errors.py
+src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
 src/work_log_mini/db/__init__.py
 src/work_log_mini/db/connection.py
@@ -246,6 +249,7 @@ src/work_log_mini/db/schema.sql
 src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/incident_dialog.py
+src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
 tests/__init__.py
@@ -357,6 +361,8 @@ tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
 tests/work_log_mini/test_journal_service.py
+tests/work_log_mini/test_manual_photo_data.py
+tests/work_log_mini/test_photos.py
 tests/work_log_mini/test_migrations.py
 tests/work_log_mini/test_repositories.py
 tests/work_log_mini/test_service.py

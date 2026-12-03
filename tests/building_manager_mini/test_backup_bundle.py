@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import random
 import sqlite3
 import warnings
 import zipfile
@@ -12,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from building_manager_mini.core.application_contracts import (
     BackupDatabase,
@@ -34,6 +37,10 @@ from building_manager_mini.db.backup_bundle import common_backup_database, creat
 from building_manager_mini.db.migrations import SCHEMA_VERSION, create_database, open_database
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.startup import register_backup_databases
+from work_log_mini.db.connection import connect as connect_work_log
+from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.runtime import work_log_backup_databases
 
 NOW = datetime(2026, 12, 1, 0, 30, 15, tzinfo=timezone(timedelta(hours=9)))
 STAFF_ID = "11111111-1111-4111-8111-111111111111"
@@ -338,6 +345,62 @@ def test_backup_space_estimate_includes_sqlite_sidecars_and_zip_overhead(
     finally:
         for connection in connections:
             connection.close()
+
+
+def test_backup_space_estimate_includes_work_log_photo_blob(tmp_path: Path) -> None:
+    paths, databases, _output = _setup(tmp_path)
+    create_work_log_database(paths.work_log_db_path)
+    databases.update(work_log_backup_databases(paths.data_dir))
+    estimate_without_photo = backup_bundle._backup_required_space(databases)
+    image = Image.frombytes(
+        "RGB",
+        (1600, 1200),
+        random.Random(0).randbytes(1600 * 1200 * 3),
+    )
+    image_data = io.BytesIO()
+    image.save(image_data, format="JPEG", quality=80)
+    photo_data = image_data.getvalue()
+
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute(
+            "INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "incident",
+                "client",
+                "2026-04-01 00:00:00",
+                "2026-04-01 01:00:00",
+                "対応",
+                1,
+                "staff",
+                "担当",
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+            ),
+        )
+        work_log.execute(
+            "INSERT INTO incident_photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "photo",
+                "incident",
+                photo_data,
+                "jpeg",
+                10,
+                10,
+                len(photo_data),
+                hashlib.sha256(photo_data).hexdigest(),
+                "photo.jpg",
+                None,
+                "",
+                0,
+                0,
+            ),
+        )
+
+    estimate_with_photo = backup_bundle._backup_required_space(databases)
+    assert estimate_with_photo - estimate_without_photo >= len(photo_data)
 
 
 def test_includes_committed_wal_content_without_changing_current_databases(

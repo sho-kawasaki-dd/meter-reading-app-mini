@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import re
 import sqlite3
+import warnings
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from PIL import Image
+
 from building_manager_mini.core.timeutil import local_date_utc_range
 from work_log_mini.core.content_hash import (
+    build_incident_content,
     build_journal_content,
     calculate_content_hash,
     is_content_hash,
@@ -18,6 +24,7 @@ from work_log_mini.db.migrations import SCHEMA_VERSION, validate_schema
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_PHOTO_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _UTC_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -64,6 +71,58 @@ def _validate_field_value(input_type: str, value: object, field_id: str) -> None
             raise ValueError(f"日誌の数値欄が plain decimal ではありません: {field_id}")
         if value.startswith("-") and value[1:].replace(".", "").strip("0") == "":
             raise ValueError(f"日誌の数値欄に負のゼロがあります: {field_id}")
+
+
+def _validate_photos(connection: sqlite3.Connection) -> None:
+    incident_id: str | None = None
+    expected_order = 0
+    for row in connection.execute(
+        "SELECT photo_id, incident_id, image_data, image_format, width, height, byte_count, "
+        "sha256, captured_at, display_order FROM incident_photos "
+        "ORDER BY incident_id, display_order"
+    ):
+        photo_id = str(row[0])
+        current_incident_id = str(row[1])
+        if current_incident_id != incident_id:
+            incident_id = current_incident_id
+            expected_order = 0
+        if type(row[9]) is not int or row[9] != expected_order:
+            raise ValueError(f"写真の表示順が連続していません: {photo_id}")
+        expected_order += 1
+
+        image_data = row[2]
+        if not isinstance(image_data, bytes):
+            raise ValueError(f"写真の画像データが不正です: {photo_id}")
+        if type(row[6]) is not int or row[6] != len(image_data):
+            raise ValueError(f"写真のバイト数が一致しません: {photo_id}")
+        if (
+            not isinstance(row[7], str)
+            or _PHOTO_SHA256.fullmatch(row[7]) is None
+            or hashlib.sha256(image_data).hexdigest() != row[7]
+        ):
+            raise ValueError(f"写真の SHA-256 が一致しません: {photo_id}")
+        if row[3] != "jpeg":
+            raise ValueError(f"写真の形式が不正です: {photo_id}")
+        if type(row[4]) is not int or type(row[5]) is not int:
+            raise ValueError(f"写真の寸法が不正です: {photo_id}")
+        if row[4] <= 0 or row[5] <= 0 or max(row[4], row[5]) > 1600:
+            raise ValueError(f"写真の寸法が上限を超えているか不正です: {photo_id}")
+        if row[8] is not None:
+            _parse_utc(row[8], f"写真の撮影日時 ({photo_id})")
+
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(image_data)) as image:
+                    if image.format != "JPEG":
+                        raise ValueError(f"写真の実データが JPEG ではありません: {photo_id}")
+                    if image.size != (row[4], row[5]):
+                        raise ValueError(f"写真の寸法が実データと一致しません: {photo_id}")
+                    image.load()
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            raise ValueError(f"写真の画素数が上限を超えています: {photo_id}") from error
+        except (OSError, SyntaxError) as error:
+            raise ValueError(f"写真の JPEG を読み込めません: {photo_id}") from error
 
 
 def _validate_rows(connection: sqlite3.Connection) -> None:
@@ -130,8 +189,7 @@ def _validate_rows(connection: sqlite3.Connection) -> None:
         if history and [item[0] for item in history] != list(range(1, len(history) + 1)):
             raise ValueError(f"申し送りの変更履歴が連続していません: {row[0]}")
 
-    if connection.execute("SELECT 1 FROM incident_photos LIMIT 1").fetchone() is not None:
-        raise ValueError("写真を含む業務日誌 DB は現バージョンでは検査できません。")
+    _validate_photos(connection)
 
 
 def validate_database(path: Path) -> None:
@@ -204,13 +262,23 @@ def _journal_content(
                 (row[0],),
             )
         ]
-        incidents.append(
+        submitted_photos = [
             {
-                "starts_at": str(row[1]),
-                "ends_at": str(row[2]),
-                "content": str(row[3]),
-                "staff_names": staff,
+                "sha256": str(photo_row[0]),
+                "description": str(photo_row[1]),
+                "display_order": order,
             }
+            for order, photo_row in enumerate(
+                connection.execute(
+                    "SELECT sha256, description FROM incident_photos "
+                    "WHERE incident_id = ? AND include_in_submission = 1 "
+                    "ORDER BY display_order",
+                    (row[0],),
+                )
+            )
+        ]
+        incidents.append(
+            build_incident_content(str(row[1]), str(row[2]), str(row[3]), staff, submitted_photos)
         )
     return build_journal_content(business_date.isoformat(), fields, incidents)
 

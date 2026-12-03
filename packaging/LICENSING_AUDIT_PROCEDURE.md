@@ -244,6 +244,29 @@ uv run --locked python scripts\build_distribution.py --verification-only
 生成物の内容、構成一覧、SHA256 を確認し、失敗した場合は古い出力を流用しません。
 ビルド出力が検査を通ったことは、法的な判断の代替にはなりません。
 
+### Pillow wheel の同梱ライブラリを照合する
+
+`uv.lock` に固定された Pillow の版について、実際に配布・テストする wheel を取得して調べます。
+2026-12-03 時点の CPython 3.13 x64 では次を対象とします。
+
+| 対象 | wheel | SHA256 |
+|---|---|---|
+| Windows x64 | `pillow-13.0.0-cp313-cp313-win_amd64.whl` | `9dda0788a9932776a75d8bcc020076edc308ce2508b51f6739a45e3158b3fc42` |
+| Linux x86_64 | `pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl` | `5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582` |
+
+wheel 内の `.pyd` / `.so` と `*.libs/` を列挙し、共有ライブラリの SONAME、バイナリ内の
+版情報、wheel のビルド記録を根拠に版を決めます。SONAME だけから upstream の版を推定せず、
+不明な版は未解決として記録します。Windows wheel に個別 DLL がない場合も、拡張モジュールに
+静的に含まれるライブラリを調べます。Linux wheel の一覧は `THIRD_PARTY_NOTICES.txt` に記録し、
+各候補ソースと SHA256 は `dependency-sources/manifest.json` に追加します。
+
+Pillow sdist はロック済み URL・SHA256 を使用します。ネイティブ依存のソースはバイナリと
+対応すると立証できるまで候補として扱い、ライセンス原文を含む候補アーカイブを同梱します。
+wheel と同じ版のソースを見つけただけで対応確認済みとはせず、wheel のビルド設定・ログ・
+公式 SBOM 等で実際に使われたソースとライセンス選択を追跡します。Windows PyInstaller
+成果物は `PIL` の拡張モジュールと DLL を `bundle-files.txt` および
+`scripts/build_windows.py` の必須ファイル検査に照合します。
+
 ## 7. 監査記録を作成する
 
 監査対象ごとに、次の記録を残します。長いログや成果物は識別可能な保管先を記載し、

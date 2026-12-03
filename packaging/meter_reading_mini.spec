@@ -1,6 +1,11 @@
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
 
 root = Path(SPECPATH).parent
 package = root / "src" / "meter_reading_mini"
@@ -67,6 +72,7 @@ analysis = Analysis(
         "building_manager_mini.db.settings_repository",
         "meter_reading_mini.app",
         "work_log_mini.app",
+        "work_log_mini.core.photos",
         *collect_submodules("tzdata.zoneinfo"),
     ],
     hookspath=[],
@@ -74,6 +80,7 @@ analysis = Analysis(
     excludes=[],
     noarchive=False,
 )
+analysis.binaries += collect_dynamic_libs("PIL")
 
 excluded_names = {
     "qt6pdf.dll",
