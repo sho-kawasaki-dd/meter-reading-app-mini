@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import io
+import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from building_manager_mini.core.settings_contracts import Client, Staff
 from building_manager_mini.db.migrations import open_database as open_common_database
@@ -24,6 +28,54 @@ JOURNAL_DATE = "2026-04-01"
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 STAFF_ID = "00000000-0000-4000-8000-000000000002"
 EMPTY_CONTENT = {"business_date": JOURNAL_DATE, "fields": [], "incidents": []}
+
+
+def _insert_incident_and_photo(
+    connection: sqlite3.Connection, *, image_data: bytes | None = None
+) -> bytes:
+    if image_data is None:
+        image = Image.new("RGB", (10, 20), "red")
+        output = io.BytesIO()
+        image.save(output, format="JPEG")
+        image_data = output.getvalue()
+    connection.execute(
+        "INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "incident",
+            CLIENT_ID,
+            "2026-04-01 00:00:00",
+            "2026-04-01 01:00:00",
+            "内容",
+            1,
+            STAFF_ID,
+            "担当者",
+            "2026-04-01 00:00:00",
+            "2026-04-01 00:00:00",
+        ),
+    )
+    connection.execute(
+        "INSERT INTO incident_staff VALUES (?, ?, ?, ?)",
+        ("incident", STAFF_ID, "担当者", 0),
+    )
+    connection.execute(
+        "INSERT INTO incident_photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "photo",
+            "incident",
+            image_data,
+            "jpeg",
+            10,
+            20,
+            len(image_data),
+            hashlib.sha256(image_data).hexdigest(),
+            "photo.jpg",
+            None,
+            "",
+            0,
+            0,
+        ),
+    )
+    return image_data
 
 
 def _create_journal(
@@ -84,9 +136,7 @@ def test_valid_database_passes_single_and_cross_database_validation(tmp_path: Pa
     validate_against_common(work_log_path, common_path)
 
 
-def test_single_database_validation_rejects_invalid_date_hash_history_and_photo(
-    tmp_path: Path,
-) -> None:
+def test_single_database_validation_rejects_invalid_date_and_hash_history(tmp_path: Path) -> None:
     path = tmp_path / "work_log.db"
     _create_journal(path)
     with closing(connect(path)) as connection:
@@ -104,44 +154,65 @@ def test_single_database_validation_rejects_invalid_date_hash_history_and_photo(
         connection.execute(
             "UPDATE journal_revisions SET content_hash = (SELECT content_hash FROM journals)"
         )
-        connection.execute(
-            "INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "incident",
-                CLIENT_ID,
-                "2026-04-01 00:00:00",
-                "2026-04-01 01:00:00",
-                "内容",
-                1,
-                STAFF_ID,
-                "担当者",
-                "2026-04-01 00:00:00",
-                "2026-04-01 00:00:00",
-            ),
-        )
-        connection.execute(
-            "INSERT INTO incident_staff VALUES (?, ?, ?, ?)",
-            ("incident", STAFF_ID, "担当者", 0),
-        )
-        connection.execute(
-            "INSERT INTO incident_photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "photo",
-                "incident",
-                b"not-a-jpeg",
-                "jpeg",
-                1,
-                1,
-                10,
-                "a" * 64,
-                "photo.jpg",
-                None,
-                "",
-                0,
-                0,
-            ),
-        )
-    with pytest.raises(ValueError, match="写真を含む"):
+        _insert_incident_and_photo(connection)
+    validate_database(path)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
+        ("sha256", "SHA-256"),
+        ("byte_count", "バイト数"),
+        ("image_format", "形式"),
+        ("decode", "JPEG"),
+        ("actual_format", "JPEG"),
+        ("width", "寸法"),
+        ("oversized", "寸法"),
+        ("captured_at", "撮影日時"),
+        ("display_order", "表示順"),
+    ],
+)
+def test_single_database_validation_rejects_invalid_photo_data(
+    tmp_path: Path, corruption: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_incident_and_photo(connection)
+        if corruption == "sha256":
+            connection.execute("UPDATE incident_photos SET sha256 = ?", ("0" * 64,))
+        elif corruption == "byte_count":
+            connection.execute("UPDATE incident_photos SET byte_count = byte_count + 1")
+        elif corruption == "image_format":
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            connection.execute("UPDATE incident_photos SET image_format = 'png'")
+        elif corruption == "decode":
+            invalid_data = b"not a JPEG"
+            connection.execute(
+                "UPDATE incident_photos SET image_data = ?, byte_count = ?, sha256 = ?",
+                (invalid_data, len(invalid_data), hashlib.sha256(invalid_data).hexdigest()),
+            )
+        elif corruption == "actual_format":
+            image = Image.new("RGB", (10, 20), "green")
+            output = io.BytesIO()
+            image.save(output, format="PNG")
+            invalid_data = output.getvalue()
+            connection.execute(
+                "UPDATE incident_photos SET image_data = ?, byte_count = ?, sha256 = ?",
+                (invalid_data, len(invalid_data), hashlib.sha256(invalid_data).hexdigest()),
+            )
+        elif corruption == "width":
+            connection.execute("UPDATE incident_photos SET width = 11")
+        elif corruption == "oversized":
+            connection.execute("UPDATE incident_photos SET width = 1601")
+        elif corruption == "captured_at":
+            connection.execute("UPDATE incident_photos SET captured_at = '2026-4-1 00:00:00'")
+        elif corruption == "display_order":
+            connection.execute("UPDATE incident_photos SET display_order = 1")
+        else:
+            pytest.fail(f"Unknown corruption: {corruption}")
+
+    with pytest.raises(ValueError, match=message):
         validate_database(path)
 
 

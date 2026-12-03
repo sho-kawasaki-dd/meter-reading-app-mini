@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
 import zipfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from PIL import Image
 
 from building_manager_mini.core.application_contracts import BackupDatabase
 from building_manager_mini.core.backup_bundle import (
@@ -574,7 +576,33 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
     tmp_path: Path,
 ) -> None:
     paths, databases = _environment(tmp_path, with_work_log=True)
-    _insert_work_log_client_reference(paths)
+    _insert_work_log_client_reference(paths, include_timezone_dependent_content=True)
+    image = Image.new("RGB", (10, 20), "blue")
+    image_data = io.BytesIO()
+    image.save(image_data, format="JPEG")
+    encoded_photo = image_data.getvalue()
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute(
+            "INSERT INTO incident_photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "photo",
+                "incident",
+                encoded_photo,
+                "jpeg",
+                10,
+                20,
+                len(encoded_photo),
+                hashlib.sha256(encoded_photo).hexdigest(),
+                "photo.jpg",
+                None,
+                "添付写真",
+                0,
+                0,
+            ),
+        )
     database_paths = [database.path for database in databases.values()]
     original_state = {path: _dump_database(path) for path in database_paths}
     source = tmp_path / "three-database.zip"
