@@ -1,9 +1,9 @@
 # BM-Phase 3 業務日誌の基本 作業計画
 
-- 作成日: 2026-12-02 ／ 状態: PR ⓪〜⑤ はマージ済み、必須 CI 成功。PR ⑥ は実装・手動受入確認済み。最新の画面変更を含む exe の自動検証、必須 CI の確認と本書の凍結は未完了。
-- 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
-- 着手条件: [BM-Phase 2](implemented/BM-Phase2_共通設定DB作業計画.md) 完了 (2026-12-02、PR #88 で凍結済み)。共通 DB・中断復旧・ZIP 作成／復元・旧単体復元・登録契約・アプリ選択画面を前提とする。
-- 関連: [定期作業記録アプリ要件定義](../periodic_work/定期作業記録アプリ要件定義.md) P5・Q1・Q9、[シフト管理アプリ要件定義](../shift/シフト管理アプリ要件定義.md) Q8
+- 作成日: 2026-12-02 ／ 状態: 完了 (2026-12-03)。PR ⓪〜⑥ マージ済み、必須 CI 成功、最新の画面変更を含む exe の自動検証済み。
+- 正本: [業務日誌開発計画書](../../work_log/業務日誌開発計画書.md) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](../業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
+- 着手条件: [BM-Phase 2](BM-Phase2_共通設定DB作業計画.md) 完了 (2026-12-02、PR #88 で凍結済み)。共通 DB・中断復旧・ZIP 作成／復元・旧単体復元・登録契約・アプリ選択画面を前提とする。
+- 関連: [定期作業記録アプリ要件定義](../../periodic_work/定期作業記録アプリ要件定義.md) P5・Q1・Q9、[シフト管理アプリ要件定義](../../shift/シフト管理アプリ要件定義.md) Q8
 
 ## 1. 目的と今回決めた事項
 
@@ -81,15 +81,15 @@ src/work_log_mini/
 └─ ui/             # 業務日誌画面・テンプレート設定・個別対応事項・申し送り
 ```
 
-- アプリ ID は `work-log`、表示名は「業務日誌」とする。DB は [paths.py](../../src/building_manager_mini/paths.py) の `work_log/work_log.db` (定義済み) を使い、`ensure_dirs` に `work_log/` を加える。
-- 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) の全拡張点を実装する。`legacy_restore_database` は持たない。
+- アプリ ID は `work-log`、表示名は「業務日誌」とする。DB は [paths.py](../../../src/building_manager_mini/paths.py) の `work_log/work_log.db` (定義済み) を使い、`ensure_dirs` に `work_log/` を加える。
+- 登録契約 ([application_contracts.py](../../../src/building_manager_mini/core/application_contracts.py)) の全拡張点を実装する。`legacy_restore_database` は持たない。
 - 共通 DB (担当者・クライアント・業務タイムゾーン) は読取専用接続 (`mode=ro`・`PRAGMA query_only = ON`) で参照し、業務日誌の業務操作は業務日誌 DB だけに書き込む。
 
 ### 3.2 共通 DB v2 (クライアント)
 
 - `clients (client_id TEXT UUID 主キー, display_name TEXT UNIQUE (前後空白除去・必須), display_order INTEGER, is_active INTEGER)` を追加する。物理削除の操作は設けない (論理削除 = 無効化)。
-- 現行の [schema.sql](../../src/building_manager_mini/db/schema.sql) を `schema_v1.sql` に凍結し、版別検査定義と v1 → v2 の移行ステップを追加する。新規作成と段階移行の到達スキーマを一致させる。
-- 起動後の共通 DB 準備 ([prepare_common_database](../../src/building_manager_mini/startup.py)) で v1 を検出したら、保全 → 自動保全 ZIP → 中断記録 → 1 トランザクションで移行・`user_version` 更新・版別検査 → 完了検査の順で移行する。操作種別 (例: `common_migration`) を [recovery.py](../../src/building_manager_mini/db/recovery.py) に追加する。
+- 現行の [schema.sql](../../../src/building_manager_mini/db/schema.sql) を `schema_v1.sql` に凍結し、版別検査定義と v1 → v2 の移行ステップを追加する。新規作成と段階移行の到達スキーマを一致させる。
+- 起動後の共通 DB 準備 ([prepare_common_database](../../../src/building_manager_mini/startup.py)) で v1 を検出したら、保全 → 自動保全 ZIP → 中断記録 → 1 トランザクションで移行・`user_version` 更新・版別検査 → 完了検査の順で移行する。操作種別 (例: `common_migration`) を [recovery.py](../../../src/building_manager_mini/db/recovery.py) に追加する。
 - 自動保全 ZIP は移行前の v1 を収録し、通常の復元候補検査では一時コピーだけを v2 に移行してから検査する。一方、中断した移行の巻き戻しでは v1 の版別スキーマ検査を使い、現行版 v2 専用の検査で置換・再移行する前の DB を開かない。中断記録は v1 への復旧と検査が完了するまで解除しない。
 - ZIP 復元・旧単体復元で共通 DB v1 の候補を扱う場合は、一時コピー上で v2 へ移行してから検査する。
 - 共通 DB の検査を、保全・復旧時に許可する対応版の版別スキーマ検査と、操作完了時に要求する現行版 (v2) 検査に分ける。v1 を扱えるのは保全・巻き戻し・候補移行までとし、移行完了検査では v2 を必須とする。
@@ -170,11 +170,11 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 - [x] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致することをテストする。
 - [x] v1 の自動保全 ZIP は v1 をそのまま収録し、ZIP の候補検査では一時コピーのみ v2 に移行することを確認する。中断記録からの巻き戻しは v1 専用の版別検査を使い、v2 専用の共通 DB オープンを経ずに復旧できることを確認する。
 - [x] DB の単体検査を保全・復旧に使う版別検査と操作完了時の現行 v2 検査に分離する。完了検査・共通 DB の復旧後検査では v2 を必須とし、v1 の復旧検査で v2 固有 SQL を実行しないことをテストする。
-- [x] 配布物を更新する: spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の共通 DB 版の期待値を 2 にする。
+- [x] 配布物を更新する: spec・`bundle-files.txt`・`source-files.txt`・`scripts/build_windows.py` に `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) の共通 DB 版の期待値を 2 にする。
 
 #### B. 起動時の移行と保全
 
-- [x] [inspect_startup_databases](../../src/building_manager_mini/startup.py) が共通 DB v1 を「共通 DB の移行が必要」と判定できるようにする。v1 を通常起動として扱わず、未対応版 (v3 以上等) は DB を変更せずに中止する。
+- [x] [inspect_startup_databases](../../../src/building_manager_mini/startup.py) が共通 DB v1 を「共通 DB の移行が必要」と判定できるようにする。v1 を通常起動として扱わず、未対応版 (v3 以上等) は DB を変更せずに中止する。
 - [x] 共通 DB の準備 (アプリ選択・共通設定・バックアップ／復元画面の各入口) で v1 を検出したら、Phase 2 の保全手順で全登録 DB を保全し、存在する現行 DB を収録した自動保全 ZIP を確定してから、中断記録を作って移行する。完了検査後に記録を解除する。
 - [x] 移行前に登録済み全 DB の存在状態・読取可否を検査する。読取可能な DB は全件を安全保全し、読取・保全できない破損 DB があれば変更せず停止する。復旧検査は旧版に対応する版別検査、完了検査は v2 の現行版検査を使う。
 - [x] 検針の初回移行・旧単体復元で作る共通 DB 候補が v2 になることを確認する (共通 DB 作成は現行スキーマを使う)。
@@ -183,12 +183,12 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 #### C. クライアントの Service・共通設定画面
 
 - [x] 共通 `core` にクライアントの契約・Service (追加・改名・表示順の変更・有効化／無効化、氏名と同じ前後空白除去・必須・一意の検証) を、共通 `db` に Repository を追加する。`UNIQUE` 違反は業務エラーに変換する。
-- [x] [共通設定画面](../../src/building_manager_mini/ui/common_settings_dialog.py) にクライアントの一覧 (無効の表示切替)・追加・改名・並べ替え・有効化／無効化とコピー可能な UUID 表示を追加する。共通 DB だけに書き込み、保存後に登録アプリへ再読込を通知する。
+- [x] [共通設定画面](../../../src/building_manager_mini/ui/common_settings_dialog.py) にクライアントの一覧 (無効の表示切替)・追加・改名・並べ替え・有効化／無効化とコピー可能な UUID 表示を追加する。共通 DB だけに書き込み、保存後に登録アプリへ再読込を通知する。
 - [x] ZIP 復元・旧単体復元で共通 DB v1 の候補を v2 へ移行して検査できることを確認する。Phase 2 の 2 DB ZIP・共通 DB のみ ZIP が引き続き復元できることをテストする。
 
 #### D. 品質ゲート・PR
 
-- [x] 層境界・配布許可リスト ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新し、Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲートを確認する。共通設定画面・移行入口・異常時の復元専用モードを対象とする UI テストも追加する。
+- [x] 層境界・配布許可リスト ([test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py)) を更新し、Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲートを確認する。共通設定画面・移行入口・異常時の復元専用モードを対象とする UI テストも追加する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で共通 DB v1 からの移行 (自動保全 ZIP の作成)・クライアント登録・Phase 2 ZIP (共通 v1・検針 v7) の復元を確認する。クライアントの改名を含む画面操作は UI テストで確認する。
 - [x] 必須 CI の成功を確認する (PR #91)。
 
@@ -232,7 +232,7 @@ PR ② で v1 スキーマを一括で定義し、以降の PR は同じ v1 を�
 #### E. 品質ゲート・配布検証・PR
 
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通・検針・業務日誌) を確認する。
-- [x] Windows exe を新しい出力先へ再ビルドし、共通 `schema_v1.sql` の同梱・ハッシュ検証、業務日誌 DB の作成・3 DB ZIP の作成と復元を [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) で確認する。共通・検針・業務日誌の core/db と変更した UI のテストを実行し、全体カバレッジ 90% 以上を維持する。
+- [x] Windows exe を新しい出力先へ再ビルドし、共通 `schema_v1.sql` の同梱・ハッシュ検証、業務日誌 DB の作成・3 DB ZIP の作成と復元を [verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) で確認する。共通・検針・業務日誌の core/db と変更した UI のテストを実行し、全体カバレッジ 90% 以上を維持する。
 - [x] 一時保存先でアプリの切替を人手で確認する。
 - [x] 必須 CI の成功を確認する。
 
@@ -271,10 +271,10 @@ PR ⑤ は A〜G の実装・検証と写真操作の手動確認を完了し、
 - [x] Pillow を `pyproject.toml` の依存に追加し、`uv lock` で更新する (`uv lock --check` で一致を確認)。
 - [x] `photos.py`・`test_photos.py` を `source-files.txt` に追加し、`test_distribution_build.py` が成功することを確認する。
 - [x] 採用する Pillow wheel (Windows・Linux) に同梱される画像ライブラリ (libjpeg-turbo・libpng・libwebp・zlib・Little CMS・FreeType 等) を実物で洗い出し、版とライセンスを記録する。
-- [x] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt) に Pillow (MIT-CMU) と同梱ライブラリの通知本文を追加する。
-- [x] [依存ソース一覧](../../packaging/dependency-sources/manifest.json) に Pillow の sdist と同梱ライブラリのソース候補を追加し、[fetch_dependency_sources.py](../../scripts/fetch_dependency_sources.py) で取得・SHA256 照合できることを確認する。
-- [x] [ライセンス監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) に Pillow wheel の同梱ライブラリと対応ソースの照合手順を追加する。
-- [x] [spec](../../packaging/meter_reading_mini.spec) と [bundle-files.txt](../../packaging/bundle-files.txt) に PIL の拡張モジュールを追加する (Windows wheel に個別 DLL はなし)。`scripts/build_windows.py` の収録照合を通す。
+- [x] [THIRD_PARTY_NOTICES.txt](../../../packaging/THIRD_PARTY_NOTICES.txt) に Pillow (MIT-CMU) と同梱ライブラリの通知本文を追加する。
+- [x] [依存ソース一覧](../../../packaging/dependency-sources/manifest.json) に Pillow の sdist と同梱ライブラリのソース候補を追加し、[fetch_dependency_sources.py](../../../scripts/fetch_dependency_sources.py) で取得・SHA256 照合できることを確認する。
+- [x] [ライセンス監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md) に Pillow wheel の同梱ライブラリと対応ソースの照合手順を追加する。
+- [x] [spec](../../../packaging/meter_reading_mini.spec) と [bundle-files.txt](../../../packaging/bundle-files.txt) に PIL の拡張モジュールを追加する (Windows wheel に個別 DLL はなし)。`scripts/build_windows.py` の収録照合を通す。
 
 2026-12-03 の Windows 検証: Windows CPython 3.13 wheel、Linux x86_64 manylinux wheel を取得元と SHA256 で識別し、内包共有ライブラリとライセンスを記録した。Pillow sdist を含むソース候補 18 件 (既存 bzip2 を含む) の SHA256 検証に成功。`uv run --locked pytest tests\meter_reading_mini\test_distribution_build.py -q` は 32 件成功、Ruff・整形・Pyright・`uv lock --check` 成功。`scripts/build_windows.py` は Windows CPython 3.14.4 環境で PIL 拡張の収録を検証した。CPython 3.13.12 の検証用インストーラー作成と wheel バイナリ・ソースのビルド対応監査は未実施。
 
@@ -289,7 +289,7 @@ PR ⑤ は A〜G の実装・検証と写真操作の手動確認を完了し、
 
 - [x] 契約: 写真の保存用レコード (変換結果・説明文・提出に含める・表示順) と表示用レコードを定義し、Repository Protocol に写真の追加・更新・削除・並べ替え・取得を加える。
 - [x] Repository: `incident_photos` の読み書きを実装する。並べ替えで `UNIQUE (incident_id, display_order)` が途中で衝突しないようにし、低レベル DB 例外を業務エラーに変換する。
-- [x] 内容ハッシュ: 事項ごとに提出に含める写真の SHA-256・説明文・順序を加え、提出に含めない写真・元ファイル名・撮影日時は含めない。保存処理と [integrity.py](../../src/work_log_mini/db/integrity.py) の再計算で同じ関数を使う。写真のない事項の正規化結果を PR ④ と同じに保ち、既存日誌の内容ハッシュが変わらないことをテストする。
+- [x] 内容ハッシュ: 事項ごとに提出に含める写真の SHA-256・説明文・順序を加え、提出に含めない写真・元ファイル名・撮影日時は含めない。保存処理と [integrity.py](../../../src/work_log_mini/db/integrity.py) の再計算で同じ関数を使う。写真のない事項の正規化結果を PR ④ と同じに保ち、既存日誌の内容ハッシュが変わらないことをテストする。
 - [x] Service: 事項の追加・変更で写真の差分 (追加・削除・差替え・並べ替え・説明文・提出に含める) を受け取り、変換済みデータを事項と同じトランザクションで書き込む。画像変換はトランザクションの外で行う。論理削除済みクライアントでは写真も変更できない。
 - [x] 上限枚数: 保存時に設定値と照合し、上限を超える追加を拒否する。上限を下げても既存の写真は削除せず、上限超過の事項でも削除・並べ替え・説明文の変更はできることをテストする。
 - [x] 版上げ: 提出に含める写真の追加・削除・差替え・並べ替え・説明文の変更と「提出に含める」の切替で版上げし、提出に含めない写真だけの変更では版上げしないことをテストする。日付をまたぐ事項では、写真の変更で該当する全日誌が各 1 回版上げされることも確認する。
@@ -328,12 +328,12 @@ PR ⑤ は A〜G の実装・検証と写真操作の手動確認を完了し、
 #### G. 品質ゲート・配布検証・PR
 
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通・検針・業務日誌) を確認する。
-- [x] Windows exe を新しい出力先へ再ビルドし、PIL の同梱と [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の成功を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、PIL の同梱と [verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) の成功を確認する。
 - [x] 一時保存先で JPEG・PNG・WebP の取込、向きの補正、提出に含める写真の切替による版上げ、上限枚数、写真を含む事項の削除、ドラッグ＆ドロップによる追加、小さい画面での保存ボタンの到達性を人手で確認し、自動検証と区別して記録する (2026-12-03: 利用者が `dist/pr-5g-20261203/` の exe で JPEG・PNG・WebP の添付と写真の削除、上限枚数の設定、提出対象の設定を確認。続けて `dist/pr-5g-dialog-20261203/` の exe で向きの補正・版上げ・事項の削除・ドラッグ＆ドロップ・保存ボタンの到達性を確認)。
 - [x] 手動回転 (E) を一時保存先の exe で人手で確認する: 左右の回転とプレビュー、保存後の再表示、提出に含める写真の回転による版上げ (2026-12-03: 利用者が確認)。
 - [x] 必須 CI の成功を確認する。
 
-2026-12-03 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2416 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可)、全体 coverage 92%、検針 core 96%・db 90%、業務日誌 core 93%・db 94%、共通 paths 95%・entrypoint 95%・launcher 100%・settings 95%・core 94%・db 90%。依存ソース一覧の項目数が 30 件から 47 件に増えたため、対応する件数検査を更新した。新規出力先 `dist/pr-5g-20261203/` にビルドし、PIL 拡張の収録を含むビルド検査と `verify_windows_exe.ps1` の成功を確認した。同スクリプトでは起動・DB 保存先・二重起動・集計・シート出力・各種バックアップ／復元・業務日誌 DB と 3 DB ZIP を検証した。写真機能の UI 自動テストは全テストに含む。手動確認の準備として [create_work_log_photo_test_data.py](../../scripts/create_work_log_photo_test_data.py) を追加し、一時 DB・合成画像・exe 起動コマンドを生成できることを確認した。写真操作はその後、上記のとおり利用者が手動確認した。必須 CI は後に PR #95 で成功した。
+2026-12-03 の Windows ローカル検証: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` 成功。`uv run pytest --cov` は 2416 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可)、全体 coverage 92%、検針 core 96%・db 90%、業務日誌 core 93%・db 94%、共通 paths 95%・entrypoint 95%・launcher 100%・settings 95%・core 94%・db 90%。依存ソース一覧の項目数が 30 件から 47 件に増えたため、対応する件数検査を更新した。新規出力先 `dist/pr-5g-20261203/` にビルドし、PIL 拡張の収録を含むビルド検査と `verify_windows_exe.ps1` の成功を確認した。同スクリプトでは起動・DB 保存先・二重起動・集計・シート出力・各種バックアップ／復元・業務日誌 DB と 3 DB ZIP を検証した。写真機能の UI 自動テストは全テストに含む。手動確認の準備として [create_work_log_photo_test_data.py](../../../scripts/create_work_log_photo_test_data.py) を追加し、一時 DB・合成画像・exe 起動コマンドを生成できることを確認した。写真操作はその後、上記のとおり利用者が手動確認した。必須 CI は後に PR #95 で成功した。
 
 ### PR ⑥ 申し送り事項とフェーズ完了確認
 
@@ -353,17 +353,17 @@ PR ⑤ は A〜G の実装・検証と写真操作の手動確認を完了し、
 #### B. フェーズ完了確認
 
 - [x] 層境界・配布許可リストを確認し、Ruff の検査・整形確認、Pyright、`uv run pytest --cov`、各カバレッジゲート (共通・検針・業務日誌) を確認する。変更した UI も含め、全体カバレッジ 90% 以上を維持する。
-- [ ] 最新の画面変更を含む Windows exe を新しい出力先へ再ビルドし、`verify_windows_exe.ps1` の全体を成功させる。
+- [x] 最新の画面変更を含む Windows exe を新しい出力先へ再ビルドし、`verify_windows_exe.ps1` の全体を成功させる。
 - [x] 一時保存先で、クライアントの編集、テンプレート、日誌の作成・編集・版数、日付をまたぐ個別対応事項、写真、申し送り、アプリの切替、3 DB と Phase 2 ZIP の復元を手動確認し、自動検証と区別して記録する。
 - [x] 要件定義 3 章の該当チェックボックス (3.1・3.2・3.4〜3.6) と、正本 4 章の該当項目を受入条件と照合してチェックする。後続フェーズの要件は対象フェーズを明記して保留する。
-- [x] [README](../../README.md) に業務日誌の操作・保存先・バックアップ対象を追記し、確定した設計・業務ルールを正本 (要件定義 3 章・業務日誌開発計画書) へ統合する。
-- [ ] 必須 CI の成功と手動受入確認後、本書を完了として `implemented/` へ `git mv` し、相対リンクを更新する。
+- [x] [README](../../../README.md) に業務日誌の操作・保存先・バックアップ対象を追記し、確定した設計・業務ルールを正本 (要件定義 3 章・業務日誌開発計画書) へ統合する。
+- [x] 必須 CI の成功と手動受入確認後、本書を完了として `implemented/` へ `git mv` し、相対リンクを更新する。
 
 2026-12-03 の Windows ローカル自動検証: `uv run --locked ruff check`・`uv run --locked ruff format --check`・`uv run --locked pyright` 成功。`uv run --locked pytest --cov` は 2427 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可)、全体 coverage 92%。共通 core/db 94%/90%、検針 core/db 96%/90%、業務日誌 core/db 93%/94%、共通 paths・entrypoint・launcher 95%/95%/100%。Windows x64 exe を `dist/pr-6b-20261203/` に新規ビルドし、`verify_windows_exe.ps1` の全検証 (3 DB ZIP・自動保全 ZIP、Phase 2 の 2 DB ZIP 復元等) が成功した。
 
-その後の画面変更を含む 2026-12-03 の Windows ローカル検証: `uv run --locked pytest tests\work_log_mini -q` は 138 件成功、Ruff・整形確認・Pyright 成功。上記の全体テストと exe 自動検証は画面変更前の記録であり、最新状態の exe 自動検証と必須 CI は別途確認する。
+その後の画面変更を含む 2026-12-03 の Windows ローカル検証: `uv run --locked pytest tests\work_log_mini -q` は 138 件成功、Ruff・整形確認・Pyright 成功。最新コードから Windows x64 exe を `dist/pyinstaller/meter-reading-mini-1e9fdb165e4847a0a3017f616996bf26/` に再ビルドし、`verify_windows_exe.ps1` の全検証 (3 DB・自動保全 ZIP、BM-Phase 2 ZIP、旧単体 DB 復元、空の保存先での DB 作成等) が成功した。PR #96 の `test (windows-latest)`・`test (ubuntu-latest)` 必須 CI はいずれも成功した。
 
-2026-12-03 の手動受入確認: 利用者が一時保存先で、クライアントの編集、テンプレート、日誌の作成・編集・版数、日付をまたぐ個別対応事項、写真、申し送り、アプリの切替、3 DB と Phase 2 ZIP の復元を確認した。上記の自動検証とは別の人手による確認である。最新状態の exe 自動検証と PR ⑥ の必須 CI は未確認のため、本計画はまだ凍結しない。
+2026-12-03 の手動受入確認: 利用者が一時保存先で、クライアントの編集、テンプレート、日誌の作成・編集・版数、日付をまたぐ個別対応事項、写真、申し送り、アプリの切替、3 DB と Phase 2 ZIP の復元を確認した。上記の自動検証とは別の人手による確認である。
 
 ## 5. 完了条件
 
