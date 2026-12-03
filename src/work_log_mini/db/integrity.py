@@ -20,7 +20,7 @@ from work_log_mini.core.content_hash import (
     is_content_hash,
 )
 from work_log_mini.db.connection import connect_readonly
-from work_log_mini.db.migrations import SCHEMA_VERSION, validate_schema
+from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -192,12 +192,26 @@ def _validate_rows(connection: sqlite3.Connection) -> None:
     _validate_photos(connection)
 
 
+def validate_database_version(path: Path, version: int) -> None:
+    with closing(connect_readonly(path)) as connection:
+        if version not in SCHEMA_SPECS:
+            raise ValueError(f"業務日誌 DB のスキーマ版が未対応です: {version}")
+        actual_version = _read_schema_version(connection)
+        if actual_version != version:
+            raise ValueError(
+                "業務日誌 DB のスキーマ版が一致しません: "
+                f"expected={version}, actual={actual_version}"
+            )
+        validate_schema_version(connection, version)
+        _validate_rows(connection)
+
+
 def validate_database(path: Path) -> None:
     with closing(connect_readonly(path)) as connection:
         version = _read_schema_version(connection)
-        if version != SCHEMA_VERSION:
+        if version not in SCHEMA_SPECS:
             raise ValueError(f"業務日誌 DB のスキーマ版が未対応です: {version}")
-        validate_schema(connection)
+        validate_schema_version(connection, version)
         _validate_rows(connection)
 
 
@@ -283,8 +297,13 @@ def _journal_content(
     return build_journal_content(business_date.isoformat(), fields, incidents)
 
 
-def validate_against_common(work_log_path: Path, common_path: Path) -> None:
-    validate_database(work_log_path)
+def validate_against_common(
+    work_log_path: Path, common_path: Path, *, expected_version: int | None = None
+) -> None:
+    if expected_version is None:
+        validate_database(work_log_path)
+    else:
+        validate_database_version(work_log_path, expected_version)
     staff_ids, client_ids, timezone = _common_reference_values(common_path)
     with closing(connect_readonly(work_log_path)) as connection:
         client_queries = (

@@ -10,6 +10,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication, QWidget
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationDatabaseMigration,
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
@@ -26,8 +27,22 @@ from building_manager_mini.ui.application_host import confirm_leave_application
 from work_log_mini.core.contracts import ClientRecord, CommonSettingsReader, StaffRecord
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect_readonly
-from work_log_mini.db.integrity import validate_against_common, validate_database
-from work_log_mini.db.migrations import SCHEMA_VERSION, open_database
+from work_log_mini.db.integrity import (
+    validate_against_common,
+    validate_database,
+    validate_database_version,
+)
+from work_log_mini.db.migrations import (
+    SCHEMA_VERSION,
+    SUPPORTED_LEGACY_VERSIONS,
+    WorkLogSchemaError,
+    migrate_database,
+    open_database,
+    validate_schema_version,
+)
+from work_log_mini.db.migrations import (
+    read_schema_version as read_work_log_schema_version,
+)
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.ui.work_log_page import WorkLogPage
 
@@ -67,21 +82,30 @@ def _read_schema_version(path: Path) -> int:
     return row[0]
 
 
-def _require_schema_v1(path: Path) -> None:
+def _require_current_schema(path: Path) -> None:
     version = _read_schema_version(path)
     if version != SCHEMA_VERSION:
         raise ValueError(
-            f"ZIP で収録・復元できる業務日誌 DB はスキーマ版 {SCHEMA_VERSION} のみです: {version}"
+            f"業務日誌 DB のスキーマ版が一致しません: expected={SCHEMA_VERSION}, actual={version}"
         )
 
 
 def _validate_candidate(path: Path) -> None:
-    _require_schema_v1(path)
     validate_database(path)
 
 
 def _validate_candidate_against_common(work_log_path: Path, common_path: Path) -> None:
     validate_against_common(work_log_path, common_path)
+
+
+def _validate_migration_schema(path: Path, version: int) -> None:
+    validate_database_version(path, version)
+
+
+def _validate_migration_against_common(
+    work_log_path: Path, common_path: Path, version: int
+) -> None:
+    validate_against_common(work_log_path, common_path, expected_version=version)
 
 
 def work_log_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
@@ -95,7 +119,7 @@ def work_log_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
         _APPLICATION_ID: BackupDatabase(
             path=paths.work_log_db_path,
             read_schema_version=_read_schema_version,
-            migrate_candidate=_require_schema_v1,
+            migrate_candidate=_require_current_schema,
             validate_candidate=_validate_candidate,
             validate_against_common=_validate_candidate_against_common,
         )
@@ -117,7 +141,10 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError(f"業務日誌 DB が通常の単独ファイルではありません: {path}")
     with closing(connect_readonly(path)) as connection:
-        _require_schema_v1(path)
+        version = read_work_log_schema_version(connection)
+        if version != SCHEMA_VERSION and version not in SUPPORTED_LEGACY_VERSIONS:
+            raise WorkLogSchemaError(f"業務日誌 DB のスキーマ版が未対応です: {version}")
+        validate_schema_version(connection, version)
         return connection.execute(
             "SELECT EXISTS(SELECT 1 FROM journals UNION ALL SELECT 1 FROM incidents)"
         ).fetchone() == (1,)
@@ -285,4 +312,14 @@ def register_application(
         reload_common_settings=reload_runtime_settings,
         prepare_common_settings=prepare_common_settings,
         skip_automatic_backup=lambda _paths, _snapshots: False,
+        database_migrations={
+            _APPLICATION_ID: ApplicationDatabaseMigration(
+                current_version=SCHEMA_VERSION,
+                supported_legacy_versions=SUPPORTED_LEGACY_VERSIONS,
+                read_schema_version=_read_schema_version,
+                validate_schema_version=_validate_migration_schema,
+                validate_against_common=_validate_migration_against_common,
+                migrate=migrate_database,
+            )
+        },
     )

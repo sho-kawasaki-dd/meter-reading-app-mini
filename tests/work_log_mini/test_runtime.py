@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -29,8 +30,10 @@ from building_manager_mini.startup import (
     register_recovery_databases,
     validate_registered_database_state,
 )
+from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.db.connection import connect
 from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import _statements as _work_log_statements
 from work_log_mini.db.migrations import create_database
 from work_log_mini.runtime import (
     WorkLogRuntime,
@@ -223,6 +226,69 @@ def test_business_date_dependency_requires_a_journal_or_incident(tmp_path: Path)
             ),
         )
     assert has_business_date_dependencies(paths)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_work_log_v1_and_v2_readonly_validation_and_common_checks(
+    tmp_path: Path, version: int
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    if version == 1:
+        paths.work_log_db_path.parent.mkdir(parents=True, exist_ok=True)
+        schema = files("work_log_mini.db").joinpath("schema_v1.sql").read_text(encoding="utf-8")
+        with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+            for statement in _work_log_statements(schema):
+                connection.execute(statement)
+            connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+    else:
+        create_database(paths.work_log_db_path)
+
+    content_hash = calculate_content_hash(
+        {"business_date": "2026-04-01", "fields": [], "incidents": []}
+    )
+    with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                CLIENT_ID,
+                "2026-04-01",
+                1,
+                content_hash,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                STAFF_ID,
+                "担当",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                1,
+                "2026-04-01 00:00:00",
+                STAFF_ID,
+                "担当",
+                content_hash,
+                1,
+                "journal_saved",
+            ),
+        )
+
+    registration = register_application()
+    migration = registration.database_migrations["work-log"]
+    recovery_database = registration.recovery_databases(paths.data_dir)["work-log"]
+    backup_database = registration.backup_databases(paths.data_dir)["work-log"]
+
+    migration.validate_schema_version(paths.work_log_db_path, version)
+    migration.validate_against_common(paths.work_log_db_path, paths.common_db_path, version)
+    recovery_database.validate(paths.work_log_db_path)
+    backup_database.validate_candidate(paths.work_log_db_path)
+    backup_database.validate_against_common(paths.work_log_db_path, paths.common_db_path)
+    assert has_business_date_dependencies(paths)
+    assert migration.read_schema_version(paths.work_log_db_path) == version
 
 
 def test_work_log_records_block_timezone_changes(tmp_path: Path) -> None:

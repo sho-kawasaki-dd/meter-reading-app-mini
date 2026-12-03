@@ -149,7 +149,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | 未着手 |
-| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A 完了・B～D 未着手 |
+| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A・B 完了・C～D 未着手 |
 | ③ | `feature/bm-phase4-client-meter-settings` | クライアント別の提出許可・記載項目の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase4-meter-import` | 取込のプレビュー・確定・保存・版上げ・内容ハッシュ | 未着手 |
 | ⑤ | `feature/bm-phase4-diff-notes` | 差分注記・確認記録・アプリ切替／復元後の再比較、フェーズ完了確認 | 未着手 |
@@ -208,9 +208,9 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 #### B. 業務日誌 DB v2
 
-- [ ] 現行の `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (3.2 節の表、`journal_revisions.reason` の拡張)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを [migrations.py](../../src/work_log_mini/db/migrations.py) に追加する。
-- [ ] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致すること、移行で既存日誌の内容ハッシュ・版数が変わらないことをテストする。
-- [ ] 業務日誌の登録 ([runtime.py](../../src/work_log_mini/runtime.py)) に移行の拡張点を実装し、`has_business_date_dependencies`・復旧用の単体検査・対共通 DB 整合検査が v1・v2 を読取専用で扱えるようにする。
+- [x] 現行の `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (3.2 節の表、`journal_revisions.reason` の拡張)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを [migrations.py](../../src/work_log_mini/db/migrations.py) に追加する。
+- [x] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致すること、移行で既存日誌の内容ハッシュ・版数が変わらないことをテストする。
+- [x] 業務日誌の登録 ([runtime.py](../../src/work_log_mini/runtime.py)) に移行の拡張点を実装し、`has_business_date_dependencies`・復旧用の単体検査・対共通 DB 整合検査が v1・v2 を読取専用で扱えるようにする。
 
 #### C. 候補検査・バックアップ
 
