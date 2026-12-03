@@ -32,6 +32,7 @@ APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
 WORK_LOG_SCHEMA = Path("db") / "schema.sql"
+WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
@@ -58,6 +59,7 @@ REQUIRED_FILES = (
     INTERNAL / "building_manager_mini" / "db" / "schema.sql",
     INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql",
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA,
+    INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V1,
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -154,6 +156,12 @@ def _validate_distribution(directory: Path) -> None:
         != (ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA).read_bytes()
     ):
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema}")
+    work_log_schema_v1 = directory / INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V1
+    if (
+        work_log_schema_v1.read_bytes()
+        != (ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA_V1).read_bytes()
+    ):
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v1}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

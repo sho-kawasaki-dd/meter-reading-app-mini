@@ -677,6 +677,10 @@ $commonSchema = Join-Path (Split-Path -Parent $exePath) '_internal\building_mana
 $sourceCommonSchema = Join-Path $projectRoot 'src\building_manager_mini\db\schema.sql'
 $commonSchemaV1 = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema_v1.sql'
 $sourceCommonSchemaV1 = Join-Path $projectRoot 'src\building_manager_mini\db\schema_v1.sql'
+$workLogSchema = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema.sql'
+$sourceWorkLogSchema = Join-Path $projectRoot 'src\work_log_mini\db\schema.sql'
+$workLogSchemaV1 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v1.sql'
+$sourceWorkLogSchemaV1 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v1.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -693,7 +697,22 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-Write-Output '共通 DB スキーマの exe 同梱とソース一致を確認しました。'
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1)) {
+    if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
+        throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
+    }
+}
+$bundledWorkLogSchemaHash = (Get-FileHash -LiteralPath $workLogSchema -Algorithm SHA256).Hash
+$sourceWorkLogSchemaHash = (Get-FileHash -LiteralPath $sourceWorkLogSchema -Algorithm SHA256).Hash
+if ($bundledWorkLogSchemaHash -ne $sourceWorkLogSchemaHash) {
+    throw "exe に同梱された業務日誌 DB スキーマがソースと一致しません: $workLogSchema"
+}
+$bundledWorkLogSchemaV1Hash = (Get-FileHash -LiteralPath $workLogSchemaV1 -Algorithm SHA256).Hash
+$sourceWorkLogSchemaV1Hash = (Get-FileHash -LiteralPath $sourceWorkLogSchemaV1 -Algorithm SHA256).Hash
+if ($bundledWorkLogSchemaV1Hash -ne $sourceWorkLogSchemaV1Hash) {
+    throw "exe に同梱された業務日誌 DB v1 スキーマがソースと一致しません: $workLogSchemaV1"
+}
+Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
@@ -703,9 +722,11 @@ $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
 $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
 $commonOnlyDirectory = Join-Path $runDirectory 'common-only-data'
 $threeDbDirectory = Join-Path $runDirectory 'three-db-data'
+$workLogV1Directory = Join-Path $runDirectory 'work-log-v1-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
 $phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
+$phase3Bundle = Join-Path $runDirectory 'phase3-bundle.zip'
 $sheetPath = Join-Path $runDirectory 'sheet.html'
 $chartPath = Join-Path $runDirectory 'chart.png'
 $processes = [System.Collections.Generic.Dictionary[int, DateTime]]::new()
@@ -1170,7 +1191,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 7, "work-log": 1}
+versions = {"common": 2, "meter-reading": 7, "work-log": 2}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1339,6 +1360,146 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
     Close-Host $phase2Id
     Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v7 への移行を確認しました。'
 
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV1Directory
+    $workLogV1Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV1Setup.Id
+    $workLogV1SetupId = Wait-LockProcess $workLogV1Directory
+    Register-Process $workLogV1SetupId
+    Open-MeterReading $workLogV1SetupId
+    Close-Host $workLogV1SetupId
+    $prepareWorkLogV1Bundle = @'
+import hashlib
+import sqlite3
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+from importlib.metadata import version
+from work_log_mini.db.migrations import _schema_sql, _statements
+from building_manager_mini.core.backup_bundle import (
+    BUNDLE_FORMAT,
+    BundleDatabase,
+    BundleManifest,
+    serialize_manifest,
+)
+
+root = Path(sys.argv[1])
+work_log_path = root / "work_log" / "work_log.db"
+work_log_path.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(work_log_path, autocommit=True) as connection:
+    for statement in _statements(_schema_sql(1)):
+        connection.execute(statement)
+    connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+    connection.execute("PRAGMA user_version = 1")
+
+paths = {
+    "common": root / "common" / "common.db",
+    "meter-reading": root / "meter_reading" / "meter_reading.db",
+    "work-log": work_log_path,
+}
+entries = []
+for identifier, path in paths.items():
+    payload = path.read_bytes()
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+        schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    entries.append(
+        BundleDatabase(
+            database_id=identifier,
+            archive_path=f"{identifier}.db",
+            schema_version=schema_version,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+        )
+    )
+manifest = BundleManifest(
+    format=BUNDLE_FORMAT,
+    format_version=1,
+    kind="user",
+    created_at=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+    app_version=version("building-manager-mini"),
+    databases=entries,
+)
+with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
+    archive.writestr("manifest.json", serialize_manifest(manifest))
+    for identifier, path in paths.items():
+        archive.write(path, f"{identifier}.db")
+'@
+    Invoke-ProjectPython @('-c', $prepareWorkLogV1Bundle, $workLogV1Directory, $phase3Bundle)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV1Directory
+    $workLogV1 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV1.Id
+    $workLogV1Id = Wait-LockProcess $workLogV1Directory
+    Register-Process $workLogV1Id
+    $selection = Wait-Window $workLogV1Id '建物管理 mini'
+    $comboCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ComboBox
+    )
+    $appCombo = $selection.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $comboCondition)
+    if ($null -eq $appCombo) {
+        throw 'アプリ選択欄が見つかりません。'
+    }
+    Select-LastComboItem $selection $appCombo '業務日誌'
+    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $workLogV1Database = Join-Path $workLogV1Directory 'work_log\work_log.db'
+    $workLogReadyMessage = 'クライアントが登録されていません。共通設定から登録してください。'
+    while (
+        (-not (Test-Path -LiteralPath $workLogV1Database -PathType Leaf) -or
+         -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $workLogV1Database -PathType Leaf) -or
+        -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) {
+        throw '業務日誌 DB v1 の起動時移行と画面表示を確認できませんでした。'
+    }
+    $workLogV1MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 2:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v2 ではありません。")
+    connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone()
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+if len(archives) != 1:
+    raise RuntimeError(f"業務日誌 DB v1 移行前の自動保全 ZIP 数が不正です: {len(archives)}")
+with ZipFile(archives[0]) as archive:
+    manifest = json.loads(archive.read("manifest.json"))
+    databases = {item["database_id"]: item for item in manifest["databases"]}
+    if (
+        sorted(archive.namelist()) != ["common.db", "manifest.json", "meter-reading.db", "work-log.db"]
+        or databases["work-log"]["schema_version"] != 1
+    ):
+        raise RuntimeError("業務日誌 DB v1 の自動保全 ZIP が移行前の版を保持していません。")
+'@
+    Invoke-ProjectPython @('-c', $workLogV1MigrationCheck, $workLogV1Directory)
+    Close-Host $workLogV1Id
+    $workLogV1Restore = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV1Restore.Id
+    $workLogV1RestoreId = Wait-LockProcess $workLogV1Directory
+    Register-Process $workLogV1RestoreId
+    $backup = Open-SelectionBackup $workLogV1RestoreId
+    $phase3Preview = @(
+        'common: 置換', 'スキーマ: v2 → v2',
+        'meter-reading: 置換', 'スキーマ: v7 → v7',
+        'work-log: 置換', 'スキーマ: v1 → v2'
+    )
+    $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
+    Invoke-ProjectPython @(
+        '-c', $checkRestore, $workLogV1Directory, 'live', '0', 'common', 'meter-reading', 'work-log'
+    )
+    Close-Host $workLogV1RestoreId
+    Write-Output '業務日誌 DB v1 の exe 起動時移行・移行前自動保全 ZIP・Phase 3 の 3 DB ZIP 復元を確認しました。'
+
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
     $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $threeDb.Id
@@ -1400,7 +1561,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v7 → v7',
-        'work-log: 置換', 'スキーマ: v1 → v1'
+        'work-log: 置換', 'スキーマ: v2 → v2'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')
