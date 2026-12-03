@@ -61,7 +61,8 @@ def process_photo(path: Path) -> ProcessedPhoto:
             with Image.open(io.BytesIO(data)) as original:
                 if original.format not in {"JPEG", "PNG", "WEBP"}:
                     raise WorkLogError(
-                        "JPEG・PNG・WebP を選択してください。HEIC は変換してください。"
+                        "JPEG・PNG・WebP を選択してください。"
+                        "HEIC・HEIF は JPEG・PNG・WebP に変換してください。"
                     )
                 if original.width * original.height > MAX_PIXELS:
                     raise WorkLogError("写真の画素数は 1 億以下にしてください。")
@@ -107,5 +108,11 @@ def process_photo(path: Path) -> ProcessedPhoto:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         raise WorkLogError("写真の画素数が上限を超えています。") from error
-    except (OSError, ValueError, SyntaxError, UnidentifiedImageError) as error:
+    except UnidentifiedImageError as error:
+        if path.suffix.casefold() in {".heic", ".heif"}:
+            raise WorkLogError(
+                "HEIC・HEIF は直接取り込めません。JPEG・PNG・WebP に変換してください。"
+            ) from error
+        raise WorkLogError("写真を読み込めません。形式や画像の破損を確認してください。") from error
+    except (OSError, ValueError, SyntaxError) as error:
         raise WorkLogError("写真を読み込めません。形式や画像の破損を確認してください。") from error
