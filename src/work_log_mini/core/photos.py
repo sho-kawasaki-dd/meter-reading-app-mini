@@ -4,27 +4,17 @@ import hashlib
 import io
 import re
 import warnings
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
+from work_log_mini.core.contracts import ProcessedPhoto
 from work_log_mini.core.errors import WorkLogError
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_PIXELS = 100_000_000
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-
-
-@dataclass(frozen=True, slots=True)
-class ProcessedPhoto:
-    image_data: bytes
-    width: int
-    height: int
-    sha256: str
-    original_filename: str
-    captured_at: str | None
 
 
 def _capture_time(image: Image.Image) -> str | None:

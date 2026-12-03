@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from building_manager_mini.core.timeutil import local_date_utc_range
 from work_log_mini.core.content_hash import (
+    build_incident_content,
     build_journal_content,
     calculate_content_hash,
     is_content_hash,
@@ -204,13 +205,23 @@ def _journal_content(
                 (row[0],),
             )
         ]
-        incidents.append(
+        submitted_photos = [
             {
-                "starts_at": str(row[1]),
-                "ends_at": str(row[2]),
-                "content": str(row[3]),
-                "staff_names": staff,
+                "sha256": str(photo_row[0]),
+                "description": str(photo_row[1]),
+                "display_order": order,
             }
+            for order, photo_row in enumerate(
+                connection.execute(
+                    "SELECT sha256, description FROM incident_photos "
+                    "WHERE incident_id = ? AND include_in_submission = 1 "
+                    "ORDER BY display_order",
+                    (row[0],),
+                )
+            )
+        ]
+        incidents.append(
+            build_incident_content(str(row[1]), str(row[2]), str(row[3]), staff, submitted_photos)
         )
     return build_journal_content(business_date.isoformat(), fields, incidents)
 

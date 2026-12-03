@@ -74,12 +74,41 @@ class IncidentStaffRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessedPhoto:
+    image_data: bytes
+    width: int
+    height: int
+    sha256: str
+    original_filename: str
+    captured_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentPhotoInput:
+    processed_photo: ProcessedPhoto
+    description: str = ""
+    include_in_submission: bool = False
+    display_order: int = 0
+    photo_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentPhotoRecord:
+    photo_id: str
+    processed_photo: ProcessedPhoto
+    description: str
+    include_in_submission: bool
+    display_order: int
+
+
+@dataclass(frozen=True, slots=True)
 class IncidentRecord:
     incident_id: str
     starts_at: datetime
     ends_at: datetime
     content: str
     staff: tuple[IncidentStaffRecord, ...]
+    photos: tuple[IncidentPhotoRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +117,7 @@ class IncidentInput:
     ends_at: datetime
     content: str
     staff_ids: tuple[str, ...]
+    photos: tuple[IncidentPhotoInput, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +128,7 @@ class StoredIncidentRecord:
     ends_at_utc: str
     content: str
     staff: tuple[IncidentStaffRecord, ...]
+    photos: tuple[IncidentPhotoRecord, ...] = ()
 
 
 class CommonSettingsReader(Protocol):

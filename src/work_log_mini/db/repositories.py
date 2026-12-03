@@ -5,11 +5,14 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date
 
+from work_log_mini.core.content_hash import build_incident_content
 from work_log_mini.core.contracts import (
+    IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    ProcessedPhoto,
     StoredIncidentRecord,
     TemplateFieldRecord,
 )
@@ -101,13 +104,29 @@ class SQLiteJournalRepository:
                     (row[0],),
                 )
             ]
-            incidents.append(
+            submitted_photos = [
                 {
-                    "starts_at": str(row[1]),
-                    "ends_at": str(row[2]),
-                    "content": str(row[3]),
-                    "staff_names": staff_names,
+                    "sha256": str(photo_row[0]),
+                    "description": str(photo_row[1]),
+                    "display_order": order,
                 }
+                for order, photo_row in enumerate(
+                    self._connection.execute(
+                        "SELECT sha256, description FROM incident_photos "
+                        "WHERE incident_id = ? AND include_in_submission = 1 "
+                        "ORDER BY display_order",
+                        (row[0],),
+                    )
+                )
+            ]
+            incidents.append(
+                build_incident_content(
+                    str(row[1]),
+                    str(row[2]),
+                    str(row[3]),
+                    staff_names,
+                    submitted_photos,
+                )
             )
         return incidents
 
@@ -129,6 +148,104 @@ class SQLiteJournalRepository:
             (incident_id,),
         ).fetchone()
         return None if row is None else self._stored_incident_from_row(row)
+
+    def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]:
+        rows = self._connection.execute(
+            "SELECT photo_id, image_data, width, height, sha256, original_filename, captured_at, "
+            "description, include_in_submission, display_order FROM incident_photos "
+            "WHERE incident_id = ? ORDER BY display_order",
+            (incident_id,),
+        )
+        return tuple(self._incident_photo_from_row(row) for row in rows)
+
+    def get_max_photo_count(self) -> int:
+        row = self._connection.execute(
+            "SELECT max_photo_count FROM work_log_settings WHERE singleton = 1"
+        ).fetchone()
+        if row is None or type(row[0]) is not int:
+            raise WorkLogError("写真の上限枚数を取得できません。")
+        return row[0]
+
+    def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(display_order), -1) + 1 FROM incident_photos "
+            "WHERE incident_id = ?",
+            (incident_id,),
+        ).fetchone()
+        if row is None or type(row[0]) is not int:
+            raise WorkLogError("写真の表示順を取得できません。")
+        self._execute_write(
+            "INSERT INTO incident_photos "
+            "(photo_id, incident_id, image_data, image_format, width, height, byte_count, "
+            "sha256, original_filename, captured_at, description, include_in_submission, "
+            "display_order) VALUES (?, ?, ?, 'jpeg', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                photo.photo_id,
+                incident_id,
+                photo.processed_photo.image_data,
+                photo.processed_photo.width,
+                photo.processed_photo.height,
+                len(photo.processed_photo.image_data),
+                photo.processed_photo.sha256,
+                photo.processed_photo.original_filename,
+                photo.processed_photo.captured_at,
+                photo.description,
+                int(photo.include_in_submission),
+                row[0],
+            ),
+        )
+
+    def update_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
+        cursor = self._execute_write(
+            "UPDATE incident_photos SET image_data = ?, image_format = 'jpeg', width = ?, "
+            "height = ?, byte_count = ?, sha256 = ?, original_filename = ?, captured_at = ?, "
+            "description = ?, include_in_submission = ? "
+            "WHERE incident_id = ? AND photo_id = ?",
+            (
+                photo.processed_photo.image_data,
+                photo.processed_photo.width,
+                photo.processed_photo.height,
+                len(photo.processed_photo.image_data),
+                photo.processed_photo.sha256,
+                photo.processed_photo.original_filename,
+                photo.processed_photo.captured_at,
+                photo.description,
+                int(photo.include_in_submission),
+                incident_id,
+                photo.photo_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise WorkLogError("更新する写真が見つかりません。")
+
+    def delete_incident_photo(self, incident_id: str, photo_id: str) -> None:
+        cursor = self._execute_write(
+            "DELETE FROM incident_photos WHERE incident_id = ? AND photo_id = ?",
+            (incident_id, photo_id),
+        )
+        if cursor.rowcount != 1:
+            raise WorkLogError("削除する写真が見つかりません。")
+
+    def reorder_incident_photos(self, incident_id: str, photo_ids: tuple[str, ...]) -> None:
+        current_ids = tuple(photo.photo_id for photo in self.list_incident_photos(incident_id))
+        if len(set(photo_ids)) != len(photo_ids) or set(photo_ids) != set(current_ids):
+            raise WorkLogError("写真の並べ替え対象が一致しません。")
+        if not photo_ids:
+            return
+        max_order = max(photo.display_order for photo in self.list_incident_photos(incident_id))
+        temporary_start = max_order + len(photo_ids) + 1
+        for offset, photo_id in enumerate(current_ids):
+            self._execute_write(
+                "UPDATE incident_photos SET display_order = ? "
+                "WHERE incident_id = ? AND photo_id = ?",
+                (temporary_start + offset, incident_id, photo_id),
+            )
+        for display_order, photo_id in enumerate(photo_ids):
+            self._execute_write(
+                "UPDATE incident_photos SET display_order = ? "
+                "WHERE incident_id = ? AND photo_id = ?",
+                (display_order, incident_id, photo_id),
+            )
 
     def create_incident(
         self,
@@ -374,6 +491,27 @@ class SQLiteJournalRepository:
             str(row[3]),
             str(row[4]),
             staff,
+            self.list_incident_photos(incident_id),
+        )
+
+    @staticmethod
+    def _incident_photo_from_row(row: tuple[object, ...]) -> IncidentPhotoRecord:
+        if not isinstance(row[1], bytes) or type(row[8]) is not int:
+            raise WorkLogError("業務日誌 DB の写真データが不正です。")
+        processed_photo = ProcessedPhoto(
+            image_data=row[1],
+            width=SQLiteJournalRepository._integer(row[2]),
+            height=SQLiteJournalRepository._integer(row[3]),
+            sha256=str(row[4]),
+            original_filename=str(row[5]),
+            captured_at=None if row[6] is None else str(row[6]),
+        )
+        return IncidentPhotoRecord(
+            photo_id=str(row[0]),
+            processed_photo=processed_photo,
+            description=str(row[7]),
+            include_in_submission=bool(row[8]),
+            display_order=SQLiteJournalRepository._integer(row[9]),
         )
 
     def _replace_incident_staff(
@@ -395,9 +533,9 @@ class SQLiteJournalRepository:
             raise WorkLogError("業務日誌 DB の数値が不正です。")
         return value
 
-    def _execute_write(self, query: str, values: tuple[object, ...]) -> None:
+    def _execute_write(self, query: str, values: tuple[object, ...]) -> sqlite3.Cursor:
         try:
-            self._connection.execute(query, values)
+            return self._connection.execute(query, values)
         except sqlite3.IntegrityError as error:
             raise WorkLogError(
                 "業務日誌を保存できません。入力内容や重複を確認してください。"

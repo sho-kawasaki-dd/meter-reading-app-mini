@@ -1,27 +1,37 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from building_manager_mini.core.settings_contracts import Client, Staff
 from building_manager_mini.db.migrations import open_database as open_common_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
+from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
     IncidentInput,
+    IncidentPhotoInput,
+    IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldInput,
+    ProcessedPhoto,
     StaffRecord,
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
-from work_log_mini.db.integrity import validate_against_common, validate_database
+from work_log_mini.db.integrity import (
+    _journal_content,
+    validate_against_common,
+    validate_database,
+)
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 
@@ -88,8 +98,33 @@ def _incident(
     *,
     content: str = "設備点検",
     staff_ids: tuple[str, ...] = (STAFF_ID,),
+    photos: tuple[IncidentPhotoInput, ...] = (),
 ) -> IncidentInput:
-    return IncidentInput(starts_at, ends_at, content, staff_ids)
+    return IncidentInput(starts_at, ends_at, content, staff_ids, photos)
+
+
+def _photo_input(
+    photo_id: str | None,
+    data: bytes,
+    display_order: int,
+    *,
+    description: str,
+    include_in_submission: bool,
+) -> IncidentPhotoInput:
+    return IncidentPhotoInput(
+        processed_photo=ProcessedPhoto(
+            data,
+            12,
+            8,
+            hashlib.sha256(data).hexdigest(),
+            f"{photo_id or 'new'}.jpg",
+            "2026-04-01 01:00:00",
+        ),
+        description=description,
+        include_in_submission=include_in_submission,
+        display_order=display_order,
+        photo_id=photo_id,
+    )
 
 
 def test_template_snapshot_does_not_change_existing_journal(tmp_path: Path) -> None:
@@ -370,6 +405,363 @@ def test_incident_added_before_journal_is_included_in_later_creation(tmp_path: P
         connection.close()
 
 
+def test_incident_photo_submission_content_controls_journal_revisions(
+    tmp_path: Path,
+) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        first_day = date(2026, 4, 1)
+        second_day = date(2026, 4, 2)
+        service.create_journal(CLIENT_ID, first_day, STAFF_ID)
+        service.create_journal(CLIENT_ID, second_day, STAFF_ID)
+
+        def revision_for(day: date) -> int:
+            journal = service.get_journal(CLIENT_ID, day)
+            assert journal is not None
+            return journal.revision
+
+        incident = service.create_incident(
+            CLIENT_ID,
+            _incident(
+                datetime(2026, 4, 1, 23),
+                datetime(2026, 4, 2, 1),
+                photos=(
+                    _photo_input(None, b"photo-a", 0, description="A", include_in_submission=True),
+                    _photo_input(None, b"photo-b", 1, description="B", include_in_submission=True),
+                    _photo_input(
+                        None, b"private", 2, description="社内用", include_in_submission=False
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert len(incident.photos) == 3
+        assert revision_for(first_day) == revision_for(second_day) == 2
+
+        first, second, private = incident.photos
+        unchanged = service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=False,
+                    ),
+                    _photo_input(
+                        first.photo_id, b"photo-a", 1, description="A", include_in_submission=True
+                    ),
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        2,
+                        description="B",
+                        include_in_submission=True,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert [photo.display_order for photo in unchanged.photos] == [0, 1, 2]
+        assert revision_for(first_day) == revision_for(second_day) == 2
+
+        service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=False,
+                    ),
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        1,
+                        description="B",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        first.photo_id, b"photo-a", 2, description="A", include_in_submission=True
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert revision_for(first_day) == revision_for(second_day) == 3
+
+        service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        1,
+                        description="B",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        first.photo_id, b"photo-a", 2, description="A", include_in_submission=True
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert revision_for(first_day) == revision_for(second_day) == 4
+        service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        1,
+                        description="B",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        first.photo_id,
+                        b"photo-a",
+                        2,
+                        description="A の変更",
+                        include_in_submission=True,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        current_journal = service.get_journal(CLIENT_ID, first_day)
+        assert current_journal is not None and revision_for(second_day) == 5
+        integrity_content = _journal_content(
+            connection,
+            current_journal.journal_id,
+            date(2026, 4, 1),
+            ZoneInfo("Asia/Tokyo"),
+        )
+        assert calculate_content_hash(integrity_content) == current_journal.content_hash
+        incidents = integrity_content["incidents"]
+        assert isinstance(incidents, list) and isinstance(incidents[0], dict)
+        photo_content = incidents[0]["photos"]
+        assert isinstance(photo_content, list)
+        assert all(
+            isinstance(photo, dict) and set(photo) == {"sha256", "description", "display_order"}
+            for photo in photo_content
+        )
+
+        added = service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        1,
+                        description="B",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        first.photo_id,
+                        b"photo-a",
+                        2,
+                        description="A の変更",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        None,
+                        b"photo-added",
+                        3,
+                        description="追加",
+                        include_in_submission=True,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert revision_for(first_day) == revision_for(second_day) == 6
+        added_photo = added.photos[-1]
+        service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        private.photo_id,
+                        b"private-updated",
+                        0,
+                        description="別の社内説明",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        first.photo_id,
+                        b"photo-a",
+                        1,
+                        description="A の変更",
+                        include_in_submission=True,
+                    ),
+                    _photo_input(
+                        added_photo.photo_id,
+                        b"photo-added",
+                        2,
+                        description="追加",
+                        include_in_submission=True,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert revision_for(first_day) == revision_for(second_day) == 7
+        service.delete_incident(incident.incident_id, STAFF_ID)
+        assert revision_for(first_day) == revision_for(second_day) == 8
+        assert connection.execute("SELECT count(*) FROM incident_photos").fetchone() == (0,)
+    finally:
+        connection.close()
+
+
+def test_photo_limit_blocks_additions_but_allows_edits_after_limit_is_lowered(
+    tmp_path: Path,
+) -> None:
+    service, connection, common = _create_service(tmp_path / "work_log.db")
+    try:
+        too_many = tuple(
+            _photo_input(
+                None,
+                f"photo-{index}".encode(),
+                index,
+                description=str(index),
+                include_in_submission=False,
+            )
+            for index in range(11)
+        )
+        with pytest.raises(WorkLogError, match="10 枚まで"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(datetime(2026, 4, 1, 9), datetime(2026, 4, 1, 10), photos=too_many),
+                STAFF_ID,
+            )
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+
+        incident = service.create_incident(
+            CLIENT_ID,
+            _incident(
+                datetime(2026, 4, 1, 9),
+                datetime(2026, 4, 1, 10),
+                photos=(
+                    _photo_input(None, b"photo-a", 0, description="A", include_in_submission=False),
+                    _photo_input(None, b"photo-b", 1, description="B", include_in_submission=False),
+                ),
+            ),
+            STAFF_ID,
+        )
+        first, second = incident.photos
+        common.clients[0] = ClientRecord(CLIENT_ID, "建物", 0, False)
+        with pytest.raises(WorkLogError, match="閲覧専用"):
+            service.update_incident(
+                incident.incident_id,
+                _incident(incident.starts_at, incident.ends_at),
+                STAFF_ID,
+            )
+        common.clients[0] = ClientRecord(CLIENT_ID, "建物", 0, True)
+        connection.execute("UPDATE work_log_settings SET max_photo_count = 1 WHERE singleton = 1")
+        updated = service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                photos=(
+                    _photo_input(
+                        second.photo_id,
+                        b"photo-b",
+                        0,
+                        description="B updated",
+                        include_in_submission=False,
+                    ),
+                    _photo_input(
+                        first.photo_id,
+                        b"photo-a",
+                        1,
+                        description="A",
+                        include_in_submission=False,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        assert updated.photos[0].description == "B updated"
+
+        with pytest.raises(WorkLogError, match="1 枚まで"):
+            service.update_incident(
+                incident.incident_id,
+                _incident(
+                    incident.starts_at,
+                    incident.ends_at,
+                    photos=(
+                        _photo_input(
+                            second.photo_id,
+                            b"photo-b",
+                            0,
+                            description="B updated",
+                            include_in_submission=False,
+                        ),
+                        _photo_input(
+                            first.photo_id,
+                            b"photo-a",
+                            1,
+                            description="A",
+                            include_in_submission=False,
+                        ),
+                        _photo_input(
+                            None,
+                            b"photo-c",
+                            2,
+                            description="C",
+                            include_in_submission=False,
+                        ),
+                    ),
+                ),
+                STAFF_ID,
+            )
+        assert len(service.list_incidents(CLIENT_ID, date(2026, 4, 1))[0].photos) == 2
+    finally:
+        connection.close()
+
+
 @pytest.mark.parametrize(
     ("timezone", "starts_at", "ends_at"),
     [
@@ -515,17 +907,72 @@ def test_incident_and_partial_journal_version_updates_roll_back_together(
         with pytest.raises(RuntimeError, match="後続の日誌更新"):
             service.create_incident(
                 CLIENT_ID,
-                _incident(datetime(2026, 4, 1, 23), datetime(2026, 4, 2, 1)),
+                _incident(
+                    datetime(2026, 4, 1, 23),
+                    datetime(2026, 4, 2, 1),
+                    photos=(
+                        _photo_input(
+                            None,
+                            b"rollback-photo",
+                            0,
+                            description="画像",
+                            include_in_submission=True,
+                        ),
+                    ),
+                ),
                 STAFF_ID,
             )
 
         assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM incident_photos").fetchone() == (0,)
         assert connection.execute(
             "SELECT revision FROM journals ORDER BY business_date"
         ).fetchall() == [(1,), (1,)]
         assert connection.execute(
             "SELECT count(*) FROM journal_revisions WHERE reason = 'incident_changed'"
         ).fetchone() == (0,)
+    finally:
+        connection.close()
+
+
+def test_incident_photo_write_failure_rolls_back_incident_and_photo(tmp_path: Path) -> None:
+    class FailingPhotoRepository(SQLiteJournalRepository):
+        def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
+            super().add_incident_photo(incident_id, photo)
+            raise RuntimeError("写真を書き込んだ後に失敗")
+
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    connection = connect(path)
+    service = WorkLogService(
+        CommonSettings(),
+        FailingPhotoRepository(connection),
+    )
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        with pytest.raises(RuntimeError, match="写真を書き込んだ後"):
+            service.create_incident(
+                CLIENT_ID,
+                _incident(
+                    datetime(2026, 4, 1, 9),
+                    datetime(2026, 4, 1, 10),
+                    photos=(
+                        _photo_input(
+                            None,
+                            b"rollback-photo",
+                            0,
+                            description="画像",
+                            include_in_submission=True,
+                        ),
+                    ),
+                ),
+                STAFF_ID,
+            )
+        assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM incident_photos").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT revision FROM journals WHERE journal_id = ?", (journal.journal_id,)
+        ).fetchone() == (1,)
     finally:
         connection.close()
 
@@ -576,11 +1023,24 @@ def test_incident_and_journal_version_roll_back_when_commit_fails(tmp_path: Path
         with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
             service.create_incident(
                 CLIENT_ID,
-                _incident(datetime(2026, 4, 1, 9), datetime(2026, 4, 1, 10)),
+                _incident(
+                    datetime(2026, 4, 1, 9),
+                    datetime(2026, 4, 1, 10),
+                    photos=(
+                        _photo_input(
+                            None,
+                            b"rollback-photo",
+                            0,
+                            description="画像",
+                            include_in_submission=True,
+                        ),
+                    ),
+                ),
                 STAFF_ID,
             )
 
         assert connection.execute("SELECT count(*) FROM incidents").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM incident_photos").fetchone() == (0,)
         assert connection.execute(
             "SELECT revision FROM journals WHERE journal_id = ?", (journal.journal_id,)
         ).fetchone() == (1,)
