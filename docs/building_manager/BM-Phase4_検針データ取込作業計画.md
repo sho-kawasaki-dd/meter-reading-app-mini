@@ -149,7 +149,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | 未着手 |
-| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | 未着手 |
+| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A 完了・B～D 未着手 |
 | ③ | `feature/bm-phase4-client-meter-settings` | クライアント別の提出許可・記載項目の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase4-meter-import` | 取込のプレビュー・確定・保存・版上げ・内容ハッシュ | 未着手 |
 | ⑤ | `feature/bm-phase4-diff-notes` | 差分注記・確認記録・アプリ切替／復元後の再比較、フェーズ完了確認 | 未着手 |
@@ -201,10 +201,10 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 #### A. 共通基盤の移行契約
 
-- [ ] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にアプリ DB の版上げ移行の拡張点 (3.5 節: 旧版の版別検査および対共通 DB 整合検査を含む) を追加する。拡張点を持たないアプリ (検針) の動作が変わらないことをテストする。
-- [ ] 起動時の DB 状態判定 ([startup.py](../../src/building_manager_mini/startup.py) の `validate_registered_database_state`・`inspect_startup_databases`) に「アプリ DB の移行が必要」を加える。対応する旧版を異常とせず、未対応版は DB を変更せずに中止する。共通 DB v1 と旧版アプリ DB が同時にある場合に、共通 DB の移行 → 判定のやり直し → アプリ DB の移行の順になることをテストする。
-- [ ] 移行の保全手順 (全登録 DB の保全 → 自動保全 ZIP → 中断記録 `pending.json` [`format_version: 1` のまま `operation_kind = "application_migration"`、対象 DB の識別名は `targets` の `modified = True`] → 1 トランザクションの移行 → 完了検査) を共通 DB v1 の移行と共通化して実装する。アプリ選択・共通設定・バックアップ／復元の各入口 ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) で `validate_registered_database_state` → 共通 DB 移行 → アプリ DB 移行の同じ手順になることを確認する。
-- [ ] 中断復旧: 旧版の版別検査と旧版の対共通 DB 整合検査で巻き戻しを検査し、現行版専用の検査を使わないことをテストする。移行の各段階 (自動保全 ZIP 確定前・中断記録確定直後・移行コミット後の完了検査前) で子プロセスを強制終了し、共通入口からの再起動で移行前の v1 に戻って再移行するか、完了した v2 で通常起動することを確認する。巻き戻し中は中断記録を残し、検査完了前に画面を開かない。
+- [x] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にアプリ DB の版上げ移行の拡張点 (3.5 節: 旧版の版別検査および対共通 DB 整合検査を含む) を追加する。拡張点を持たないアプリ (検針) の動作が変わらないことをテストする。
+- [x] 起動時の DB 状態判定 ([startup.py](../../src/building_manager_mini/startup.py) の `validate_registered_database_state`・`inspect_startup_databases`) に「アプリ DB の移行が必要」を加える。対応する旧版を異常とせず、未対応版は DB を変更せずに中止する。共通 DB v1 と旧版アプリ DB が同時にある場合に、共通 DB の移行 → 判定のやり直し → アプリ DB の移行の順になることをテストする。
+- [x] 移行の保全手順 (全登録 DB の保全 → 自動保全 ZIP → 中断記録 `pending.json` [`format_version: 1` のまま `operation_kind = "application_migration"`、対象 DB の識別名は `targets` の `modified = True`] → 1 トランザクションの移行 → 完了検査) を共通 DB v1 の移行と共通化して実装する。アプリ選択・共通設定・バックアップ／復元の各入口 ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) で `validate_registered_database_state` → 共通 DB 移行 → アプリ DB 移行の同じ手順になることを確認する。
+- [x] 中断復旧: 旧版の版別検査と旧版の対共通 DB 整合検査で巻き戻しを検査し、現行版専用の検査を使わないことをテストする。移行の各段階 (自動保全 ZIP 確定前・中断記録確定直後・移行コミット後の完了検査前) で子プロセスを強制終了し、共通入口からの再起動で移行前の v1 に戻って再移行するか、完了した v2 で通常起動することを確認する。巻き戻し中は中断記録を残し、検査完了前に画面を開かない。
 
 #### B. 業務日誌 DB v2
 

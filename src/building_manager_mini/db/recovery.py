@@ -44,7 +44,11 @@ class RecoveryRecord(BaseModel):
     format_version: Literal[1]
     operation_id: str
     operation_kind: Literal[
-        "initial_migration", "common_migration", "restore_bundle", "restore_legacy"
+        "initial_migration",
+        "common_migration",
+        "application_migration",
+        "restore_bundle",
+        "restore_legacy",
     ]
     stage: Literal["prepared", "applying", "recovering"]
     automatic_backup_path: str | None
@@ -278,7 +282,11 @@ def prepare_operation(
     *,
     operation_id: str,
     operation_kind: Literal[
-        "initial_migration", "common_migration", "restore_bundle", "restore_legacy"
+        "initial_migration",
+        "common_migration",
+        "application_migration",
+        "restore_bundle",
+        "restore_legacy",
     ],
     copy_database: Callable[[sqlite3.Connection, Path], None],
     create_and_verify_backup: Callable[[Mapping[str, Path]], Path | None],

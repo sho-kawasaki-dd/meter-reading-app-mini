@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -14,6 +14,44 @@ from building_manager_mini.paths import AppPaths
 class RegisteredDatabase:
     path: Path
     validate: Callable[[Path], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationDatabaseMigration:
+    """登録アプリ DB の旧版検査と原子的な現行版への移行を提供する。"""
+
+    current_version: int
+    supported_legacy_versions: frozenset[int]
+    read_schema_version: Callable[[Path], int]
+    validate_schema_version: Callable[[Path, int], None]
+    validate_against_common: Callable[[Path, Path, int], None]
+    migrate: Callable[[Path], None]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.current_version) is not int
+            or self.current_version < 1
+            or not self.supported_legacy_versions
+            or any(
+                type(version) is not int or version < 1 or version >= self.current_version
+                for version in self.supported_legacy_versions
+            )
+        ):
+            raise ValueError("アプリ DB の移行元・移行先スキーマ版が不正です。")
+        if not all(
+            callable(callback)
+            for callback in (
+                self.read_schema_version,
+                self.validate_schema_version,
+                self.validate_against_common,
+                self.migrate,
+            )
+        ):
+            raise TypeError("アプリ DB の移行処理はすべて呼び出し可能である必要があります。")
+
+
+def _empty_database_migrations() -> dict[str, ApplicationDatabaseMigration]:
+    return {}
 
 
 _BACKUP_IDENTIFIER = re.compile(r"[a-z][a-z0-9-]*\Z")
@@ -133,6 +171,9 @@ class ApplicationRegistration:
     prepare_common_settings: Callable[[AppPaths, Path | None], None]
     skip_automatic_backup: Callable[[AppPaths, Mapping[str, Path]], bool]
     legacy_restore_database: LegacyRestoreDatabase | None = None
+    database_migrations: Mapping[str, ApplicationDatabaseMigration] = field(
+        default_factory=_empty_database_migrations
+    )
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -154,6 +195,9 @@ class ApplicationRegistration:
             )
         ):
             raise TypeError("アプリ登録の処理はすべて呼び出し可能である必要があります。")
+        for database_id in self.database_migrations:
+            if _BACKUP_IDENTIFIER.fullmatch(database_id) is None:
+                raise ValueError(f"アプリ DB の移行識別名が不正です: {database_id}")
 
 
 def open_registered_screen(runtime: ApplicationRuntime) -> object:
