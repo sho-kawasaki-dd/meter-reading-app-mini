@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime
 from io import BytesIO
 from threading import Event
 
 from PIL import Image
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -546,6 +548,125 @@ def test_incident_photo_conversion_runs_in_background_and_preserves_input(
     assert dialog.photo_preview.pixmap() is not None
     assert not dialog.photo_preview.pixmap().isNull()
     assert not dialog.add_photo_button.isEnabled()
+
+
+def _file_mime_data(*paths) -> QMimeData:
+    mime_data = QMimeData()
+    mime_data.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+    return mime_data
+
+
+def test_incident_dialog_imports_dropped_photos_within_limit(qtbot, tmp_path) -> None:
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.webp"
+    Image.new("RGB", (4, 3), "white").save(first)
+    Image.new("RGB", (4, 3), "white").save(second)
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+        max_photo_count=1,
+    )
+    qtbot.addWidget(dialog)
+
+    directory_only = _file_mime_data(tmp_path)
+    enter = QDragEnterEvent(
+        QPoint(10, 10),
+        Qt.DropAction.CopyAction,
+        directory_only,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    dialog.dragEnterEvent(enter)
+    assert not enter.isAccepted()
+
+    mime_data = _file_mime_data(first, second)
+    enter = QDragEnterEvent(
+        QPoint(10, 10),
+        Qt.DropAction.CopyAction,
+        mime_data,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    dialog.dragEnterEvent(enter)
+    assert enter.isAccepted()
+    dialog.dropEvent(
+        QDropEvent(
+            QPointF(10, 10),
+            Qt.DropAction.CopyAction,
+            mime_data,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+    )
+    qtbot.waitUntil(lambda: not dialog._processing, timeout=5000)
+
+    photos = dialog.incident_input().photos
+    assert [photo.processed_photo.original_filename for photo in photos] == ["first.png"]
+    assert "上限により 1 件" in dialog.photo_status_label.text()
+
+    over_limit = _file_mime_data(second)
+    dialog.dropEvent(
+        QDropEvent(
+            QPointF(10, 10),
+            Qt.DropAction.CopyAction,
+            over_limit,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+    )
+    assert not dialog._processing
+    assert len(dialog.incident_input().photos) == 1
+    assert "上限 1 枚" in dialog.photo_status_label.text()
+
+
+def test_incident_dialog_fits_screen_and_limits_staff_list(qtbot) -> None:
+    dialog = IncidentEditorDialog(
+        [StaffRecord(f"staff-{index}", f"担当{index}", True) for index in range(30)],
+        business_date=date(2026, 4, 1),
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.staff_list.maximumHeight() <= 120
+    available = dialog.screen().availableGeometry()
+    assert dialog.height() <= available.height()
+    assert dialog.form_scroll_area.widgetResizable()
+
+
+def test_incident_dialog_rotates_photo_from_base_image(qtbot) -> None:
+    output = BytesIO()
+    Image.new("RGB", (40, 20), "white").save(output, format="JPEG")
+    data = output.getvalue()
+    original = ProcessedPhoto(data, 40, 20, hashlib.sha256(data).hexdigest(), "wide.jpg", None)
+    incident = IncidentRecord(
+        "incident",
+        datetime(2026, 4, 1, 9),
+        datetime(2026, 4, 1, 10),
+        "写真付き作業",
+        (IncidentStaffRecord("staff", "担当", True),),
+        (
+            IncidentPhotoRecord("first", original, "", True, 0),
+            _photo_record("second", "two.jpg", 1),
+        ),
+    )
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        incident=incident,
+        business_date=date(2026, 4, 1),
+    )
+    qtbot.addWidget(dialog)
+    dialog.photo_list.setCurrentRow(0)
+
+    dialog.rotate_photo_right_button.click()
+    rotated = dialog.incident_input().photos[0]
+    assert rotated.photo_id == "first"
+    assert (rotated.processed_photo.width, rotated.processed_photo.height) == (20, 40)
+    assert "回転しました" in dialog.photo_status_label.text()
+
+    dialog.move_photo_down_button.click()
+    dialog.rotate_photo_left_button.click()
+    restored = dialog.incident_input().photos[1]
+    assert restored.photo_id == "first"
+    assert restored.processed_photo == original
 
 
 def test_incident_dialog_cannot_close_while_photo_conversion_is_running(

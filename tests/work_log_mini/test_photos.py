@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageCms
 
+from work_log_mini.core.contracts import ProcessedPhoto
 from work_log_mini.core.errors import WorkLogError
-from work_log_mini.core.photos import process_photo
+from work_log_mini.core.photos import process_photo, rotate_processed_photo
 
 
 def test_convert_transparent_png_and_strip_metadata(tmp_path: Path) -> None:
@@ -211,3 +212,46 @@ def test_size_and_pixel_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("work_log_mini.core.photos.MAX_PIXELS", 399)
     with pytest.raises(WorkLogError, match="画素数"):
         process_photo(path)
+
+
+def _jpeg_photo(width: int = 40, height: int = 20) -> ProcessedPhoto:
+    image = Image.new("RGB", (width, height), "white")
+    image.paste((255, 0, 0), (0, 0, 10, 10))
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=95)
+    data = output.getvalue()
+    return ProcessedPhoto(
+        data, width, height, hashlib.sha256(data).hexdigest(), "site.jpg", "2026-04-01 00:00:00"
+    )
+
+
+def test_rotate_processed_photo_turns_clockwise_and_keeps_metadata() -> None:
+    photo = _jpeg_photo()
+
+    rotated = rotate_processed_photo(photo, 1)
+
+    assert (rotated.width, rotated.height) == (20, 40)
+    assert rotated.sha256 == hashlib.sha256(rotated.image_data).hexdigest()
+    assert (rotated.original_filename, rotated.captured_at) == ("site.jpg", "2026-04-01 00:00:00")
+    with Image.open(io.BytesIO(rotated.image_data)) as image:
+        assert image.format == "JPEG"
+        red, green, _blue = image.convert("RGB").getpixel((15, 4))  # pyright: ignore[reportGeneralTypeIssues, reportAssignmentType]
+        assert red > 200 and green < 80
+    counter_clockwise = rotate_processed_photo(photo, -1)
+    with Image.open(io.BytesIO(counter_clockwise.image_data)) as image:
+        red, green, _blue = image.convert("RGB").getpixel((4, 35))  # pyright: ignore[reportGeneralTypeIssues, reportAssignmentType]
+        assert red > 200 and green < 80
+    assert rotate_processed_photo(photo, 4) is photo
+    assert (rotate_processed_photo(photo, 2).width, rotate_processed_photo(photo, 2).height) == (
+        40,
+        20,
+    )
+
+
+def test_rotate_processed_photo_rejects_non_jpeg_and_broken_data() -> None:
+    png = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(png, format="PNG")
+    for data in (png.getvalue(), b"broken"):
+        photo = ProcessedPhoto(data, 2, 2, hashlib.sha256(data).hexdigest(), "x", None)
+        with pytest.raises(WorkLogError):
+            rotate_processed_photo(photo, 1)

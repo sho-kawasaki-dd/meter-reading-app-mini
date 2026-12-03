@@ -6,7 +6,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, QRunnable, Qt, QThreadPool, QTime, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QPixmap
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QDateEdit,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -22,8 +23,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTimeEdit,
     QVBoxLayout,
+    QWidget,
 )
 
 from work_log_mini.core.contracts import (
@@ -34,7 +37,7 @@ from work_log_mini.core.contracts import (
     StaffRecord,
 )
 from work_log_mini.core.errors import WorkLogError
-from work_log_mini.core.photos import process_photo
+from work_log_mini.core.photos import process_photo, rotate_processed_photo
 
 _STAFF_ID_ROLE = Qt.ItemDataRole.UserRole
 logger = logging.getLogger(__name__)
@@ -109,6 +112,10 @@ class IncidentEditorDialog(QDialog):
                 )
                 for photo in incident.photos
             ]
+        # 回転を重ねても再符号化は元画像から 1 回だけにするため、元画像と回転数を保持する。
+        self._rotation_bases: list[tuple[ProcessedPhoto, int]] = [
+            (photo.processed_photo, 0) for photo in self._photos
+        ]
         incident_staff = (
             {item.staff_id: item for item in incident.staff} if incident is not None else {}
         )
@@ -119,7 +126,10 @@ class IncidentEditorDialog(QDialog):
         self.end_time_edit = self._time_edit(ends_at)
         self.content_edit = QPlainTextEdit(content, self)
         self.content_edit.setMaximumHeight(120)
+        # ファイルのドロップを本文へのパス挿入ではなく写真追加として扱う。
+        self.content_edit.setAcceptDrops(False)
         self.staff_list = QListWidget(self)
+        self.staff_list.setMaximumHeight(110)
         for member in staff:
             saved_member = incident_staff.get(member.staff_id)
             name = saved_member.staff_name if saved_member is not None else member.display_name
@@ -149,16 +159,24 @@ class IncidentEditorDialog(QDialog):
         self.remove_photo_button = QPushButton("写真を削除", self)
         self.move_photo_up_button = QPushButton("上へ", self)
         self.move_photo_down_button = QPushButton("下へ", self)
+        self.rotate_photo_left_button = QPushButton("左に 90° 回転", self)
+        self.rotate_photo_right_button = QPushButton("右に 90° 回転", self)
         photo_actions = QHBoxLayout()
         for button in (
             self.add_photo_button,
             self.remove_photo_button,
             self.move_photo_up_button,
             self.move_photo_down_button,
+            self.rotate_photo_left_button,
+            self.rotate_photo_right_button,
         ):
             photo_actions.addWidget(button)
         photo_actions.addStretch(1)
+        self.photo_drop_hint_label = QLabel(
+            "写真ファイルをこの画面へドラッグ＆ドロップしても追加できます。", self
+        )
         self.photo_description_edit = QLineEdit(self)
+        self.photo_description_edit.setAcceptDrops(False)
         self.photo_description_edit.setPlaceholderText("説明文 (任意)")
         self.photo_submission_check = QCheckBox("提出に含める", self)
         self.photo_info_label = QLabel(self)
@@ -175,6 +193,7 @@ class IncidentEditorDialog(QDialog):
         form.addRow("対応した担当者 (1 名以上)", self.staff_list)
         form.addRow("写真", photo_display)
         form.addRow("", photo_actions)
+        form.addRow("", self.photo_drop_hint_label)
         form.addRow("写真の説明", self.photo_description_edit)
         form.addRow("", self.photo_submission_check)
         form.addRow("", self.photo_info_label)
@@ -200,6 +219,8 @@ class IncidentEditorDialog(QDialog):
         self.remove_photo_button.clicked.connect(self._remove_selected_photo)
         self.move_photo_up_button.clicked.connect(lambda: self._move_selected_photo(-1))
         self.move_photo_down_button.clicked.connect(lambda: self._move_selected_photo(1))
+        self.rotate_photo_left_button.clicked.connect(lambda: self._rotate_selected_photo(-1))
+        self.rotate_photo_right_button.clicked.connect(lambda: self._rotate_selected_photo(1))
         self.photo_list.currentRowChanged.connect(self._photo_selection_changed)
         self.photo_description_edit.textEdited.connect(self._photo_description_changed)
         self.photo_submission_check.toggled.connect(self._photo_submission_changed)
@@ -211,11 +232,27 @@ class IncidentEditorDialog(QDialog):
                 self,
             )
         )
-        layout.addLayout(form)
+        form_container = QWidget(self)
+        form_container.setLayout(form)
+        self.form_scroll_area = QScrollArea(self)
+        self.form_scroll_area.setWidgetResizable(True)
+        self.form_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.form_scroll_area.setWidget(form_container)
+        layout.addWidget(self.form_scroll_area, 1)
         layout.addWidget(buttons)
+        self.setAcceptDrops(True)
         self._refresh_photo_list()
         self._update_photo_controls()
-        self.resize(760, 760)
+        self._resize_to_available_screen()
+
+    def _resize_to_available_screen(self) -> None:
+        width, height = 760, 720
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(width, int(available.width() * 0.9))
+            height = min(height, int(available.height() * 0.9))
+        self.resize(width, height)
 
     def incident_input(self) -> IncidentInput:
         return IncidentInput(
@@ -233,11 +270,7 @@ class IncidentEditorDialog(QDialog):
         )
 
     def _select_photos(self) -> None:
-        remaining = self._max_photo_count - len(self._photos)
-        if remaining <= 0:
-            self.photo_status_label.setText(
-                f"写真の上限 {self._max_photo_count} 枚に達しています。"
-            )
+        if self._photo_limit_reached():
             return
         filenames, _ = QFileDialog.getOpenFileNames(
             self,
@@ -247,8 +280,45 @@ class IncidentEditorDialog(QDialog):
         )
         if not filenames:
             return
-        self._omitted_photo_count = max(0, len(filenames) - remaining)
-        selected = [Path(filename) for filename in filenames[:remaining]]
+        self._start_photo_import([Path(filename) for filename in filenames])
+
+    def _photo_limit_reached(self) -> bool:
+        if len(self._photos) < self._max_photo_count:
+            return False
+        self.photo_status_label.setText(f"写真の上限 {self._max_photo_count} 枚に達しています。")
+        return True
+
+    @staticmethod
+    def _dropped_files(event: QDragEnterEvent | QDropEvent) -> list[Path]:
+        mime_data = event.mimeData()
+        if not mime_data.hasUrls():
+            return []
+        return [
+            Path(url.toLocalFile())
+            for url in mime_data.urls()
+            if url.isLocalFile() and Path(url.toLocalFile()).is_file()
+        ]
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if not self._processing and self._dropped_files(event):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = self._dropped_files(event)
+        if self._processing or not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        if self._photo_limit_reached():
+            return
+        self._start_photo_import(paths)
+
+    def _start_photo_import(self, paths: list[Path]) -> None:
+        remaining = self._max_photo_count - len(self._photos)
+        self._omitted_photo_count = max(0, len(paths) - remaining)
+        selected = paths[:remaining]
         self._photo_errors.clear()
         self._photo_successes = 0
         self._processing = True
@@ -273,6 +343,7 @@ class IncidentEditorDialog(QDialog):
                 display_order=len(self._photos),
             )
         )
+        self._rotation_bases.append((result, 0))
         self._photo_successes += 1
         self._refresh_photo_list(len(self._photos) - 1)
 
@@ -311,8 +382,25 @@ class IncidentEditorDialog(QDialog):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._photos.pop(row)
+        self._rotation_bases.pop(row)
         self._refresh_photo_list(min(row, len(self._photos) - 1))
         self.photo_status_label.setText("写真を削除しました。保存すると反映されます。")
+
+    def _rotate_selected_photo(self, quarter_turns: int) -> None:
+        row = self.photo_list.currentRow()
+        if self._processing or not 0 <= row < len(self._photos):
+            return
+        base, turns = self._rotation_bases[row]
+        turns = (turns + quarter_turns) % 4
+        try:
+            rotated = rotate_processed_photo(base, turns)
+        except WorkLogError as error:
+            self.photo_status_label.setText(error.message)
+            return
+        self._rotation_bases[row] = (base, turns)
+        self._photos[row] = replace(self._photos[row], processed_photo=rotated)
+        self._refresh_photo_list(row)
+        self.photo_status_label.setText("写真を回転しました。保存すると反映されます。")
 
     def _move_selected_photo(self, offset: int) -> None:
         row = self.photo_list.currentRow()
@@ -320,6 +408,10 @@ class IncidentEditorDialog(QDialog):
         if not 0 <= row < len(self._photos) or not 0 <= target < len(self._photos):
             return
         self._photos[row], self._photos[target] = self._photos[target], self._photos[row]
+        self._rotation_bases[row], self._rotation_bases[target] = (
+            self._rotation_bases[target],
+            self._rotation_bases[row],
+        )
         self._refresh_photo_list(target)
 
     def _photo_selection_changed(self, row: int) -> None:
@@ -397,6 +489,8 @@ class IncidentEditorDialog(QDialog):
             not self._processing and len(self._photos) < self._max_photo_count
         )
         self.remove_photo_button.setEnabled(not self._processing and has_selection)
+        self.rotate_photo_left_button.setEnabled(not self._processing and has_selection)
+        self.rotate_photo_right_button.setEnabled(not self._processing and has_selection)
         self.move_photo_up_button.setEnabled(not self._processing and row > 0)
         self.move_photo_down_button.setEnabled(
             not self._processing and has_selection and row < len(self._photos) - 1

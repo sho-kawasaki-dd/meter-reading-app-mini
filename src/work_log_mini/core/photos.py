@@ -40,6 +40,38 @@ def _capture_time(image: Image.Image) -> str | None:
         return None
 
 
+def rotate_processed_photo(photo: ProcessedPhoto, quarter_turns: int) -> ProcessedPhoto:
+    """変換済み JPEG を時計回りに 90° × quarter_turns 回転し、同じ形式で再符号化する。"""
+    turns = quarter_turns % 4
+    if turns == 0:
+        return photo
+    transpose = {
+        1: Image.Transpose.ROTATE_270,
+        2: Image.Transpose.ROTATE_180,
+        3: Image.Transpose.ROTATE_90,
+    }[turns]
+    try:
+        with Image.open(io.BytesIO(photo.image_data)) as source:
+            if source.format != "JPEG":
+                raise WorkLogError("回転する写真が JPEG ではありません。")
+            rotated = source.convert("RGB").transpose(transpose)
+    except WorkLogError:
+        raise
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as error:
+        raise WorkLogError("写真を回転できません。") from error
+    output = io.BytesIO()
+    rotated.save(output, format="JPEG", quality=80)
+    encoded = output.getvalue()
+    return ProcessedPhoto(
+        encoded,
+        rotated.width,
+        rotated.height,
+        hashlib.sha256(encoded).hexdigest(),
+        photo.original_filename,
+        photo.captured_at,
+    )
+
+
 def process_photo(path: Path) -> ProcessedPhoto:
     try:
         with path.open("rb") as source:
