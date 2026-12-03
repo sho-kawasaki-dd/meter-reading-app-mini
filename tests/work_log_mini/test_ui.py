@@ -555,6 +555,33 @@ def test_inactive_client_is_read_only(qtbot) -> None:
     assert not page.save_button.isEnabled()
 
 
+def test_journal_search_defaults_to_one_month_before_business_today(qtbot) -> None:
+    class MonthEndService(Service):
+        def business_date_today(self) -> date:
+            return date(2026, 3, 31)
+
+    service = MonthEndService()
+    journal = service.journals[0]
+    service.journals = [
+        replace(journal, journal_id=day.isoformat(), business_date=day)
+        for day in (date(2026, 2, 27), date(2026, 2, 28), date(2026, 3, 31), date(2026, 4, 1))
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert page.list_start_date_edit.date() == QDate(2026, 2, 28)
+    assert page.list_end_date_edit.date() == QDate(2026, 3, 31)
+    assert [
+        page.journal_list.item(index).data(Qt.ItemDataRole.UserRole)
+        for index in range(page.journal_list.count())
+    ] == ["2026-02-28", "2026-03-31"]
+
+    page.list_start_date_edit.setDate(QDate(2026, 2, 27))
+    page.search_journals_button.click()
+
+    assert page.journal_list.count() == 3
+
+
 def test_journal_search_filters_selected_clients_by_business_date(qtbot) -> None:
     service = Service()
     service.journals.append(
@@ -717,6 +744,36 @@ def test_incident_dialog_keeps_existing_inactive_staff_selected(qtbot) -> None:
     assert inactive_item.text() == "元担当 (無効)"
     assert not inactive_item.flags() & Qt.ItemFlag.ItemIsEnabled
     assert dialog.incident_input().staff_ids == ("staff", "inactive-staff")
+
+
+def test_incident_dialog_stays_open_when_required_fields_are_missing(qtbot, monkeypatch) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "内容" in warnings[-1]
+
+    dialog.content_edit.setPlainText("作業")
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "担当者" in warnings[-1]
+
+    dialog.staff_list.item(0).setCheckState(Qt.CheckState.Checked)
+    dialog.end_time_edit.setTime(dialog.start_time_edit.time())
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "終了日時" in warnings[-1]
+    assert dialog.content_edit.toPlainText() == "作業"
+
+    dialog.end_time_edit.setTime(dialog.start_time_edit.time().addSecs(3600))
+    dialog.accept()
+    assert dialog.result() == IncidentEditorDialog.DialogCode.Accepted
 
 
 def test_work_log_settings_dialog_and_page_save_photo_limit(qtbot, monkeypatch) -> None:

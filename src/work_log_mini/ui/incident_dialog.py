@@ -506,7 +506,29 @@ class IncidentEditorDialog(QDialog):
         if self._processing:
             self.photo_status_label.setText("写真の変換完了後に保存できます。")
             return
+        message = self._validation_message()
+        if message is not None:
+            # 入力内容を失わないよう、ダイアログを閉じずに不足項目を知らせる。
+            QMessageBox.warning(self, "保存できません", message)
+            return
         super().accept()
+
+    def _validation_message(self) -> str | None:
+        if not self.content_edit.toPlainText().strip():
+            self.content_edit.setFocus()
+            return "個別対応事項の内容を入力してください。"
+        if not any(
+            self.staff_list.item(index).checkState() == Qt.CheckState.Checked
+            for index in range(self.staff_list.count())
+        ):
+            self.staff_list.setFocus()
+            return "個別対応事項の担当者を 1 名以上選択してください。"
+        starts_at = self._datetime(self.start_date_edit.date(), self.start_time_edit.time())
+        ends_at = self._datetime(self.end_date_edit.date(), self.end_time_edit.time())
+        if starts_at >= ends_at:
+            self.end_date_edit.setFocus()
+            return "終了日時は開始日時より後にしてください。"
+        return None
 
     def reject(self) -> None:
         if self._processing:

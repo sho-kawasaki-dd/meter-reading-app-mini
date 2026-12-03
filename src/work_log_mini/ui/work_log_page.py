@@ -72,13 +72,12 @@ class WorkLogPage(QWidget):
             date_edit.setCalendarPopup(True)
             date_edit.setDisplayFormat("yyyy-MM-dd")
             date_edit.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
-        self.list_start_date_edit.setDate(QDate(1, 1, 1))
-        self.list_end_date_edit.setDate(QDate(9999, 12, 31))
-        self.search_journals_button = QPushButton("期間で検索", self)
         business_date = service.business_date_today()
-        self.business_date_edit.setDate(
-            QDate(business_date.year, business_date.month, business_date.day)
-        )
+        today = QDate(business_date.year, business_date.month, business_date.day)
+        self.business_date_edit.setDate(today)
+        self.list_start_date_edit.setDate(today.addMonths(-1))
+        self.list_end_date_edit.setDate(today)
+        self.search_journals_button = QPushButton("期間で検索", self)
         self.staff_combo = QComboBox(self)
         self.staff_warning_label = QLabel(
             "操作・保存担当者を選択してください。日誌・個別対応事項・申し送りの変更に必要です。",
