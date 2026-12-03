@@ -31,6 +31,7 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
+from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ class WorkLogPage(QWidget):
         self.staff_combo = QComboBox(self)
         self.open_button = QPushButton("表示・作成", self)
         self.template_button = QPushButton("テンプレート設定", self)
+        self.settings_button = QPushButton("業務日誌設定", self)
         self.save_button = QPushButton("保存", self)
         self.journal_list = QListWidget(self)
         self.incident_list = QListWidget(self)
@@ -90,6 +92,7 @@ class WorkLogPage(QWidget):
         self.search_journals_button.clicked.connect(self._refresh_journal_list)
         self.open_button.clicked.connect(self._open_selected_date)
         self.template_button.clicked.connect(self._edit_template)
+        self.settings_button.clicked.connect(self._edit_settings)
         self.save_button.clicked.connect(self._save_clicked)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
         self.add_incident_button.clicked.connect(self._add_incident)
@@ -109,6 +112,7 @@ class WorkLogPage(QWidget):
         saver_layout.addWidget(self.staff_combo)
         saver_layout.addStretch(1)
         saver_layout.addWidget(self.template_button)
+        saver_layout.addWidget(self.settings_button)
         saver_layout.addWidget(self.save_button)
 
         journal_search = QHBoxLayout()
@@ -334,6 +338,20 @@ class WorkLogPage(QWidget):
             logger.exception("テンプレートを保存できませんでした")
             QMessageBox.critical(self, "保存できません", "テンプレートの保存に失敗しました。")
 
+    def _edit_settings(self) -> None:
+        try:
+            dialog = WorkLogSettingsDialog(self._service.get_max_photo_count(), self)
+            if dialog.exec() != WorkLogSettingsDialog.DialogCode.Accepted:
+                return
+            self._service.set_max_photo_count(dialog.photo_count_limit())
+            self.status_label.setText("業務日誌の設定を保存しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "設定を保存できません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("業務日誌の設定を保存できませんでした")
+            QMessageBox.critical(self, "設定を保存できません", "設定の保存に失敗しました。")
+
     def _save_clicked(self) -> None:
         try:
             self.save_changes()
@@ -442,6 +460,7 @@ class WorkLogPage(QWidget):
             dialog = IncidentEditorDialog(
                 self._service.list_incident_staff(),
                 business_date=self._selected_date(),
+                max_photo_count=self._service.get_max_photo_count(),
                 parent=self,
             )
             if dialog.exec() == IncidentEditorDialog.DialogCode.Accepted:
@@ -480,6 +499,7 @@ class WorkLogPage(QWidget):
                 self._service.list_incident_staff(),
                 incident=incident,
                 business_date=self._selected_date(),
+                max_photo_count=self._service.get_max_photo_count(),
                 parent=self,
             )
             if dialog.exec() == IncidentEditorDialog.DialogCode.Accepted:
@@ -556,14 +576,42 @@ class WorkLogPage(QWidget):
         if item is None or not self._confirm_pending_changes():
             return
         incident_id = item.data(_INCIDENT_ID_ROLE)
+        client_id = self.client_combo.currentData()
         staff_id = self.staff_combo.currentData()
-        if not isinstance(incident_id, str) or not isinstance(staff_id, str):
+        if (
+            not isinstance(incident_id, str)
+            or not isinstance(client_id, str)
+            or not isinstance(staff_id, str)
+        ):
             QMessageBox.warning(self, "削除できません", "保存担当者を選択してください。")
+            return
+        try:
+            incident = next(
+                (
+                    value
+                    for value in self._service.list_incidents(client_id, self._selected_date())
+                    if value.incident_id == incident_id
+                ),
+                None,
+            )
+            if incident is None:
+                self.status_label.setText(
+                    "個別対応事項が見つかりません。画面を再読み込みしてください。"
+                )
+                return
+        except WorkLogError as error:
+            QMessageBox.warning(self, "削除できません", error.message)
+            return
+        except Exception:
+            logger.exception("個別対応事項を確認できませんでした")
+            QMessageBox.critical(self, "削除できません", "削除対象の確認に失敗しました。")
             return
         answer = QMessageBox.question(
             self,
             "個別対応事項の削除",
-            "選択した個別対応事項を削除しますか？関連する日誌の内容が変わる場合、版数も更新されます。",
+            "選択した個別対応事項を削除しますか？関連写真 "
+            f"{len(incident.photos)} 枚も削除されます。"
+            "関連する日誌の内容が変わる場合、版数も更新されます。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

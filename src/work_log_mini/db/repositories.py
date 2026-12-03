@@ -166,6 +166,12 @@ class SQLiteJournalRepository:
             raise WorkLogError("写真の上限枚数を取得できません。")
         return row[0]
 
+    def set_max_photo_count(self, count: int) -> None:
+        self._execute_write(
+            "UPDATE work_log_settings SET max_photo_count = ? WHERE singleton = 1",
+            (count,),
+        )
+
     def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:
         row = self._connection.execute(
             "SELECT COALESCE(MAX(display_order), -1) + 1 FROM incident_photos "

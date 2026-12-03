@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -118,3 +119,21 @@ def test_incident_photo_repository_reorders_without_unique_conflicts(tmp_path: P
             repository.reorder_incident_photos("incident", ("missing",))
         with pytest.raises(WorkLogError, match="保存できません"):
             repository.add_incident_photo("incident", second)
+
+
+def test_work_log_settings_repository_updates_photo_limit_and_database_checks_range(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+
+        assert repository.get_max_photo_count() == 10
+        repository.set_max_photo_count(50)
+        assert repository.get_max_photo_count() == 50
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE work_log_settings SET max_photo_count = 0 WHERE singleton = 1"
+            )
+        assert repository.get_max_photo_count() == 50

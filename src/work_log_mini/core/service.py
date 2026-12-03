@@ -71,6 +71,8 @@ class JournalRepository(Protocol):
 
     def get_max_photo_count(self) -> int: ...
 
+    def set_max_photo_count(self, count: int) -> None: ...
+
     def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]: ...
 
     def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None: ...
@@ -158,6 +160,18 @@ class WorkLogService:
         self._journals = journals
         self._last_saved_staff_id = last_saved_staff_id
         self._save_last_staff_id = save_last_staff_id or _ignore_staff_selection
+
+    def get_max_photo_count(self) -> int:
+        count = self._journals.get_max_photo_count()
+        if type(count) is not int or not 1 <= count <= 50:
+            raise WorkLogError("写真の上限枚数設定が不正です。")
+        return count
+
+    def set_max_photo_count(self, count: int) -> None:
+        if type(count) is not int or not 1 <= count <= 50:
+            raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
+        with self._journals.transaction():
+            self._journals.set_max_photo_count(count)
 
     def list_clients(self) -> list[ClientRecord]:
         return sorted(

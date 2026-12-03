@@ -87,6 +87,9 @@ class Journals:
     def get_max_photo_count(self) -> int:
         return 10
 
+    def set_max_photo_count(self, count: int) -> None:
+        del count
+
     def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]:
         del incident_id
         return ()

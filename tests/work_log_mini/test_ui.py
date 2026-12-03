@@ -1,23 +1,37 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from io import BytesIO
+from threading import Event
 
+from PIL import Image
 from PySide6.QtCore import QDate, Qt
-from PySide6.QtWidgets import QComboBox, QMessageBox, QPlainTextEdit, QTableWidgetItem
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QMessageBox,
+    QPlainTextEdit,
+    QTableWidgetItem,
+)
 
 from work_log_mini.core.contracts import (
     ClientRecord,
     IncidentInput,
+    IncidentPhotoRecord,
     IncidentRecord,
     IncidentStaffRecord,
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    ProcessedPhoto,
     StaffRecord,
     TemplateFieldRecord,
 )
+from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.photos import process_photo
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
+from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 from work_log_mini.ui.work_log_page import WorkLogPage
 
@@ -34,6 +48,7 @@ class Service:
         self.other_journals: list[JournalListRecord] = []
         self.list_journal_clients: list[str] = []
         self.incidents: list[IncidentRecord] = []
+        self.max_photo_count = 10
         self.journal = JournalRecord(
             "journal",
             "client",
@@ -44,6 +59,14 @@ class Service:
             "担当",
             (JournalFieldRecord("field", "作業内容", "text", 0, "点検", None),),
         )
+
+    def get_max_photo_count(self) -> int:
+        return self.max_photo_count
+
+    def set_max_photo_count(self, count: int) -> None:
+        if type(count) is not int or not 1 <= count <= 50:
+            raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
+        self.max_photo_count = count
 
     def list_clients(self) -> list[ClientRecord]:
         return self.clients
@@ -75,6 +98,16 @@ class Service:
             incident.ends_at,
             incident.content,
             tuple(IncidentStaffRecord(item, "担当", True) for item in incident.staff_ids),
+            tuple(
+                IncidentPhotoRecord(
+                    photo.photo_id or f"photo-{index}",
+                    photo.processed_photo,
+                    photo.description,
+                    photo.include_in_submission,
+                    index,
+                )
+                for index, photo in enumerate(incident.photos)
+            ),
         )
         self.incidents.append(record)
         return record
@@ -96,6 +129,16 @@ class Service:
             incident.ends_at,
             incident.content,
             tuple(IncidentStaffRecord(item, "担当", True) for item in incident.staff_ids),
+            tuple(
+                IncidentPhotoRecord(
+                    photo.photo_id or f"photo-{index}",
+                    photo.processed_photo,
+                    photo.description,
+                    photo.include_in_submission,
+                    index,
+                )
+                for index, photo in enumerate(incident.photos)
+            ),
         )
         self.incidents = [record]
         return record
@@ -393,6 +436,191 @@ def test_incident_dialog_keeps_existing_inactive_staff_selected(qtbot) -> None:
     assert dialog.incident_input().staff_ids == ("staff", "inactive-staff")
 
 
+def test_work_log_settings_dialog_and_page_save_photo_limit(qtbot, monkeypatch) -> None:
+    settings = WorkLogSettingsDialog(10)
+    qtbot.addWidget(settings)
+    assert settings.photo_count_limit() == 10
+    settings.max_photo_count_spin.setValue(0)
+    assert settings.photo_count_limit() == 1
+    settings.max_photo_count_spin.setValue(51)
+    assert settings.photo_count_limit() == 50
+
+    def accept_with_new_limit(dialog: WorkLogSettingsDialog) -> int:
+        dialog.max_photo_count_spin.setValue(20)
+        return int(WorkLogSettingsDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(WorkLogSettingsDialog, "exec", accept_with_new_limit)
+    service = Service()
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.settings_button.click()
+
+    assert service.get_max_photo_count() == 20
+    assert "設定を保存しました" in page.status_label.text()
+
+
+def _photo_record(
+    photo_id: str,
+    filename: str,
+    display_order: int,
+    *,
+    description: str = "",
+    include_in_submission: bool = False,
+) -> IncidentPhotoRecord:
+    output = BytesIO()
+    Image.new("RGB", (1, 1), "white").save(output, format="JPEG")
+    return IncidentPhotoRecord(
+        photo_id,
+        ProcessedPhoto(output.getvalue(), 1, 1, "a" * 64, filename, None),
+        description,
+        include_in_submission,
+        display_order,
+    )
+
+
+def test_incident_dialog_edits_orders_and_confirms_photo_deletion(qtbot, monkeypatch) -> None:
+    incident = IncidentRecord(
+        "incident",
+        datetime(2026, 4, 1, 9),
+        datetime(2026, 4, 1, 10),
+        "写真付き作業",
+        (IncidentStaffRecord("staff", "担当", True),),
+        (_photo_record("first", "one.jpg", 0), _photo_record("second", "two.jpg", 1)),
+    )
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        incident=incident,
+        business_date=date(2026, 4, 1),
+        max_photo_count=2,
+    )
+    qtbot.addWidget(dialog)
+    assert not dialog.add_photo_button.isEnabled()
+    assert "上限 2 枚" in dialog.photo_status_label.text()
+
+    dialog.photo_list.setCurrentRow(0)
+    dialog._photo_description_changed("設備の状態")
+    dialog.photo_submission_check.setChecked(True)
+    dialog.move_photo_down_button.click()
+    edited = dialog.incident_input().photos
+    assert [photo.photo_id for photo in edited] == ["second", "first"]
+    assert edited[1].description == "設備の状態"
+    assert edited[1].include_in_submission
+
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: next(answers))
+    dialog._remove_selected_photo()
+    assert len(dialog.incident_input().photos) == 2
+    dialog._remove_selected_photo()
+    assert [photo.photo_id for photo in dialog.incident_input().photos] == ["second"]
+
+
+def test_incident_photo_conversion_runs_in_background_and_preserves_input(
+    qtbot, monkeypatch, tmp_path
+) -> None:
+    image_path = tmp_path / "site.png"
+    Image.new("RGB", (4, 3), "white").save(image_path)
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_args, **_kwargs: ([str(image_path)], ""),
+    )
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+        max_photo_count=1,
+    )
+    qtbot.addWidget(dialog)
+    dialog.content_edit.setPlainText("入力内容を保持")
+
+    dialog.add_photo_button.click()
+    assert not dialog.content_edit.isEnabled()
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    qtbot.waitUntil(lambda: not dialog._processing, timeout=5000)
+
+    photo_input = dialog.incident_input()
+    assert photo_input.content == "入力内容を保持"
+    assert len(photo_input.photos) == 1
+    assert photo_input.photos[0].processed_photo.original_filename == "site.png"
+    assert not photo_input.photos[0].include_in_submission
+    assert dialog.photo_preview.pixmap() is not None
+    assert not dialog.photo_preview.pixmap().isNull()
+    assert not dialog.add_photo_button.isEnabled()
+
+
+def test_incident_dialog_cannot_close_while_photo_conversion_is_running(
+    qtbot, monkeypatch, tmp_path
+) -> None:
+    image_path = tmp_path / "site.png"
+    Image.new("RGB", (4, 3), "white").save(image_path)
+    started = Event()
+    release = Event()
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_args, **_kwargs: ([str(image_path)], ""),
+    )
+
+    def slow_conversion(path):
+        started.set()
+        if not release.wait(5):
+            raise WorkLogError("写真変換テストがタイムアウトしました。")
+        return process_photo(path)
+
+    monkeypatch.setattr("work_log_mini.ui.incident_dialog.process_photo", slow_conversion)
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+        max_photo_count=1,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.add_photo_button.click()
+    assert started.wait(2)
+    assert not dialog.close()
+    assert dialog.isVisible()
+    release.set()
+    qtbot.waitUntil(lambda: not dialog._processing, timeout=5000)
+    assert len(dialog.incident_input().photos) == 1
+    dialog.close()
+    assert not dialog.isVisible()
+
+
+def test_failed_photo_conversion_keeps_incident_edits(qtbot, monkeypatch, tmp_path) -> None:
+    image_path = tmp_path / "broken.png"
+    image_path.write_bytes(b"not an image")
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_args, **_kwargs: ([str(image_path)], ""),
+    )
+
+    def fail_conversion(_path):
+        raise WorkLogError("画像が破損しています。")
+
+    monkeypatch.setattr("work_log_mini.ui.incident_dialog.process_photo", fail_conversion)
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, _title, message: messages.append(message),
+    )
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+    )
+    qtbot.addWidget(dialog)
+    dialog.content_edit.setPlainText("失敗しても保持する")
+
+    dialog.add_photo_button.click()
+    qtbot.waitUntil(lambda: not dialog._processing, timeout=5000)
+
+    assert dialog.incident_input().content == "失敗しても保持する"
+    assert dialog.incident_input().photos == ()
+    assert messages == ["broken.png: 画像が破損しています。"]
+
+
 def test_incident_delete_requires_confirmation(qtbot, monkeypatch) -> None:
     service = Service()
     service.incidents = [
@@ -402,21 +630,26 @@ def test_incident_delete_requires_confirmation(qtbot, monkeypatch) -> None:
             datetime(2026, 4, 1, 10),
             "作業",
             (IncidentStaffRecord("staff", "担当", True),),
+            (_photo_record("photo", "room.jpg", 0),),
         )
     ]
     page = WorkLogPage(service)
     qtbot.addWidget(page)
     page.staff_combo.setCurrentIndex(0)
     page.incident_list.setCurrentRow(0)
+    prompt_messages: list[str] = []
     monkeypatch.setattr(
         QMessageBox,
         "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
+        lambda _parent, _title, message, *_args, **_kwargs: (
+            prompt_messages.append(message) or QMessageBox.StandardButton.No
+        ),
     )
 
     page._delete_incident()
 
     assert len(service.incidents) == 1
+    assert any("関連写真 1 枚" in message for message in prompt_messages)
     monkeypatch.setattr(
         QMessageBox,
         "question",

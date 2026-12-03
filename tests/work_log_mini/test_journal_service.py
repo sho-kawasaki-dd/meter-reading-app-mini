@@ -84,6 +84,20 @@ def _create_service(
     return service, connection, common_settings
 
 
+def test_photo_count_setting_validates_and_persists(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        assert service.get_max_photo_count() == 10
+        service.set_max_photo_count(50)
+        assert service.get_max_photo_count() == 50
+        for invalid in (0, 51, True):
+            with pytest.raises(WorkLogError, match="1〜50"):
+                service.set_max_photo_count(invalid)
+        assert service.get_max_photo_count() == 50
+    finally:
+        connection.close()
+
+
 def _template() -> list[TemplateFieldRecord]:
     return [
         TemplateFieldRecord("time-field", "開始時刻", "time", 0),
