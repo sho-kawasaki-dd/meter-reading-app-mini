@@ -131,6 +131,33 @@ class StoredIncidentRecord:
     photos: tuple[IncidentPhotoRecord, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class HandoverHistoryRecord:
+    revision: int
+    content: str
+    state: str
+    due_date: date | None
+    changed_by_name: str
+    changed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class HandoverNoteRecord:
+    note_id: str
+    content: str
+    due_date: date | None
+    state: str
+    content_version: int
+    created_by_name: str
+    created_at: str
+    completed_by_name: str | None
+    completed_at: str | None
+    deleted_by_name: str | None
+    deleted_at: str | None
+    read_at: str | None
+    history: tuple[HandoverHistoryRecord, ...]
+
+
 class CommonSettingsReader(Protocol):
     def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]: ...
 
@@ -151,6 +178,36 @@ class WorkLogPageService(Protocol):
     def get_max_photo_count(self) -> int: ...
 
     def set_max_photo_count(self, count: int) -> None: ...
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool = False,
+        search_text: str = "",
+    ) -> list[HandoverNoteRecord]: ...
+
+    def count_unread_handover_notes(self, staff_id: str) -> int: ...
+
+    def create_handover_note(
+        self, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord: ...
+
+    def update_handover_note(
+        self, note_id: str, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord: ...
+
+    def complete_handover_note(self, note_id: str, staff_id: str) -> None: ...
+
+    def reopen_handover_note(self, note_id: str, staff_id: str) -> None: ...
+
+    def delete_handover_note(self, note_id: str, staff_id: str) -> None: ...
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str) -> None: ...
+
+    def get_last_viewed_staff_id(self) -> str | None: ...
+
+    def set_last_viewed_staff_id(self, staff_id: str) -> None: ...
 
     def list_clients(self) -> list[ClientRecord]: ...
 

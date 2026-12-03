@@ -18,6 +18,7 @@ from work_log_mini.core.content_hash import build_journal_content, calculate_con
 from work_log_mini.core.contracts import (
     ClientRecord,
     CommonSettingsReader,
+    HandoverNoteRecord,
     IncidentInput,
     IncidentPhotoInput,
     IncidentPhotoRecord,
@@ -40,7 +41,7 @@ _UTC_FORMAT = "%Y-%m-%d %H:%M:%S"
 _INCIDENT_CONFIRMATION_MESSAGE = "24 時間を超える個別対応事項を保存します。続行を確認してください。"
 
 
-def _ignore_staff_selection(_staff_id: str) -> None:
+def _ignore_staff_selection(_staff_id: str | None) -> None:
     return
 
 
@@ -72,6 +73,56 @@ class JournalRepository(Protocol):
     def get_max_photo_count(self) -> int: ...
 
     def set_max_photo_count(self, count: int) -> None: ...
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool,
+        search_text: str,
+    ) -> list[HandoverNoteRecord]: ...
+
+    def count_unread_handover_notes(self, staff_id: str) -> int: ...
+
+    def get_handover_note(
+        self, note_id: str, staff_id: str | None = None
+    ) -> HandoverNoteRecord | None: ...
+
+    def create_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None: ...
+
+    def update_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None: ...
+
+    def complete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None: ...
+
+    def reopen_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None: ...
+
+    def delete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None: ...
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str, read_at: str) -> None: ...
 
     def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]: ...
 
@@ -154,12 +205,16 @@ class WorkLogService:
         journals: JournalRepository,
         *,
         last_saved_staff_id: str | None = None,
-        save_last_staff_id: Callable[[str], None] | None = None,
+        save_last_staff_id: Callable[[str | None], None] | None = None,
+        last_viewed_staff_id: str | None = None,
+        save_last_viewed_staff_id: Callable[[str | None], None] | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._journals = journals
         self._last_saved_staff_id = last_saved_staff_id
         self._save_last_staff_id = save_last_staff_id or _ignore_staff_selection
+        self._last_viewed_staff_id = last_viewed_staff_id
+        self._save_last_viewed_staff_id = save_last_viewed_staff_id or _ignore_staff_selection
 
     def get_max_photo_count(self) -> int:
         count = self._journals.get_max_photo_count()
@@ -184,6 +239,119 @@ class WorkLogService:
             (staff for staff in self._common_settings.list_staff() if staff.is_active),
             key=lambda staff: (staff.display_name, staff.staff_id),
         )
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None = None,
+        *,
+        include_completed: bool = False,
+        search_text: str = "",
+    ) -> list[HandoverNoteRecord]:
+        if staff_id is not None:
+            self._require_active_staff(staff_id)
+        if type(include_completed) is not bool:
+            raise WorkLogError("申し送りの検索条件が不正です。")
+        return self._journals.list_handover_notes(
+            staff_id,
+            include_completed=include_completed,
+            search_text=search_text.strip(),
+        )
+
+    def count_unread_handover_notes(self, staff_id: str) -> int:
+        self._require_active_staff(staff_id)
+        count = self._journals.count_unread_handover_notes(staff_id)
+        if type(count) is not int or count < 0:
+            raise WorkLogError("申し送りの未読件数を取得できません。")
+        return count
+
+    def create_handover_note(
+        self, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        actor = self._require_active_staff(staff_id)
+        normalized_content = self._validate_handover_content(content)
+        self._validate_handover_due_date(due_date)
+        note_id = str(uuid4())
+        changed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            self._journals.create_handover_note(
+                note_id=note_id,
+                content=normalized_content,
+                due_date=due_date,
+                staff_id=actor.staff_id,
+                staff_name=actor.display_name,
+                changed_at=changed_at,
+            )
+        note = self._journals.get_handover_note(note_id, actor.staff_id)
+        if note is None:
+            raise WorkLogError("登録した申し送りを読み込めません。")
+        return note
+
+    def update_handover_note(
+        self, note_id: str, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        actor = self._require_active_staff(staff_id)
+        normalized_content = self._validate_handover_content(content)
+        self._validate_handover_due_date(due_date)
+        changed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            current = self._require_handover_note(note_id)
+            if current.state != "open":
+                raise WorkLogError("完了済みの申し送りは編集できません。")
+            if (normalized_content, due_date) != (current.content, current.due_date):
+                self._journals.update_handover_note(
+                    note_id=note_id,
+                    content=normalized_content,
+                    due_date=due_date,
+                    staff_id=actor.staff_id,
+                    staff_name=actor.display_name,
+                    changed_at=changed_at,
+                )
+        updated = self._journals.get_handover_note(note_id, actor.staff_id)
+        if updated is None:
+            raise WorkLogError("更新した申し送りを読み込めません。")
+        return updated
+
+    def complete_handover_note(self, note_id: str, staff_id: str) -> None:
+        self._change_handover_state(note_id, staff_id, "open", "complete")
+
+    def reopen_handover_note(self, note_id: str, staff_id: str) -> None:
+        self._change_handover_state(note_id, staff_id, "completed", "reopen")
+
+    def delete_handover_note(self, note_id: str, staff_id: str) -> None:
+        actor = self._require_active_staff(staff_id)
+        changed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            current = self._require_handover_note(note_id, staff_id)
+            if current.state == "deleted":
+                raise WorkLogError("申し送りは既に削除されています。")
+            self._journals.delete_handover_note(
+                note_id, actor.staff_id, actor.display_name, changed_at
+            )
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str) -> None:
+        self._require_active_staff(staff_id)
+        with self._journals.transaction():
+            current = self._require_handover_note(note_id, staff_id)
+            if current.state != "open":
+                raise WorkLogError("未完了の申し送りだけ既読にできます。")
+            if current.read_at is None:
+                self._journals.mark_handover_note_read(
+                    note_id, staff_id, utc_now().strftime(_UTC_FORMAT)
+                )
+
+    def get_last_viewed_staff_id(self) -> str | None:
+        if self._last_viewed_staff_id is not None and not any(
+            staff.staff_id == self._last_viewed_staff_id and staff.is_active
+            for staff in self._common_settings.list_staff(include_inactive=True)
+        ):
+            self._last_viewed_staff_id = None
+            self._save_last_viewed_staff_id(None)
+        return self._last_viewed_staff_id
+
+    def set_last_viewed_staff_id(self, staff_id: str) -> None:
+        staff = self._require_active_staff(staff_id)
+        self._save_last_viewed_staff_id(staff.staff_id)
+        self._last_viewed_staff_id = staff.staff_id
 
     def list_incident_staff(self) -> list[StaffRecord]:
         return sorted(
@@ -449,6 +617,7 @@ class WorkLogService:
             for staff in self._common_settings.list_staff(include_inactive=True)
         ):
             self._last_saved_staff_id = None
+            self._save_last_staff_id(None)
         return self._last_saved_staff_id
 
     def set_last_saved_staff_id(self, staff_id: str) -> None:
@@ -746,6 +915,45 @@ class WorkLogService:
             return ZoneInfo(timezone_name)
         except (ValueError, ZoneInfoNotFoundError) as error:
             raise WorkLogError("共通設定の業務タイムゾーンが不正です。") from error
+
+    @staticmethod
+    def _validate_handover_content(content: str) -> str:
+        if not content.strip():
+            raise WorkLogError("申し送り内容を入力してください。")
+        return content.strip()
+
+    @staticmethod
+    def _validate_handover_due_date(due_date: date | None) -> None:
+        if due_date is not None and type(due_date) is not date:
+            raise WorkLogError("申し送り期限が不正です。")
+
+    def _require_handover_note(
+        self, note_id: str, staff_id: str | None = None
+    ) -> HandoverNoteRecord:
+        note = self._journals.get_handover_note(note_id, staff_id)
+        if note is None:
+            raise WorkLogError("申し送りが見つかりません。")
+        return note
+
+    def _change_handover_state(
+        self, note_id: str, staff_id: str, expected_state: str, operation: str
+    ) -> None:
+        actor = self._require_active_staff(staff_id)
+        changed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            current = self._require_handover_note(note_id)
+            if current.state != expected_state:
+                raise WorkLogError(
+                    "申し送りの状態が変更されています。画面を再読み込みしてください。"
+                )
+            if operation == "complete":
+                self._journals.complete_handover_note(
+                    note_id, actor.staff_id, actor.display_name, changed_at
+                )
+            else:
+                self._journals.reopen_handover_note(
+                    note_id, actor.staff_id, actor.display_name, changed_at
+                )
 
     @staticmethod
     def _validate_field_value(input_type: str, value: str | None, label: str) -> None:

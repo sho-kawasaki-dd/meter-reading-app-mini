@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import date, datetime
 from io import BytesIO
 from threading import Event
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
 
 from work_log_mini.core.contracts import (
     ClientRecord,
+    HandoverHistoryRecord,
+    HandoverNoteRecord,
     IncidentInput,
     IncidentPhotoRecord,
     IncidentRecord,
@@ -51,6 +54,10 @@ class Service:
         self.list_journal_clients: list[str] = []
         self.incidents: list[IncidentRecord] = []
         self.max_photo_count = 10
+        self.handover_notes: list[HandoverNoteRecord] = []
+        self.handover_reads: dict[tuple[str, str], str] = {}
+        self.last_saved_staff_id: str | None = "staff"
+        self.last_viewed_staff_id: str | None = "staff"
         self.journal = JournalRecord(
             "journal",
             "client",
@@ -69,6 +76,138 @@ class Service:
         if type(count) is not int or not 1 <= count <= 50:
             raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
         self.max_photo_count = count
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool = False,
+        search_text: str = "",
+    ) -> list[HandoverNoteRecord]:
+        return [
+            replace(
+                note,
+                read_at=self.handover_reads.get((note.note_id, staff_id))
+                if staff_id is not None
+                else None,
+            )
+            for note in self.handover_notes
+            if note.state == "open" or (include_completed and note.state == "completed")
+            if search_text.casefold() in note.content.casefold()
+        ]
+
+    def count_unread_handover_notes(self, staff_id: str) -> int:
+        return sum(
+            note.state == "open" and (note.note_id, staff_id) not in self.handover_reads
+            for note in self.handover_notes
+        )
+
+    def create_handover_note(
+        self, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        note = HandoverNoteRecord(
+            "new-note",
+            content.strip(),
+            due_date,
+            "open",
+            1,
+            "担当",
+            "2026-04-01 01:00:00",
+            None,
+            None,
+            None,
+            None,
+            None,
+            (
+                HandoverHistoryRecord(
+                    1,
+                    content.strip(),
+                    "open",
+                    due_date,
+                    "担当",
+                    "2026-04-01 01:00:00",
+                ),
+            ),
+        )
+        self.handover_notes.append(note)
+        self.handover_reads[(note.note_id, staff_id)] = "2026-04-01 01:00:00"
+        return note
+
+    def update_handover_note(
+        self, note_id: str, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        del staff_id
+        note = self._find_handover(note_id)
+        history = note.history + (
+            HandoverHistoryRecord(
+                len(note.history) + 1,
+                note.content,
+                note.state,
+                note.due_date,
+                "担当",
+                "2026-04-01 02:00:00",
+            ),
+        )
+        updated = replace(
+            note,
+            content=content.strip(),
+            due_date=due_date,
+            content_version=note.content_version + (note.content != content.strip()),
+            history=history,
+        )
+        self._replace_handover(updated)
+        return updated
+
+    def complete_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        note = self._find_handover(note_id)
+        self._replace_handover(
+            replace(
+                note,
+                state="completed",
+                completed_by_name="担当",
+                completed_at="2026-04-01 03:00:00",
+            )
+        )
+
+    def reopen_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        self._replace_handover(
+            replace(
+                self._find_handover(note_id),
+                state="open",
+                completed_by_name=None,
+                completed_at=None,
+            )
+        )
+
+    def delete_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        self._replace_handover(
+            replace(
+                self._find_handover(note_id),
+                state="deleted",
+                deleted_by_name="担当",
+                deleted_at="2026-04-01 04:00:00",
+            )
+        )
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str) -> None:
+        self.handover_reads[(note_id, staff_id)] = "2026-04-01 05:00:00"
+
+    def get_last_viewed_staff_id(self) -> str | None:
+        return self.last_viewed_staff_id
+
+    def set_last_viewed_staff_id(self, staff_id: str) -> None:
+        self.last_viewed_staff_id = staff_id
+
+    def _find_handover(self, note_id: str) -> HandoverNoteRecord:
+        return next(note for note in self.handover_notes if note.note_id == note_id)
+
+    def _replace_handover(self, updated: HandoverNoteRecord) -> None:
+        self.handover_notes = [
+            updated if note.note_id == updated.note_id else note for note in self.handover_notes
+        ]
 
     def list_clients(self) -> list[ClientRecord]:
         return self.clients
@@ -151,10 +290,11 @@ class Service:
         self.incidents.clear()
 
     def get_last_saved_staff_id(self) -> str | None:
-        return None
+        return self.last_saved_staff_id
 
     def set_last_saved_staff_id(self, staff_id: str) -> None:
         assert staff_id == "staff"
+        self.last_saved_staff_id = staff_id
 
     def business_date_today(self) -> date:
         return date(2026, 4, 1)
@@ -243,6 +383,77 @@ def test_work_log_page_explains_when_no_active_clients(qtbot) -> None:
     assert not page.client_combo.isEnabled()
     assert page.journal_list.count() == 0
     assert "共通設定" in page.status_label.text()
+
+
+def test_handover_is_readable_and_registerable_without_clients(qtbot) -> None:
+    service = Service()
+    service.clients = []
+    service.handover_notes.append(
+        HandoverNoteRecord(
+            "existing-note",
+            "設備点検の結果を共有",
+            None,
+            "open",
+            1,
+            "担当",
+            "2026-04-01 01:00:00",
+            None,
+            None,
+            None,
+            None,
+            None,
+            (
+                HandoverHistoryRecord(
+                    1,
+                    "設備点検の結果を共有",
+                    "open",
+                    None,
+                    "担当",
+                    "2026-04-01 01:00:00",
+                ),
+            ),
+        )
+    )
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert not page.client_combo.isEnabled()
+    assert page.handover_list.count() == 1
+    assert "未読" in page.handover_list.item(0).text()
+    page.handover_list.setCurrentRow(0)
+    assert page.handover_read_button.isEnabled()
+    page.handover_read_button.click()
+    assert service.count_unread_handover_notes("staff") == 0
+    assert page.handover_unread_label.text() == "未読 0 件"
+
+    page.handover_new_button.click()
+    page.handover_content_edit.setPlainText("翌日の担当へ連絡")
+    page.handover_add_button.click()
+
+    assert len(service.handover_notes) == 2
+    assert any(note.content == "翌日の担当へ連絡" for note in service.handover_notes)
+
+
+def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
+    service = Service()
+    open_note = service.create_handover_note("対応済みの設備異常", date(2026, 4, 2), "staff")
+    service.handover_notes[0] = replace(
+        open_note,
+        state="completed",
+        completed_by_name="担当",
+        completed_at="2026-04-02 01:00:00",
+    )
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert page.handover_list.count() == 0
+    page.show_completed_handovers.setChecked(True)
+    assert page.handover_list.count() == 1
+    page.handover_list.setCurrentRow(0)
+    assert page.handover_content_edit.isReadOnly()
+    assert "対応済みの設備異常" in page.handover_history_view.toPlainText()
+    page.handover_search_edit.setText("該当なし")
+    assert page.handover_list.count() == 0
 
 
 def test_work_log_page_saves_journal_field_and_clears_dirty_state(qtbot) -> None:

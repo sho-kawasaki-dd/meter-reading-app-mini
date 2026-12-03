@@ -169,11 +169,15 @@ class WorkLogRuntime(ApplicationRuntime):
             settings = load_ui_settings(self.paths.ui_settings_path)
             application_settings = settings.applications.get(_APPLICATION_ID, {})
             saved_staff_id = application_settings.get("last_saved_staff_id")
+            viewed_staff_id = application_settings.get("last_viewed_staff_id")
 
-            def save_last_staff_id(staff_id: str) -> None:
+            def save_staff_selection(setting_key: str, staff_id: str | None) -> None:
                 updated_settings = load_ui_settings(self.paths.ui_settings_path)
                 values = dict(updated_settings.applications.get(_APPLICATION_ID, {}))
-                values["last_saved_staff_id"] = staff_id
+                if staff_id is None:
+                    values.pop(setting_key, None)
+                else:
+                    values[setting_key] = staff_id
                 set_application_settings(
                     self.paths.ui_settings_path,
                     _APPLICATION_ID,
@@ -184,7 +188,15 @@ class WorkLogRuntime(ApplicationRuntime):
                 _CommonSettingsAdapter(common_repository),
                 SQLiteJournalRepository(work_log),
                 last_saved_staff_id=(saved_staff_id if isinstance(saved_staff_id, str) else None),
-                save_last_staff_id=save_last_staff_id,
+                save_last_staff_id=lambda staff_id: save_staff_selection(
+                    "last_saved_staff_id", staff_id
+                ),
+                last_viewed_staff_id=(
+                    viewed_staff_id if isinstance(viewed_staff_id, str) else None
+                ),
+                save_last_viewed_staff_id=lambda staff_id: save_staff_selection(
+                    "last_viewed_staff_id", staff_id
+                ),
             )
             page = self.dependencies.page_factory(service)
             resources.callback(page.close)
