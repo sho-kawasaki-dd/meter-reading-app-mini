@@ -8,7 +8,7 @@ from threading import Event
 
 from PIL import Image
 from PySide6.QtCore import QDate, QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -29,6 +29,9 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    JournalSearchHit,
+    JournalSearchMatch,
+    JournalSearchQuery,
     ProcessedPhoto,
     StaffRecord,
     TemplateFieldRecord,
@@ -39,7 +42,7 @@ from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
-from work_log_mini.ui.work_log_page import WorkLogPage
+from work_log_mini.ui.work_log_page import WorkLogPage, _search_hit_display_line
 
 
 class Service:
@@ -53,6 +56,9 @@ class Service:
         ]
         self.other_journals: list[JournalListRecord] = []
         self.list_journal_clients: list[str] = []
+        self.search_journal_queries: list[JournalSearchQuery] = []
+        self.search_hits: list[JournalSearchHit] = []
+        self.search_error: WorkLogError | None = None
         self.incidents: list[IncidentRecord] = []
         self.max_photo_count = 10
         self.handover_notes: list[HandoverNoteRecord] = []
@@ -303,6 +309,17 @@ class Service:
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         self.list_journal_clients.append(client_id)
         return self.journals if client_id == "client" else self.other_journals
+
+    def search_journals(self, query: JournalSearchQuery) -> list[JournalSearchHit]:
+        self.search_journal_queries.append(query)
+        if self.search_error is not None:
+            raise self.search_error
+        return [
+            hit
+            for hit in self.search_hits
+            if (query.start_date is None or query.start_date <= hit.business_date)
+            and (query.end_date is None or hit.business_date <= query.end_date)
+        ]
 
     def list_template_fields(self, client_id: str) -> list[TemplateFieldRecord]:
         assert client_id == "client"
@@ -620,6 +637,333 @@ def test_journal_search_rejects_reversed_period(qtbot) -> None:
 
     assert page.journal_list.count() == 0
     assert "開始日は終了日以前" in page.status_label.text()
+
+
+def test_journal_search_enters_query_and_renders_highlighted_matches(qtbot) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            2,
+            "2026-04-01 01:00:00",
+            "担当",
+            (
+                JournalSearchMatch(
+                    "field",
+                    "<作業>",
+                    "前 <点検> 後",
+                    ((3, 5),),
+                ),
+                JournalSearchMatch("incident", "個別対応事項", "確認", ()),
+            ),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("点検")
+    qtbot.keyClick(page.journal_search_edit, Qt.Key.Key_Return)
+
+    assert service.search_journal_queries[-1] == JournalSearchQuery(
+        "client", date(2026, 3, 1), date(2026, 4, 1), "点検"
+    )
+    assert page.search_journals_button.text() == "検索"
+    assert page.search_result_label.text() == (
+        "該当 1 件　(2026-03-01 ～ 2026-04-01・記載事項: 「点検」)"
+    )
+    item = page.journal_list.item(0)
+    assert item.data(Qt.ItemDataRole.UserRole) == "journal"
+    assert item.data(Qt.ItemDataRole.UserRole + 4) == service.search_hits[0]
+    assert "最終変更日時: 2026-04-01 01:00:00" in item.toolTip()
+    assert "&lt;作業&gt;" in item.toolTip()
+    assert "&lt;" in item.toolTip()
+    assert "点検" in item.toolTip()
+    assert "&gt;" in item.toolTip()
+    assert "<作業>" not in item.toolTip()
+    assert _search_hit_display_line(service.search_hits[0]) == (
+        "<作業>: 前 <点検> 後　ほか 1 件",
+        len("<作業>: "),
+        ((3, 5),),
+    )
+    page.show()
+    qtbot.wait(20)
+    rendered = page.journal_list.grab().toImage()
+    assert any(
+        rendered.pixelColor(x, y) == QColor("#fff2a8")
+        for y in range(rendered.height())
+        for x in range(rendered.width())
+    )
+
+
+def test_all_period_empty_search_ignores_reversed_dates_and_lists_every_journal(qtbot) -> None:
+    service = Service()
+    service.journals.extend(
+        [
+            JournalListRecord("older", date(2025, 1, 1), 1, "2025-01-01", "担当"),
+            JournalListRecord("newer", date(2027, 1, 1), 1, "2027-01-01", "担当"),
+        ]
+    )
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.list_start_date_edit.setDate(QDate(2026, 4, 3))
+    page.list_end_date_edit.setDate(QDate(2026, 4, 2))
+    page.all_period_checkbox.setChecked(True)
+
+    assert not page.list_start_date_edit.isEnabled()
+    assert not page.list_end_date_edit.isEnabled()
+    page.search_journals_button.click()
+
+    assert page.journal_list.count() == 3
+    assert "開始日は終了日以前" not in page.status_label.text()
+    assert page.search_result_label.text() == "表示 3 件　(全期間)"
+    assert service.search_journal_queries == []
+
+
+def test_search_condition_is_applied_only_on_submit_and_existing_open_keeps_results(
+    qtbot, monkeypatch
+) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("確定語")
+    page.search_journals_button.click()
+    applied_call_count = len(service.search_journal_queries)
+    page.journal_search_edit.setText("未確定語")
+    page.journal_list.setCurrentRow(0)
+    selected_item = page.journal_list.currentItem()
+    value_editor = page._value_edits["field"]
+    assert isinstance(value_editor, QPlainTextEdit)
+    value_editor.setPlainText("未保存の変更")
+    answer = [QMessageBox.StandardButton.Cancel]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: answer[0],
+    )
+
+    page._open_listed_journal(selected_item)
+
+    assert page.has_unsaved_changes()
+    answer[0] = QMessageBox.StandardButton.Discard
+    page._open_listed_journal(selected_item)
+
+    assert len(service.search_journal_queries) == applied_call_count
+    assert page.journal_list.currentItem() is selected_item
+    assert service.search_journal_queries[-1].search_text == "確定語"
+    assert not page.has_unsaved_changes()
+
+
+def test_saving_journal_reuses_applied_query_not_unsubmitted_text(qtbot) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("適用済み")
+    page.search_journals_button.click()
+    page.journal_search_edit.setText("未確定")
+    editor = page._value_edits["field"]
+    assert isinstance(editor, QPlainTextEdit)
+    editor.setPlainText("保存する内容")
+    page.save_button.click()
+
+    assert service.search_journal_queries[-1].search_text == "適用済み"
+    assert page.journal_list.count() == 1
+
+
+def test_journal_search_controls_are_disabled_without_clients(qtbot) -> None:
+    service = Service()
+    service.clients = []
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert not page.journal_search_edit.isEnabled()
+    assert not page.all_period_checkbox.isEnabled()
+    assert not page.list_start_date_edit.isEnabled()
+    assert not page.list_end_date_edit.isEnabled()
+    assert not page.search_journals_button.isEnabled()
+
+
+def test_search_tooltip_limits_matches_and_escapes_all_content(qtbot) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 <script>",
+            "担当",
+            tuple(
+                JournalSearchMatch(
+                    "field",
+                    f"<欄 {index}>",
+                    "<script>点検</script>",
+                    ((8, 10),),
+                )
+                for index in range(22)
+            ),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("点検")
+    page.search_journals_button.click()
+    tooltip = page.journal_list.item(0).toolTip()
+
+    assert tooltip.count("<b>") == 20
+    assert "ほか 2 件" in tooltip
+    assert "&lt;script&gt;" in tooltip
+    assert "<script>" not in tooltip
+    assert "ほか 21 件" in _search_hit_display_line(service.search_hits[0])[0]
+
+
+def test_journal_search_shows_empty_and_invalid_query_results(qtbot) -> None:
+    service = Service()
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("一致しない語")
+    page.search_journals_button.click()
+
+    assert page.journal_list.count() == 0
+    assert "該当なし" in page.search_result_label.text()
+
+    page.journal_search_edit.setText("長すぎる検索語")
+    service.search_error = WorkLogError("検索語は 5 語以内で入力してください。")
+    page.search_journals_button.click()
+
+    assert page.journal_list.count() == 0
+    assert "5 語以内" in page.search_result_label.text()
+
+
+def test_incident_changes_refresh_using_applied_search(qtbot, monkeypatch) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("適用済み")
+    page.search_journals_button.click()
+    page.journal_search_edit.setText("未確定")
+    previous_count = len(service.search_journal_queries)
+
+    incident = IncidentInput(
+        datetime(2026, 4, 1, 9),
+        datetime(2026, 4, 1, 10),
+        "巡回",
+        ("staff",),
+    )
+    page._save_incident(incident)
+
+    assert len(service.search_journal_queries) == previous_count + 1
+    assert service.search_journal_queries[-1].search_text == "適用済み"
+
+    page._save_incident(
+        IncidentInput(
+            incident.starts_at,
+            incident.ends_at,
+            "巡回内容を更新",
+            incident.staff_ids,
+        ),
+        incident_id="incident",
+    )
+    page.incident_list.setCurrentRow(0)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    page._delete_incident()
+
+    assert len(service.search_journal_queries) == previous_count + 3
+    assert all(query.search_text == "適用済み" for query in service.search_journal_queries)
+    assert service.incidents == []
+
+
+def test_new_journal_and_client_switch_refresh_applied_search(qtbot) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("適用済み")
+    page.search_journals_button.click()
+    page.journal_search_edit.setText("未確定")
+    previous_count = len(service.search_journal_queries)
+
+    page.business_date_edit.setDate(QDate(2026, 4, 2))
+    page.open_button.click()
+    assert len(service.search_journal_queries) == previous_count + 1
+    assert service.search_journal_queries[-1].search_text == "適用済み"
+
+    page.client_combo.setCurrentIndex(1)
+    assert len(service.search_journal_queries) == previous_count + 2
+    assert service.search_journal_queries[-1].client_id == "inactive"
+    assert service.search_journal_queries[-1].search_text == "適用済み"
+
+
+def test_template_save_does_not_refresh_search_or_change_selection(qtbot, monkeypatch) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("点検")
+    page.search_journals_button.click()
+    page.journal_list.setCurrentRow(0)
+    selected_item = page.journal_list.currentItem()
+    previous_count = len(service.search_journal_queries)
+    monkeypatch.setattr(
+        TemplateEditorDialog,
+        "exec",
+        lambda _dialog: TemplateEditorDialog.DialogCode.Accepted,
+    )
+
+    page._edit_template()
+
+    assert len(service.search_journal_queries) == previous_count
+    assert page.journal_list.currentItem() is selected_item
 
 
 def test_template_dialog_adds_and_reorders_fields(qtbot) -> None:
