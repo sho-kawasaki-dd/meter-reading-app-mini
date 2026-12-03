@@ -14,6 +14,9 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    JournalSearchIncidentPhoto,
+    JournalSearchIncidentRecord,
+    JournalSearchSourceText,
     ProcessedPhoto,
     StoredIncidentRecord,
     TemplateFieldRecord,
@@ -46,6 +49,111 @@ class SQLiteJournalRepository:
                 updated_by_name=str(row[4]),
             )
             for row in rows
+        ]
+
+    def list_journal_search_data(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> tuple[list[JournalListRecord], list[JournalSearchSourceText]]:
+        if (start_date is None) != (end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        start_text = None if start_date is None else start_date.isoformat()
+        end_text = None if end_date is None else end_date.isoformat()
+        rows = self._connection.execute(
+            "SELECT j.journal_id, j.business_date, j.revision, j.updated_at, "
+            "j.updated_by_name, f.label, f.display_order, f.value, f.note "
+            "FROM journals AS j LEFT JOIN journal_fields AS f ON f.journal_id = j.journal_id "
+            "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
+            "AND (? IS NULL OR j.business_date <= ?) "
+            "ORDER BY j.business_date DESC, f.display_order, f.field_id",
+            (client_id, start_text, start_text, end_text, end_text),
+        )
+        journals_by_id: dict[str, JournalListRecord] = {}
+        sources: list[JournalSearchSourceText] = []
+        for row in rows:
+            journal_id = str(row[0])
+            journals_by_id.setdefault(
+                journal_id,
+                JournalListRecord(
+                    journal_id=journal_id,
+                    business_date=date.fromisoformat(str(row[1])),
+                    revision=self._integer(row[2]),
+                    updated_at=str(row[3]),
+                    updated_by_name=str(row[4]),
+                ),
+            )
+            if row[5] is None or row[6] is None:
+                continue
+            label = str(row[5])
+            display_order = self._integer(row[6])
+            if row[7] is not None:
+                sources.append(
+                    JournalSearchSourceText(
+                        journal_id,
+                        "template_value",
+                        f"テンプレート『{label}』の値",
+                        str(row[7]),
+                        (0, display_order, 0),
+                    )
+                )
+            if row[8] is not None:
+                sources.append(
+                    JournalSearchSourceText(
+                        journal_id,
+                        "template_note",
+                        f"テンプレート『{label}』の備考",
+                        str(row[8]),
+                        (0, display_order, 1),
+                    )
+                )
+        return list(journals_by_id.values()), sources
+
+    def list_journal_search_incidents(
+        self, client_id: str, start_utc: str | None, end_utc: str | None
+    ) -> list[JournalSearchIncidentRecord]:
+        if (start_utc is None) != (end_utc is None):
+            raise WorkLogError("検索期間の UTC 開始・終了を両方指定してください。")
+        rows = self._connection.execute(
+            "SELECT i.incident_id, i.starts_at, i.ends_at, i.content, i.created_order, "
+            "p.description, p.include_in_submission, p.display_order "
+            "FROM incidents AS i LEFT JOIN incident_photos AS p "
+            "ON p.incident_id = i.incident_id "
+            "WHERE i.client_id = ? AND (? IS NULL OR "
+            "(i.starts_at < ? AND i.ends_at > ?)) "
+            "ORDER BY i.starts_at, i.created_order, p.display_order",
+            (client_id, start_utc, end_utc, start_utc),
+        )
+        incident_data: dict[
+            str,
+            tuple[str, str, str, int, list[JournalSearchIncidentPhoto]],
+        ] = {}
+        for row in rows:
+            incident_id = str(row[0])
+            data = incident_data.setdefault(
+                incident_id,
+                (str(row[1]), str(row[2]), str(row[3]), self._integer(row[4]), []),
+            )
+            if row[5] is not None:
+                if type(row[6]) is not int or row[7] is None:
+                    raise WorkLogError("検索対象の写真情報が不正です。")
+                data[4].append(
+                    JournalSearchIncidentPhoto(
+                        description=str(row[5]),
+                        include_in_submission=bool(row[6]),
+                        display_order=self._integer(row[7]),
+                    )
+                )
+        return [
+            JournalSearchIncidentRecord(
+                incident_id=incident_id,
+                starts_at_utc=starts_at,
+                ends_at_utc=ends_at,
+                content=content,
+                created_order=created_order,
+                photos=tuple(photos),
+            )
+            for incident_id, (starts_at, ends_at, content, created_order, photos) in (
+                incident_data.items()
+            )
         ]
 
     def list_template_fields(self, client_id: str) -> list[TemplateFieldRecord]:

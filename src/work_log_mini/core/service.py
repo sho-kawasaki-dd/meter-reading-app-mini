@@ -28,11 +28,17 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    JournalSearchHit,
+    JournalSearchIncidentRecord,
+    JournalSearchMatch,
+    JournalSearchQuery,
+    JournalSearchSourceText,
     StaffRecord,
     StoredIncidentRecord,
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.core.journal_search import match_search_texts, parse_search_terms
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -49,6 +55,14 @@ class JournalRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
+
+    def list_journal_search_data(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> tuple[list[JournalListRecord], list[JournalSearchSourceText]]: ...
+
+    def list_journal_search_incidents(
+        self, client_id: str, start_utc: str | None, end_utc: str | None
+    ) -> list[JournalSearchIncidentRecord]: ...
 
     def list_template_fields(self, client_id: str) -> list[TemplateFieldRecord]: ...
 
@@ -364,6 +378,92 @@ class WorkLogService:
             raise WorkLogError("クライアントを選択してください。")
         return self._journals.list_journals(client_id)
 
+    def search_journals(self, query: JournalSearchQuery) -> list[JournalSearchHit]:
+        if not query.client_id:
+            raise WorkLogError("クライアントを選択してください。")
+        if (query.start_date is None) != (query.end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        if query.start_date is not None and type(query.start_date) is not date:
+            raise WorkLogError("検索期間の開始日が不正です。")
+        if query.end_date is not None and type(query.end_date) is not date:
+            raise WorkLogError("検索期間の終了日が不正です。")
+        if (
+            query.start_date is not None
+            and query.end_date is not None
+            and query.start_date > query.end_date
+        ):
+            raise WorkLogError("検索期間の開始日は終了日以前にしてください。")
+
+        self._require_existing_client(query.client_id)
+        terms = parse_search_terms(query.search_text)
+        journals, template_sources = self._journals.list_journal_search_data(
+            query.client_id, query.start_date, query.end_date
+        )
+        if not terms:
+            return [
+                JournalSearchHit(
+                    journal.journal_id,
+                    journal.business_date,
+                    journal.revision,
+                    journal.updated_at,
+                    journal.updated_by_name,
+                    (),
+                )
+                for journal in journals
+            ]
+
+        timezone = self._business_timezone()
+        start_utc: datetime | None = None
+        end_utc: datetime | None = None
+        if query.start_date is not None and query.end_date is not None:
+            try:
+                start_utc = local_date_utc_range(query.start_date, timezone)[0]
+                end_utc = local_date_utc_range(query.end_date, timezone)[1]
+            except (OverflowError, ValueError) as error:
+                raise WorkLogError("検索期間を業務タイムゾーンへ変換できません。") from error
+
+        sources_by_journal: dict[str, list[JournalSearchSourceText]] = {
+            journal.journal_id: [] for journal in journals
+        }
+        for source in template_sources:
+            if source.journal_id in sources_by_journal:
+                sources_by_journal[source.journal_id].append(source)
+
+        incidents = self._journals.list_journal_search_incidents(
+            query.client_id,
+            None if start_utc is None else start_utc.strftime(_UTC_FORMAT),
+            None if end_utc is None else end_utc.strftime(_UTC_FORMAT),
+        )
+        self._append_incident_search_sources(incidents, journals, sources_by_journal, timezone)
+
+        hits: list[JournalSearchHit] = []
+        for journal in journals:
+            sources = sorted(
+                sources_by_journal[journal.journal_id], key=lambda source: source.order_key
+            )
+            matches = match_search_texts([source.text for source in sources], terms)
+            if matches is None:
+                continue
+            hits.append(
+                JournalSearchHit(
+                    journal_id=journal.journal_id,
+                    business_date=journal.business_date,
+                    revision=journal.revision,
+                    updated_at=journal.updated_at,
+                    updated_by_name=journal.updated_by_name,
+                    matches=tuple(
+                        JournalSearchMatch(
+                            source_type=sources[match.source_index].source_type,
+                            display_name=sources[match.source_index].display_name,
+                            excerpt=match.excerpt,
+                            highlight_ranges=match.highlight_ranges,
+                        )
+                        for match in matches
+                    ),
+                )
+            )
+        return hits
+
     def list_template_fields(self, client_id: str) -> list[TemplateFieldRecord]:
         if not client_id:
             raise WorkLogError("クライアントを選択してください。")
@@ -494,6 +594,84 @@ class WorkLogService:
             end.strftime(_UTC_FORMAT),
         )
         return [self._incident_view(item, timezone) for item in stored]
+
+    @staticmethod
+    def _append_incident_search_sources(
+        incidents: Sequence[JournalSearchIncidentRecord],
+        journals: Sequence[JournalListRecord],
+        sources_by_journal: dict[str, list[JournalSearchSourceText]],
+        timezone: ZoneInfo,
+    ) -> None:
+        journals_by_date = {journal.business_date: journal for journal in journals}
+        utc_ranges: dict[date, tuple[datetime, datetime]] = {}
+
+        for incident in incidents:
+            try:
+                starts_at = datetime.strptime(incident.starts_at_utc, _UTC_FORMAT).replace(
+                    tzinfo=UTC
+                )
+                ends_at = datetime.strptime(incident.ends_at_utc, _UTC_FORMAT).replace(tzinfo=UTC)
+            except ValueError as error:
+                raise WorkLogError("検索対象の個別対応事項日時が不正です。") from error
+
+            local_starts_at = starts_at.astimezone(timezone)
+            local_ends_at = ends_at.astimezone(timezone)
+            first_date = local_starts_at.date() - timedelta(days=1)
+            last_date = local_ends_at.date() + timedelta(days=1)
+            display_period = f"{local_starts_at:%Y-%m-%d %H:%M} ～ {local_ends_at:%Y-%m-%d %H:%M}"
+            starts_order = (
+                starts_at.toordinal() * 86400
+                + starts_at.hour * 3600
+                + starts_at.minute * 60
+                + starts_at.second
+            )
+
+            business_date = first_date
+            while business_date <= last_date:
+                journal = journals_by_date.get(business_date)
+                if journal is not None:
+                    if business_date not in utc_ranges:
+                        try:
+                            utc_ranges[business_date] = local_date_utc_range(
+                                business_date, timezone
+                            )
+                        except (OverflowError, ValueError) as error:
+                            raise WorkLogError(
+                                "検索対象の業務日を業務タイムゾーンへ変換できません。"
+                            ) from error
+                    day_start, day_end = utc_ranges[business_date]
+                    if starts_at < day_end and ends_at > day_start:
+                        sources = sources_by_journal[journal.journal_id]
+                        sources.append(
+                            JournalSearchSourceText(
+                                journal_id=journal.journal_id,
+                                source_type="incident",
+                                display_name=f"個別対応事項 {display_period}",
+                                text=incident.content,
+                                order_key=(2, starts_order, incident.created_order, 0),
+                            )
+                        )
+                        for photo in incident.photos:
+                            submission_state = "提出" if photo.include_in_submission else "非提出"
+                            sources.append(
+                                JournalSearchSourceText(
+                                    journal_id=journal.journal_id,
+                                    source_type="incident_photo",
+                                    display_name=(
+                                        f"個別対応事項 {display_period} の写真 "
+                                        f"{photo.display_order + 1} ({submission_state})"
+                                    ),
+                                    text=photo.description,
+                                    order_key=(
+                                        2,
+                                        starts_order,
+                                        incident.created_order,
+                                        1,
+                                        photo.display_order,
+                                    ),
+                                )
+                            )
+                business_date += timedelta(days=1)
 
     def create_incident(
         self,
