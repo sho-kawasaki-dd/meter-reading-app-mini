@@ -7,6 +7,8 @@ from datetime import date
 
 from work_log_mini.core.content_hash import build_incident_content
 from work_log_mini.core.contracts import (
+    HandoverHistoryRecord,
+    HandoverNoteRecord,
     IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldRecord,
@@ -170,6 +172,291 @@ class SQLiteJournalRepository:
         self._execute_write(
             "UPDATE work_log_settings SET max_photo_count = ? WHERE singleton = 1",
             (count,),
+        )
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool,
+        search_text: str,
+    ) -> list[HandoverNoteRecord]:
+        rows = self._connection.execute(
+            "SELECT n.note_id, n.content, n.due_date, n.state, n.content_version, "
+            "n.created_by_name, n.created_at, n.completed_by_name, n.completed_at, "
+            "n.deleted_by_name, n.deleted_at, "
+            "CASE WHEN r.read_content_version = n.content_version THEN r.read_at ELSE NULL END "
+            "FROM handover_notes AS n LEFT JOIN handover_note_reads AS r "
+            "ON r.note_id = n.note_id AND r.staff_id = ? "
+            "WHERE (n.state = 'open' OR (n.state = 'completed' AND ? = 1)) "
+            "AND instr(n.content, ?) > 0 "
+            "ORDER BY CASE n.state WHEN 'open' THEN 0 ELSE 1 END, "
+            "n.due_date IS NULL, n.due_date, n.created_at DESC",
+            (staff_id, int(include_completed), search_text),
+        )
+        return [self._handover_from_row(row) for row in rows]
+
+    def count_unread_handover_notes(self, staff_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM handover_notes AS n "
+            "LEFT JOIN handover_note_reads AS r "
+            "ON r.note_id = n.note_id AND r.staff_id = ? "
+            "WHERE n.state = 'open' "
+            "AND (r.read_content_version IS NULL OR r.read_content_version != n.content_version)",
+            (staff_id,),
+        ).fetchone()
+        if row is None or type(row[0]) is not int:
+            raise WorkLogError("申し送りの未読件数を取得できません。")
+        return row[0]
+
+    def get_handover_note(
+        self, note_id: str, staff_id: str | None = None
+    ) -> HandoverNoteRecord | None:
+        row = self._connection.execute(
+            "SELECT n.note_id, n.content, n.due_date, n.state, n.content_version, "
+            "n.created_by_name, n.created_at, n.completed_by_name, n.completed_at, "
+            "n.deleted_by_name, n.deleted_at, "
+            "CASE WHEN r.read_content_version = n.content_version THEN r.read_at ELSE NULL END "
+            "FROM handover_notes AS n "
+            "LEFT JOIN handover_note_reads AS r "
+            "ON r.note_id = n.note_id AND r.staff_id = ? "
+            "WHERE n.note_id = ?",
+            (staff_id, note_id),
+        ).fetchone()
+        return None if row is None else self._handover_from_row(row)
+
+    def create_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None:
+        due_date_text = None if due_date is None else due_date.isoformat()
+        self._execute_write(
+            "INSERT INTO handover_notes "
+            "(note_id, content, due_date, state, content_version, created_by_staff_id, "
+            "created_by_name, created_at) VALUES (?, ?, ?, 'open', 1, ?, ?, ?)",
+            (note_id, content, due_date_text, staff_id, staff_name, changed_at),
+        )
+        self._append_handover_history(
+            note_id,
+            content,
+            "open",
+            due_date_text,
+            staff_id,
+            staff_name,
+            changed_at,
+            revision=1,
+        )
+        self._execute_write(
+            "INSERT INTO handover_note_reads "
+            "(note_id, staff_id, read_content_version, read_at) VALUES (?, ?, 1, ?)",
+            (note_id, staff_id, changed_at),
+        )
+
+    def update_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None:
+        current = self._handover_current_values(note_id)
+        if current is None or current[2] != "open":
+            raise WorkLogError("未完了の申し送りが見つかりません。")
+        self._append_handover_history(
+            note_id, current[0], current[2], current[1], staff_id, staff_name, changed_at
+        )
+        self._execute_write(
+            "UPDATE handover_notes SET content = ?, due_date = ?, "
+            "content_version = content_version + CASE WHEN content != ? THEN 1 ELSE 0 END "
+            "WHERE note_id = ? AND state = 'open'",
+            (
+                content,
+                None if due_date is None else due_date.isoformat(),
+                content,
+                note_id,
+            ),
+        )
+
+    def complete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        self._change_handover_state(
+            note_id,
+            "open",
+            "completed",
+            staff_id,
+            staff_name,
+            changed_at,
+            completed=True,
+        )
+
+    def reopen_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        self._change_handover_state(
+            note_id,
+            "completed",
+            "open",
+            staff_id,
+            staff_name,
+            changed_at,
+            completed=False,
+        )
+
+    def delete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        current = self._handover_current_values(note_id)
+        if current is None or current[2] == "deleted":
+            raise WorkLogError("未削除の申し送りが見つかりません。")
+        self._append_handover_history(
+            note_id, current[0], current[2], current[1], staff_id, staff_name, changed_at
+        )
+        self._execute_write(
+            "UPDATE handover_notes SET state = 'deleted', deleted_by_staff_id = ?, "
+            "deleted_by_name = ?, deleted_at = ?, completed_by_staff_id = NULL, "
+            "completed_by_name = NULL, completed_at = NULL WHERE note_id = ?",
+            (staff_id, staff_name, changed_at, note_id),
+        )
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str, read_at: str) -> None:
+        current = self._handover_current_values(note_id)
+        if current is None or current[2] != "open":
+            raise WorkLogError("未完了の申し送りが見つかりません。")
+        self._execute_write(
+            "INSERT INTO handover_note_reads "
+            "(note_id, staff_id, read_content_version, read_at) "
+            "SELECT note_id, ?, content_version, ? FROM handover_notes "
+            "WHERE note_id = ? AND state = 'open' "
+            "ON CONFLICT(note_id, staff_id) DO UPDATE SET "
+            "read_content_version = excluded.read_content_version, read_at = excluded.read_at",
+            (staff_id, read_at, note_id),
+        )
+
+    def _change_handover_state(
+        self,
+        note_id: str,
+        expected_state: str,
+        new_state: str,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+        *,
+        completed: bool,
+    ) -> None:
+        current = self._handover_current_values(note_id)
+        if current is None or current[2] != expected_state:
+            raise WorkLogError("申し送りの状態が変更されています。画面を再読み込みしてください。")
+        self._append_handover_history(
+            note_id, current[0], current[2], current[1], staff_id, staff_name, changed_at
+        )
+        if completed:
+            self._execute_write(
+                "UPDATE handover_notes SET state = ?, completed_by_staff_id = ?, "
+                "completed_by_name = ?, completed_at = ? WHERE note_id = ?",
+                (new_state, staff_id, staff_name, changed_at, note_id),
+            )
+        else:
+            self._execute_write(
+                "UPDATE handover_notes SET state = ?, completed_by_staff_id = NULL, "
+                "completed_by_name = NULL, completed_at = NULL WHERE note_id = ?",
+                (new_state, note_id),
+            )
+
+    def _handover_current_values(self, note_id: str) -> tuple[str, str | None, str, int] | None:
+        row = self._connection.execute(
+            "SELECT content, due_date, state, content_version FROM handover_notes "
+            "WHERE note_id = ?",
+            (note_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row[0]),
+            None if row[1] is None else str(row[1]),
+            str(row[2]),
+            self._integer(row[3]),
+        )
+
+    def _append_handover_history(
+        self,
+        note_id: str,
+        content: str,
+        state: str,
+        due_date: str | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+        *,
+        revision: int | None = None,
+    ) -> None:
+        if revision is None:
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(revision), 0) + 1 FROM handover_note_history "
+                "WHERE note_id = ?",
+                (note_id,),
+            ).fetchone()
+            if row is None or type(row[0]) is not int:
+                raise WorkLogError("申し送りの履歴を取得できません。")
+            revision = row[0]
+        self._execute_write(
+            "INSERT INTO handover_note_history "
+            "(note_id, revision, content, state, due_date, changed_by_staff_id, "
+            "changed_by_name, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                note_id,
+                revision,
+                content,
+                state,
+                due_date,
+                staff_id,
+                staff_name,
+                changed_at,
+            ),
+        )
+
+    def _handover_from_row(self, row: tuple[object, ...]) -> HandoverNoteRecord:
+        note_id = str(row[0])
+        history = tuple(
+            HandoverHistoryRecord(
+                revision=self._integer(history_row[0]),
+                content=str(history_row[1]),
+                state=str(history_row[2]),
+                due_date=(
+                    None if history_row[3] is None else date.fromisoformat(str(history_row[3]))
+                ),
+                changed_by_name=str(history_row[4]),
+                changed_at=str(history_row[5]),
+            )
+            for history_row in self._connection.execute(
+                "SELECT revision, content, state, due_date, changed_by_name, changed_at "
+                "FROM handover_note_history WHERE note_id = ? ORDER BY revision",
+                (note_id,),
+            )
+        )
+        return HandoverNoteRecord(
+            note_id=note_id,
+            content=str(row[1]),
+            due_date=None if row[2] is None else date.fromisoformat(str(row[2])),
+            state=str(row[3]),
+            content_version=self._integer(row[4]),
+            created_by_name=str(row[5]),
+            created_at=str(row[6]),
+            completed_by_name=None if row[7] is None else str(row[7]),
+            completed_at=None if row[8] is None else str(row[8]),
+            deleted_by_name=None if row[9] is None else str(row[9]),
+            deleted_at=None if row[10] is None else str(row[10]),
+            read_at=None if row[11] is None else str(row[11]),
+            history=history,
         )
 
     def add_incident_photo(self, incident_id: str, photo: IncidentPhotoRecord) -> None:

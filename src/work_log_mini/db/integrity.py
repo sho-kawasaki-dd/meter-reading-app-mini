@@ -186,7 +186,7 @@ def _validate_rows(connection: sqlite3.Connection) -> None:
             "SELECT revision FROM handover_note_history WHERE note_id = ? ORDER BY revision",
             (row[0],),
         ).fetchall()
-        if history and [item[0] for item in history] != list(range(1, len(history) + 1)):
+        if not history or [item[0] for item in history] != list(range(1, len(history) + 1)):
             raise ValueError(f"申し送りの変更履歴が連続していません: {row[0]}")
 
     _validate_photos(connection)

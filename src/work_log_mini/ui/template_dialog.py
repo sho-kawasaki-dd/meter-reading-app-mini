@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
+    QLabel,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -20,9 +21,25 @@ from work_log_mini.core.contracts import TemplateFieldRecord
 
 
 class TemplateEditorDialog(QDialog):
-    def __init__(self, fields: list[TemplateFieldRecord], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        fields: list[TemplateFieldRecord],
+        parent: QWidget | None = None,
+        client_name: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("テンプレート記入欄")
+        self.client_label = QLabel(self)
+        if client_name:
+            self.client_label.setText(f"対象クライアント: {client_name}")
+        self.client_label.setStyleSheet("font-weight: bold;")
+        self.client_label.setVisible(bool(client_name))
+        self.scope_note_label = QLabel(
+            "この設定は選択中のクライアント専用です。"
+            "変更は新しく作成する日誌に適用され、作成済みの日誌には反映されません。",
+            self,
+        )
+        self.scope_note_label.setWordWrap(True)
         self.table = QTableWidget(0, 2, self)
         self.table.setHorizontalHeaderLabels(["ラベル", "入力型"])
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -54,6 +71,8 @@ class TemplateEditorDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        layout.addWidget(self.client_label)
+        layout.addWidget(self.scope_note_label)
         layout.addWidget(self.table)
         layout.addLayout(controls)
         layout.addWidget(buttons)

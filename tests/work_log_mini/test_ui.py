@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import date, datetime
 from io import BytesIO
 from threading import Event
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
 
 from work_log_mini.core.contracts import (
     ClientRecord,
+    HandoverHistoryRecord,
+    HandoverNoteRecord,
     IncidentInput,
     IncidentPhotoRecord,
     IncidentRecord,
@@ -32,6 +35,7 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.photos import process_photo
+from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
@@ -51,6 +55,10 @@ class Service:
         self.list_journal_clients: list[str] = []
         self.incidents: list[IncidentRecord] = []
         self.max_photo_count = 10
+        self.handover_notes: list[HandoverNoteRecord] = []
+        self.handover_reads: dict[tuple[str, str], str] = {}
+        self.last_saved_staff_id: str | None = "staff"
+        self.last_viewed_staff_id: str | None = "staff"
         self.journal = JournalRecord(
             "journal",
             "client",
@@ -69,6 +77,138 @@ class Service:
         if type(count) is not int or not 1 <= count <= 50:
             raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
         self.max_photo_count = count
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool = False,
+        search_text: str = "",
+    ) -> list[HandoverNoteRecord]:
+        return [
+            replace(
+                note,
+                read_at=self.handover_reads.get((note.note_id, staff_id))
+                if staff_id is not None
+                else None,
+            )
+            for note in self.handover_notes
+            if note.state == "open" or (include_completed and note.state == "completed")
+            if search_text.casefold() in note.content.casefold()
+        ]
+
+    def count_unread_handover_notes(self, staff_id: str) -> int:
+        return sum(
+            note.state == "open" and (note.note_id, staff_id) not in self.handover_reads
+            for note in self.handover_notes
+        )
+
+    def create_handover_note(
+        self, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        note = HandoverNoteRecord(
+            "new-note",
+            content.strip(),
+            due_date,
+            "open",
+            1,
+            "担当",
+            "2026-04-01 01:00:00",
+            None,
+            None,
+            None,
+            None,
+            None,
+            (
+                HandoverHistoryRecord(
+                    1,
+                    content.strip(),
+                    "open",
+                    due_date,
+                    "担当",
+                    "2026-04-01 01:00:00",
+                ),
+            ),
+        )
+        self.handover_notes.append(note)
+        self.handover_reads[(note.note_id, staff_id)] = "2026-04-01 01:00:00"
+        return note
+
+    def update_handover_note(
+        self, note_id: str, content: str, due_date: date | None, staff_id: str
+    ) -> HandoverNoteRecord:
+        del staff_id
+        note = self._find_handover(note_id)
+        history = note.history + (
+            HandoverHistoryRecord(
+                len(note.history) + 1,
+                note.content,
+                note.state,
+                note.due_date,
+                "担当",
+                "2026-04-01 02:00:00",
+            ),
+        )
+        updated = replace(
+            note,
+            content=content.strip(),
+            due_date=due_date,
+            content_version=note.content_version + (note.content != content.strip()),
+            history=history,
+        )
+        self._replace_handover(updated)
+        return updated
+
+    def complete_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        note = self._find_handover(note_id)
+        self._replace_handover(
+            replace(
+                note,
+                state="completed",
+                completed_by_name="担当",
+                completed_at="2026-04-01 03:00:00",
+            )
+        )
+
+    def reopen_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        self._replace_handover(
+            replace(
+                self._find_handover(note_id),
+                state="open",
+                completed_by_name=None,
+                completed_at=None,
+            )
+        )
+
+    def delete_handover_note(self, note_id: str, staff_id: str) -> None:
+        del staff_id
+        self._replace_handover(
+            replace(
+                self._find_handover(note_id),
+                state="deleted",
+                deleted_by_name="担当",
+                deleted_at="2026-04-01 04:00:00",
+            )
+        )
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str) -> None:
+        self.handover_reads[(note_id, staff_id)] = "2026-04-01 05:00:00"
+
+    def get_last_viewed_staff_id(self) -> str | None:
+        return self.last_viewed_staff_id
+
+    def set_last_viewed_staff_id(self, staff_id: str) -> None:
+        self.last_viewed_staff_id = staff_id
+
+    def _find_handover(self, note_id: str) -> HandoverNoteRecord:
+        return next(note for note in self.handover_notes if note.note_id == note_id)
+
+    def _replace_handover(self, updated: HandoverNoteRecord) -> None:
+        self.handover_notes = [
+            updated if note.note_id == updated.note_id else note for note in self.handover_notes
+        ]
 
     def list_clients(self) -> list[ClientRecord]:
         return self.clients
@@ -151,10 +291,11 @@ class Service:
         self.incidents.clear()
 
     def get_last_saved_staff_id(self) -> str | None:
-        return None
+        return self.last_saved_staff_id
 
     def set_last_saved_staff_id(self, staff_id: str) -> None:
         assert staff_id == "staff"
+        self.last_saved_staff_id = staff_id
 
     def business_date_today(self) -> date:
         return date(2026, 4, 1)
@@ -245,6 +386,143 @@ def test_work_log_page_explains_when_no_active_clients(qtbot) -> None:
     assert "共通設定" in page.status_label.text()
 
 
+def test_handover_is_readable_and_registerable_without_clients(qtbot) -> None:
+    service = Service()
+    service.clients = []
+    service.handover_notes.append(
+        HandoverNoteRecord(
+            "existing-note",
+            "設備点検の結果を共有",
+            None,
+            "open",
+            1,
+            "担当",
+            "2026-04-01 01:00:00",
+            None,
+            None,
+            None,
+            None,
+            None,
+            (
+                HandoverHistoryRecord(
+                    1,
+                    "設備点検の結果を共有",
+                    "open",
+                    None,
+                    "担当",
+                    "2026-04-01 01:00:00",
+                ),
+            ),
+        )
+    )
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert not page.client_combo.isEnabled()
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 0 件・未読 1 件"
+    assert "font-weight: bold" in page.handover_summary_label.styleSheet()
+
+    dialog = HandoverDialog(
+        service,
+        actor_id="staff",
+        actor_name="担当",
+        viewer_id="staff",
+        viewer_name="担当",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.handover_list.count() == 1
+    assert "未読" in dialog.handover_list.item(0).text()
+    dialog.handover_list.setCurrentRow(0)
+    assert dialog.handover_read_button.isEnabled()
+    dialog.handover_read_button.click()
+    assert service.count_unread_handover_notes("staff") == 0
+    assert dialog.handover_unread_label.text() == "未読 0 件"
+
+    dialog.handover_new_button.click()
+    dialog.handover_content_edit.setPlainText("翌日の担当へ連絡")
+    dialog.handover_add_button.click()
+
+    assert len(service.handover_notes) == 2
+    assert any(note.content == "翌日の担当へ連絡" for note in service.handover_notes)
+
+
+def test_handover_dialog_is_opened_from_notice_and_refreshes_summary(qtbot, monkeypatch) -> None:
+    service = Service()
+    service.create_handover_note("期限切れの連絡", date(2026, 3, 31), "other")
+    service.handover_reads.clear()
+    opened: list[tuple[str | None, str | None]] = []
+
+    def execute(dialog: HandoverDialog) -> int:
+        opened.append((dialog._actor_id, dialog._viewer_id))
+        service.mark_handover_note_read("new-note", "staff")
+        return 0
+
+    monkeypatch.setattr(HandoverDialog, "exec", execute)
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 1 件・未読 1 件"
+    page.open_handover_button.click()
+
+    assert opened == [("staff", "staff")]
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 1 件・未読 0 件"
+
+
+def test_missing_operator_shows_warning_and_dialog_is_read_only(qtbot) -> None:
+    service = Service()
+    service.last_saved_staff_id = None
+    service.create_handover_note("確認事項", None, "staff")
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert not page.staff_warning_label.isHidden()
+    page.staff_combo.setCurrentIndex(0)
+    assert page.staff_warning_label.isHidden()
+
+    dialog = HandoverDialog(
+        service,
+        actor_id=None,
+        actor_name="",
+        viewer_id="staff",
+        viewer_name="担当",
+    )
+    qtbot.addWidget(dialog)
+    dialog.handover_list.setCurrentRow(0)
+    assert "未選択" in dialog.actor_label.text()
+    assert dialog.handover_content_edit.isReadOnly()
+    assert not dialog.handover_new_button.isEnabled()
+    assert not dialog.handover_update_button.isEnabled()
+
+
+def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
+    service = Service()
+    open_note = service.create_handover_note("対応済みの設備異常", date(2026, 4, 2), "staff")
+    service.handover_notes[0] = replace(
+        open_note,
+        state="completed",
+        completed_by_name="担当",
+        completed_at="2026-04-02 01:00:00",
+    )
+    dialog = HandoverDialog(
+        service,
+        actor_id="staff",
+        actor_name="担当",
+        viewer_id="staff",
+        viewer_name="担当",
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.handover_list.count() == 0
+    dialog.show_completed_handovers.setChecked(True)
+    assert dialog.handover_list.count() == 1
+    dialog.handover_list.setCurrentRow(0)
+    assert dialog.handover_content_edit.isReadOnly()
+    assert "対応済みの設備異常" in dialog.handover_history_view.toPlainText()
+    dialog.handover_search_edit.setText("該当なし")
+    assert dialog.handover_list.count() == 0
+
+
 def test_work_log_page_saves_journal_field_and_clears_dirty_state(qtbot) -> None:
     service = Service()
     page = WorkLogPage(service)
@@ -275,6 +553,33 @@ def test_inactive_client_is_read_only(qtbot) -> None:
     assert page.client_combo.currentText() == "旧建物 (無効)"
     assert not page.template_button.isEnabled()
     assert not page.save_button.isEnabled()
+
+
+def test_journal_search_defaults_to_one_month_before_business_today(qtbot) -> None:
+    class MonthEndService(Service):
+        def business_date_today(self) -> date:
+            return date(2026, 3, 31)
+
+    service = MonthEndService()
+    journal = service.journals[0]
+    service.journals = [
+        replace(journal, journal_id=day.isoformat(), business_date=day)
+        for day in (date(2026, 2, 27), date(2026, 2, 28), date(2026, 3, 31), date(2026, 4, 1))
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert page.list_start_date_edit.date() == QDate(2026, 2, 28)
+    assert page.list_end_date_edit.date() == QDate(2026, 3, 31)
+    assert [
+        page.journal_list.item(index).data(Qt.ItemDataRole.UserRole)
+        for index in range(page.journal_list.count())
+    ] == ["2026-02-28", "2026-03-31"]
+
+    page.list_start_date_edit.setDate(QDate(2026, 2, 27))
+    page.search_journals_button.click()
+
+    assert page.journal_list.count() == 3
 
 
 def test_journal_search_filters_selected_clients_by_business_date(qtbot) -> None:
@@ -322,10 +627,13 @@ def test_template_dialog_adds_and_reorders_fields(qtbot) -> None:
         [
             TemplateFieldRecord("first", "先", "text", 0),
             TemplateFieldRecord("second", "後", "time", 1),
-        ]
+        ],
+        client_name="テスト客先",
     )
     qtbot.addWidget(dialog)
 
+    assert dialog.client_label.text() == "対象クライアント: テスト客先"
+    assert not dialog.client_label.isHidden()
     dialog.table.selectRow(1)
     dialog._move_field(-1)
     dialog._add_field()
@@ -436,6 +744,36 @@ def test_incident_dialog_keeps_existing_inactive_staff_selected(qtbot) -> None:
     assert inactive_item.text() == "元担当 (無効)"
     assert not inactive_item.flags() & Qt.ItemFlag.ItemIsEnabled
     assert dialog.incident_input().staff_ids == ("staff", "inactive-staff")
+
+
+def test_incident_dialog_stays_open_when_required_fields_are_missing(qtbot, monkeypatch) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    dialog = IncidentEditorDialog(
+        [StaffRecord("staff", "担当", True)],
+        business_date=date(2026, 4, 1),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "内容" in warnings[-1]
+
+    dialog.content_edit.setPlainText("作業")
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "担当者" in warnings[-1]
+
+    dialog.staff_list.item(0).setCheckState(Qt.CheckState.Checked)
+    dialog.end_time_edit.setTime(dialog.start_time_edit.time())
+    dialog.accept()
+    assert dialog.result() != IncidentEditorDialog.DialogCode.Accepted
+    assert "終了日時" in warnings[-1]
+    assert dialog.content_edit.toPlainText() == "作業"
+
+    dialog.end_time_edit.setTime(dialog.start_time_edit.time().addSecs(3600))
+    dialog.accept()
+    assert dialog.result() == IncidentEditorDialog.DialogCode.Accepted
 
 
 def test_work_log_settings_dialog_and_page_save_photo_limit(qtbot, monkeypatch) -> None:

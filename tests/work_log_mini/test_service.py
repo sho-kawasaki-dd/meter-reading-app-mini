@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
-from datetime import date
+from contextlib import closing, contextmanager
+from datetime import date, datetime
+from pathlib import Path
 
 import pytest
 
 from work_log_mini.core.content_hash import is_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
+    HandoverNoteRecord,
     IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldRecord,
@@ -20,6 +22,10 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.db.connection import connect
+from work_log_mini.db.integrity import validate_database
+from work_log_mini.db.migrations import create_database
+from work_log_mini.db.repositories import SQLiteJournalRepository
 
 
 class CommonSettings:
@@ -89,6 +95,68 @@ class Journals:
 
     def set_max_photo_count(self, count: int) -> None:
         del count
+
+    def list_handover_notes(
+        self,
+        staff_id: str | None,
+        *,
+        include_completed: bool,
+        search_text: str,
+    ) -> list[HandoverNoteRecord]:
+        del staff_id, include_completed, search_text
+        return []
+
+    def count_unread_handover_notes(self, staff_id: str) -> int:
+        del staff_id
+        return 0
+
+    def get_handover_note(
+        self, note_id: str, staff_id: str | None = None
+    ) -> HandoverNoteRecord | None:
+        del note_id, staff_id
+        return None
+
+    def create_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None:
+        del note_id, content, due_date, staff_id, staff_name, changed_at
+
+    def update_handover_note(
+        self,
+        *,
+        note_id: str,
+        content: str,
+        due_date: date | None,
+        staff_id: str,
+        staff_name: str,
+        changed_at: str,
+    ) -> None:
+        del note_id, content, due_date, staff_id, staff_name, changed_at
+
+    def complete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        del note_id, staff_id, staff_name, changed_at
+
+    def reopen_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        del note_id, staff_id, staff_name, changed_at
+
+    def delete_handover_note(
+        self, note_id: str, staff_id: str, staff_name: str, changed_at: str
+    ) -> None:
+        del note_id, staff_id, staff_name, changed_at
+
+    def mark_handover_note_read(self, note_id: str, staff_id: str, read_at: str) -> None:
+        del note_id, staff_id, read_at
 
     def list_incident_photos(self, incident_id: str) -> tuple[IncidentPhotoRecord, ...]:
         del incident_id
@@ -216,21 +284,154 @@ def test_service_requires_a_client_before_listing_journals() -> None:
 
 def test_last_saved_staff_selection_is_validated_and_cleared_when_inactive() -> None:
     common = CommonSettings()
-    saved: list[str] = []
+    saved: list[str | None] = []
+    viewed: list[str | None] = []
     service = WorkLogService(
         common,
         Journals(),
         save_last_staff_id=saved.append,
+        last_viewed_staff_id="staff",
+        save_last_viewed_staff_id=viewed.append,
     )
 
     assert service.get_last_saved_staff_id() is None
     service.set_last_saved_staff_id("staff")
     assert service.get_last_saved_staff_id() == "staff"
     assert saved == ["staff"]
+    assert service.get_last_viewed_staff_id() == "staff"
+    service.set_last_viewed_staff_id("staff")
+    assert viewed == ["staff"]
+    assert service.get_last_saved_staff_id() == "staff"
     common.staff[0] = StaffRecord("staff", "担当", False)
     assert service.get_last_saved_staff_id() is None
+    assert saved == ["staff", None]
+    assert service.get_last_viewed_staff_id() is None
+    assert viewed == ["staff", None]
     with pytest.raises(WorkLogError, match="無効"):
         service.set_last_saved_staff_id("staff")
+
+
+def test_handover_lifecycle_tracks_versions_reads_and_history(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    common = CommonSettings()
+    common.staff.append(StaffRecord("staff-2", "担当二", True))
+
+    with closing(connect(path)) as connection:
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                "client",
+                "2026-04-01",
+                1,
+                "a" * 64,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal",
+                1,
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+                "a" * 64,
+                1,
+                "journal_saved",
+            ),
+        )
+        service = WorkLogService(common, SQLiteJournalRepository(connection))
+        created = service.create_handover_note("  点検を引き継ぐ  ", date(2026, 4, 2), "staff")
+
+        assert created.content == "点検を引き継ぐ"
+        assert created.history[0].content == created.content
+        assert created.read_at is not None
+        assert service.count_unread_handover_notes("staff") == 0
+        assert service.count_unread_handover_notes("staff-2") == 1
+        assert service.list_handover_notes("staff-2", search_text="点検")[0].read_at is None
+        assert service.list_handover_notes("staff-2", search_text="別件") == []
+        unchanged = service.update_handover_note(
+            created.note_id, created.content, created.due_date, "staff"
+        )
+        assert unchanged.content_version == 1
+        assert len(unchanged.history) == 1
+
+        service.mark_handover_note_read(created.note_id, "staff-2")
+        read_at = service.list_handover_notes("staff-2")[0].read_at
+        assert read_at is not None
+        assert service.count_unread_handover_notes("staff-2") == 0
+        service.mark_handover_note_read(created.note_id, "staff-2")
+        assert service.list_handover_notes("staff-2")[0].read_at == read_at
+
+        edited = service.update_handover_note(
+            created.note_id, "点検完了後に報告", date(2026, 4, 3), "staff-2"
+        )
+        assert edited.content_version == 2
+        assert edited.history[-1].content == "点検を引き継ぐ"
+        assert edited.history[-1].changed_by_name == "担当二"
+        assert edited.read_at is None
+        assert service.count_unread_handover_notes("staff-2") == 1
+        assert service.count_unread_handover_notes("staff") == 1
+
+        service.mark_handover_note_read(created.note_id, "staff-2")
+        due_only = service.update_handover_note(
+            created.note_id, "点検完了後に報告", date(2026, 4, 4), "staff-2"
+        )
+        assert due_only.content_version == 2
+        assert due_only.due_date == date(2026, 4, 4)
+        assert due_only.read_at is not None
+
+        service.complete_handover_note(created.note_id, "staff-2")
+        completed = service.list_handover_notes(
+            "staff-2", include_completed=True, search_text="報告"
+        )[0]
+        assert completed.state == "completed"
+        assert completed.completed_by_name == "担当二"
+        assert completed.completed_at is not None
+        assert service.list_handover_notes("staff-2") == []
+        assert service.count_unread_handover_notes("staff-2") == 0
+        with pytest.raises(WorkLogError, match="状態が変更"):
+            service.complete_handover_note(created.note_id, "staff-2")
+
+        service.reopen_handover_note(created.note_id, "staff")
+        assert service.list_handover_notes("staff-2")[0].state == "open"
+        service.delete_handover_note(created.note_id, "staff-2")
+        assert service.list_handover_notes("staff-2", include_completed=True) == []
+        deleted = SQLiteJournalRepository(connection).get_handover_note(created.note_id, "staff-2")
+        assert deleted is not None
+        assert deleted.state == "deleted"
+        assert deleted.deleted_by_name == "担当二"
+        assert deleted.deleted_at is not None
+        assert len(deleted.history) == 6
+        assert deleted.history[-1].state == "open"
+        assert connection.execute(
+            "SELECT revision, content_hash FROM journals WHERE journal_id = 'journal'"
+        ).fetchone() == (1, "a" * 64)
+        validate_database(path)
+
+
+def test_handover_service_rejects_empty_content_invalid_dates_and_inactive_staff(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    common = CommonSettings()
+    common.staff.append(StaffRecord("inactive", "無効担当", False))
+    with closing(connect(path)) as connection:
+        service = WorkLogService(common, SQLiteJournalRepository(connection))
+
+        with pytest.raises(WorkLogError, match="内容"):
+            service.create_handover_note("  ", None, "staff")
+        with pytest.raises(WorkLogError, match="期限"):
+            service.create_handover_note("内容", datetime(2026, 4, 1), "staff")
+        with pytest.raises(WorkLogError, match="担当者"):
+            service.create_handover_note("内容", None, "inactive")
 
 
 @pytest.mark.parametrize(

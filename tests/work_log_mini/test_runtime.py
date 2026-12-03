@@ -147,7 +147,7 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
         runtime.open_screen()
 
 
-def test_runtime_persists_last_saved_staff_in_work_log_settings(
+def test_runtime_persists_saved_and_viewed_staff_separately(
     tmp_path: Path, qapp: QApplication
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
@@ -163,9 +163,11 @@ def test_runtime_persists_last_saved_staff_in_work_log_settings(
     service = page._service
 
     service.set_last_saved_staff_id(STAFF_ID)
+    service.set_last_viewed_staff_id(STAFF_ID)
 
     assert load_ui_settings(paths.ui_settings_path).applications["work-log"] == {
-        "last_saved_staff_id": STAFF_ID
+        "last_saved_staff_id": STAFF_ID,
+        "last_viewed_staff_id": STAFF_ID,
     }
     runtime.shutdown()
 
