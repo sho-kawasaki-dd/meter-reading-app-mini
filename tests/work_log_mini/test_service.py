@@ -16,6 +16,8 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalRecord,
+    JournalSearchIncidentRecord,
+    JournalSearchSourceText,
     StaffRecord,
     StoredIncidentRecord,
     TemplateFieldRecord,
@@ -54,6 +56,16 @@ class Journals:
             if client_id == "a"
             else []
         )
+
+    def list_journal_search_data(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> tuple[list[JournalListRecord], list[JournalSearchSourceText]]:
+        raise NotImplementedError
+
+    def list_journal_search_incidents(
+        self, client_id: str, start_utc: str | None, end_utc: str | None
+    ) -> list[JournalSearchIncidentRecord]:
+        raise NotImplementedError
 
     @contextmanager
     def transaction(self) -> Generator[None]:
