@@ -481,18 +481,29 @@ function Get-StaffCellEditor(
         $previousRectangle = $rectangle
         $rectangle = $Cell.Current.BoundingRectangle
     } while ($rectangle -ne $previousRectangle -and [DateTime]::UtcNow -lt $deadline)
-    Send-Click $Window $Cell
-    do {
-        $editor = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if (
-            $null -ne $editor -and $editor.Current.ProcessId -eq $Cell.Current.ProcessId -and
-            $editor.Current.ControlType -eq $Type -and $rectangle.IntersectsWith($editor.Current.BoundingRectangle)
-        ) {
-            return $editor
-        }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw "担当者照合のセルで操作部品「$($Type.ProgrammaticName)」を確認できませんでした。"
+    # フォーカス取得はフォアグラウンドの状態に左右されるため、クリックから再試行する。
+    $editor = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Send-Click $Window $Cell
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            $editor = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if (
+                $null -ne $editor -and $editor.Current.ProcessId -eq $Cell.Current.ProcessId -and
+                $editor.Current.ControlType -eq $Type -and $rectangle.IntersectsWith($editor.Current.BoundingRectangle)
+            ) {
+                return $editor
+            }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+    }
+    $focused = if ($null -eq $editor) {
+        'なし'
+    }
+    else {
+        "$($editor.Current.ControlType.ProgrammaticName) $($editor.Current.BoundingRectangle) プロセス $($editor.Current.ProcessId)"
+    }
+    throw "担当者照合のセルで操作部品「$($Type.ProgrammaticName)」を確認できませんでした。セル: $rectangle、フォーカス: $focused"
 }
 
 function Restore-LegacyDatabase(
