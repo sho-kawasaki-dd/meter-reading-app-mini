@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import sqlite3
 from contextlib import closing
 from datetime import date
@@ -13,7 +14,10 @@ from PIL import Image
 from building_manager_mini.core.settings_contracts import Client, Staff
 from building_manager_mini.db.migrations import open_database as open_common_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
-from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.core.content_hash import (
+    calculate_content_hash,
+    calculate_meter_comparison_hash,
+)
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
     _parse_utc,
@@ -380,6 +384,29 @@ def test_cross_database_validation_rejects_missing_references(
         validate_against_common(work_log_path, common_path)
 
 
+def test_cross_database_validation_checks_meter_clients_and_review_staff(
+    tmp_path: Path,
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        connection.execute(
+            "INSERT INTO client_meter_permissions VALUES (?, ?, ?, ?)",
+            ("missing-client", "series", "definition", "2026-04-01 00:00:00"),
+        )
+    with pytest.raises(ValueError, match="存在しないクライアント"):
+        validate_against_common(work_log_path, common_path)
+
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("DELETE FROM client_meter_permissions")
+        _insert_meter_item(connection)
+        connection.execute("UPDATE journal_meter_item_reviews SET staff_id = 'missing-staff'")
+    with pytest.raises(ValueError, match="存在しない担当者"):
+        validate_against_common(work_log_path, common_path)
+
+
 def test_cross_database_validation_recalculates_journal_hash(tmp_path: Path) -> None:
     work_log_path = tmp_path / "work_log.db"
     common_path = tmp_path / "common.db"
@@ -502,3 +529,189 @@ def test_integrity_helpers_validate_canonical_values() -> None:
         _parse_utc("2026-04-01T00:00:00Z", "日時")
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         _validate_date("2026-4-1", "日付")
+
+
+def _insert_meter_item(connection: sqlite3.Connection) -> None:
+    value = {
+        "date": JOURNAL_DATE,
+        "timestamp": "2026-04-01 01:00:00",
+        "value": "0",
+        "unknown_status": "将来の契約状態",
+    }
+    sources = [
+        {
+            "measurement_definition_id": "definition-1",
+            "formula_effective_from_date": None,
+        }
+    ]
+    value_json = json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    connection.execute(
+        "INSERT INTO journal_meter_items "
+        "(journal_meter_item_id, journal_id, client_meter_item_id, display_order, label, "
+        "value_kind, target_type, target_id, purpose, show_on_reading_days_only, "
+        "source_application, source_series_id, source_schema_version, source_api_version, "
+        "period_start_date, period_end_date, retrieved_at, value_json, comparison_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "meter-item",
+            "journal-1",
+            "client-item",
+            0,
+            "検針値",
+            "day_readings",
+            "definition",
+            "definition-1",
+            "operational",
+            0,
+            "meter-reading",
+            "series-1",
+            7,
+            1,
+            "2026-04-01",
+            "2026-04-02",
+            "2026-04-01 01:00:00",
+            value_json,
+            calculate_meter_comparison_hash(value, sources),
+        ),
+    )
+    connection.execute(
+        "INSERT INTO journal_meter_item_sources VALUES (?, ?, ?, ?)",
+        ("source-1", "meter-item", "definition-1", None),
+    )
+    connection.execute(
+        "INSERT INTO journal_meter_item_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "meter-item",
+            1,
+            "kept",
+            "比較状態は契約側で拡張可能",
+            None,
+            STAFF_ID,
+            "担当者",
+            "2026-04-01 01:00:00",
+        ),
+    )
+
+
+def test_meter_item_integrity_checks_normalization_hash_and_related_rows(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_meter_item(connection)
+
+    validate_database(path)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
+        ("invalid_json", "JSON の形式"),
+        ("non_object", "JSON がオブジェクト"),
+        ("non_canonical", "正規化形式"),
+        ("float", "浮動小数点数"),
+        ("nonfinite", "JSON の形式"),
+        ("decimal", "Decimal"),
+        ("date", "YYYY-MM-DD"),
+        ("datetime", "UTC 形式"),
+        ("hash", "比較用ハッシュ"),
+        ("formula_kind", "写しが不正"),
+        ("missing_source", "使用元測定定義がありません"),
+        ("review_selection", "確認記録が不正"),
+    ],
+)
+def test_meter_item_integrity_rejects_malformed_values(
+    tmp_path: Path, corruption: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_meter_item(connection)
+        if corruption == "invalid_json":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ("{invalid",),
+            )
+        elif corruption == "non_object":
+            connection.execute("UPDATE journal_meter_items SET value_json = '[]'")
+        elif corruption == "non_canonical":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{ "value": "0" }',),
+            )
+        elif corruption == "float":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{"value":0.5}',),
+            )
+        elif corruption == "nonfinite":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{"value":NaN}',),
+            )
+        elif corruption == "decimal":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{"value":"1e2"}',),
+            )
+        elif corruption == "date":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{"date":"2026-4-1"}',),
+            )
+        elif corruption == "datetime":
+            connection.execute(
+                "UPDATE journal_meter_items SET value_json = ?",
+                ('{"timestamp":"2026-04-01T01:00:00Z"}',),
+            )
+        elif corruption == "hash":
+            connection.execute(
+                "UPDATE journal_meter_items SET comparison_hash = ?",
+                ("0" * 64,),
+            )
+        elif corruption == "formula_kind":
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            connection.execute("UPDATE journal_meter_items SET target_type = 'formula'")
+        elif corruption == "missing_source":
+            connection.execute("DELETE FROM journal_meter_item_sources")
+        elif corruption == "review_selection":
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            connection.execute("UPDATE journal_meter_item_reviews SET selection = 'invalid'")
+        else:
+            pytest.fail(f"Unknown corruption: {corruption}")
+
+    with pytest.raises(ValueError, match=message):
+        validate_database(path)
+
+
+def test_meter_item_integrity_checks_source_dates_and_review_hashes(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_meter_item(connection)
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "UPDATE journal_meter_item_sources SET formula_effective_from_date = ?",
+            ("2026-2-1",),
+        )
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute(
+            "UPDATE journal_meter_item_sources SET formula_effective_from_date = NULL"
+        )
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "UPDATE journal_meter_item_reviews SET reviewed_latest_hash = ?",
+            ("z" * 64,),
+        )
+    with pytest.raises(ValueError, match="確認記録が不正"):
+        validate_database(path)

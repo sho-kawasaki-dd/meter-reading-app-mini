@@ -21,6 +21,21 @@ def calculate_content_hash(content: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def calculate_meter_comparison_hash(
+    value: Mapping[str, object],
+    sources: Sequence[Mapping[str, object]],
+) -> str:
+    """検針の提出値と取得に使用した測定定義・適用版から比較用 SHA-256 を計算する。"""
+    normalized_sources = sorted(
+        (dict(source) for source in sources),
+        key=lambda source: (
+            str(source["measurement_definition_id"]),
+            str(source.get("formula_effective_from_date") or ""),
+        ),
+    )
+    return calculate_content_hash({"sources": normalized_sources, "value": dict(value)})
+
+
 def build_journal_content(
     business_date: str,
     fields: Sequence[Mapping[str, object]],

@@ -82,12 +82,11 @@ def _read_schema_version(path: Path) -> int:
     return row[0]
 
 
-def _require_current_schema(path: Path) -> None:
+def _migrate_candidate(path: Path) -> None:
     version = _read_schema_version(path)
-    if version != SCHEMA_VERSION:
-        raise ValueError(
-            f"業務日誌 DB のスキーマ版が一致しません: expected={SCHEMA_VERSION}, actual={version}"
-        )
+    if version != SCHEMA_VERSION and version not in SUPPORTED_LEGACY_VERSIONS:
+        raise ValueError(f"業務日誌 DB のスキーマ版が未対応です: {version}")
+    migrate_database(path)
 
 
 def _validate_candidate(path: Path) -> None:
@@ -119,7 +118,7 @@ def work_log_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
         _APPLICATION_ID: BackupDatabase(
             path=paths.work_log_db_path,
             read_schema_version=_read_schema_version,
-            migrate_candidate=_require_current_schema,
+            migrate_candidate=_migrate_candidate,
             validate_candidate=_validate_candidate,
             validate_against_common=_validate_candidate_against_common,
         )
