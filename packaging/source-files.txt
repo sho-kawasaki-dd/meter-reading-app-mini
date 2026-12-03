@@ -79,6 +79,7 @@ scripts/build_windows.py
 scripts/create_manual_test_data.py
 scripts/create_work_log_photo_test_data.py
 scripts/fetch_dependency_sources.py
+scripts/run_work_log_manual_check.ps1
 scripts/verify_windows_exe.ps1
 src/building_manager_mini/__init__.py
 src/building_manager_mini/__main__.py
