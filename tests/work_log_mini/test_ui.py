@@ -35,6 +35,7 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.photos import process_photo
+from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
@@ -418,20 +419,80 @@ def test_handover_is_readable_and_registerable_without_clients(qtbot) -> None:
     qtbot.addWidget(page)
 
     assert not page.client_combo.isEnabled()
-    assert page.handover_list.count() == 1
-    assert "未読" in page.handover_list.item(0).text()
-    page.handover_list.setCurrentRow(0)
-    assert page.handover_read_button.isEnabled()
-    page.handover_read_button.click()
-    assert service.count_unread_handover_notes("staff") == 0
-    assert page.handover_unread_label.text() == "未読 0 件"
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 0 件・未読 1 件"
+    assert "font-weight: bold" in page.handover_summary_label.styleSheet()
 
-    page.handover_new_button.click()
-    page.handover_content_edit.setPlainText("翌日の担当へ連絡")
-    page.handover_add_button.click()
+    dialog = HandoverDialog(
+        service,
+        actor_id="staff",
+        actor_name="担当",
+        viewer_id="staff",
+        viewer_name="担当",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.handover_list.count() == 1
+    assert "未読" in dialog.handover_list.item(0).text()
+    dialog.handover_list.setCurrentRow(0)
+    assert dialog.handover_read_button.isEnabled()
+    dialog.handover_read_button.click()
+    assert service.count_unread_handover_notes("staff") == 0
+    assert dialog.handover_unread_label.text() == "未読 0 件"
+
+    dialog.handover_new_button.click()
+    dialog.handover_content_edit.setPlainText("翌日の担当へ連絡")
+    dialog.handover_add_button.click()
 
     assert len(service.handover_notes) == 2
     assert any(note.content == "翌日の担当へ連絡" for note in service.handover_notes)
+
+
+def test_handover_dialog_is_opened_from_notice_and_refreshes_summary(qtbot, monkeypatch) -> None:
+    service = Service()
+    service.create_handover_note("期限切れの連絡", date(2026, 3, 31), "other")
+    service.handover_reads.clear()
+    opened: list[tuple[str | None, str | None]] = []
+
+    def execute(dialog: HandoverDialog) -> int:
+        opened.append((dialog._actor_id, dialog._viewer_id))
+        service.mark_handover_note_read("new-note", "staff")
+        return 0
+
+    monkeypatch.setattr(HandoverDialog, "exec", execute)
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 1 件・未読 1 件"
+    page.open_handover_button.click()
+
+    assert opened == [("staff", "staff")]
+    assert page.handover_summary_label.text() == "未完了 1 件・期限切れ 1 件・未読 0 件"
+
+
+def test_missing_operator_shows_warning_and_dialog_is_read_only(qtbot) -> None:
+    service = Service()
+    service.last_saved_staff_id = None
+    service.create_handover_note("確認事項", None, "staff")
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+
+    assert not page.staff_warning_label.isHidden()
+    page.staff_combo.setCurrentIndex(0)
+    assert page.staff_warning_label.isHidden()
+
+    dialog = HandoverDialog(
+        service,
+        actor_id=None,
+        actor_name="",
+        viewer_id="staff",
+        viewer_name="担当",
+    )
+    qtbot.addWidget(dialog)
+    dialog.handover_list.setCurrentRow(0)
+    assert "未選択" in dialog.actor_label.text()
+    assert dialog.handover_content_edit.isReadOnly()
+    assert not dialog.handover_new_button.isEnabled()
+    assert not dialog.handover_update_button.isEnabled()
 
 
 def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
@@ -443,17 +504,23 @@ def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
         completed_by_name="担当",
         completed_at="2026-04-02 01:00:00",
     )
-    page = WorkLogPage(service)
-    qtbot.addWidget(page)
+    dialog = HandoverDialog(
+        service,
+        actor_id="staff",
+        actor_name="担当",
+        viewer_id="staff",
+        viewer_name="担当",
+    )
+    qtbot.addWidget(dialog)
 
-    assert page.handover_list.count() == 0
-    page.show_completed_handovers.setChecked(True)
-    assert page.handover_list.count() == 1
-    page.handover_list.setCurrentRow(0)
-    assert page.handover_content_edit.isReadOnly()
-    assert "対応済みの設備異常" in page.handover_history_view.toPlainText()
-    page.handover_search_edit.setText("該当なし")
-    assert page.handover_list.count() == 0
+    assert dialog.handover_list.count() == 0
+    dialog.show_completed_handovers.setChecked(True)
+    assert dialog.handover_list.count() == 1
+    dialog.handover_list.setCurrentRow(0)
+    assert dialog.handover_content_edit.isReadOnly()
+    assert "対応済みの設備異常" in dialog.handover_history_view.toPlainText()
+    dialog.handover_search_edit.setText("該当なし")
+    assert dialog.handover_list.count() == 0
 
 
 def test_work_log_page_saves_journal_field_and_clears_dirty_state(qtbot) -> None:
@@ -533,10 +600,13 @@ def test_template_dialog_adds_and_reorders_fields(qtbot) -> None:
         [
             TemplateFieldRecord("first", "先", "text", 0),
             TemplateFieldRecord("second", "後", "time", 1),
-        ]
+        ],
+        client_name="テスト客先",
     )
     qtbot.addWidget(dialog)
 
+    assert dialog.client_label.text() == "対象クライアント: テスト客先"
+    assert not dialog.client_label.isHidden()
     dialog.table.selectRow(1)
     dialog._move_field(-1)
     dialog._add_field()

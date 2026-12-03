@@ -5,11 +5,10 @@ from datetime import date, time, timedelta
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDateEdit,
     QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -24,7 +23,6 @@ from PySide6.QtWidgets import (
 )
 
 from work_log_mini.core.contracts import (
-    HandoverNoteRecord,
     IncidentInput,
     IncidentRecord,
     JournalFieldInput,
@@ -33,6 +31,7 @@ from work_log_mini.core.contracts import (
     WorkLogPageService,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
@@ -41,7 +40,15 @@ logger = logging.getLogger(__name__)
 _CLIENT_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 1
 _JOURNAL_DATE_ROLE = Qt.ItemDataRole.UserRole + 2
 _INCIDENT_ID_ROLE = Qt.ItemDataRole.UserRole + 3
-_HANDOVER_ID_ROLE = Qt.ItemDataRole.UserRole + 4
+_ATTENTION_STYLE = (
+    "QLabel { background: #fff4ce; color: #5c3c00; border: 1px solid #d39e00; "
+    "padding: 6px; font-weight: bold; }"
+)
+_NORMAL_NOTICE_STYLE = "QLabel { padding: 6px; }"
+_ERROR_STYLE = (
+    "QLabel { background: #fde7e9; color: #8a1f11; border: 1px solid #c50f1f; "
+    "padding: 6px; font-weight: bold; }"
+)
 
 
 class WorkLogPage(QWidget):
@@ -53,7 +60,6 @@ class WorkLogPage(QWidget):
         self._value_edits: dict[str, QLineEdit | QPlainTextEdit] = {}
         self._note_edits: dict[str, QPlainTextEdit] = {}
         self._previous_client_id: str | None = None
-        self._handover_notes: dict[str, HandoverNoteRecord] = {}
 
         self.setWindowTitle("業務日誌")
         self.client_combo = QComboBox(self)
@@ -74,8 +80,17 @@ class WorkLogPage(QWidget):
             QDate(business_date.year, business_date.month, business_date.day)
         )
         self.staff_combo = QComboBox(self)
+        self.staff_warning_label = QLabel(
+            "操作・保存担当者を選択してください。日誌・個別対応事項・申し送りの変更に必要です。",
+            self,
+        )
+        self.staff_warning_label.setWordWrap(True)
+        self.staff_warning_label.setStyleSheet(_ERROR_STYLE)
         self.open_button = QPushButton("表示・作成", self)
-        self.template_button = QPushButton("テンプレート設定", self)
+        self.template_button = QPushButton("クライアント別テンプレート設定", self)
+        self.template_button.setToolTip(
+            "選択中のクライアントの記入欄を設定します。他のクライアントには影響しません。"
+        )
         self.settings_button = QPushButton("業務日誌設定", self)
         self.save_button = QPushButton("保存", self)
         self.journal_list = QListWidget(self)
@@ -83,31 +98,10 @@ class WorkLogPage(QWidget):
         self.add_incident_button = QPushButton("追加", self)
         self.edit_incident_button = QPushButton("編集", self)
         self.delete_incident_button = QPushButton("削除", self)
-        self.handover_search_edit = QLineEdit(self)
-        self.handover_search_edit.setPlaceholderText("申し送り内容を検索")
-        self.show_completed_handovers = QCheckBox("完了済みも表示", self)
-        self.handover_list = QListWidget(self)
-        self.handover_list.setMaximumHeight(110)
         self.handover_viewer_combo = QComboBox(self)
-        self.handover_unread_label = QLabel(self)
-        self.handover_read_button = QPushButton("既読にする", self)
-        self.handover_content_edit = QPlainTextEdit(self)
-        self.handover_content_edit.setMaximumHeight(60)
-        self.handover_due_check = QCheckBox("期限", self)
-        self.handover_due_date_edit = QDateEdit(self)
-        self.handover_due_date_edit.setCalendarPopup(True)
-        self.handover_due_date_edit.setDisplayFormat("yyyy-MM-dd")
-        today = service.business_date_today()
-        self.handover_due_date_edit.setDate(QDate(today.year, today.month, today.day))
-        self.handover_due_date_edit.setEnabled(False)
-        self.handover_history_view = QPlainTextEdit(self)
-        self.handover_history_view.setReadOnly(True)
-        self.handover_history_view.setMaximumHeight(75)
-        self.handover_new_button = QPushButton("新規作成", self)
-        self.handover_add_button = QPushButton("登録", self)
-        self.handover_update_button = QPushButton("内容・期限を保存", self)
-        self.handover_complete_button = QPushButton("完了", self)
-        self.handover_delete_button = QPushButton("論理削除", self)
+        self.handover_summary_label = QLabel(self)
+        self.handover_summary_label.setWordWrap(True)
+        self.open_handover_button = QPushButton("申し送りを開く", self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
 
@@ -129,26 +123,14 @@ class WorkLogPage(QWidget):
         self.edit_incident_button.clicked.connect(self._edit_incident)
         self.delete_incident_button.clicked.connect(self._delete_incident)
         self.incident_list.currentRowChanged.connect(self._incident_selection_changed)
-        self.handover_search_edit.textChanged.connect(lambda _text: self._refresh_handover_list())
-        self.show_completed_handovers.toggled.connect(
-            lambda _checked: self._refresh_handover_list()
-        )
         self.handover_viewer_combo.currentIndexChanged.connect(self._handover_viewer_changed)
-        self.staff_combo.currentIndexChanged.connect(
-            lambda _index: self._update_handover_controls(self._selected_handover_note())
-        )
-        self.handover_list.currentItemChanged.connect(self._handover_selection_changed)
-        self.handover_due_check.toggled.connect(self.handover_due_date_edit.setEnabled)
-        self.handover_read_button.clicked.connect(self._mark_handover_read)
-        self.handover_new_button.clicked.connect(self._new_handover)
-        self.handover_add_button.clicked.connect(self._add_handover)
-        self.handover_update_button.clicked.connect(self._update_handover)
-        self.handover_complete_button.clicked.connect(self._toggle_handover_completion)
-        self.handover_delete_button.clicked.connect(self._delete_handover)
+        self.staff_combo.currentIndexChanged.connect(self._staff_changed)
+        self.open_handover_button.clicked.connect(self._open_handover_dialog)
 
         selectors = QHBoxLayout()
         selectors.addWidget(QLabel("クライアント", self))
         selectors.addWidget(self.client_combo, 1)
+        selectors.addWidget(self.template_button)
         selectors.addWidget(QLabel("業務日", self))
         selectors.addWidget(self.business_date_edit)
         selectors.addWidget(self.open_button)
@@ -157,9 +139,19 @@ class WorkLogPage(QWidget):
         saver_layout.addWidget(QLabel("操作・保存担当者 (値・備考は提出対象)", self))
         saver_layout.addWidget(self.staff_combo)
         saver_layout.addStretch(1)
-        saver_layout.addWidget(self.template_button)
         saver_layout.addWidget(self.settings_button)
         saver_layout.addWidget(self.save_button)
+
+        handover_notice = QFrame(self)
+        handover_notice.setFrameShape(QFrame.Shape.StyledPanel)
+        handover_notice_layout = QHBoxLayout(handover_notice)
+        handover_title = QLabel("申し送り", handover_notice)
+        handover_title.setStyleSheet("font-weight: bold;")
+        handover_notice_layout.addWidget(handover_title)
+        handover_notice_layout.addWidget(QLabel("閲覧担当者", handover_notice))
+        handover_notice_layout.addWidget(self.handover_viewer_combo)
+        handover_notice_layout.addWidget(self.handover_summary_label, 1)
+        handover_notice_layout.addWidget(self.open_handover_button)
 
         journal_search = QHBoxLayout()
         journal_search.addWidget(QLabel("業務日", self))
@@ -175,41 +167,10 @@ class WorkLogPage(QWidget):
         incident_actions.addStretch(1)
 
         layout = QVBoxLayout(self)
-        layout.addLayout(selectors)
-        handover_group = QGroupBox("申し送り事項 (未完了を常時表示)", self)
-        handover_layout = QVBoxLayout(handover_group)
-        handover_filter = QHBoxLayout()
-        handover_filter.addWidget(self.handover_search_edit, 1)
-        handover_filter.addWidget(self.show_completed_handovers)
-        handover_layout.addLayout(handover_filter)
-        handover_layout.addWidget(self.handover_list)
-        handover_reader = QHBoxLayout()
-        handover_reader.addWidget(QLabel("閲覧担当者", handover_group))
-        handover_reader.addWidget(self.handover_viewer_combo)
-        handover_reader.addWidget(self.handover_unread_label, 1)
-        handover_reader.addWidget(self.handover_read_button)
-        handover_layout.addLayout(handover_reader)
-        handover_form = QFormLayout()
-        handover_form.addRow("内容", self.handover_content_edit)
-        due_layout = QHBoxLayout()
-        due_layout.addWidget(self.handover_due_check)
-        due_layout.addWidget(self.handover_due_date_edit)
-        due_layout.addStretch(1)
-        handover_form.addRow("期限", due_layout)
-        handover_layout.addLayout(handover_form)
-        handover_layout.addWidget(self.handover_history_view)
-        handover_actions = QHBoxLayout()
-        for button in (
-            self.handover_new_button,
-            self.handover_add_button,
-            self.handover_update_button,
-            self.handover_complete_button,
-            self.handover_delete_button,
-        ):
-            handover_actions.addWidget(button)
-        handover_layout.addLayout(handover_actions)
-        layout.addWidget(handover_group)
         layout.addLayout(saver_layout)
+        layout.addWidget(self.staff_warning_label)
+        layout.addWidget(handover_notice)
+        layout.addLayout(selectors)
         layout.addWidget(QLabel("日誌一覧", self))
         layout.addLayout(journal_search)
         layout.addWidget(self.journal_list, 1)
@@ -239,6 +200,7 @@ class WorkLogPage(QWidget):
 
         selected_staff_id = self.staff_combo.currentData()
         staff = self._service.list_staff()
+        self.staff_combo.blockSignals(True)
         self.staff_combo.clear()
         for item in staff:
             self.staff_combo.addItem(item.display_name, item.staff_id)
@@ -247,6 +209,8 @@ class WorkLogPage(QWidget):
             selected_staff_id if selected_staff_id is not None else preferred_staff_id
         )
         self.staff_combo.setCurrentIndex(staff_index)
+        self.staff_combo.blockSignals(False)
+        self._staff_changed(staff_index)
 
         selected_viewer_id = self.handover_viewer_combo.currentData()
         self.handover_viewer_combo.blockSignals(True)
@@ -259,7 +223,7 @@ class WorkLogPage(QWidget):
         )
         self.handover_viewer_combo.setCurrentIndex(viewer_index)
         self.handover_viewer_combo.blockSignals(False)
-        self._refresh_handover_list()
+        self._refresh_handover_summary()
 
         if not clients:
             self._clear_journal()
@@ -286,65 +250,40 @@ class WorkLogPage(QWidget):
             for field_id, values in self._baseline.items()
         )
 
-    def _refresh_handover_list(self) -> None:
-        selected_note_id = self._selected_handover_id()
+    def _refresh_handover_summary(self) -> None:
         viewer_id = self.handover_viewer_combo.currentData()
         viewer_id = viewer_id if isinstance(viewer_id, str) else None
-        self._handover_notes.clear()
-        self.handover_list.clear()
         try:
-            notes = self._service.list_handover_notes(
-                viewer_id,
-                include_completed=self.show_completed_handovers.isChecked(),
-                search_text=self.handover_search_edit.text(),
+            notes = self._service.list_handover_notes(viewer_id, include_completed=False)
+            today = self._service.business_date_today()
+            overdue_count = sum(
+                note.due_date is not None and note.due_date < today for note in notes
             )
-            for note in notes:
-                self._handover_notes[note.note_id] = note
-                due_label = (
-                    f"期限: {note.due_date.isoformat()}"
-                    if note.due_date is not None
-                    else "期限なし"
-                )
-                state_label = "完了" if note.state == "completed" else "未完了"
-                unread_label = (
-                    "　未読"
-                    if note.state == "open" and viewer_id is not None and note.read_at is None
-                    else ""
-                )
-                item = QListWidgetItem(
-                    f"{state_label}{unread_label}　{due_label}　"
-                    f"{note.content}　登録: {note.created_by_name}"
-                )
-                item.setData(_HANDOVER_ID_ROLE, note.note_id)
-                item.setToolTip(
-                    f"登録日時: {note.created_at} UTC"
-                    + (
-                        f"\n完了: {note.completed_by_name} ({note.completed_at} UTC)"
-                        if note.completed_at is not None
-                        else ""
-                    )
-                )
-                self.handover_list.addItem(item)
-            if selected_note_id is not None:
-                for index in range(self.handover_list.count()):
-                    item = self.handover_list.item(index)
-                    if item.data(_HANDOVER_ID_ROLE) == selected_note_id:
-                        self.handover_list.setCurrentItem(item)
-                        break
-            if viewer_id is None:
-                self.handover_unread_label.setText("閲覧担当者を選択してください。")
-            else:
-                unread_count = self._service.count_unread_handover_notes(viewer_id)
-                self.handover_unread_label.setText(f"未読 {unread_count} 件")
-            self._handover_selection_changed(self.handover_list.currentItem(), None)
+            unread_count = (
+                self._service.count_unread_handover_notes(viewer_id)
+                if viewer_id is not None
+                else None
+            )
+            unread_label = (
+                f"未読 {unread_count} 件"
+                if unread_count is not None
+                else "未読件数は閲覧担当者を選択すると表示"
+            )
+            self.handover_summary_label.setText(
+                f"未完了 {len(notes)} 件・期限切れ {overdue_count} 件・{unread_label}"
+            )
+            needs_attention = overdue_count > 0 or bool(unread_count)
+            self.handover_summary_label.setStyleSheet(
+                _ATTENTION_STYLE if needs_attention else _NORMAL_NOTICE_STYLE
+            )
         except WorkLogError as error:
-            self.handover_unread_label.setText(error.message)
+            self.handover_summary_label.setText(error.message)
+            self.handover_summary_label.setStyleSheet(_ERROR_STYLE)
             logger.warning("申し送りを読み込めませんでした: %s", error.message)
-            self._update_handover_controls(None)
         except Exception:
             logger.exception("申し送りを読み込めませんでした")
-            self.handover_unread_label.setText("申し送りの読み込みに失敗しました。")
-            self._update_handover_controls(None)
+            self.handover_summary_label.setText("申し送りの読み込みに失敗しました。")
+            self.handover_summary_label.setStyleSheet(_ERROR_STYLE)
 
     def _handover_viewer_changed(self, _index: int) -> None:
         staff_id = self.handover_viewer_combo.currentData()
@@ -358,190 +297,26 @@ class WorkLogPage(QWidget):
                 QMessageBox.critical(
                     self, "閲覧担当者を保存できません", "選択の保存に失敗しました。"
                 )
-        self._refresh_handover_list()
+        self._refresh_handover_summary()
 
-    def _handover_selection_changed(
-        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
-    ) -> None:
-        note_id = current.data(_HANDOVER_ID_ROLE) if current is not None else None
-        note = self._handover_notes.get(note_id) if isinstance(note_id, str) else None
-        if note is None:
-            self.handover_content_edit.clear()
-            self.handover_due_check.setChecked(False)
-            self.handover_history_view.clear()
-            self._update_handover_controls(None)
-            return
+    def _staff_changed(self, _index: int) -> None:
+        self.staff_warning_label.setVisible(not isinstance(self.staff_combo.currentData(), str))
 
-        self.handover_content_edit.setPlainText(note.content)
-        self.handover_due_check.setChecked(note.due_date is not None)
-        selected_date = note.due_date or self._service.business_date_today()
-        self.handover_due_date_edit.setDate(
-            QDate(selected_date.year, selected_date.month, selected_date.day)
-        )
-        self.handover_history_view.setPlainText(
-            "\n".join(
-                f"版 {entry.revision}・変更前 ({entry.state})・"
-                f"{entry.changed_by_name}・{entry.changed_at} UTC"
-                f"{'・期限: ' + entry.due_date.isoformat() if entry.due_date else ''}\n"
-                f"{entry.content}"
-                for entry in note.history
-            )
-        )
-        self._update_handover_controls(note)
-
-    def _update_handover_controls(self, note: HandoverNoteRecord | None) -> None:
+    def _open_handover_dialog(self) -> None:
         actor_id = self.staff_combo.currentData()
-        actor_selected = isinstance(actor_id, str)
-        viewer_selected = isinstance(self.handover_viewer_combo.currentData(), str)
-        is_open = note is not None and note.state == "open"
-        is_completed = note is not None and note.state == "completed"
-        self.handover_content_edit.setReadOnly(note is not None and not is_open)
-        self.handover_due_check.setEnabled(note is None or is_open)
-        self.handover_due_date_edit.setEnabled(
-            (note is None or is_open) and self.handover_due_check.isChecked()
+        viewer_id = self.handover_viewer_combo.currentData()
+        dialog = HandoverDialog(
+            self._service,
+            actor_id=actor_id if isinstance(actor_id, str) else None,
+            actor_name=self.staff_combo.currentText(),
+            viewer_id=viewer_id if isinstance(viewer_id, str) else None,
+            viewer_name=self.handover_viewer_combo.currentText(),
+            parent=self,
         )
-        self.handover_new_button.setEnabled(actor_selected)
-        self.handover_add_button.setEnabled(note is None and actor_selected)
-        self.handover_update_button.setEnabled(is_open and actor_selected)
-        self.handover_complete_button.setEnabled((is_open or is_completed) and actor_selected)
-        self.handover_complete_button.setText("完了を取り消す" if is_completed else "完了")
-        self.handover_delete_button.setEnabled(note is not None and actor_selected)
-        self.handover_read_button.setEnabled(
-            is_open and viewer_selected and note is not None and note.read_at is None
-        )
-
-    def _new_handover(self) -> None:
-        self.handover_list.clearSelection()
-        self.handover_list.setCurrentRow(-1)
-        self.handover_content_edit.clear()
-        self.handover_due_check.setChecked(False)
-        self.handover_history_view.clear()
-        self._update_handover_controls(None)
-
-    def _handover_form(self) -> tuple[str, date | None, str] | None:
-        staff_id = self.staff_combo.currentData()
-        if not isinstance(staff_id, str):
-            QMessageBox.warning(self, "保存できません", "操作担当者を選択してください。")
-            return None
-        due_date = (
-            self._date_from_qdate(self.handover_due_date_edit.date())
-            if self.handover_due_check.isChecked()
-            else None
-        )
-        return self.handover_content_edit.toPlainText(), due_date, staff_id
-
-    def _add_handover(self) -> None:
-        form = self._handover_form()
-        if form is None:
-            return
-        content, due_date, staff_id = form
         try:
-            self._service.set_last_saved_staff_id(staff_id)
-            note = self._service.create_handover_note(content, due_date, staff_id)
-            self._refresh_handover_list()
-            for index in range(self.handover_list.count()):
-                item = self.handover_list.item(index)
-                if item.data(_HANDOVER_ID_ROLE) == note.note_id:
-                    self.handover_list.setCurrentItem(item)
-                    break
-        except WorkLogError as error:
-            QMessageBox.warning(self, "申し送りを登録できません", error.message)
-        except Exception:
-            logger.exception("申し送りを登録できませんでした")
-            QMessageBox.critical(self, "申し送りを登録できません", "登録に失敗しました。")
-
-    def _update_handover(self) -> None:
-        note_id = self._selected_handover_id()
-        form = self._handover_form()
-        if note_id is None or form is None:
-            return
-        content, due_date, staff_id = form
-        try:
-            self._service.set_last_saved_staff_id(staff_id)
-            self._service.update_handover_note(note_id, content, due_date, staff_id)
-            self._refresh_handover_list()
-        except WorkLogError as error:
-            QMessageBox.warning(self, "申し送りを保存できません", error.message)
-        except Exception:
-            logger.exception("申し送りを保存できませんでした")
-            QMessageBox.critical(self, "申し送りを保存できません", "保存に失敗しました。")
-
-    def _toggle_handover_completion(self) -> None:
-        note = self._selected_handover_note()
-        staff_id = self.staff_combo.currentData()
-        if note is None or not isinstance(staff_id, str):
-            return
-        completing = note.state == "open"
-        message = "選択した申し送りを完了にしますか？" if completing else "完了を取り消しますか？"
-        answer = QMessageBox.question(
-            self,
-            "申し送りの状態変更",
-            message,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            self._service.set_last_saved_staff_id(staff_id)
-            if completing:
-                self._service.complete_handover_note(note.note_id, staff_id)
-            else:
-                self._service.reopen_handover_note(note.note_id, staff_id)
-            self._refresh_handover_list()
-        except WorkLogError as error:
-            QMessageBox.warning(self, "申し送りを変更できません", error.message)
-        except Exception:
-            logger.exception("申し送りの状態を変更できませんでした")
-            QMessageBox.critical(self, "申し送りを変更できません", "状態変更に失敗しました。")
-
-    def _delete_handover(self) -> None:
-        note = self._selected_handover_note()
-        staff_id = self.staff_combo.currentData()
-        if note is None or not isinstance(staff_id, str):
-            return
-        answer = QMessageBox.question(
-            self,
-            "申し送りの論理削除",
-            "選択した申し送りを一覧から削除しますか。変更履歴は保持されます。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            self._service.set_last_saved_staff_id(staff_id)
-            self._service.delete_handover_note(note.note_id, staff_id)
-            self._refresh_handover_list()
-        except WorkLogError as error:
-            QMessageBox.warning(self, "申し送りを削除できません", error.message)
-        except Exception:
-            logger.exception("申し送りを削除できませんでした")
-            QMessageBox.critical(self, "申し送りを削除できません", "削除に失敗しました。")
-
-    def _mark_handover_read(self) -> None:
-        note = self._selected_handover_note()
-        staff_id = self.handover_viewer_combo.currentData()
-        if note is None or not isinstance(staff_id, str):
-            return
-        try:
-            self._service.set_last_viewed_staff_id(staff_id)
-            self._service.mark_handover_note_read(note.note_id, staff_id)
-            self._refresh_handover_list()
-        except WorkLogError as error:
-            QMessageBox.warning(self, "既読にできません", error.message)
-        except Exception:
-            logger.exception("申し送りを既読にできませんでした")
-            QMessageBox.critical(self, "既読にできません", "既読の記録に失敗しました。")
-
-    def _selected_handover_id(self) -> str | None:
-        item = self.handover_list.currentItem()
-        note_id = item.data(_HANDOVER_ID_ROLE) if item is not None else None
-        return note_id if isinstance(note_id, str) else None
-
-    def _selected_handover_note(self) -> HandoverNoteRecord | None:
-        note_id = self._selected_handover_id()
-        return self._handover_notes.get(note_id) if note_id is not None else None
+            dialog.exec()
+        finally:
+            self._refresh_handover_summary()
 
     def save_changes(self) -> None:
         if not self.has_unsaved_changes():
@@ -673,6 +448,7 @@ class WorkLogPage(QWidget):
             dialog = TemplateEditorDialog(
                 self._service.list_template_fields(client_id),
                 self,
+                client_name=self.client_combo.currentText(),
             )
             if dialog.exec() != TemplateEditorDialog.DialogCode.Accepted:
                 return
