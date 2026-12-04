@@ -626,8 +626,8 @@ def read(path):
     return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
 
 with read(root / "meter_reading" / "meter_reading.db") as meter:
-    if meter.execute("PRAGMA user_version").fetchone()[0] != 7:
-        raise RuntimeError("検針 DB のスキーマ版が 7 ではありません。")
+    if meter.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("検針 DB のスキーマ版が 8 ではありません。")
     series = meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
 with read(root / "common" / "common.db") as common:
     if common.execute("PRAGMA user_version").fetchone()[0] != 2:
@@ -951,7 +951,7 @@ with closing(connect(Path(sys.argv[1]))) as conn:
     }
     Write-Output '新ルート v6 DB を共通設定の入口から移行し、自動保全 DB の作成を確認しました。'
 
-    # 異常状態: 共通 DB のない v7 は DB を変更せず中止する。
+    # 異常状態: 共通 DB のない v8 は DB を変更せず中止する。
     $abnormalDirectory = Join-Path $runDirectory 'abnormal-data'
     $abnormalDatabase = Join-Path $abnormalDirectory 'meter_reading\meter_reading.db'
     New-Item -ItemType Directory -Path (Split-Path -Parent $abnormalDatabase) -Force | Out-Null
@@ -981,9 +981,9 @@ open_database(path, path.parent, backup_timestamp=local_timestamp_for_filename).
         throw '異常状態を検出した exe が終了しませんでした。'
     }
     if (Test-Path -LiteralPath (Join-Path $abnormalDirectory 'common\common.db')) {
-        throw '共通 DB のない v7 の検出時に共通 DB が作成されました。'
+        throw '共通 DB のない v8 の検出時に共通 DB が作成されました。'
     }
-    Write-Output '共通 DB のない v7 の異常状態で中止し、共通 DB を作成しないことを確認しました。'
+    Write-Output '共通 DB のない v8 の異常状態で中止し、共通 DB を作成しないことを確認しました。'
 
     Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $dataDirectory
@@ -1202,7 +1202,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 7, "work-log": 2}
+versions = {"common": 2, "meter-reading": 8, "work-log": 2}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1259,7 +1259,7 @@ else:
     Invoke-ProjectPython @('-c', $checkRestore, $backupPath, 'user', '0', 'common', 'meter-reading')
     Invoke-ProjectPython @('-c', $changeRestoreData, $dataDirectory)
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
-    $expectedPreview = @('common: 置換', 'スキーマ: v2 → v2', 'meter-reading: 置換', 'スキーマ: v7 → v7')
+    $expectedPreview = @('common: 置換', 'スキーマ: v2 → v2', 'meter-reading: 置換', 'スキーマ: v8 → v8')
     $restartedId = Restore-Bundle $backup $backupPath $dataDirectory $expectedPreview
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading')
     $preserved = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'backups') -Filter 'automatic-*.zip' -File)
@@ -1301,7 +1301,9 @@ from building_manager_mini.core.backup_bundle import (
     serialize_manifest,
 )
 from building_manager_mini.db.migrations import _schema_ddl, _statements
-from meter_reading_mini.db.migrations import open_database
+from importlib.resources import files
+from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import create_schema
 
 root = Path(sys.argv[1])
 common_path = root / "phase2-common.db"
@@ -1314,14 +1316,9 @@ with sqlite3.connect(common_path, autocommit=True) as connection:
         "INSERT INTO common_settings (singleton, timezone) VALUES (1, 'Asia/Tokyo')"
     )
     connection.execute("PRAGMA user_version = 1")
-with closing(
-    open_database(
-        meter_path,
-        root / "phase2-meter-backups",
-        backup_timestamp=lambda: "2026-12-01 00:00:00",
-    )
-):
-    pass
+schema_v7 = files("meter_reading_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
+with closing(connect(meter_path)) as connection:
+    create_schema(connection, schema_v7, version=7)
 
 entries = []
 for identifier, path, schema_version in (
@@ -1362,14 +1359,14 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
         'common: 置換',
         'スキーマ: v1 → v2',
         'meter-reading: 置換',
-        'スキーマ: v7 → v7'
+        'スキーマ: v7 → v8'
     )
     $phase2Id = Restore-Bundle $backup $phase2Bundle $dataDirectory $phase2Preview
     Invoke-ProjectPython @(
         '-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading'
     )
     Close-Host $phase2Id
-    Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v7 への移行を確認しました。'
+    Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v8 への移行を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV1Directory
     $workLogV1Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -1501,7 +1498,7 @@ with ZipFile(archives[0]) as archive:
     $backup = Open-SelectionBackup $workLogV1RestoreId
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
-        'meter-reading: 置換', 'スキーマ: v7 → v7',
+        'meter-reading: 置換', 'スキーマ: v8 → v8',
         'work-log: 置換', 'スキーマ: v1 → v2'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
@@ -1571,7 +1568,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '1', 'common', 'meter-reading', 'work-log')
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
-        'meter-reading: 置換', 'スキーマ: v7 → v7',
+        'meter-reading: 置換', 'スキーマ: v8 → v8',
         'work-log: 置換', 'スキーマ: v2 → v2'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
@@ -1704,7 +1701,7 @@ import sys
 from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
-    if actual != 7:
+    if actual != 8:
         raise RuntimeError(f"空の保存先から作成した DB のスキーマ版が不正: {actual}")
 with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -1717,7 +1714,7 @@ with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as conne
         (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'),
         (Join-Path $emptyDataDirectory 'common\common.db')
     )
-    Write-Output '空の保存先で exe が検針 DB v7 と共通 DB v2 を作成したことを確認しました。'
+    Write-Output '空の保存先で exe が検針 DB v8 と共通 DB v2 を作成したことを確認しました。'
 
     $invalidDataPath = Join-Path $runDirectory 'not-a-directory'
     Set-Content -LiteralPath $invalidDataPath -Value 'invalid' -NoNewline

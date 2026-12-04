@@ -22,7 +22,7 @@ from meter_reading_mini.core.timeutil import parse_utc, utc_now_str
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MIN_SUPPORTED_SCHEMA_VERSION = 1
 
 
@@ -572,6 +572,26 @@ MIGRATIONS: dict[int, MigrationStep | str] = {
     4: MigrationStep(_migrate_aggregation_formulas),
     5: MigrationStep(_migrate_assignment_initial_reading, rebuilds_tables=True),
     6: MigrationStep(_migrate_reading_route),
+    8: "CREATE TABLE monthly_reading_dates "
+    "(measurement_definition_id TEXT NOT NULL REFERENCES measurement_definitions"
+    "(measurement_definition_id), target_month TEXT NOT NULL CHECK "
+    "(length(target_month) = 7 AND target_month GLOB "
+    "'[0-9][0-9][0-9][0-9]-[0-1][0-9]' "
+    "AND substr(target_month, 6, 2) BETWEEN '01' AND '12'), "
+    "revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 1), "
+    "reading_date TEXT CHECK (reading_date IS NULL OR "
+    "(length(reading_date) = 10 "
+    "AND reading_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' "
+    "AND substr(reading_date, 1, 7) = target_month)), "
+    "staff_id TEXT NOT NULL CHECK (length(staff_id) = 36 "
+    "AND substr(staff_id, 9, 1) = '-' AND substr(staff_id, 14, 1) = '-' "
+    "AND substr(staff_id, 19, 1) = '-' AND substr(staff_id, 24, 1) = '-' "
+    "AND length(replace(staff_id, '-', '')) = 32 "
+    "AND staff_id NOT GLOB '*[^0-9a-f-]*'), "
+    "staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0), "
+    "reason TEXT CHECK (reason IS NULL OR length(trim(reason)) > 0), "
+    "recorded_at TEXT NOT NULL, "
+    "PRIMARY KEY (measurement_definition_id, target_month, revision));",
 }
 
 SCHEMA_SPECS: dict[int, SchemaSpec] = {
@@ -610,6 +630,9 @@ SCHEMA_SPECS: dict[int, SchemaSpec] = {
         files("meter_reading_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
     ),
     7: _schema_spec_from_ddl(
+        files("meter_reading_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
+    ),
+    8: _schema_spec_from_ddl(
         files("meter_reading_mini.db").joinpath("schema.sql").read_text(encoding="utf-8")
     ),
 }
@@ -896,10 +919,11 @@ def open_database(
                         raise UnsupportedSchemaError(
                             "スキーマが一致しません: " + "、".join(reasons)
                         )
-                    raise UnmigratedDatabaseError(
-                        f"検針 DB v{current_version} は共通設定への移行が必要です。"
-                        "この起動経路では変更せず、移行処理の完了後に再試行してください。"
-                    )
+                    if current_version <= 6:
+                        raise UnmigratedDatabaseError(
+                            f"検針 DB v{current_version} は共通設定への移行が必要です。"
+                            "この起動経路では変更せず、移行処理の完了後に再試行してください。"
+                        )
 
         conn = connect(path)
         if not existed_before_connect:

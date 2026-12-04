@@ -13,6 +13,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationDatabaseMigration,
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
@@ -54,7 +55,7 @@ from meter_reading_mini.core.errors import (
 )
 from meter_reading_mini.core.timeutil import local_timestamp_for_filename
 from meter_reading_mini.db.backup import check_sqlite_integrity
-from meter_reading_mini.db.connection import connect_readonly
+from meter_reading_mini.db.connection import connect, connect_readonly
 from meter_reading_mini.db.integrity import check_business_integrity
 from meter_reading_mini.db.legacy_migration import LEGACY_SCHEMA_VERSION, LockFactory
 from meter_reading_mini.db.migrations import (
@@ -63,6 +64,7 @@ from meter_reading_mini.db.migrations import (
     check_migration_path,
     check_migration_prechecks,
     inspect_schema,
+    migrate_schema,
     open_database,
 )
 from meter_reading_mini.db.repositories import SQLiteRepository
@@ -133,7 +135,8 @@ def _inspect_meter_schema(connection: sqlite3.Connection) -> int:
 def meter_database_requires_migration(path: Path) -> bool:
     try:
         with inspect_database_readonly(path) as connection:
-            return _inspect_meter_schema(connection) < SCHEMA_VERSION
+            version = _inspect_meter_schema(connection)
+            return version <= LEGACY_SCHEMA_VERSION
     except (OSError, sqlite3.Error, ValueError) as error:
         raise ValueError(f"検針 DB を検査できません: {path} ({error})") from error
 
@@ -150,7 +153,8 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
                     ) from error
             return False
         with inspect_database_readonly(paths.db_path) as connection:
-            if _inspect_meter_schema(connection) != SCHEMA_VERSION:
+            version = _inspect_meter_schema(connection)
+            if version not in (7, SCHEMA_VERSION):
                 raise CommonSettingsError("検針 DB が未移行のためタイムゾーンを変更できません。")
             return SQLiteRepository(connection).has_business_date_dependencies()
     except (OSError, sqlite3.Error, ValueError, DomainError) as error:
@@ -165,14 +169,16 @@ def validate_meter_reading_database(path: Path) -> None:
         integrity_reasons = check_sqlite_integrity(connection)
         if integrity_reasons:
             raise ValueError("検針 DB の整合性が不正です: " + "、".join(integrity_reasons))
-        target_version = LEGACY_SCHEMA_VERSION if version < SCHEMA_VERSION else SCHEMA_VERSION
+        target_version = (
+            LEGACY_SCHEMA_VERSION if version <= LEGACY_SCHEMA_VERSION else SCHEMA_VERSION
+        )
         try:
             # v1〜v6 は共通設定を伴う専用手順で v7 へ移行するため、v6 までの経路だけを確認する。
             check_migration_path(version, target_version)
             check_migration_prechecks(connection, version, target_version)
         except DomainError as error:
             raise ValueError(f"検針 DB の移行前検査に失敗しました: {error}") from error
-        if version == SCHEMA_VERSION:
+        if version > LEGACY_SCHEMA_VERSION:
             business_reasons = check_business_integrity(connection)
             if business_reasons:
                 raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(business_reasons))
@@ -212,16 +218,55 @@ def _read_legacy_meter_schema_version(path: Path) -> int:
     return version_row[0]
 
 
-def migrate_meter_backup_candidate(path: Path) -> None:
+def _require_backup_candidate_version(path: Path) -> int:
     version = _read_meter_schema_version(path)
-    if version != SCHEMA_VERSION:
+    if version not in (7, SCHEMA_VERSION):
         raise ValueError(
-            f"ZIP で収録・復元できる検針 DB はスキーマ版 {SCHEMA_VERSION} のみです: {version}"
+            "ZIP で収録・復元できる検針 DB はスキーマ版 7 または "
+            f"{SCHEMA_VERSION} のみです: {version}"
         )
+    return version
+
+
+def migrate_meter_backup_candidate(path: Path) -> None:
+    if _require_backup_candidate_version(path) == 7:
+        with closing(connect(path)) as connection:
+            migrate_schema(connection, 7, SCHEMA_VERSION)
+
+
+def read_meter_application_schema_version(path: Path) -> int:
+    with inspect_database_readonly(path.absolute()) as connection:
+        version_row = connection.execute("PRAGMA user_version").fetchone()
+    if version_row is None or type(version_row[0]) is not int:
+        raise ValueError("検針 DB のスキーマ版を確認できません。")
+    return int(version_row[0])
+
+
+def validate_meter_application_schema_version(path: Path, version: int) -> None:
+    with inspect_database_readonly(path.absolute()) as connection:
+        reasons = inspect_schema(connection, version)
+    if reasons:
+        raise ValueError("検針 DB のスキーマが不正です: " + "、".join(reasons))
+
+
+def migrate_meter_application_database(path: Path) -> None:
+    version = read_meter_application_schema_version(path)
+    if version != 7:
+        raise ValueError(f"登録アプリ DB の汎用移行対象は v7 のみです: v{version}")
+    with closing(connect(path)) as connection:
+        migrate_schema(connection, 7, SCHEMA_VERSION)
+
+
+def validate_meter_application_against_common(
+    meter_path: Path, common_path: Path, version: int
+) -> None:
+    del version
+    validate_meter_backup_against_common(meter_path, common_path)
 
 
 def validate_meter_backup_candidate(path: Path) -> None:
-    migrate_meter_backup_candidate(path)
+    # 候補は変更せず現在の版のまま検査する (v7 の移行は migrate_meter_backup_candidate)
+    _require_backup_candidate_version(path)
     validate_meter_reading_database(path)
 
 
@@ -231,7 +276,7 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
             inspect_database_readonly(common_path.absolute()) as common,
             inspect_database_readonly(meter_path.absolute()) as meter,
         ):
-            if _inspect_meter_schema(meter) != SCHEMA_VERSION:
+            if _inspect_meter_schema(meter) <= LEGACY_SCHEMA_VERSION:
                 return
             require_correction_staff_in_common(meter, common)
             series_row = meter.execute(
@@ -456,6 +501,17 @@ def register_application(
             snapshots, meter_backup_databases(paths.data_dir)
         ),
         legacy_restore_database=meter_legacy_restore_database(),
+        database_migrations={
+            _APPLICATION_ID: ApplicationDatabaseMigration(
+                current_version=SCHEMA_VERSION,
+                supported_legacy_versions=frozenset({7}),
+                externally_migrated_versions=frozenset({1, 2, 3, 4, 5, 6}),
+                read_schema_version=read_meter_application_schema_version,
+                validate_schema_version=validate_meter_application_schema_version,
+                validate_against_common=validate_meter_application_against_common,
+                migrate=migrate_meter_application_database,
+            )
+        },
     )
 
 

@@ -26,6 +26,7 @@ class ApplicationDatabaseMigration:
     validate_schema_version: Callable[[Path, int], None]
     validate_against_common: Callable[[Path, Path, int], None]
     migrate: Callable[[Path], None]
+    externally_migrated_versions: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         if (
@@ -48,6 +49,15 @@ class ApplicationDatabaseMigration:
             )
         ):
             raise TypeError("アプリ DB の移行処理はすべて呼び出し可能である必要があります。")
+        if (
+            type(self.externally_migrated_versions) is not frozenset
+            or any(
+                type(version) is not int or version < 1 or version >= self.current_version
+                for version in self.externally_migrated_versions
+            )
+            or bool(self.externally_migrated_versions & self.supported_legacy_versions)
+        ):
+            raise ValueError("アプリ DB の独自移行対象版が不正です。")
 
 
 def _empty_database_migrations() -> dict[str, ApplicationDatabaseMigration]:

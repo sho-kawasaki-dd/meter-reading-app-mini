@@ -475,3 +475,141 @@ def test_interrupted_application_migration_recovers_and_retries(
     assert restarted.returncode == 0, restarted.stderr
     assert not paths.recovery_pending_path.exists()
     assert _read_work_log_version(paths.work_log_db_path) == 2
+
+
+@pytest.mark.parametrize(
+    "externally_migrated_versions",
+    [
+        frozenset({2}),
+        frozenset({3}),
+        frozenset({0}),
+        frozenset({-1}),
+        frozenset({1.0}),
+        {1},
+    ],
+)
+def test_externally_migrated_versions_must_be_distinct_older_versions(
+    externally_migrated_versions: object,
+) -> None:
+    with pytest.raises(ValueError, match="独自移行対象版"):
+        ApplicationDatabaseMigration(
+            current_version=3,
+            supported_legacy_versions=frozenset({2}),
+            read_schema_version=_read_work_log_version,
+            validate_schema_version=_validate_work_log_version,
+            validate_against_common=_validate_work_log_common,
+            migrate=_migrate_work_log,
+            externally_migrated_versions=externally_migrated_versions,  # type: ignore[arg-type]
+        )
+
+
+def test_application_migration_defaults_to_no_externally_migrated_versions() -> None:
+    assert _migration().externally_migrated_versions == frozenset()
+
+
+def _external_registries(paths: AppPaths):
+    migration = ApplicationDatabaseMigration(
+        current_version=3,
+        supported_legacy_versions=frozenset({2}),
+        externally_migrated_versions=frozenset({1}),
+        read_schema_version=_read_work_log_version,
+        validate_schema_version=_validate_work_log_version,
+        validate_against_common=_validate_work_log_common,
+        migrate=_migrate_work_log,
+    )
+
+    def validate(candidate: Path) -> None:
+        _validate_work_log_version(candidate, _read_work_log_version(candidate))
+
+    recovery_databases = register_recovery_databases(
+        paths,
+        {"work-log": RegisteredDatabase(paths.work_log_db_path, validate)},
+        {"work-log": migration},
+    )
+    backup_databases = register_backup_databases(
+        paths, {"work-log": _backup_database(paths.work_log_db_path)}
+    )
+    return migration, recovery_databases, backup_databases
+
+
+def test_externally_migrated_version_is_left_to_the_application(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    create_common_database(paths.common_db_path)
+    _create_work_log(paths.work_log_db_path, version=1)
+    original = paths.work_log_db_path.read_bytes()
+    migration, recovery_databases, backup_databases = _external_registries(paths)
+    migrations = {"work-log": migration}
+
+    assert (
+        inspect_startup_databases(
+            paths,
+            None,
+            meter_requires_migration=lambda _path: False,
+            application_databases=recovery_databases,
+            application_migrations=migrations,
+        )
+        == StartupDatabaseState.COMMON_ONLY
+    )
+    assert (
+        validate_registered_database_state(
+            paths, (), recovery_databases, backup_databases, migrations
+        )
+        == StartupDatabaseState.READY
+    )
+    assert not migrate_registered_application_database(
+        paths,
+        "work-log",
+        migration,
+        recovery_databases,
+        backup_databases,
+        app_version="0.3.0",
+        validate_set=lambda: pytest.fail("外部移行対象版は汎用移行しません"),
+        validate_rollback_set=lambda: pytest.fail("外部移行対象版は汎用移行しません"),
+    )
+    validate_application_migration_rollback(paths, recovery_databases, backup_databases, migrations)
+
+    assert paths.work_log_db_path.read_bytes() == original
+    assert not paths.recovery_pending_path.exists()
+    assert not list(paths.backup_root.glob("automatic-*.zip"))
+
+
+def test_externally_migrated_version_passes_common_rollback_validation(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_common_v1(paths.common_db_path)
+    _create_work_log(paths.work_log_db_path, version=1)
+    migration, recovery_databases, backup_databases = _external_registries(paths)
+
+    validate_common_migration_rollback(
+        paths, recovery_databases, backup_databases, {"work-log": migration}
+    )
+    # 独自移行対象の版は、契約を登録しない場合と同じく共通 DB v1 とは共存できない
+    with pytest.raises(StartupDatabaseError, match="同時に復元できない"):
+        validate_registered_database_state(
+            paths, (), recovery_databases, backup_databases, {"work-log": migration}
+        )
+
+
+def test_externally_migrated_version_is_not_a_generic_legacy_version(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    create_common_database(paths.common_db_path)
+    _create_work_log(paths.work_log_db_path, version=1)
+    migration, recovery_databases, backup_databases = _external_registries(paths)
+
+    # 独自移行対象に宣言しない場合は、従来どおり未対応版として拒否する。
+    plain = ApplicationDatabaseMigration(
+        current_version=3,
+        supported_legacy_versions=frozenset({2}),
+        read_schema_version=_read_work_log_version,
+        validate_schema_version=_validate_work_log_version,
+        validate_against_common=_validate_work_log_common,
+        migrate=_migrate_work_log,
+    )
+    with pytest.raises(StartupDatabaseError, match="未対応"):
+        inspect_startup_databases(
+            paths,
+            None,
+            meter_requires_migration=lambda _path: False,
+            application_databases=recovery_databases,
+            application_migrations={"work-log": plain},
+        )
+    assert migration.externally_migrated_versions == frozenset({1})

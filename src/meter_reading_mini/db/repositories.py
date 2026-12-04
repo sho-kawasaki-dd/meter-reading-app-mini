@@ -67,6 +67,8 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeterMasterUsageRecord,
     MobileReadingImportResultRecord,
     MobileReadingImportTargetRecord,
+    MonthlyPlannedSlotRecord,
+    MonthlyReadingDateRecord,
     MonthlySchedule,
     MonthlyScheduleSelectorType,
     MonthParity,
@@ -101,6 +103,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     UpsertDisposition,
     UpsertOutcome,
     WeeklySchedule,
+    apply_monthly_reading_date_override,
 )
 from meter_reading_mini.core.reading_comparison import (
     ComparableReadingContent,
@@ -340,6 +343,9 @@ def _deserialize_schedule(cycle: ReadingCycle, raw: str) -> ScheduleSettings:
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValidationError(f"スケジュール履歴の JSON が不正です: {exc}") from exc
+
+
+deserialize_schedule_json = _deserialize_schedule
 
 
 def _schedule_integer(data: dict[str, Any], key: str, default: int) -> int:
@@ -999,6 +1005,31 @@ class SQLiteRepository:
         reading_cycle: ReadingCycle,
         business_date: date,
     ) -> ScheduleSettings:
+        schedule = self.get_regular_planned_reading_generation_schedule(
+            measurement_definition_id, reading_cycle, business_date
+        )
+        if reading_cycle not in (ReadingCycle.MONTHLY, ReadingCycle.EVERY_TWO_MONTHS):
+            return schedule
+        target_month = business_date.strftime("%Y-%m")
+        current = self.get_current_monthly_reading_date(measurement_definition_id, target_month)
+        if current is None or current.reading_date is None:
+            return schedule
+        # 検針時間・日付オフセット・奇偶月は登録日に有効なスケジュールを使う
+        override_schedule = (
+            schedule
+            if current.reading_date == business_date
+            else self.get_regular_planned_reading_generation_schedule(
+                measurement_definition_id, reading_cycle, current.reading_date
+            )
+        )
+        return apply_monthly_reading_date_override(override_schedule, current.reading_date)
+
+    def get_regular_planned_reading_generation_schedule(
+        self,
+        measurement_definition_id: str,
+        reading_cycle: ReadingCycle,
+        business_date: date,
+    ) -> ScheduleSettings:
         definition_schedule = self.get_measurement_definition_schedule_for_date(
             measurement_definition_id, business_date
         )
@@ -1016,7 +1047,7 @@ class SQLiteRepository:
                 "適用可能なスケジュール履歴がありません",
             )
         try:
-            return _deserialize_schedule(reading_cycle, raw_schedule)
+            schedule = _deserialize_schedule(reading_cycle, raw_schedule)
         except ValidationError as error:
             raise ScheduleHistoryResolutionError(
                 measurement_definition_id,
@@ -1028,6 +1059,148 @@ class SQLiteRepository:
                 business_date.isoformat(),
                 f"スケジュール履歴が不正です: {error}",
             ) from error
+        return schedule
+
+    def get_current_monthly_reading_date(
+        self, measurement_definition_id: str, target_month: str
+    ) -> MonthlyReadingDateRecord | None:
+        row = self._conn.execute(
+            "SELECT measurement_definition_id, target_month, revision, reading_date, "
+            "staff_id, staff_name, reason, recorded_at "
+            "FROM monthly_reading_dates "
+            "WHERE measurement_definition_id = ? AND target_month = ? "
+            "ORDER BY revision DESC LIMIT 1",
+            (measurement_definition_id, target_month),
+        ).fetchone()
+        if row is None:
+            return None
+        return MonthlyReadingDateRecord(
+            measurement_definition_id=str(row[0]),
+            target_month=str(row[1]),
+            revision=int(row[2]),
+            reading_date=_read_date(str(row[3])) if row[3] is not None else None,
+            staff_id=str(row[4]),
+            staff_name=str(row[5]),
+            reason=str(row[6]) if row[6] is not None else None,
+            recorded_at=parse_utc(str(row[7])),
+        )
+
+    def list_monthly_reading_dates(self, target_month: str) -> list[MonthlyReadingDateRecord]:
+        rows = self._conn.execute(
+            "SELECT m.measurement_definition_id, m.target_month, m.revision, m.reading_date, "
+            "m.staff_id, m.staff_name, m.reason, m.recorded_at "
+            "FROM monthly_reading_dates AS m "
+            "JOIN (SELECT measurement_definition_id, target_month, MAX(revision) AS revision "
+            "FROM monthly_reading_dates GROUP BY measurement_definition_id, target_month) AS c "
+            "ON c.measurement_definition_id = m.measurement_definition_id "
+            "AND c.target_month = m.target_month AND c.revision = m.revision "
+            "WHERE m.target_month = ? ORDER BY m.measurement_definition_id",
+            (target_month,),
+        ).fetchall()
+        return [
+            MonthlyReadingDateRecord(
+                measurement_definition_id=str(row[0]),
+                target_month=str(row[1]),
+                revision=int(row[2]),
+                reading_date=_read_date(str(row[3])) if row[3] is not None else None,
+                staff_id=str(row[4]),
+                staff_name=str(row[5]),
+                reason=str(row[6]) if row[6] is not None else None,
+                recorded_at=parse_utc(str(row[7])),
+            )
+            for row in rows
+        ]
+
+    def list_future_monthly_reading_dates(self, from_month: str) -> list[MonthlyReadingDateRecord]:
+        rows = self._conn.execute(
+            "SELECT m.measurement_definition_id, m.target_month, m.revision, m.reading_date, "
+            "m.staff_id, m.staff_name, m.reason, m.recorded_at "
+            "FROM monthly_reading_dates AS m "
+            "JOIN (SELECT measurement_definition_id, target_month, MAX(revision) AS revision "
+            "FROM monthly_reading_dates GROUP BY measurement_definition_id, target_month) AS c "
+            "ON c.measurement_definition_id = m.measurement_definition_id "
+            "AND c.target_month = m.target_month AND c.revision = m.revision "
+            "WHERE m.reading_date IS NOT NULL AND m.target_month >= ? "
+            "ORDER BY m.target_month, m.measurement_definition_id",
+            (from_month,),
+        ).fetchall()
+        return [
+            MonthlyReadingDateRecord(
+                measurement_definition_id=str(row[0]),
+                target_month=str(row[1]),
+                revision=int(row[2]),
+                reading_date=_read_date(str(row[3])) if row[3] is not None else None,
+                staff_id=str(row[4]),
+                staff_name=str(row[5]),
+                reason=str(row[6]) if row[6] is not None else None,
+                recorded_at=parse_utc(str(row[7])),
+            )
+            for row in rows
+        ]
+
+    def list_monthly_reading_date_history(
+        self, measurement_definition_id: str, target_month: str
+    ) -> list[MonthlyReadingDateRecord]:
+        rows = self._conn.execute(
+            "SELECT measurement_definition_id, target_month, revision, reading_date, "
+            "staff_id, staff_name, reason, recorded_at "
+            "FROM monthly_reading_dates "
+            "WHERE measurement_definition_id = ? AND target_month = ? "
+            "ORDER BY revision",
+            (measurement_definition_id, target_month),
+        ).fetchall()
+        return [
+            MonthlyReadingDateRecord(
+                measurement_definition_id=str(row[0]),
+                target_month=str(row[1]),
+                revision=int(row[2]),
+                reading_date=_read_date(str(row[3])) if row[3] is not None else None,
+                staff_id=str(row[4]),
+                staff_name=str(row[5]),
+                reason=str(row[6]) if row[6] is not None else None,
+                recorded_at=parse_utc(str(row[7])),
+            )
+            for row in rows
+        ]
+
+    def append_monthly_reading_date(self, record: MonthlyReadingDateRecord) -> None:
+        reading_date = record.reading_date.isoformat() if record.reading_date is not None else None
+        try:
+            self._execute(
+                "INSERT INTO monthly_reading_dates "
+                "(measurement_definition_id, target_month, revision, reading_date, "
+                "staff_id, staff_name, reason, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.measurement_definition_id,
+                    record.target_month,
+                    record.revision,
+                    reading_date,
+                    record.staff_id,
+                    record.staff_name,
+                    record.reason,
+                    utc_now_str(record.recorded_at),
+                ),
+            )
+        except sqlite3.IntegrityError as error:
+            raise ValidationError(f"月別検針日の履歴を保存できません: {error}") from error
+
+    def list_monthly_reading_date_planned_slots(
+        self, measurement_definition_id: str, target_month: str
+    ) -> list[MonthlyPlannedSlotRecord]:
+        rows = self._conn.execute(
+            "SELECT business_date, task_state FROM planned_readings "
+            "WHERE measurement_definition_id = ? AND substr(business_date, 1, 7) = ? "
+            "AND task_state != 'superseded' ORDER BY business_date",
+            (measurement_definition_id, target_month),
+        ).fetchall()
+        return [
+            MonthlyPlannedSlotRecord(
+                business_date=_read_date(str(row[0])),
+                task_state=PlannedReadingTaskState(str(row[1])),
+            )
+            for row in rows
+        ]
 
     def get_meter_id_for_planned_reading(
         self, measurement_definition_id: str, scheduled_at: datetime
@@ -1348,12 +1521,18 @@ class SQLiteRepository:
             "planned_readings",
             "reading_transactions",
             "measurement_definitions",
+            "monthly_reading_dates",
             "meter_assignments",
             "replacement_events",
             "replacement_boundaries",
             "aggregation_formula_versions",
         )
         for table_name in dependent_tables:
+            exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+            ).fetchone()
+            if exists is None:
+                continue
             row = self._conn.execute(f"SELECT EXISTS(SELECT 1 FROM {table_name})").fetchone()
             if row is None:
                 raise ValidationError(f"{table_name} の依存データを確認できません。")

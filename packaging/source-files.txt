@@ -150,6 +150,7 @@ src/meter_reading_mini/core/mobile_reading_assets/sheet.js
 src/meter_reading_mini/core/mobile_reading_import.py
 src/meter_reading_mini/core/mobile_reading_import_snapshot.py
 src/meter_reading_mini/core/mobile_reading_sheet.py
+src/meter_reading_mini/core/monthly_reading_dates.py
 src/meter_reading_mini/core/planned_reading_maintenance.py
 src/meter_reading_mini/core/previous_reading.py
 src/meter_reading_mini/core/reading_comparison.py
@@ -185,6 +186,7 @@ src/meter_reading_mini/db/schema_v3.sql
 src/meter_reading_mini/db/schema_v4.sql
 src/meter_reading_mini/db/schema_v5.sql
 src/meter_reading_mini/db/schema_v6.sql
+src/meter_reading_mini/db/schema_v7.sql
 src/meter_reading_mini/initial_migration.py
 src/meter_reading_mini/installation_guard.py
 src/meter_reading_mini/restart.py
@@ -333,6 +335,7 @@ tests/meter_reading_mini/test_mobile_reading_roundtrip.py
 tests/meter_reading_mini/test_mobile_reading_sheet.py
 tests/meter_reading_mini/test_mobile_reading_storage.py
 tests/meter_reading_mini/test_mobile_reading_storage_faults.py
+tests/meter_reading_mini/test_monthly_reading_dates.py
 tests/meter_reading_mini/test_previous_reading.py
 tests/meter_reading_mini/test_qt_charts_smoke.py
 tests/meter_reading_mini/test_reading_comparison.py

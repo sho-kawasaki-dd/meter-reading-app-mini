@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -21,15 +22,18 @@ from meter_reading_mini.core.contract_models import (
     Category,
     PowerFactorReading,
     Purpose,
+    ReadingCycle,
     ValueSchema,
     allows_negative_reading,
 )
 from meter_reading_mini.core.errors import FormulaValidationError, ValidationError
+from meter_reading_mini.core.meter_reading_sync_repositories import EveryTwoMonthsSchedule
 from meter_reading_mini.core.reading_values import validate_initial_reading, validate_reading_value
 from meter_reading_mini.core.timeutil import parse_utc
 from meter_reading_mini.db.backup import check_sqlite_integrity
 from meter_reading_mini.db.connection import read_transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, inspect_schema
+from meter_reading_mini.db.repositories import deserialize_schedule_json
 
 _DECIMAL_FIELDS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
     "measurement_definitions": (
@@ -658,15 +662,138 @@ def _check_reading_routes(conn: sqlite3.Connection, reasons: list[str]) -> None:
         )
 
 
+def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -> None:
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monthly_reading_dates'"
+    ).fetchone()
+    if table is None:
+        return
+    uuid_pattern = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+    for row in conn.execute(
+        "SELECT m.measurement_definition_id, m.target_month, m.revision, m.reading_date, "
+        "m.staff_id, m.staff_name, m.reason, m.recorded_at, d.reading_cycle "
+        "FROM monthly_reading_dates AS m "
+        "JOIN measurement_definitions AS d USING (measurement_definition_id)"
+        " ORDER BY m.measurement_definition_id, m.target_month, m.revision"
+    ):
+        (
+            definition_id,
+            target_month,
+            revision,
+            reading_date,
+            staff_id,
+            staff_name,
+            reason,
+            recorded_at,
+            cycle,
+        ) = row
+        label = f"月別検針日 {definition_id}/{target_month}/{revision}"
+        if type(revision) is not int or revision < 1:
+            reasons.append(f"{label}の版が不正です。")
+        if ReadingCycle(str(cycle)) not in (ReadingCycle.MONTHLY, ReadingCycle.EVERY_TWO_MONTHS):
+            reasons.append(f"{label}の測定定義周期が月次・隔月ではありません。")
+        if reading_date is not None:
+            try:
+                parsed_date = date.fromisoformat(str(reading_date))
+                if parsed_date.isoformat() != reading_date or str(reading_date)[0:7] != str(
+                    target_month
+                ):
+                    raise ValueError
+            except ValueError:
+                reasons.append(f"{label}の検針日が対象月内の実在する日付ではありません。")
+        if not isinstance(staff_id, str) or uuid_pattern.fullmatch(staff_id) is None:
+            reasons.append(f"{label}の担当者 UUID が不正です。")
+        if not isinstance(staff_name, str) or not staff_name.strip():
+            reasons.append(f"{label}の担当者名が空です。")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            reasons.append(f"{label}の理由が空白だけです。")
+        try:
+            parsed_recorded = parse_utc(str(recorded_at))
+            if parsed_recorded.microsecond != 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            reasons.append(f"{label}の記録日時が UTC 秒単位ではありません。")
+
+    for definition_id, target_month in conn.execute(
+        "SELECT measurement_definition_id, target_month "
+        "FROM monthly_reading_dates GROUP BY measurement_definition_id, target_month "
+        "ORDER BY measurement_definition_id, target_month"
+    ):
+        revisions = [
+            int(row[0])
+            for row in conn.execute(
+                "SELECT revision FROM monthly_reading_dates "
+                "WHERE measurement_definition_id = ? AND target_month = ? ORDER BY revision",
+                (definition_id, target_month),
+            )
+        ]
+        if revisions != list(range(1, len(revisions) + 1)):
+            reasons.append(
+                f"月別検針日の履歴版が連番ではありません: {definition_id}/{target_month}"
+            )
+
+    for definition_id, target_month, reading_date, cycle in conn.execute(
+        "SELECT m.measurement_definition_id, m.target_month, m.reading_date, d.reading_cycle "
+        "FROM monthly_reading_dates AS m "
+        "JOIN measurement_definitions AS d USING (measurement_definition_id) "
+        "JOIN (SELECT measurement_definition_id, target_month, MAX(revision) AS revision "
+        "FROM monthly_reading_dates GROUP BY measurement_definition_id, target_month) AS c "
+        "ON c.measurement_definition_id = m.measurement_definition_id "
+        "AND c.target_month = m.target_month AND c.revision = m.revision "
+        "WHERE m.reading_date IS NOT NULL"
+    ):
+        if str(cycle) != ReadingCycle.EVERY_TWO_MONTHS.value:
+            continue
+        try:
+            parsed_reading_date = date.fromisoformat(str(reading_date))
+        except ValueError:
+            continue  # 日付の不正は全履歴行の検査で報告済み
+        effective_date = parsed_reading_date
+        schedule_json_row = conn.execute(
+            "SELECT schedule_json FROM measurement_definition_schedules "
+            "WHERE measurement_definition_id = ? AND effective_from_date <= ? "
+            "ORDER BY effective_from_date DESC LIMIT 1",
+            (definition_id, effective_date.isoformat()),
+        ).fetchone()
+        if schedule_json_row is None or schedule_json_row[0] is None:
+            schedule_json_row = conn.execute(
+                "SELECT schedule_json FROM reading_cycle_schedule_defaults "
+                "WHERE reading_cycle = ? AND effective_from_date <= ? "
+                "ORDER BY effective_from_date DESC LIMIT 1",
+                (ReadingCycle.EVERY_TWO_MONTHS.value, effective_date.isoformat()),
+            ).fetchone()
+        if schedule_json_row is None:
+            reasons.append(
+                f"隔月の月別検針日のスケジュール履歴がありません: {definition_id}/{target_month}"
+            )
+            continue
+        try:
+            schedule = deserialize_schedule_json(
+                ReadingCycle.EVERY_TWO_MONTHS, str(schedule_json_row[0])
+            )
+            if isinstance(schedule, EveryTwoMonthsSchedule):
+                month_parity = "odd" if parsed_reading_date.month % 2 == 1 else "even"
+                if schedule.month_parity.value != month_parity:
+                    reasons.append(
+                        f"隔月の奇偶月と月別検針日が矛盾します: {definition_id}/{target_month}"
+                    )
+        except (TypeError, ValueError, ValidationError):
+            reasons.append(
+                f"隔月の月別検針日のスケジュール履歴が不正です: {definition_id}/{target_month}"
+            )
+
+
 def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
     """最新版へ移行した DB を変更せず、復元に必要な業務整合性を検査する。"""
 
     with read_transaction(conn):
         version_row = conn.execute("PRAGMA user_version").fetchone()
         version = int(version_row[0]) if version_row is not None else 0
-        if version != SCHEMA_VERSION:
-            return [f"業務整合性検査にはスキーマ版 {SCHEMA_VERSION} が必要です: 版 {version}"]
-        schema_reasons = inspect_schema(conn, SCHEMA_VERSION)
+        if version not in (7, SCHEMA_VERSION):
+            return [
+                f"業務整合性検査にはスキーマ版 7 または {SCHEMA_VERSION} が必要です: 版 {version}"
+            ]
+        schema_reasons = inspect_schema(conn, version)
         if schema_reasons:
             return [f"スキーマが不正です: {reason}" for reason in schema_reasons]
         sqlite_reasons = check_sqlite_integrity(conn)
@@ -681,6 +808,7 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         _check_boundaries(conn, numbers, by_key, reasons)
         _check_aggregation_formulas(conn, reasons)
         _check_reading_routes(conn, reasons)
+        _check_monthly_reading_dates(conn, reasons)
         return reasons
 
 

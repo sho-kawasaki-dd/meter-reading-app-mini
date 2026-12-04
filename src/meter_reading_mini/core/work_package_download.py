@@ -130,7 +130,7 @@ class PlannedReadingGeneratorService:
                         definition.reading_cycle,
                         current_business_date,
                     )
-                    for reading_session, day_offset in _resolve_schedule_items(
+                    for reading_session, day_offset in resolve_schedule_items(
                         definition.reading_cycle, current_business_date, schedule
                     ):
                         logical_key = (current_business_date, reading_session)
@@ -361,7 +361,7 @@ def _resolve_auto_close_through_business_date(
     return closable_through_business_date
 
 
-def _resolve_schedule_items(
+def resolve_schedule_items(
     reading_cycle: ReadingCycle,
     business_date: date,
     schedule: ScheduleSettings,

@@ -27,6 +27,7 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from building_manager_mini.paths import DATA_DIR_ENV, LEGACY_DATA_DIR_ENV, AppPaths, ensure_dirs
 from building_manager_mini.startup import register_backup_databases
 from meter_reading_mini.db.connection import connect
+from meter_reading_mini.db.migrations import SCHEMA_VERSION
 from meter_reading_mini.db.migrations import open_database as open_meter_database
 from meter_reading_mini.runtime import meter_backup_databases
 from tests.meter_reading_mini.test_initial_migration import (
@@ -743,7 +744,7 @@ def test_legacy_restore_succeeds_through_common_entry(
     if meter_only:
         assert _dump(paths.common_db_path) == original_common
     with closing(connect(paths.db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         restored_series_id = str(
             connection.execute(
                 "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"

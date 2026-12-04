@@ -21,6 +21,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
     MeasurementDefinitionScheduleRecord,
     MeasurementDefinitionScheduleRepository,
+    MonthlyReadingDateRepository,
     MonthlySchedule,
     MonthlyScheduleSelectorType,
     MonthParity,
@@ -464,6 +465,53 @@ def _deserialize_default_history(
         ) from error
 
 
+def _validate_every_two_month_overrides(
+    repository: MonthlyReadingDateRepository | None,
+    business_date: date,
+    *,
+    measurement_definition_id: str | None = None,
+) -> None:
+    """保存後の履歴で、現在業務日以降の月別検針日が隔月の奇偶月と矛盾しないか検査する。"""
+
+    if repository is None:
+        return
+    conflicts: list[str] = []
+    for record in repository.list_future_monthly_reading_dates(business_date.strftime("%Y-%m")):
+        reading_date = record.reading_date
+        if reading_date is None or reading_date < business_date:
+            continue
+        if (
+            measurement_definition_id is not None
+            and record.measurement_definition_id != measurement_definition_id
+        ):
+            continue
+        definition = repository.get_measurement_definition(record.measurement_definition_id)
+        if definition is None or definition.reading_cycle is not ReadingCycle.EVERY_TWO_MONTHS:
+            continue
+        label = f"{record.measurement_definition_id}/{record.target_month}" + (
+            "(無効な測定定義)" if not definition.is_active else ""
+        )
+        try:
+            schedule = repository.get_regular_planned_reading_generation_schedule(
+                record.measurement_definition_id, ReadingCycle.EVERY_TWO_MONTHS, reading_date
+            )
+        except ScheduleHistoryResolutionError:
+            conflicts.append(label)
+            continue
+        if not isinstance(schedule, EveryTwoMonthsSchedule):
+            continue
+        actual_parity = MonthParity.ODD if reading_date.month % 2 == 1 else MonthParity.EVEN
+        if actual_parity is not schedule.month_parity:
+            conflicts.append(label)
+    if conflicts:
+        raise ScheduleValidationError(
+            [
+                "隔月の奇偶月と月別検針日の対象月が矛盾します。"
+                "月別検針日を取消してから変更してください: " + "、".join(conflicts)
+            ]
+        )
+
+
 class ScheduleSettingsService:
     """周期別既定スケジュールを履歴管理する service。"""
 
@@ -472,12 +520,14 @@ class ScheduleSettingsService:
         repository: ReadingCycleScheduleDefaultsRepository,
         *,
         recomposition_repository: PlannedReadingRecompositionRepository,
+        monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._repository = repository
         self._recomposition_repository = recomposition_repository
+        self._monthly_reading_date_repository = monthly_reading_date_repository
         self._transaction_factory = transaction_factory
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
@@ -518,6 +568,10 @@ class ScheduleSettingsService:
                 serialize_schedule(schedule),
                 created_at=self._clock(),
             )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
+            )
             for (
                 measurement_definition_id
             ) in self._repository.list_measurement_definitions_using_cycle_default(
@@ -557,6 +611,7 @@ class MeasurementDefinitionScheduleService:
         *,
         schedule_defaults_repository: ReadingCycleScheduleDefaultsRepository,
         recomposition_repository: PlannedReadingRecompositionRepository,
+        monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
         clock: Callable[[], datetime] = utc_now,
@@ -564,6 +619,7 @@ class MeasurementDefinitionScheduleService:
         self._repository = repository
         self._schedule_defaults_repository = schedule_defaults_repository
         self._recomposition_repository = recomposition_repository
+        self._monthly_reading_date_repository = monthly_reading_date_repository
         self._transaction_factory = transaction_factory
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
@@ -625,6 +681,11 @@ class MeasurementDefinitionScheduleService:
                 effective_from_date=effective_date,
                 created_at=self._clock(),
             )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
+                measurement_definition_id=measurement_definition_id,
+            )
             superseded_count, generated_count = (
                 self._recomposition_repository.recompose_future_planned_readings(
                     measurement_definition_id,
@@ -661,6 +722,11 @@ class MeasurementDefinitionScheduleService:
                 None,
                 effective_from_date=effective_date,
                 created_at=self._clock(),
+            )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
+                measurement_definition_id=measurement_definition_id,
             )
             self._recomposition_repository.recompose_future_planned_readings(
                 measurement_definition_id, from_business_date=effective_date

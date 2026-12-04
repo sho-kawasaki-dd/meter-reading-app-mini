@@ -1333,6 +1333,69 @@ def test_legacy_copy_rejects_v7_source_without_record_or_databases(tmp_path: Pat
     assert not paths.recovery_pending_path.exists()
 
 
+def _fail_v7_to_v8(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    steps: list[tuple[int, int]] = []
+
+    def fail_at_v8(connection: sqlite3.Connection, from_version: int, to_version: int) -> None:
+        steps.append((from_version, to_version))
+        migrate_schema(connection, from_version, to_version - 1)
+        raise MigrationError("v8 への移行に失敗しました")
+
+    monkeypatch.setattr(initial_migration, "migrate_schema", fail_at_v8)
+    return steps
+
+
+def test_current_root_migration_stops_without_changes_when_v8_step_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    steps = _fail_v7_to_v8(monkeypatch)
+
+    with pytest.raises(MigrationError, match="v8"):
+        _migrate_current(paths)
+
+    assert steps == [(7, SCHEMA_VERSION)]
+    _assert_original_v6(paths)
+    assert not list(paths.backup_root.glob("initial-migration-*"))
+
+
+def test_legacy_copy_stops_without_publishing_when_v8_step_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    legacy = _legacy_database(tmp_path)
+    legacy_bytes = legacy.read_bytes()
+    _fail_v7_to_v8(monkeypatch)
+
+    with pytest.raises(MigrationError, match="v8"):
+        _migrate_legacy(paths, legacy)
+
+    assert not paths.db_path.exists()
+    assert not paths.common_db_path.exists()
+    assert not paths.recovery_pending_path.exists()
+    assert legacy.read_bytes() == legacy_bytes
+
+
+def test_legacy_restore_candidate_failure_at_v8_step_keeps_current_databases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    _create_v6_database(paths.db_path)
+    _migrate_current(paths)
+    source = tmp_path / "legacy-v8-failure.db"
+    _create_v6_database(source)
+    plan = _legacy_restore_plan(paths, source, separate=True)
+    current_before = (paths.common_db_path.read_bytes(), paths.db_path.read_bytes())
+    _fail_v7_to_v8(monkeypatch)
+
+    with pytest.raises(MigrationError, match="v8"):
+        _prepare_legacy_restore(paths, source, plan)
+
+    assert (paths.common_db_path.read_bytes(), paths.db_path.read_bytes()) == current_before
+    assert not list(paths.data_dir.glob(".legacy-restore-*"))
+
+
 def test_legacy_copy_reports_unrecoverable_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

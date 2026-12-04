@@ -45,6 +45,7 @@ APP_RESOURCES = (
             "schema_v4.sql",
             "schema_v5.sql",
             "schema_v6.sql",
+            "schema_v7.sql",
         )
     ),
     *(
