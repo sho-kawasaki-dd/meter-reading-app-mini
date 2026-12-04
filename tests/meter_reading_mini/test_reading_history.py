@@ -43,6 +43,8 @@ from meter_reading_mini.core.reading_history_contracts import (
 from meter_reading_mini.db.connection import connect, read_transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 
+from .reading_service_helpers import create_plan
+
 START = datetime(2026, 2, 1, tzinfo=UTC)
 REPLACED = datetime(2026, 2, 4, tzinfo=UTC)
 ZONE = ZoneInfo("Asia/Tokyo")
@@ -72,6 +74,11 @@ def _reading(
     state: PlannedReadingTaskState = PlannedReadingTaskState.COMPLETED,
     status: ResultStatus | None = ResultStatus.MEASURED,
     business_date: date | None = None,
+    linked_source_planned_reading_id: str | None = None,
+    linked_source_display_name: str | None = None,
+    linked_source_result_status: ResultStatus | None = None,
+    linked_source_raw_reading: Decimal | None = None,
+    linked_source_structured_payload_json: str | None = None,
 ) -> ReadingHistoryReadingRecord:
     return ReadingHistoryReadingRecord(
         planned_reading_id=id_,
@@ -96,6 +103,11 @@ def _reading(
         meter_name=meter,
         meter_serial=None,
         meter_is_active=True,
+        linked_source_planned_reading_id=linked_source_planned_reading_id,
+        linked_source_display_name=linked_source_display_name,
+        linked_source_result_status=linked_source_result_status,
+        linked_source_raw_reading=linked_source_raw_reading,
+        linked_source_structured_payload_json=linked_source_structured_payload_json,
     )
 
 
@@ -226,6 +238,59 @@ def test_baseline_mismatch_preserves_values_and_reference() -> None:
         "saved",
     )
     assert ReadingHistoryCode.BASELINE_MISMATCH in _codes(old)
+
+
+@pytest.mark.parametrize(
+    "source_changes",
+    [
+        {"linked_source_result_status": ResultStatus.SKIPPED},
+        {"linked_source_raw_reading": Decimal("121")},
+        {"linked_source_structured_payload_json": '{"phase":"lead","percent":"90"}'},
+    ],
+)
+def test_link_mismatch_is_a_warning_for_different_business_values(
+    source_changes: dict[str, object],
+) -> None:
+    reading = _reading(
+        "linked",
+        START + timedelta(days=1),
+        "old",
+        raw="120",
+        last="100",
+        usage="40",
+        linked_source_planned_reading_id="source",
+        linked_source_display_name="主定義",
+        linked_source_result_status=ResultStatus.MEASURED,
+        linked_source_raw_reading=Decimal("120"),
+        linked_source_structured_payload_json=None,
+    )
+    reading = replace(reading, **source_changes)
+
+    result = _build([reading], [], _assignments())
+
+    assert ReadingHistoryCode.LINK_MISMATCH in _codes(result.rows[0])
+    assert "主定義 [source]" in " ".join(issue.message for issue in result.rows[0].issues)
+    assert result.warning_count == 1
+
+
+def test_matching_link_business_values_are_not_a_warning() -> None:
+    reading = _reading(
+        "linked",
+        START + timedelta(days=1),
+        "old",
+        raw="120",
+        last="100",
+        usage="40",
+        linked_source_planned_reading_id="source",
+        linked_source_display_name="主定義",
+        linked_source_result_status=ResultStatus.MEASURED,
+        linked_source_raw_reading=Decimal("120.00"),
+    )
+
+    result = _build([reading], [], _assignments())
+
+    assert ReadingHistoryCode.LINK_MISMATCH not in _codes(result.rows[0])
+    assert result.warning_count == 0
 
 
 @pytest.mark.parametrize(
@@ -659,6 +724,55 @@ def test_service_queries_real_repository(
     )
     assert service.list_definitions(include_inactive=False) == ()
     assert not service.list_definitions(include_inactive=True)[0].is_active
+
+
+def test_repository_loads_link_source_values_for_history(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    sample_master: tuple[str, str],
+) -> None:
+    definition_id = sample_master[1]
+    source_id, linked_id = "history-source", "history-linked"
+    create_plan(
+        sqlite_repository,
+        source_id,
+        START,
+        meter_id=sample_master[0],
+        measurement_definition_id=definition_id,
+    )
+    create_plan(
+        sqlite_repository,
+        linked_id,
+        START + timedelta(hours=1),
+        meter_id=sample_master[0],
+        measurement_definition_id=definition_id,
+    )
+    for plan_id in (source_id, linked_id):
+        memory_conn.execute(
+            "UPDATE planned_readings SET task_state = 'completed' WHERE planned_reading_id = ?",
+            (plan_id,),
+        )
+        memory_conn.execute(
+            "INSERT INTO reading_transactions "
+            "(planned_reading_id, result_status, recorded_at, client_updated_at, raw_reading, "
+            "updated_by, signature, result_source) "
+            "VALUES (?, 'measured', '2026-02-01 00:00:00', '2026-02-01 00:00:00', "
+            "'12.0', '担当', 'signature', 'manual')",
+            (plan_id,),
+        )
+    memory_conn.execute(
+        "UPDATE reading_transactions SET linked_source_planned_reading_id = ? "
+        "WHERE planned_reading_id = ?",
+        (source_id, linked_id),
+    )
+
+    readings = sqlite_repository.list_reading_history_readings(definition_id)
+
+    linked = next(reading for reading in readings if reading.planned_reading_id == linked_id)
+    assert linked.linked_source_planned_reading_id == source_id
+    assert linked.linked_source_display_name == "試験用積算電力量"
+    assert linked.linked_source_result_status is ResultStatus.MEASURED
+    assert linked.linked_source_raw_reading == Decimal("12.0")
 
 
 def test_history_reads_one_snapshot(

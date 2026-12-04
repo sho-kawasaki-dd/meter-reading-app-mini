@@ -37,6 +37,7 @@ class ReadingHistoryCode(StrEnum):
     BASELINE_OUTSIDE_PERIOD = "HIST_BASELINE_OUTSIDE_PERIOD"
     INACTIVE_MASTER = "HIST_INACTIVE_MASTER"
     SUPERSEDED = "HIST_SUPERSEDED"
+    LINK_MISMATCH = "HIST_LINK_MISMATCH"
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +96,8 @@ class ReadingHistoryRow:
     replacement_event_id: str | None
     planned_reading_id: str | None
     issues: tuple[ReadingHistoryIssue, ...]
+    linked_source_planned_reading_id: str | None = None
+    linked_source_display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

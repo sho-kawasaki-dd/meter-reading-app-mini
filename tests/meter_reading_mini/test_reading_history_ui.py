@@ -63,6 +63,39 @@ def test_model_keeps_saved_baseline_and_explains_mismatch(qtbot: QtBot) -> None:
     assert model.data(model.index(2, 0)) == "交換（旧最終）"
 
 
+def test_model_and_csv_show_link_source_and_link_mismatch(qtbot: QtBot, tmp_path: Path) -> None:
+    reading = replace(
+        _reading(
+            "linked",
+            START + timedelta(days=1),
+            "old",
+            raw="120",
+            last="100",
+            usage="40",
+        ),
+        linked_source_planned_reading_id="source-plan",
+        linked_source_display_name="主定義",
+        linked_source_result_status=None,
+    )
+    history = _build([reading], [], _assignments())
+    model = ReadingHistoryTableModel()
+    model.set_rows(history.rows, ZONE)
+
+    assert model.data(model.index(0, HEADERS.index("連動元"))) == "主定義 [source-plan]"
+    warning = model.data(model.index(0, HEADERS.index("警告・情報")), Qt.ItemDataRole.DisplayRole)
+    assert isinstance(warning, str) and "連動元" in warning
+    tooltip = model.data(model.index(0, 0), Qt.ItemDataRole.ToolTipRole)
+    assert isinstance(tooltip, str) and "HIST_LINK_MISMATCH" in tooltip
+    assert model.data(model.index(0, 0), Qt.ItemDataRole.BackgroundRole) is not None
+
+    rows = list(
+        csv.DictReader(
+            io.StringIO(reading_history_csv(history, ZONE).removeprefix("\ufeff"), newline="")
+        )
+    )
+    assert rows[0]["連動元予定枠 ID"] == "source-plan"
+
+
 def test_csv_columns_injection_replacements_and_atomic_bom(tmp_path: Path) -> None:
     history = _mismatched_history()
     definition = replace(
@@ -118,6 +151,7 @@ def test_csv_columns_injection_replacements_and_atomic_bom(tmp_path: Path) -> No
             "交換ID",
             "予定枠ID",
             "警告・情報コード",
+            "連動元予定枠 ID",
         ]
     )
     assert [rows[0][key] for key in ("測定定義ID", "測定定義名", "場所ID", "場所名", "単位")] == [

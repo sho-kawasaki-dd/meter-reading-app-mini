@@ -54,6 +54,7 @@ _WARNING_CODES = frozenset(
         ReadingHistoryCode.ASSIGNMENT_PENDING,
         ReadingHistoryCode.REPLACEMENT_FINAL_MISSING,
         ReadingHistoryCode.REPLACEMENT_INITIAL_MISSING,
+        ReadingHistoryCode.LINK_MISMATCH,
     }
 )
 _PHASE_LABELS = {
@@ -431,6 +432,19 @@ class _HistoryBuilder:
                     ReadingHistoryCode.STATE_MISMATCH, "状態と保存値または参照が不整合です。"
                 )
             )
+        if reading.linked_source_planned_reading_id is not None and (
+            reading.result_status != reading.linked_source_result_status
+            or reading.raw_reading != reading.linked_source_raw_reading
+            or reading.structured_payload_json != reading.linked_source_structured_payload_json
+        ):
+            source_name = reading.linked_source_display_name or "主定義"
+            issues.append(
+                ReadingHistoryIssue(
+                    ReadingHistoryCode.LINK_MISMATCH,
+                    f"連動元 {source_name} "
+                    f"[{reading.linked_source_planned_reading_id}] と結果が一致しません。",
+                )
+            )
         active = self._assignments_at(reading.scheduled_at)
         assignment = (
             active[0] if len(active) == 1 and active[0].meter_id == reading.meter_id else None
@@ -522,6 +536,8 @@ class _HistoryBuilder:
             None,
             reading.planned_reading_id,
             tuple(issues),
+            reading.linked_source_planned_reading_id,
+            reading.linked_source_display_name,
         )
 
     def _invalid_reading_sign(self, value: Decimal | None) -> bool:
