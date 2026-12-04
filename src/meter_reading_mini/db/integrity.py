@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 
 from pydantic import ValidationError as PydanticValidationError
@@ -26,14 +26,22 @@ from meter_reading_mini.core.contract_models import (
     ValueSchema,
     allows_negative_reading,
 )
-from meter_reading_mini.core.errors import FormulaValidationError, ValidationError
-from meter_reading_mini.core.meter_reading_sync_repositories import EveryTwoMonthsSchedule
+from meter_reading_mini.core.errors import DomainError, FormulaValidationError, ValidationError
+from meter_reading_mini.core.meter_reading_sync_repositories import (
+    DailySchedule,
+    EveryTwoMonthsSchedule,
+)
 from meter_reading_mini.core.reading_values import validate_initial_reading, validate_reading_value
+from meter_reading_mini.core.schedule_containment import (
+    ScheduleHistory,
+    resolve_schedule_history,
+    schedule_containment_violations,
+)
 from meter_reading_mini.core.timeutil import parse_utc
 from meter_reading_mini.db.backup import check_sqlite_integrity
 from meter_reading_mini.db.connection import read_transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, inspect_schema
-from meter_reading_mini.db.repositories import deserialize_schedule_json
+from meter_reading_mini.db.repositories import SQLiteRepository, deserialize_schedule_json
 
 _DECIMAL_FIELDS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
     "measurement_definitions": (
@@ -93,6 +101,14 @@ class _Assignment:
     decimal_places: int | None
     rollover: Decimal | None
     needs_review: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _LinkInterval:
+    linked: str
+    source: str
+    start: date
+    end: date | None
 
 
 def _read_datetime(value: object, label: str, reasons: list[str]) -> datetime | None:
@@ -783,7 +799,7 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
             )
 
 
-def _check_link_history(conn: sqlite3.Connection, reasons: list[str]) -> None:
+def _check_link_history(conn: sqlite3.Connection, reasons: list[str]) -> list[_LinkInterval]:
     definitions = {
         row[0]: row[1:]
         for row in conn.execute(
@@ -824,7 +840,7 @@ def _check_link_history(conn: sqlite3.Connection, reasons: list[str]) -> None:
         if linked_def[:3] != source_def[:3]:
             reasons.append(f"{label}の場所・値形式・計算方式が一致しません。")
 
-    intervals: list[tuple[str, str, date, date | None]] = []
+    intervals: list[_LinkInterval] = []
     for linked, history in histories.items():
         for index, (start, source) in enumerate(history):
             if source is None:
@@ -832,22 +848,320 @@ def _check_link_history(conn: sqlite3.Connection, reasons: list[str]) -> None:
             if index > 0 and history[index - 1][1] is not None:
                 reasons.append(f"連動履歴 {linked}/{start} は解除せずに再設定されています。")
             end = history[index + 1][0] if index + 1 < len(history) else None
-            intervals.append((linked, source, start, end))
+            intervals.append(_LinkInterval(linked, source, start, end))
             if end is None and definitions[linked][3:5] != definitions[source][3:5]:
                 reasons.append(
                     f"未解除の連動 {linked}/{source} のカテゴリ・小数桁数が一致しません。"
                 )
 
-    for linked, source, start, end in intervals:
-        for other_linked, _, other_start, other_end in intervals:
-            if source != other_linked:
+    for interval in intervals:
+        for other in intervals:
+            if interval.source != other.linked:
                 continue
-            if (end is None or other_start < end) and (other_end is None or start < other_end):
-                reasons.append(f"連動 {linked}/{source} は連動期間が重なり１段ではありません。")
+            if (interval.end is None or other.start < interval.end) and (
+                other.end is None or interval.start < other.end
+            ):
+                reasons.append(
+                    f"連動 {interval.linked}/{interval.source} "
+                    "は連動期間が重なり１段ではありません。"
+                )
+    return intervals
 
 
-def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
-    """最新版へ移行した DB を変更せず、復元に必要な業務整合性を検査する。"""
+def _check_link_schedules(
+    conn: sqlite3.Connection, intervals: list[_LinkInterval], reasons: list[str]
+) -> dict[str, ScheduleHistory]:
+    repository = SQLiteRepository(conn)
+    histories: dict[str, ScheduleHistory] = {}
+    for interval in intervals:
+        try:
+            for definition_id in (interval.source, interval.linked):
+                if definition_id in histories:
+                    continue
+                row = conn.execute(
+                    "SELECT reading_cycle FROM measurement_definitions "
+                    "WHERE measurement_definition_id = ?",
+                    (definition_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("測定定義がありません。")
+                cycle = ReadingCycle(str(row[0]))
+                histories[definition_id] = ScheduleHistory(
+                    definition_id,
+                    cycle,
+                    tuple(repository.list_measurement_definition_schedule_history(definition_id)),
+                    tuple(repository.list_reading_cycle_schedule_defaults(cycle)),
+                )
+            violations = schedule_containment_violations(
+                histories[interval.source],
+                histories[interval.linked],
+                interval.start,
+                interval.end,
+                deserialize_schedule_json,
+            )
+            for violation in violations:
+                reasons.append(
+                    f"連動 {interval.linked}/{interval.source} のスケジュールが包含されません: "
+                    f"{violation.from_date}〜{violation.until_date or '終了なし'}"
+                )
+        except (ValueError, TypeError, DomainError) as error:
+            reasons.append(
+                f"連動 {interval.linked}/{interval.source} のスケジュールを検査できません: {error}"
+            )
+    return histories
+
+
+def _link_assignment_start_date(interval: _LinkInterval, history: ScheduleHistory) -> date:
+    boundaries = {interval.start}
+    for item in (*history.definition_history, *history.default_history):
+        if item.effective_from_date > interval.start and (
+            interval.end is None or item.effective_from_date < interval.end
+        ):
+            boundaries.add(item.effective_from_date)
+    starts = sorted(boundaries)
+    earliest = interval.start
+    for index, effective in enumerate(starts):
+        schedule = resolve_schedule_history(history, effective, deserialize_schedule_json)
+        offsets = (
+            [item.day_offset for item in schedule.reading_items]
+            if isinstance(schedule, DailySchedule)
+            else [schedule.day_offset]
+        )
+        minimum = min(offsets, default=0)
+        if minimum >= 0:
+            continue
+        last_ordinal = min(date.max.toordinal() + 1, interval.start.toordinal() - minimum)
+        if index + 1 < len(starts):
+            last_ordinal = min(last_ordinal, starts[index + 1].toordinal())
+        if interval.end is not None:
+            last_ordinal = min(last_ordinal, interval.end.toordinal())
+        ordinal = effective.toordinal()
+        while ordinal < last_ordinal:
+            day = date.fromordinal(ordinal)
+            items = SQLiteRepository.resolve_schedule_items(history.reading_cycle, day, schedule)
+            if items:
+                earliest = min(
+                    earliest,
+                    *(day + timedelta(days=offset) for _, offset in items if offset < 0),
+                )
+                break
+            ordinal += 1
+    return earliest
+
+
+def _check_link_assignments(
+    intervals: list[_LinkInterval],
+    histories: dict[str, ScheduleHistory],
+    by_definition: dict[str, list[_Assignment]],
+    business_timezone: tzinfo,
+    reasons: list[str],
+) -> None:
+    for interval in intervals:
+        history = histories.get(interval.linked)
+        if history is None:
+            reasons.append(f"連動 {interval.linked} の割当検査に必要なスケジュールがありません。")
+            continue
+        try:
+            start_day = _link_assignment_start_date(interval, history)
+            start = datetime.combine(start_day, time.min, tzinfo=business_timezone).astimezone(UTC)
+            end: datetime | None = None
+            if interval.end is not None:
+                last_day = interval.end - timedelta(days=1)
+                schedule = resolve_schedule_history(history, last_day, deserialize_schedule_json)
+                offsets = (
+                    [item.day_offset for item in schedule.reading_items]
+                    if isinstance(schedule, DailySchedule)
+                    else [schedule.day_offset]
+                )
+                end_day = interval.end + timedelta(days=max([0, *offsets]))
+                end = datetime.combine(end_day, time.min, tzinfo=business_timezone).astimezone(UTC)
+        except (ValueError, OverflowError, TypeError, DomainError) as error:
+            reasons.append(f"連動 {interval.linked} の割当境界を計算できません: {error}")
+            continue
+
+        source = by_definition.get(interval.source, [])
+        linked = by_definition.get(interval.linked, [])
+        source_initial = [
+            item
+            for item in source
+            if item.start <= start and (item.end is None or item.end > start)
+        ]
+        linked_initial = [
+            item
+            for item in linked
+            if item.start <= start and (item.end is None or item.end > start)
+        ]
+        label = f"連動 {interval.linked}/{interval.source} ({interval.start})"
+        if (
+            len(source_initial) != 1
+            or len(linked_initial) != 1
+            or (source_initial[0].meter_id, source_initial[0].end, source_initial[0].rollover)
+            != (linked_initial[0].meter_id, linked_initial[0].end, linked_initial[0].rollover)
+        ):
+            reasons.append(f"{label}の開始時点の割当が一致しません。")
+
+        def subsequent(
+            items: list[_Assignment], start_time: datetime, end_time: datetime | None
+        ) -> list[tuple[datetime, str, datetime | None, Decimal | None]]:
+            return [
+                (item.start, item.meter_id, item.end, item.rollover)
+                for item in items
+                if item.start > start_time and (end_time is None or item.start < end_time)
+            ]
+
+        if subsequent(source, start, end) != subsequent(linked, start, end):
+            reasons.append(f"{label}の連動期間中の割当履歴が一致しません。")
+
+
+def _same_link_value(
+    left: tuple[object, object, object], right: tuple[object, object, object]
+) -> bool:
+    if left[0] != right[0] or (left[1] is None) != (right[1] is None):
+        return False
+    try:
+        if left[1] is not None and Decimal(str(left[1])) != Decimal(str(right[1])):
+            return False
+        if (left[2] is None) != (right[2] is None):
+            return False
+        return left[2] is None or PowerFactorReading.model_validate_json(
+            str(left[2])
+        ) == PowerFactorReading.model_validate_json(str(right[2]))
+    except (InvalidOperation, ValueError, PydanticValidationError):
+        return False
+
+
+def _check_link_boundaries(
+    conn: sqlite3.Connection, intervals: list[_LinkInterval], reasons: list[str]
+) -> None:
+    for interval in intervals:
+        end = interval.end.isoformat() if interval.end else None
+        rows = conn.execute(
+            "SELECT measurement_definition_id, replacement_event_id, "
+            "old_final_reading, new_initial_reading FROM replacement_boundaries "
+            "WHERE measurement_definition_id IN (?, ?) AND business_date >= ? "
+            "AND (? IS NULL OR business_date < ?)",
+            (interval.source, interval.linked, interval.start.isoformat(), end, end),
+        )
+        boundaries: dict[str, dict[str, tuple[object, object]]] = {}
+        for definition_id, event_id, old, new in rows:
+            boundaries.setdefault(str(event_id), {})[str(definition_id)] = (old, new)
+        for event_id, pair in boundaries.items():
+            source = pair.get(interval.source)
+            linked = pair.get(interval.linked)
+            if (
+                source is None
+                or linked is None
+                or any(
+                    not _same_link_value(("measured", left, None), ("measured", right, None))
+                    for left, right in zip(source, linked, strict=True)
+                )
+            ):
+                reasons.append(
+                    f"連動 {interval.linked}/{interval.source} の交換境界 {event_id} "
+                    "の最終値・初期値が一致しません。"
+                )
+
+
+def _check_link_readings(
+    conn: sqlite3.Connection, intervals: list[_LinkInterval], reasons: list[str]
+) -> None:
+    by_linked: dict[str, list[_LinkInterval]] = {}
+    for interval in intervals:
+        by_linked.setdefault(interval.linked, []).append(interval)
+    for definition_id in by_linked:
+        for plan_id, day in conn.execute(
+            "SELECT planned_reading_id, business_date FROM planned_readings "
+            "WHERE measurement_definition_id = ?",
+            (definition_id,),
+        ):
+            _read_business_date(day, f"連動予定枠 {plan_id} の業務日", reasons)
+    for interval in intervals:
+        end = interval.end.isoformat() if interval.end else None
+        sources_by_slot: dict[tuple[str, str], list[tuple[object, ...]]] = {}
+        for source_row in conn.execute(
+            "SELECT p.business_date, p.reading_session, p.planned_reading_id, p.scheduled_at, "
+            "r.result_status, r.raw_reading, r.structured_payload_json "
+            "FROM planned_readings AS p "
+            "LEFT JOIN reading_transactions AS r USING (planned_reading_id) "
+            "WHERE p.measurement_definition_id = ? AND p.business_date >= ? "
+            "AND (? IS NULL OR p.business_date < ?) AND p.task_state <> 'superseded'",
+            (interval.source, interval.start.isoformat(), end, end),
+        ):
+            key = (str(source_row[0]), str(source_row[1]))
+            sources_by_slot.setdefault(key, []).append(source_row[2:])
+        rows = conn.execute(
+            "SELECT p.planned_reading_id, p.business_date, p.reading_session, p.scheduled_at, "
+            "r.result_status, r.raw_reading, r.structured_payload_json, "
+            "r.linked_source_planned_reading_id "
+            "FROM planned_readings AS p "
+            "LEFT JOIN reading_transactions AS r USING (planned_reading_id) "
+            "WHERE p.measurement_definition_id = ? AND p.business_date >= ? "
+            "AND (? IS NULL OR p.business_date < ?) AND p.task_state <> 'superseded'",
+            (interval.linked, interval.start.isoformat(), end, end),
+        )
+        for plan_id, business_date, session, scheduled, status, raw, payload, reference in rows:
+            sources = sources_by_slot.get((str(business_date), str(session)), [])
+            label = f"連動予定枠 {plan_id}"
+            if len(sources) != 1 or sources[0][1] != scheduled:
+                reasons.append(f"{label}に対応する主定義の予定枠がありません。")
+                continue
+            source_id, _, source_status, source_raw, source_payload = sources[0]
+            if (source_status is not None or status is not None) and (
+                status is None
+                or source_status is None
+                or reference != source_id
+                or not _same_link_value(
+                    (status, raw, payload), (source_status, source_raw, source_payload)
+                )
+            ):
+                reasons.append(f"{label}の結果または連動元が主定義と一致しません。")
+
+    for (
+        plan_id,
+        definition_id,
+        day_text,
+        session,
+        scheduled,
+        source_definition,
+        source_day,
+        source_session,
+        source_scheduled,
+    ) in conn.execute(
+        "SELECT p.planned_reading_id, p.measurement_definition_id, p.business_date, "
+        "p.reading_session, p.scheduled_at, source.measurement_definition_id, "
+        "source.business_date, source.reading_session, source.scheduled_at "
+        "FROM reading_transactions AS r "
+        "JOIN planned_readings AS p USING (planned_reading_id) "
+        "LEFT JOIN planned_readings AS source "
+        "ON source.planned_reading_id = r.linked_source_planned_reading_id "
+        "WHERE r.linked_source_planned_reading_id IS NOT NULL"
+    ):
+        day = _read_business_date(day_text, f"連動結果 {plan_id} の業務日", reasons)
+        if day is None:
+            continue
+        active = [
+            item
+            for item in by_linked.get(definition_id, [])
+            if item.start <= day and (item.end is None or day < item.end)
+        ]
+        if (
+            len(active) != 1
+            or source_definition != active[0].source
+            or (source_day, source_session, source_scheduled) != (day_text, session, scheduled)
+        ):
+            reasons.append(f"連動結果 {plan_id} の連動元が履歴・予定枠と一致しません。")
+
+
+def check_business_integrity(
+    conn: sqlite3.Connection,
+    *,
+    business_timezone: tzinfo | None = None,
+    defer_link_assignment_check: bool = False,
+) -> list[str]:
+    """最新版へ移行した DB を変更せず、復元に必要な業務整合性を検査する。
+
+    共通 DB と組で再検査する前の単体検査に限り、割当検査を後回しにできる。
+    """
 
     with read_transaction(conn):
         version_row = conn.execute("PRAGMA user_version").fetchone()
@@ -874,17 +1188,29 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         _check_reading_routes(conn, reasons)
         _check_monthly_reading_dates(conn, reasons)
         if version >= 9:
-            _check_link_history(conn, reasons)
-        if version >= 9 and (
-            conn.execute("SELECT 1 FROM measurement_definition_links LIMIT 1").fetchone()
-            is not None
-            or conn.execute(
-                "SELECT 1 FROM reading_transactions "
-                "WHERE linked_source_planned_reading_id IS NOT NULL LIMIT 1"
-            ).fetchone()
-            is not None
+            intervals = _check_link_history(conn, reasons)
+            histories = _check_link_schedules(conn, intervals, reasons)
+            _check_link_boundaries(conn, intervals, reasons)
+            _check_link_readings(conn, intervals, reasons)
+            if business_timezone is not None:
+                _check_link_assignments(
+                    intervals, histories, by_definition, business_timezone, reasons
+                )
+        if (
+            version >= 9
+            and (
+                conn.execute("SELECT 1 FROM measurement_definition_links LIMIT 1").fetchone()
+                is not None
+                or conn.execute(
+                    "SELECT 1 FROM reading_transactions "
+                    "WHERE linked_source_planned_reading_id IS NOT NULL LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            and business_timezone is None
+            and not defer_link_assignment_check
         ):
-            reasons.append("連動データの復元検査は未実装のため復元できません。")
+            reasons.append("連動データの復元検査には共通 DB の業務タイムゾーンが必要です。")
         return reasons
 
 

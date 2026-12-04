@@ -1839,7 +1839,7 @@ class SQLiteRepository:
             ordinal = effective.toordinal()
             while ordinal < end_ordinal and ordinal <= date.max.toordinal():
                 day = date.fromordinal(ordinal)
-                items = self._schedule_items(request.reading_cycle, day, schedule)
+                items = self.resolve_schedule_items(request.reading_cycle, day, schedule)
                 if items:
                     try:
                         earliest = min(
@@ -3532,7 +3532,7 @@ class SQLiteRepository:
                 )
 
     @staticmethod
-    def _schedule_items(
+    def resolve_schedule_items(
         cycle: ReadingCycle, business_date: date, schedule: ScheduleSettings
     ) -> tuple[tuple[ReadingSession, int], ...]:
         if isinstance(schedule, DailySchedule):
@@ -3665,7 +3665,7 @@ class SQLiteRepository:
             schedule = self.get_planned_reading_generation_schedule(
                 measurement_definition_id, reading_cycle, day
             )
-            for session, day_offset in self._schedule_items(reading_cycle, day, schedule):
+            for session, day_offset in self.resolve_schedule_items(reading_cycle, day, schedule):
                 key = day, session
                 if key in desired:
                     raise ScheduleHistoryResolutionError(

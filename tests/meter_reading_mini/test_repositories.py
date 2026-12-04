@@ -539,48 +539,53 @@ def test_schedule_item_matching_for_weekly_monthly_and_bimonthly(
 ) -> None:
     repository = SQLiteRepository(memory_conn)
     weekly = WeeklySchedule(weekday=0, reading_session=ReadingSession.SESSION_0800)
-    assert repository._schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 2), weekly) == (
+    assert repository.resolve_schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 2), weekly) == (
         (ReadingSession.SESSION_0800, 0),
     )
-    assert repository._schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 3), weekly) == ()
+    assert repository.resolve_schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 3), weekly) == ()
 
     month_end = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
         day_of_month=31,
         reading_session=ReadingSession.SESSION_0800,
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_end) == (
-        (ReadingSession.SESSION_0800, 0),
-    )
+    assert repository.resolve_schedule_items(
+        ReadingCycle.MONTHLY, date(2026, 2, 28), month_end
+    ) == ((ReadingSession.SESSION_0800, 0),)
     second_monday = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.NTH_WEEKDAY,
         nth=2,
         nth_weekday=0,
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 9), second_monday)
+    assert repository.resolve_schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 9), second_monday)
     month_edge = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.MONTH_EDGE,
         edge="last",
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_edge)
+    assert repository.resolve_schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_edge)
 
     odd_month = EveryTwoMonthsSchedule(
         selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
         month_parity=MonthParity.ODD,
         day_of_month=1,
     )
-    assert repository._schedule_items(ReadingCycle.EVERY_TWO_MONTHS, date(2026, 3, 1), odd_month)
+    assert repository.resolve_schedule_items(
+        ReadingCycle.EVERY_TWO_MONTHS, date(2026, 3, 1), odd_month
+    )
     assert (
-        repository._schedule_items(ReadingCycle.EVERY_TWO_MONTHS, date(2026, 2, 1), odd_month) == ()
+        repository.resolve_schedule_items(
+            ReadingCycle.EVERY_TWO_MONTHS, date(2026, 2, 1), odd_month
+        )
+        == ()
     )
     with pytest.raises(ValidationError, match="日付"):
-        repository._schedule_items(
+        repository.resolve_schedule_items(
             ReadingCycle.MONTHLY,
             date(2026, 2, 1),
             MonthlySchedule(selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH),
         )
     with pytest.raises(ValidationError, match="曜日"):
-        repository._schedule_items(
+        repository.resolve_schedule_items(
             ReadingCycle.MONTHLY,
             date(2026, 2, 1),
             MonthlySchedule(selector_type=MonthlyScheduleSelectorType.NTH_WEEKDAY),

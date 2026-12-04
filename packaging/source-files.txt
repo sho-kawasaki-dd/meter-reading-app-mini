@@ -164,6 +164,7 @@ src/meter_reading_mini/core/reading_signature.py
 src/meter_reading_mini/core/reading_values.py
 src/meter_reading_mini/core/reading_write_orchestration.py
 src/meter_reading_mini/core/reports.py
+src/meter_reading_mini/core/schedule_containment.py
 src/meter_reading_mini/core/schedule_settings.py
 src/meter_reading_mini/core/staff_service.py
 src/meter_reading_mini/core/startup_preparation.py

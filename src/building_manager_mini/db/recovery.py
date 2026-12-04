@@ -26,6 +26,17 @@ _OPERATION_ID = re.compile(r"[0-9a-f]{32}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def validate_registered_database_references(
+    databases: Mapping[str, RegisteredDatabase], paths: Mapping[str, Path]
+) -> None:
+    """共通 DB を含む同一候補集合について、登録済みの DB 間検査を実行する。"""
+    common = paths.get("common")
+    for identifier, path in paths.items():
+        validate = databases[identifier].validate_against_common
+        if validate is not None:
+            validate(path, common)
+
+
 class RecoveryTargetRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -383,6 +394,7 @@ def prepare_operation(
                 )
             )
 
+        validate_registered_database_references(databases, snapshots)
         automatic_backup_path: Path | None = None
         if any(existing.values()):
             legacy_only = "common" not in snapshots
@@ -485,6 +497,14 @@ def complete_operation(
             database = databases[target.database_id]
             _regular_file(database.path)
             database.validate(database.path)
+        validate_registered_database_references(
+            databases,
+            {
+                target.database_id: databases[target.database_id].path
+                for target in record.targets
+                if databases[target.database_id].path.exists()
+            },
+        )
         if record.automatic_backup_path is not None:
             _regular_file(Path(record.automatic_backup_path))
         validate_set()
@@ -602,6 +622,17 @@ def recover_pending(
             _copy_verified(Path(target.safety_path), staged[target.database_id], target)
             databases[target.database_id].validate(staged[target.database_id])
             _require_no_sidecars(staged[target.database_id])
+
+        candidate_paths = {
+            target.database_id: (
+                staged[target.database_id]
+                if target.modified
+                else databases[target.database_id].path
+            )
+            for target in record.targets
+            if target.existed
+        }
+        validate_registered_database_references(databases, candidate_paths)
 
         for target in record.targets:
             if not target.modified:

@@ -12,6 +12,7 @@ import pytest
 
 from building_manager_mini.core.backup_bundle import BackupBundleError, inspect_bundle_archive
 from building_manager_mini.db.backup_bundle import create_backup_bundle
+from building_manager_mini.db.backup_bundle_recovery import apply_prepared_bundle_restore
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
 from building_manager_mini.db.migrations import create_database
 from building_manager_mini.paths import AppPaths, ensure_dirs
@@ -22,12 +23,15 @@ from building_manager_mini.startup import (
     register_backup_databases,
     register_recovery_databases,
     validate_application_migration_rollback,
+    validate_recovery_databases,
     validate_registered_database_state,
 )
 from meter_reading_mini import initial_migration
+from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION, open_database
 from meter_reading_mini.runtime import (
     meter_backup_databases,
+    meter_recovery_databases,
     migrate_meter_backup_candidate,
     register_application,
     validate_meter_backup_against_common,
@@ -80,9 +84,13 @@ def test_meter_registration_exposes_the_current_database_only(tmp_path: Path) ->
     assert databases["meter-reading"].path == paths.db_path
 
 
-def test_link_history_staff_must_exist_in_common_database(tmp_path: Path) -> None:
-    paths = _environment(tmp_path)
+def _insert_link_history(paths: AppPaths) -> None:
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as conn:
+        conn.execute(
+            "INSERT INTO physical_meters "
+            "(meter_id, location_id, location_name, meter_name, category) "
+            "VALUES ('meter', 'l', '場所', '計器', 'water')"
+        )
         for definition_id in ("source", "linked"):
             conn.execute(
                 "INSERT INTO measurement_definitions "
@@ -93,16 +101,84 @@ def test_link_history_staff_must_exist_in_common_database(tmp_path: Path) -> Non
                 "'delta', 'daily_1x', 'operational', '2026-01-01')",
                 (definition_id,),
             )
+            conn.execute(
+                "INSERT INTO meter_assignments "
+                "(measurement_definition_id, meter_id, effective_from, multiplier) "
+                "VALUES (?, 'meter', '2025-12-31 15:00:00', '1')",
+                (definition_id,),
+            )
+            conn.execute(
+                "INSERT INTO measurement_definition_schedules VALUES (?, '2026-01-01', ?, "
+                "'2025-12-31 15:00:00')",
+                (definition_id, '{"reading_sessions":[{"reading_session":"08:00"}]}'),
+            )
         conn.execute(
             "INSERT INTO measurement_definition_links VALUES "
             "('linked', '2026-01-01', 'source', ?, '担当者', NULL, '2026-01-01 00:00:00')",
             (MISSING_STAFF_ID,),
         )
+
+
+def test_link_history_staff_must_exist_in_common_database(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    recovery = meter_recovery_databases(paths.data_dir)["meter-reading"]
+    assert recovery.validate_against_common is not None
+    with pytest.raises(ValueError, match="共通 DB がありません"):
+        recovery.validate_against_common(paths.db_path, None)
     with pytest.raises(ValueError, match="連動履歴の担当者 ID"):
         validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
     with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
         conn.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
     validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+
+
+def test_linked_database_is_restored_from_common_zip(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        common.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
+    source = tmp_path / "linked.zip"
+    _create(paths, source)
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
+        meter.execute("UPDATE measurement_definitions SET display_name = '変更後'")
+    backup_databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+    recovery_databases = register_recovery_databases(
+        paths,
+        meter_recovery_databases(paths.data_dir),
+        register_application(initialize_ui=False).database_migrations,
+    )
+    dependencies = {"meter-reading": lambda: False}
+    with prepare_restore_bundle(
+        source,
+        backup_databases,
+        paths.data_dir,
+        business_date_dependencies=dependencies,
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    ) as prepared:
+        apply_prepared_bundle_restore(
+            prepared,
+            backup_databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="e" * 32,
+            app_version="0.3.0",
+            now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=lambda source, destination: copy_database(source, destination),
+            validate_set=lambda: validate_recovery_databases(recovery_databases),
+        )
+    with closing(sqlite3.connect(paths.db_path)) as meter:
+        assert meter.execute(
+            "SELECT display_name FROM measurement_definitions "
+            "WHERE measurement_definition_id='linked'"
+        ).fetchone() == ("測定",)
+        assert meter.execute("SELECT COUNT(*) FROM measurement_definition_links").fetchone() == (1,)
 
 
 def test_zip_contains_common_and_meter_databases_at_the_current_schema(tmp_path: Path) -> None:

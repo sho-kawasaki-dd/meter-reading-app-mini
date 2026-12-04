@@ -148,6 +148,25 @@ def test_corrupt_backup_does_not_change_any_target(tmp_path: Path) -> None:
     assert _read_database(databases["new"].path) == "新規"
 
 
+def test_recovery_checks_staged_database_pair_before_replacement(tmp_path: Path) -> None:
+    pending, safety, databases, _ = _setup(tmp_path)
+    observed: list[tuple[str, str]] = []
+
+    def reject_pair(meter: Path, common: Path | None) -> None:
+        assert common is not None
+        observed.append((_read_database(meter), _read_database(common)))
+        raise ValueError("候補 DB の組が不正です")
+
+    meter = databases["meter-reading"]
+    databases["meter-reading"] = RegisteredDatabase(meter.path, meter.validate, reject_pair)
+    with pytest.raises(PendingRecoveryError):
+        recover_pending(pending, safety, databases, validate_set=lambda: None)
+    assert observed == [("検針", "共通")]
+    assert pending.exists()
+    assert _read_database(databases["common"].path) == "変更後"
+    assert _read_database(databases["meter-reading"].path) == "変更後"
+
+
 def test_interrupted_recovery_can_be_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,6 +332,47 @@ def test_prepare_and_recover_preserves_unmodified_common_database(tmp_path: Path
     assert _read_database(common) == "共通は置換しない"
     assert (backup_root / "automatic.zip").exists()
     assert list(safety.iterdir()) == []
+
+
+def test_recovery_checks_unmodified_common_before_restoring_meter(tmp_path: Path) -> None:
+    common = tmp_path / "common.db"
+    meter = tmp_path / "meter.db"
+    _create_database(common, "共通")
+    _create_database(meter, "検針")
+
+    def validate_pair(meter_path: Path, common_path: Path | None) -> None:
+        assert common_path is not None
+        if _read_database(meter_path) != "検針" or _read_database(common_path) != "共通":
+            raise ValueError("DB の組が不正です")
+
+    databases = {
+        "common": RegisteredDatabase(common, _validate_database),
+        "meter-reading": RegisteredDatabase(meter, _validate_database, validate_pair),
+    }
+    pending = tmp_path / "recovery" / "pending.json"
+    safety = tmp_path / "backups" / "safety"
+    prepare_operation(
+        pending,
+        safety,
+        databases,
+        ["meter-reading"],
+        operation_id="c" * 32,
+        operation_kind="restore_bundle",
+        copy_database=copy_database,
+        create_and_verify_backup=lambda snapshots: _create_verified_backup(
+            safety.parent, snapshots
+        ),
+    )
+    with closing(sqlite3.connect(meter)) as connection:
+        connection.execute("UPDATE item SET value = '変更後'")
+        connection.commit()
+    with closing(sqlite3.connect(common)) as connection:
+        connection.execute("UPDATE item SET value = '別の共通'")
+        connection.commit()
+    with pytest.raises(PendingRecoveryError):
+        recover_pending(pending, safety, databases, validate_set=lambda: None)
+    assert _read_database(meter) == "変更後"
+    assert pending.exists()
 
 
 def test_prepare_new_database_needs_no_automatic_backup(tmp_path: Path) -> None:

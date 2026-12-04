@@ -12,8 +12,11 @@ from building_manager_mini.paths import AppPaths
 
 @dataclass(frozen=True, slots=True)
 class RegisteredDatabase:
+    """単体検査と、必要な場合の共通 DB を含む候補集合の検査。"""
+
     path: Path
     validate: Callable[[Path], None]
+    validate_against_common: Callable[[Path, Path | None], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
