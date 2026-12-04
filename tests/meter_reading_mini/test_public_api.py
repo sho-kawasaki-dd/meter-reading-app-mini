@@ -30,6 +30,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
     MeterMasterCreateRequest,
+    MonthlyReadingDateRecord,
     PlannedReadingCreateRequest,
     ReplacementDefinitionReading,
     ReplacementUpsertRequest,
@@ -43,6 +44,7 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicApiError,
     MeterPublicApiErrorCode,
     MeterPublicInformationCode,
+    MeterPublicMissingReason,
     MeterPublicMissingReasonCode,
     MeterPublicReadingStatus,
     MeterPublicReadItem,
@@ -156,6 +158,42 @@ def test_missing_database_is_reported_without_creating_a_file(tmp_path: Path) ->
 
     assert error.value.code is MeterPublicApiErrorCode.DATABASE_NOT_FOUND
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("timezone_name", "current_time", "business_date", "is_future"),
+    [
+        ("Asia/Tokyo", datetime(2026, 2, 28, 14, 59, tzinfo=UTC), date(2026, 3, 1), True),
+        ("Asia/Tokyo", datetime(2026, 2, 28, 15, 0, tzinfo=UTC), date(2026, 3, 1), False),
+        ("America/New_York", datetime(2026, 3, 8, 4, 59, tzinfo=UTC), date(2026, 3, 8), True),
+        ("America/New_York", datetime(2026, 3, 8, 5, 0, tzinfo=UTC), date(2026, 3, 8), False),
+    ],
+)
+def test_read_values_rejects_future_business_dates_at_local_date_boundaries(
+    tmp_path: Path,
+    timezone_name: str,
+    current_time: datetime,
+    business_date: date,
+    is_future: bool,
+) -> None:
+    path = tmp_path / "meter-reading.db"
+    writer = _create_current_database(path)
+    try:
+        reader = create_reader(
+            path,
+            ZoneInfo(timezone_name),
+            lambda: current_time,
+        )
+        request = MeterPublicReadRequest(business_date, ())
+
+        if is_future:
+            with pytest.raises(MeterPublicApiError) as error:
+                reader.read_values(request)
+            assert error.value.code is MeterPublicApiErrorCode.FUTURE_BUSINESS_DATE
+        else:
+            assert reader.read_values(request).values == ()
+    finally:
+        writer.close()
 
 
 @pytest.mark.parametrize("version", [7, 8])
@@ -668,6 +706,62 @@ def test_daily_period_extreme_excludes_unmeasured_and_uncreated_days(
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
 
 
+def test_daily_period_extreme_counts_uncreated_days_after_generation_started(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    writer, _ = build_services(connection, repository)
+    connection.execute(
+        "UPDATE meter_assignments SET effective_from = '2026-01-30 15:00:00' "
+        "WHERE measurement_definition_id = ?",
+        (DEFINITION_ID,),
+    )
+    for day, raw in ((31, "10"), (1, "12")):
+        month = 1 if day == 31 else 2
+        scheduled_at = datetime(2026, month, day, 3, tzinfo=UTC)
+        planned_id = f"synthetic-extreme-{scheduled_at.date().isoformat()}"
+        create_plan(repository, planned_id, scheduled_at)
+        writer.save_manual_reading(
+            ManualReadingInput(
+                planned_id,
+                ResultStatus.MEASURED,
+                scheduled_at,
+                Decimal(raw),
+                None,
+            ),
+            staff_id=STAFF_ID,
+        )
+
+    value = (
+        _reader(tmp_path / "meter-reading.db")
+        .read_values(
+            MeterPublicReadRequest(
+                date(2026, 2, 3),
+                (
+                    MeterPublicReadItem(
+                        MeterPublicTargetType.DEFINITION,
+                        DEFINITION_ID,
+                        MeterPublicValueKind.PERIOD_MAX,
+                    ),
+                ),
+            )
+        )
+        .values[0]
+    )
+
+    assert value.value == Decimal("2")
+    assert value.excluded_day_count == 2
+    assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    assert value.missing_reasons == (
+        MeterPublicMissingReason(
+            MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED,
+            2,
+        ),
+    )
+
+
 def test_daily_period_extreme_is_not_applicable_before_generation_starts(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
     tmp_path: Path,
@@ -749,6 +843,220 @@ def test_read_values_reports_uncreated_expected_slot_but_not_unscheduled_day(
     )
     assert expected.missing_reasons[0].count == 1
     assert expected.warnings[0].code is MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN
+
+    connection.execute(
+        "UPDATE measurement_definitions SET is_active = 0 "
+        "WHERE measurement_definition_id = 'weekly-definition'"
+    )
+    inactive = api.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 9),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "weekly-definition",
+                    MeterPublicValueKind.DAY_READINGS,
+                ),
+            ),
+        )
+    ).values[0]
+    assert inactive.status is MeterPublicValueStatus.NOT_APPLICABLE
+    assert inactive.missing_reasons == ()
+    assert inactive.warnings == ()
+
+
+def test_missing_weekly_slot_is_combined_into_period_daily_and_formula_values(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    _create_weekly_definition(repository, connection)
+    api = _reader(tmp_path / "meter-reading.db")
+
+    for value_kind in (
+        MeterPublicValueKind.PERIOD_TOTAL,
+        MeterPublicValueKind.DAILY_USAGE,
+    ):
+        value = api.read_values(
+            MeterPublicReadRequest(
+                date(2026, 2, 2),
+                (
+                    MeterPublicReadItem(
+                        MeterPublicTargetType.DEFINITION,
+                        "weekly-definition",
+                        value_kind,
+                    ),
+                ),
+            )
+        ).values[0]
+        assert value.status is MeterPublicValueStatus.UNAVAILABLE
+        assert value.missing_reasons == (
+            MeterPublicMissingReason(
+                MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED,
+                1,
+            ),
+        )
+        assert value.warnings == (
+            MeterPublicWarning(MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN, 1),
+        )
+
+    formula_service = AggregationFormulaService(
+        repository,
+        repository,
+        transaction_factory=partial(transaction, connection),
+        current_business_date_provider=lambda: date(2026, 2, 5),
+        clock=lambda: datetime(2026, 2, 5, 3, tzinfo=UTC),
+        id_provider=lambda: "weekly-formula",
+    )
+    formula = formula_service.create_formula(
+        AggregationFormulaCreateInput(
+            display_name="週次検針式",
+            unit="kWh",
+            category=Category.ELECTRICITY,
+            cycle_group=AggregationCycleGroup.WEEKLY,
+            purpose=Purpose.OPERATIONAL,
+            decimal_places=2,
+            initial_version=AggregationFormulaVersionInput(
+                date(2026, 1, 1),
+                True,
+                (AggregationFormulaTerm("weekly-definition", Decimal("1"), 0),),
+            ),
+        )
+    )
+    formula_value = api.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 2),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.FORMULA,
+                    formula.formula_id,
+                    MeterPublicValueKind.PERIOD_TOTAL,
+                ),
+            ),
+        )
+    ).values[0]
+
+    assert formula_value.status is MeterPublicValueStatus.UNAVAILABLE
+    assert formula_value.missing_reasons == (
+        MeterPublicMissingReason(
+            MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED,
+            1,
+        ),
+    )
+    assert formula_value.warnings == (
+        MeterPublicWarning(MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN, 1),
+    )
+
+
+def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slots(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    with transaction(connection):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id="monthly-api-meter",
+                location_id="monthly-api-location",
+                location_name="月次場所",
+                meter_name="月次計器",
+                category=Category.ELECTRICITY,
+            )
+        )
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id="monthly-api-definition",
+                location_id="monthly-api-location",
+                display_name="月次測定",
+                category=Category.ELECTRICITY,
+                unit="kWh",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("1"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.MONTHLY,
+                purpose=Purpose.OPERATIONAL,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=(
+                    '{"selector_type":"day_of_month","day_of_month":10,'
+                    '"reading_session":"08:00","day_offset":0}'
+                ),
+                initial_meter_id="monthly-api-meter",
+            )
+        )
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                "monthly-api-definition",
+                "2026-02",
+                1,
+                date(2026, 2, 18),
+                STAFF_ID,
+                "試験担当",
+                None,
+                datetime(2026, 2, 15, tzinfo=UTC),
+            )
+        )
+        connection.execute(
+            "INSERT INTO measurement_definition_schedules "
+            "(measurement_definition_id, effective_from_date, schedule_json, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                "monthly-api-definition",
+                "2026-02-15",
+                '{"selector_type":"day_of_month","day_of_month":1,'
+                '"reading_session":"14:00","day_offset":1}',
+                "2026-02-15 00:00:00",
+            ),
+        )
+
+    api = _reader(tmp_path / "meter-reading.db")
+
+    def day_readings(target_date: date):
+        return api.read_values(
+            MeterPublicReadRequest(
+                target_date,
+                (
+                    MeterPublicReadItem(
+                        MeterPublicTargetType.DEFINITION,
+                        "monthly-api-definition",
+                        MeterPublicValueKind.DAY_READINGS,
+                    ),
+                ),
+            )
+        ).values[0]
+
+    override_day = day_readings(date(2026, 2, 18))
+    assert override_day.status is MeterPublicValueStatus.UNAVAILABLE
+    assert len(override_day.day_readings) == 1
+    assert override_day.day_readings[0].status is MeterPublicReadingStatus.NOT_GENERATED
+    assert override_day.day_readings[0].reading_session == "14:00"
+    assert override_day.day_readings[0].scheduled_at == datetime(2026, 2, 19, 5, tzinfo=UTC)
+    assert day_readings(date(2026, 2, 10)).status is MeterPublicValueStatus.NOT_APPLICABLE
+
+    with transaction(connection):
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                "monthly-api-definition",
+                "2026-02",
+                2,
+                None,
+                STAFF_ID,
+                "試験担当",
+                "取消",
+                datetime(2026, 2, 16, tzinfo=UTC),
+            )
+        )
+
+    regular_day = day_readings(date(2026, 2, 10))
+    assert regular_day.status is MeterPublicValueStatus.UNAVAILABLE
+    assert len(regular_day.day_readings) == 1
+    assert regular_day.day_readings[0].status is MeterPublicReadingStatus.NOT_GENERATED
+    assert regular_day.day_readings[0].reading_session == "08:00"
+    assert regular_day.day_readings[0].scheduled_at == datetime(2026, 2, 9, 23, tzinfo=UTC)
 
 
 def test_day_readings_preserves_power_factor_display_string(
@@ -961,6 +1269,22 @@ def test_read_values_warns_for_open_slots_after_but_not_before_cutoff(
 
     assert before_cutoff.warnings == ()
     assert after_cutoff.warnings == (
+        MeterPublicWarning(MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN, 1),
+    )
+
+    repository.upsert_setting("auto_close.cutoff_time.v1", "05:30")
+    configured_before_cutoff = (
+        _reader_at(path, datetime(2026, 2, 3, 5, 29, tzinfo=ZoneInfo("Asia/Tokyo")))
+        .read_values(request)
+        .values[0]
+    )
+    configured_at_cutoff = (
+        _reader_at(path, datetime(2026, 2, 3, 5, 30, tzinfo=ZoneInfo("Asia/Tokyo")))
+        .read_values(request)
+        .values[0]
+    )
+    assert configured_before_cutoff.warnings == ()
+    assert configured_at_cutoff.warnings == (
         MeterPublicWarning(MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN, 1),
     )
 
