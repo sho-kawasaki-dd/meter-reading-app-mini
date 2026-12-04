@@ -19,6 +19,7 @@ from meter_reading_mini.core.contract_models import (
     ValueSchema,
 )
 from meter_reading_mini.core.errors import (
+    DomainError,
     InactiveMasterError,
     InvalidTimezoneError,
     MasterInUseError,
@@ -30,6 +31,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     DailySchedule,
     EveryTwoMonthsSchedule,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeasurementDefinitionUpdateRequest,
     MeterMasterCreateRequest,
     MeterMasterUpdateRequest,
@@ -62,6 +64,49 @@ from meter_reading_mini.db.repositories import (
 )
 
 READ_AT = datetime(2026, 2, 4, 8, 0, tzinfo=UTC)
+
+
+def test_measurement_definition_link_repository_is_append_only(
+    sqlite_repository: SQLiteRepository,
+    sample_master: tuple[str, str],
+) -> None:
+    _, definition_id = sample_master
+    record = MeasurementDefinitionLinkRecord(
+        linked_definition_id=definition_id,
+        effective_from_date=date(2026, 2, 4),
+        source_definition_id=None,
+        staff_id="00000000-0000-0000-0000-000000000001",
+        staff_name="担当",
+        reason="解除",
+        recorded_at=READ_AT,
+    )
+    sqlite_repository.append_measurement_definition_link(record)
+
+    with pytest.raises(DomainError):
+        sqlite_repository.append_measurement_definition_link(replace(record, staff_name="別の担当"))
+
+    assert sqlite_repository.list_measurement_definition_link_history(definition_id) == [record]
+    assert not hasattr(sqlite_repository, "update_measurement_definition_link")
+    assert not hasattr(sqlite_repository, "delete_measurement_definition_link")
+
+
+def test_measurement_definition_link_repository_converts_constraint_errors(
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    record = MeasurementDefinitionLinkRecord(
+        linked_definition_id="missing-definition",
+        effective_from_date=date(2026, 2, 4),
+        source_definition_id=None,
+        staff_id="00000000-0000-0000-0000-000000000001",
+        staff_name="担当",
+        reason=None,
+        recorded_at=READ_AT,
+    )
+
+    with pytest.raises(DomainError) as error:
+        sqlite_repository.append_measurement_definition_link(record)
+
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
 
 
 def test_history_repository_reads_complete_timeline_and_audit(
