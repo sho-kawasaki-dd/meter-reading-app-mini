@@ -1069,8 +1069,6 @@ def _day_readings(
             for issue in row.issues:
                 if issue.code.value == "HIST_ASSIGNMENT_PENDING":
                     missing[MeterPublicMissingReasonCode.ASSIGNMENT_PENDING] += 1
-                elif issue.code.value == "HIST_NO_BASELINE":
-                    missing[MeterPublicMissingReasonCode.NO_BASELINE] += 1
             readings.append(
                 MeterPublicReading(
                     row.reading_session.value if row.reading_session else "",

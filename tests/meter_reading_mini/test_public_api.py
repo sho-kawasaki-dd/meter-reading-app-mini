@@ -1457,6 +1457,108 @@ def test_read_values_warns_for_open_slots_after_but_not_before_cutoff(
     )
 
 
+def test_weekly_values_are_imported_and_saved_through_public_api(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from work_log_mini.core.contracts import ClientMeterItemRecord, ClientRecord, StaffRecord
+    from work_log_mini.core.service import WorkLogService
+    from work_log_mini.db.connection import connect as connect_work_log
+    from work_log_mini.db.integrity import validate_database
+    from work_log_mini.db.migrations import create_database
+    from work_log_mini.db.repositories import SQLiteJournalRepository
+
+    class Common:
+        def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]:
+            return [ClientRecord("client", "建物", 0, True)]
+
+        def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+            return [StaffRecord("staff", "担当", True)]
+
+        def get_timezone(self) -> str:
+            return "Asia/Tokyo"
+
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    _create_weekly_definition(repository, connection)
+    writer, _ = build_services(connection, repository)
+    scheduled_at = datetime(2026, 2, 1, 23, tzinfo=UTC)
+    repository.create_planned_reading_if_missing(
+        PlannedReadingCreateRequest(
+            planned_reading_id="weekly-reading",
+            measurement_definition_id="weekly-definition",
+            meter_id="weekly-meter",
+            location_id="weekly-location",
+            business_date=date(2026, 2, 2),
+            release_date=date(2026, 2, 2),
+            reading_session=ReadingSession.SESSION_0800,
+            scheduled_at=scheduled_at,
+        )
+    )
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "weekly-reading", ResultStatus.MEASURED, scheduled_at, Decimal("123.45"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+    before = tuple(connection.iterdump())
+
+    def clock() -> datetime:
+        return datetime(2026, 2, 4, tzinfo=UTC)
+
+    monkeypatch.setattr("work_log_mini.core.service.utc_now", clock)
+    path = tmp_path / "work-log.db"
+    create_database(path)
+    with closing(connect_work_log(path)) as work_connection:
+        work_repository = SQLiteJournalRepository(work_connection)
+        service = WorkLogService(
+            Common(),
+            work_repository,
+            meter_reader_factory=lambda timezone: create_reader(
+                tmp_path / "meter-reading.db", timezone, clock
+            ),
+            meter_settings_repository=work_repository,
+        )
+        item = ClientMeterItemRecord(
+            "item",
+            "client",
+            _SOURCE_SERIES_ID,
+            "definition",
+            "weekly-definition",
+            "day_readings",
+            True,
+            "週次検針",
+            0,
+        )
+        service.save_client_meter_settings(
+            "client", _SOURCE_SERIES_ID, ["weekly-definition"], [item]
+        )
+        hashes: list[str] = []
+        for business_date, expected_status in (
+            (date(2026, 2, 2), "確定"),
+            (date(2026, 2, 3), "検針日以外"),
+        ):
+            journal = service.create_journal("client", business_date, "staff")
+            changes = work_connection.total_changes
+            preview = service.preview_meter_import(journal.journal_id)
+            assert work_connection.total_changes == changes
+            assert preview[0].error is None and preview[0].value is not None
+            assert preview[0].value.status.value == expected_status
+            if expected_status == "確定":
+                assert preview[0].value.day_readings[0].value == Decimal("123.45")
+            staged = service.merge_meter_import(journal.journal_id, [], preview)
+            assert work_repository.list_journal_meter_items(journal.journal_id) == []
+            saved = service.save_journal(journal.journal_id, [], "staff", staged)
+            assert saved.revision == 2 and saved.content_hash != journal.content_hash
+            hashes.append(saved.content_hash)
+            stored = work_repository.list_journal_meter_items(journal.journal_id)
+            assert json.loads(stored[0].value_json)["status"] == expected_status
+        assert hashes[0] != hashes[1]
+    validate_database(path)
+    assert tuple(connection.iterdump()) == before
+
+
 def test_show_only_reading_day_filter_and_daily_compatibility(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
     tmp_path: Path,

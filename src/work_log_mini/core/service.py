@@ -595,10 +595,24 @@ class WorkLogService:
         if item.source_series_id != source_series_id:
             return "取得元で削除・無効化 (別系統)"
         if item.target_type == MeterPublicTargetType.FORMULA:
-            return None if item.target_id in formulas else "取得元で削除・無効化"
+            formula = formulas.get(item.target_id)
+            if formula is None:
+                return "取得元で削除・無効化"
+            if (
+                item.show_on_reading_days_only
+                and formula.cycle_group is MeterPublicFormulaCycleGroup.DAILY
+            ):
+                return "日次の対象には検針日のみ表示を設定できません。"
+            return None
         definition = definitions.get(item.target_id)
         if definition is None or not definition.is_active:
             return "取得元で削除・無効化"
+        if item.show_on_reading_days_only and definition.reading_cycle in {
+            MeterPublicReadingCycle.DAILY_1X,
+            MeterPublicReadingCycle.DAILY_2X,
+            MeterPublicReadingCycle.DAILY_3X,
+        }:
+            return "日次の対象には検針日のみ表示を設定できません。"
         if item.value_kind in (MeterPublicValueKind.PERIOD_TOTAL, MeterPublicValueKind.DAILY_USAGE):
             valid = (
                 definition.calculation_method is MeterPublicCalculationMethod.DELTA

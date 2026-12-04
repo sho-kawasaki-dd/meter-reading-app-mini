@@ -72,7 +72,7 @@ from work_log_mini.ui.meter_settings_dialog import (
     MeterItemEditorDialog,
     MeterSettingsDialog,
 )
-from work_log_mini.ui.work_log_page import WorkLogPage
+from work_log_mini.ui.work_log_page import WorkLogPage, _MeterImportDialog
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 SERIES_ID = "00000000-0000-4000-8000-000000000002"
@@ -507,6 +507,47 @@ def test_import_preview_rejects_future_dates_and_inactive_clients(
         inactive.preview_meter_import(journal.journal_id)
 
 
+@pytest.mark.parametrize("target_type", ["definition", "formula"])
+def test_import_preview_rejects_daily_target_with_reading_day_filter(
+    meter_service, monkeypatch: pytest.MonkeyPatch, target_type: str
+) -> None:
+    connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    target_id = DAILY_ID if target_type == "definition" else FORMULA_ID
+    item = _item(target_id, target_type, "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    connection.execute(
+        "UPDATE client_meter_items SET show_on_reading_days_only = 1 WHERE item_id = ?",
+        (item.item_id,),
+    )
+
+    class DailyReader(_Reader):
+        def list_catalog(self) -> MeterPublicCatalog:
+            catalog = super().list_catalog()
+            return replace(
+                catalog,
+                formulas=(
+                    replace(catalog.formulas[0], cycle_group=MeterPublicFormulaCycleGroup.DAILY),
+                ),
+            )
+
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            pytest.fail("選択できない日次項目を読み取ってはいけません。")
+
+    daily = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: DailyReader(),
+        meter_settings_repository=repository,
+    )
+    preview = daily.preview_meter_import(journal.journal_id)
+    assert preview[0].value is None
+    assert preview[0].error and "日次" in preview[0].error
+
+
 def test_import_preview_reports_missing_source_and_another_series(
     meter_service, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -903,23 +944,51 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
     page.close()
 
 
+def test_meter_import_preview_disables_unavailable_items(meter_service, qapp) -> None:
+    _connection, _repository, service = meter_service
+    valid = _import_candidate(_item(DAILY_ID, "definition", "daily_usage", 0), "0")
+    invalid = MeterImportPreviewItem(
+        _item(WEEKLY_ID, "definition", "daily_usage", 1),
+        None,
+        None,
+        None,
+        "未許可の測定定義",
+    )
+    page = WorkLogPage(service)
+    dialog = _MeterImportDialog(service, (valid, invalid), page)
+    assert "未許可" in dialog.items.item(1).text()
+    assert not dialog.items.item(1).flags() & Qt.ItemFlag.ItemIsEnabled
+    assert dialog.selected_items() == (valid,)
+    dialog.close()
+    page.close()
+
+
 def test_meter_import_ui_is_read_only_for_inactive_client(
     meter_service, monkeypatch: pytest.MonkeyPatch, qapp
 ) -> None:
-    _connection, repository, service = meter_service
+    connection, repository, service = meter_service
     monkeypatch.setattr(
         "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 1, tzinfo=UTC)
     )
-    service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "1")])
+    service.save_journal(journal.journal_id, [], "staff", staged)
     inactive_service = WorkLogService(
         _Common(active=False), repository, meter_settings_repository=repository
     )
     page = WorkLogPage(inactive_service)
+    page.business_date_edit.setDate(QDate(2026, 4, 1))
+    page._open_selected_date()
+    assert page.meter_list.count() == 1
     assert not page.meter_import_button.isEnabled()
     assert not page.meter_remove_button.isEnabled()
     page._import_meter()
+    page.meter_list.setCurrentRow(0)
     page._remove_meter_item()
     assert not page.has_unsaved_changes()
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (1,)
     page.close()
 
 
