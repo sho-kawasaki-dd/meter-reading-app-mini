@@ -5,7 +5,9 @@ import stat
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -19,12 +21,19 @@ from building_manager_mini.core.application_contracts import (
     open_registered_screen,
     shutdown_registered_application,
 )
+from building_manager_mini.core.timeutil import utc_now
 from building_manager_mini.db.migrations import open_database_readonly
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.settings import load_ui_settings, set_application_settings
 from building_manager_mini.ui.application_host import confirm_leave_application
-from work_log_mini.core.contracts import ClientRecord, CommonSettingsReader, StaffRecord
+from meter_reading_mini.public_api import create_reader
+from work_log_mini.core.contracts import (
+    ClientRecord,
+    CommonSettingsReader,
+    MeterCatalogReader,
+    StaffRecord,
+)
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.integrity import (
@@ -47,6 +56,10 @@ from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.ui.work_log_page import WorkLogPage
 
 _APPLICATION_ID = "work-log"
+
+
+def _create_page(service: WorkLogService) -> QWidget:
+    return WorkLogPage(service, meter_settings_service=service)
 
 
 class _CommonSettingsAdapter(CommonSettingsReader):
@@ -153,7 +166,10 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
 class WorkLogRuntimeDependencies:
     common_database_opener: Callable[[Path], sqlite3.Connection] = open_database_readonly
     work_log_database_opener: Callable[[Path], sqlite3.Connection] = open_database
-    page_factory: Callable[[WorkLogService], QWidget] = WorkLogPage
+    page_factory: Callable[[WorkLogService], QWidget] = _create_page
+    meter_reader_factory: Callable[[Path, ZoneInfo, Callable[[], datetime]], MeterCatalogReader] = (
+        create_reader
+    )
 
 
 class WorkLogRuntime(ApplicationRuntime):
@@ -210,9 +226,14 @@ class WorkLogRuntime(ApplicationRuntime):
                     values,
                 )
 
+            journal_repository = SQLiteJournalRepository(work_log)
             service = WorkLogService(
                 _CommonSettingsAdapter(common_repository),
-                SQLiteJournalRepository(work_log),
+                journal_repository,
+                meter_reader_factory=lambda timezone: self.dependencies.meter_reader_factory(
+                    self.paths.db_path, timezone, utc_now
+                ),
+                meter_settings_repository=journal_repository,
                 last_saved_staff_id=(saved_staff_id if isinstance(saved_staff_id, str) else None),
                 save_last_staff_id=lambda staff_id: save_staff_selection(
                     "last_saved_staff_id", staff_id

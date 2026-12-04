@@ -59,10 +59,20 @@ def test_work_log_layers_do_not_import_qt_meter_or_common_implementation() -> No
         for path in _python_files(WORK_LOG / layer):
             imports = _imports(path)
             assert not any(name == "PySide6" or name.startswith("PySide6.") for name in imports)
-            assert not any(
-                name == "meter_reading_mini" or name.startswith("meter_reading_mini.")
-                for name in imports
-            )
+            if layer == "db":
+                assert not any(
+                    name == "meter_reading_mini" or name.startswith("meter_reading_mini.")
+                    for name in imports
+                )
+            else:
+                assert not any(
+                    name == "meter_reading_mini"
+                    or (
+                        name.startswith("meter_reading_mini.")
+                        and name != METER_PUBLIC_API_CONTRACTS_MODULE
+                    )
+                    for name in imports
+                )
     for path in _python_files(WORK_LOG / "core"):
         assert not any(
             name.startswith("building_manager_mini.db")
