@@ -64,6 +64,16 @@ class VirtualRecalculationError(DomainError):
         self.replacement_event_id = replacement_event_id
 
 
+class VirtualLinkedReadingError(DomainError):
+    def __init__(
+        self, planned_reading_id: str, measurement_definition_id: str, original_error: DomainError
+    ) -> None:
+        super().__init__(str(original_error))
+        self.planned_reading_id = planned_reading_id
+        self.measurement_definition_id = measurement_definition_id
+        self.original_error = original_error
+
+
 @dataclass(frozen=True, slots=True)
 class VirtualReadingHistorySnapshot:
     """採用・間接再計算された結果と交換境界の最終状態。"""
@@ -173,6 +183,27 @@ class VirtualReadingHistory:
 
 
 class _VirtualReadingWriter(ReadingWriteOrchestrationService):
+    def calculate_reading(self, request: ReadingUpsertRequest) -> CalculatedReading:
+        try:
+            return super().calculate_reading(request)
+        except DomainError as exc:
+            if request.linked_source_planned_reading_id is None:
+                raise
+            raise VirtualLinkedReadingError(
+                request.planned_reading_id, request.measurement_definition_id, exc
+            ) from exc
+
+    def _upsert_calculated_reading(self, calculated: CalculatedReading) -> UpsertOutcome:
+        try:
+            return super()._upsert_calculated_reading(calculated)
+        except DomainError as exc:
+            request = calculated.request
+            if request.linked_source_planned_reading_id is None:
+                raise
+            raise VirtualLinkedReadingError(
+                request.planned_reading_id, request.measurement_definition_id, exc
+            ) from exc
+
     def upsert_calculated_reading(self, calculated: CalculatedReading) -> UpsertOutcome:
         return self.upsert_calculated_reading_with_links(calculated)
 

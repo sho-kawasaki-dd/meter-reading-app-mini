@@ -22,6 +22,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingRecord,
     PlannedReadingTaskQueryRepository,
     PlannedReadingTaskState,
+    ReadingLinkRepository,
     ReadingRouteRepository,
     ReadingRouteTargetRecord,
     ReplacementBoundaryLookupRepository,
@@ -37,6 +38,7 @@ from meter_reading_mini.core.mobile_reading import (
     render_sheet_html,
 )
 from meter_reading_mini.core.previous_reading import describe_initial_previous_reading
+from meter_reading_mini.core.reading_link import resolve_source_planned_reading
 from meter_reading_mini.core.reading_route import calculate_reading_route_order
 from meter_reading_mini.core.timeutil import utc_now, utc_now_str
 from meter_reading_mini.core.timezone_settings import DEFAULT_APP_TIMEZONE
@@ -110,6 +112,7 @@ class MobileReadingSheetService:
         boundary_repository: ReplacementBoundaryLookupRepository,
         reading_route_repository: ReadingRouteRepository,
         transaction_factory: Callable[[], AbstractContextManager[object]],
+        link_repository: ReadingLinkRepository | None = None,
         timezone_provider: Callable[[], tzinfo] | None = None,
         clock: Callable[[], datetime] = utc_now,
         sheet_id_factory: Callable[[], str] = _new_sheet_id,
@@ -122,6 +125,7 @@ class MobileReadingSheetService:
         self._assignment_repository = assignment_repository
         self._boundary_repository = boundary_repository
         self._reading_route_repository = reading_route_repository
+        self._link_repository = link_repository
         self._transaction_factory = transaction_factory
         self._timezone_provider = timezone_provider or (lambda: DEFAULT_APP_TIMEZONE)
         self._clock = clock
@@ -145,14 +149,47 @@ class MobileReadingSheetService:
         with self._transaction_factory():
             self._planned_reading_generator.ensure_generated_through(target_business_date)
             self._planned_reading_lifecycle_service.reconcile_before_download()
-            slots = [
-                slot
-                for slot in self._task_repository.list_planned_reading_tasks_for_sheet(
-                    target_business_date, SHEET_TASK_STATES
+            all_slots = self._task_repository.list_planned_reading_tasks_for_sheet(
+                target_business_date, (*SHEET_TASK_STATES, PlannedReadingTaskState.COMPLETED)
+            )
+            by_id = {slot.planned_reading_id: slot for slot in all_slots}
+            sources: dict[str, str] = {}
+            for slot in all_slots:
+                if self._link_repository is None:
+                    sources[slot.planned_reading_id] = slot.planned_reading_id
+                    continue
+                source = resolve_source_planned_reading(
+                    self._link_repository,
+                    PlannedReadingRecord(
+                        planned_reading_id=slot.planned_reading_id,
+                        measurement_definition_id=slot.measurement_definition_id,
+                        meter_id=slot.meter_id,
+                        scheduled_at=slot.scheduled_at,
+                        business_date=slot.business_date,
+                        reading_session=slot.reading_session,
+                    ),
                 )
-                if _matches_filter(slot, sheet_filter)
-            ]
-            sheet_body = self._build_sheet_body(slots, business_timezone) if slots else None
+                if source.planned_reading_id not in by_id:
+                    raise ValidationError(
+                        f"シートに必要な連動元の予定枠がありません: {source.planned_reading_id}"
+                    )
+                sources[slot.planned_reading_id] = source.planned_reading_id
+            selected = {
+                sources[slot.planned_reading_id]
+                for slot in all_slots
+                if slot.task_state in SHEET_TASK_STATES and _matches_filter(slot, sheet_filter)
+            }
+            slots = [slot for slot in all_slots if slot.planned_reading_id in selected]
+            linked = {
+                source_id: [
+                    slot
+                    for slot in all_slots
+                    if sources[slot.planned_reading_id] == source_id
+                    and slot.planned_reading_id != source_id
+                ]
+                for source_id in selected
+            }
+            sheet_body = self._build_sheet_body(slots, linked, business_timezone) if slots else None
         if sheet_body is None:
             raise EmptySheetError(target_business_date)
 
@@ -176,13 +213,17 @@ class MobileReadingSheetService:
         )
 
     def _build_sheet_body(
-        self, slots: Sequence[SheetPlannedReadingRecord], business_timezone: tzinfo
+        self,
+        slots: Sequence[SheetPlannedReadingRecord],
+        linked: Mapping[str, Sequence[SheetPlannedReadingRecord]],
+        business_timezone: tzinfo,
     ) -> dict[str, object]:
-        meters = self._master_repository.list_sheet_meters({slot.meter_id for slot in slots})
+        all_slots = [*slots, *(slot for group in linked.values() for slot in group)]
+        meters = self._master_repository.list_sheet_meters({slot.meter_id for slot in all_slots})
         definitions = self._master_repository.list_sheet_measurement_definitions(
-            {slot.measurement_definition_id for slot in slots}
+            {slot.measurement_definition_id for slot in all_slots}
         )
-        _require_masters(slots, meters, definitions)
+        _require_masters(all_slots, meters, definitions)
         definitions_by_id = {
             definition.measurement_definition_id: definition for definition in definitions
         }
@@ -215,9 +256,39 @@ class MobileReadingSheetService:
                 for definition in definitions
             ],
             "slots": [
-                self._slot_json(
-                    slot, definitions_by_id[slot.measurement_definition_id], business_timezone
-                )
+                {
+                    **self._slot_json(
+                        slot, definitions_by_id[slot.measurement_definition_id], business_timezone
+                    ),
+                    **(
+                        {
+                            "linked_slots": [
+                                {
+                                    **self._slot_json(
+                                        item,
+                                        definitions_by_id[item.measurement_definition_id],
+                                        business_timezone,
+                                    ),
+                                    "display_name": definitions_by_id[
+                                        item.measurement_definition_id
+                                    ].display_name,
+                                    "purpose": definitions_by_id[
+                                        item.measurement_definition_id
+                                    ].purpose.value,
+                                    "unit": definitions_by_id[item.measurement_definition_id].unit,
+                                    "warning_threshold": _decimal_json(
+                                        definitions_by_id[
+                                            item.measurement_definition_id
+                                        ].warning_threshold
+                                    ),
+                                }
+                                for item in linked[slot.planned_reading_id]
+                            ]
+                        }
+                        if linked[slot.planned_reading_id]
+                        else {}
+                    ),
+                }
                 for slot in slots
             ],
         }

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
+from playwright.sync_api import expect
 from PySide6.QtCore import QDate
 from PySide6.QtWidgets import QMessageBox
 from pytestqt.qtbot import QtBot
@@ -24,6 +26,8 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
 )
+from meter_reading_mini.core.mobile_reading import MobileReadingResult, parse_mobile_reading_result
+from meter_reading_mini.core.mobile_reading_import import MobileReadingWarningCode
 from meter_reading_mini.core.previous_reading import PreviousReadingSource
 from meter_reading_mini.core.reading_preview import ManualReadingPreview
 from meter_reading_mini.db.connection import transaction
@@ -34,17 +38,24 @@ from meter_reading_mini.ui.dialogs.measurement_definition_link_dialog import (
     MeasurementDefinitionLinkDialog,
 )
 from meter_reading_mini.ui.dialogs.meter_replacement_dialog import MeterReplacementDialog
+from meter_reading_mini.ui.models.mobile_reading_preview_model import (
+    MobileReadingPreviewTableModel,
+    preview_summary_text,
+)
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentCorrectionPage
 
-from .conftest import build_test_staff_repository
+from .conftest import SheetBrowser, build_test_staff_repository
+from .mobile_draft_helpers import export_draft, import_text, reload_and_wait, wait_saved
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
     METER_ID,
+    SHEET_ID,
     STAFF_ID,
     build_services,
     create_plan,
+    mobile_submission,
 )
 
 NOW = datetime(2026, 2, 5, 0, 0, tzinfo=UTC)
@@ -111,6 +122,102 @@ def _linked_services(
         connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
     )
     return connection, repository, services
+
+
+def test_linked_sheet_monthly_filter_roundtrip(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    sheet_browser: SheetBrowser,
+) -> None:
+    connection, _repository, services = _linked_services(file_database_repository)
+    services.measurement_definitions.set_initial_reading(DEFINITION_ID, Decimal("10"))
+    services.measurement_definitions.set_initial_reading(LINKED_ID, Decimal("20"))
+    daily = services.mobile_reading_sheet.create_sheet(date(2026, 2, 4), cycle_groups=["daily"])
+    daily_page = sheet_browser.open_html(daily.html, name="daily.html")
+    daily_page.locator('.tab[data-tab="all"]').click()
+    expect(
+        daily_page.locator('.card[data-slot-id="link-source-plan"] .card-linked')
+    ).to_contain_text("月次 (請求)")
+    sheet = services.mobile_reading_sheet.create_sheet(date(2026, 2, 4), cycle_groups=["monthly"])
+    assert sheet.slot_count == 1
+    page = sheet_browser.open_html(sheet.html)
+    page.locator('.tab[data-tab="all"]').click()
+    card = page.locator('.card[data-slot-id="link-source-plan"]')
+    expect(page.locator(".card")).to_have_count(1)
+    expect(card.locator(".card-linked")).to_contain_text("月次 (請求)")
+    card.locator(".raw").fill("60")
+    expect(card).to_have_attribute("data-usage", "100")
+    linked = card.locator('.linked-usage[data-linked-slot-id="link-linked-plan"]')
+    expect(linked).to_contain_text("参考使用量: 120 m3")
+    expect(linked).to_contain_text("警告閾値")
+    card.locator(".confirm").click()
+    expect(page.locator('.tab[data-tab="all"]')).to_contain_text("(1/1)")
+    card.locator(".next").click()
+    expect(card.locator(".next-message")).to_contain_text("未入力の枠はありません")
+    page.locator(".unentered-toggle").check()
+    expect(card).to_be_hidden()
+    page.locator(".unentered-toggle").uncheck()
+    wait_saved(page)
+    draft = export_draft(page)
+    reload_and_wait(page)
+    assert export_draft(page) == draft
+    card.locator(".raw").fill("65")
+    import_text(page, json.dumps(draft, ensure_ascii=False))
+    page.locator("#draft-confirm-import").click()
+    expect(card.locator(".raw")).to_have_value("60")
+    wait_saved(page)
+    page.evaluate(
+        """() => Object.defineProperty(navigator, "clipboard", {
+          configurable: true, value: { writeText: () => Promise.reject(new Error("unavailable")) }
+        })"""
+    )
+    page.locator("#result-copy").click()
+    result = parse_mobile_reading_result(page.locator("#result-export-text").input_value())
+    assert [entry.planned_reading_id for entry in result.entries] == ["link-source-plan"]
+    preview = services.mobile_reading_import.preview(result)
+    assert preview.summary.linked_copies == 1
+    assert MobileReadingWarningCode.CYCLE_GROUP_MISMATCH not in {
+        warning.code for warning in preview.rows[0].warnings
+    }
+    assert preview.rows[0].linked_rows[0].final.result is not None
+    assert preview.rows[0].linked_rows[0].final.result.usage_delta == Decimal("120")
+    model = MobileReadingPreviewTableModel()
+    model.set_preview(preview, timezone=services.timezone_provider())
+    assert model.rowCount() == 2
+    assert model.index(1, 0).data() == "link-linked-plan"
+    assert model.index(1, 6).data() == "連動"
+    warning_text = model.index(1, 12).data()
+    assert isinstance(warning_text, str) and "警告閾値" in warning_text
+    assert "連動の書き写し 1 件" in preview_summary_text(preview)
+    services.mobile_reading_import.commit(result, preview, staff_id=STAFF_ID)
+    duplicate = services.mobile_reading_import.preview(result)
+    assert duplicate.summary.duplicate == 1
+    assert MobileReadingWarningCode.CYCLE_GROUP_MISMATCH not in {
+        warning.code for warning in duplicate.rows[0].warnings
+    }
+    assert connection.execute(
+        "SELECT planned_reading_id, raw_reading FROM reading_transactions "
+        "WHERE planned_reading_id IN ('link-source-plan', 'link-linked-plan') "
+        "ORDER BY planned_reading_id"
+    ).fetchall() == [("link-linked-plan", "60"), ("link-source-plan", "60")]
+
+
+def test_linked_input_preview_displays_source_and_copy(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    _connection, _repository, services = _linked_services(file_database_repository)
+    result = MobileReadingResult(
+        sheet_id=SHEET_ID, entries=(mobile_submission("link-linked-plan", "30"),)
+    )
+    preview = services.mobile_reading_import.preview(result)
+    model = MobileReadingPreviewTableModel()
+    model.set_preview(preview, timezone=services.timezone_provider())
+    assert model.rowCount() == 2
+    assert model.index(0, 0).data() == "link-source-plan"
+    assert model.index(1, 0).data() == "link-linked-plan"
+    assert model.index(1, 6).data() == "連動"
+    text = model.index(0, 12).data()
+    assert isinstance(text, str) and "主定義へ置き換え" in text
+    services.mobile_reading_import.commit(result, preview, staff_id=STAFF_ID)
 
 
 def test_link_dialog_filters_candidates_previews_and_invalidates(

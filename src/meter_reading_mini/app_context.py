@@ -322,6 +322,7 @@ def create_app_context(
             boundary_repository=repository,
             reading_route_repository=repository,
             transaction_factory=transaction_factory,
+            link_repository=repository,
             timezone_provider=resolved_timezone_provider,
             clock=clock,
         ),

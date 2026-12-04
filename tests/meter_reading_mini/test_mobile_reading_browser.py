@@ -51,6 +51,32 @@ def open_all_tab(sheet_browser: SheetBrowser, html: str) -> Page:
     return page
 
 
+@pytest.mark.parametrize(
+    "schema,method", [("decimal_string", "raw_only"), ("power_factor_percent_phase", "delta")]
+)
+def test_linked_raw_only_and_power_factor_hide_reference_usage(
+    sheet_browser: SheetBrowser, schema: str, method: str
+) -> None:
+    source = slot("source", "source-definition", "meter")
+    linked = slot("linked", "linked-definition", "meter", cycle="monthly", multiplier="2")
+    linked.update(display_name="請求", purpose="billing")
+    source["linked_slots"] = [linked]
+    definitions = [
+        definition("source-definition", value_schema=schema, calculation_method=method),
+        definition("linked-definition", value_schema=schema, calculation_method=method),
+    ]
+    page = open_all_tab(sheet_browser, sheet_html([source], definitions, [meter("meter")]))
+    target = card(page, "source")
+    expect(target.locator(".card-linked")).to_contain_text("月次 (請求)")
+    if schema == "decimal_string":
+        target.locator(".raw").fill("10")
+    else:
+        target.locator(".pf-percent").fill("90")
+        target.locator(".pf-phase").select_option("lag")
+    expect(target.locator(".usage:visible")).to_have_count(0)
+    expect(target.locator(".linked-usage")).to_have_count(0)
+
+
 def tab_labels(page: Page) -> list[str]:
     return [text.strip() for text in page.locator(".tab").all_text_contents()]
 

@@ -563,6 +563,7 @@ def _build_sheet_service(
         boundary_repository=repository,
         reading_route_repository=repository,
         transaction_factory=transaction_factory,
+        link_repository=repository,
         timezone_provider=lambda: business_timezone,
         clock=lambda: now,
         sheet_id_factory=lambda: SHEET_ID,

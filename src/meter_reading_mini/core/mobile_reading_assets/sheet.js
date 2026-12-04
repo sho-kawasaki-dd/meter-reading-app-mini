@@ -17,6 +17,7 @@
     monthly: "月次",
     every_two_months: "隔月",
   };
+  var PURPOSE_LABELS = { operational: "運用", billing: "請求", audit: "監査" };
   var ALL_TAB = "all";
   var UNSET_LOCATION = "__unset__";
   var PF_SCHEMA = "power_factor_percent_phase";
@@ -355,7 +356,7 @@
 
   // ---- 参考使用量 ----
 
-  function calculateUsage(slot, previous) {
+  function calculateUsage(slot, previous, validationSlot) {
     var result = { text: null, warnings: [], notes: [], unavailable: null };
     var definition = slot.definition;
     var raw = parseDecimal(slot.state.raw.trim());
@@ -364,7 +365,7 @@
       definition.calculation_method === "raw_only" ||
       slot.state.result_status !== "measured" ||
       !raw ||
-      !validateSlot(slot).complete
+      !validateSlot(validationSlot || slot).complete
     ) {
       return result;
     }
@@ -597,6 +598,15 @@
       )
     );
     head.appendChild(element("span", "card-cycle", CYCLE_LABELS[slot.base.reading_cycle]));
+    (slot.base.linked_slots || []).forEach(function (linked) {
+      head.appendChild(
+        element(
+          "span",
+          "card-linked",
+          "連動: " + CYCLE_LABELS[linked.reading_cycle] + " (" + PURPOSE_LABELS[linked.purpose] + ")"
+        )
+      );
+    });
     ui.stateBadge = element("span", "card-state");
     head.appendChild(ui.stateBadge);
     card.appendChild(head);
@@ -680,6 +690,8 @@
 
     ui.usage = element("p", "usage");
     card.appendChild(ui.usage);
+    ui.linkedUsage = element("div", "linked-usages");
+    card.appendChild(ui.linkedUsage);
     ui.messages = element("ul", "messages");
     card.appendChild(ui.messages);
 
@@ -859,11 +871,44 @@
     }
 
     ui.messages.textContent = "";
+    ui.linkedUsage.textContent = "";
     usage.warnings.forEach(function (message) {
       ui.messages.appendChild(element("li", "warning", message));
     });
     usage.notes.forEach(function (message) {
       ui.messages.appendChild(element("li", "info", message));
+    });
+    (slot.base.linked_slots || []).forEach(function (base) {
+      var definition = definitions[base.measurement_definition_id];
+      if (definition.value_schema === PF_SCHEMA || definition.calculation_method === "raw_only") {
+        return;
+      }
+      var linkedSlot = { base: base, definition: definition, state: state };
+      var previous = { kind: base.previous_source, reading: base.initial_last_reading };
+      var linkedUsage = calculateUsage(linkedSlot, previous, slot);
+      var box = element("div", "linked-usage");
+      box.setAttribute("data-linked-slot-id", base.planned_reading_id);
+      box.appendChild(element("p", "previous", base.display_name + " / " + previousText(linkedSlot, previous)));
+      if (measured) {
+        box.appendChild(
+          element(
+            "p",
+            "usage",
+            "参考使用量: " +
+              (linkedUsage.text === null ? linkedUsage.unavailable || "—" : linkedUsage.text + " " + definition.unit)
+          )
+        );
+      }
+      linkedUsage.warnings.forEach(function (message) {
+        box.appendChild(element("p", "warning", message));
+      });
+      linkedUsage.notes.forEach(function (message) {
+        box.appendChild(element("p", "info", message));
+      });
+      ui.linkedUsage.appendChild(box);
+      if (linkedUsage.warnings.length) {
+        usage.warnings.push.apply(usage.warnings, linkedUsage.warnings);
+      }
     });
 
     ui.confirm.textContent = state.confirmed ? "確認を解除" : "確認";
