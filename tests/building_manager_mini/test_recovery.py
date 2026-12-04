@@ -167,6 +167,43 @@ def test_recovery_checks_staged_database_pair_before_replacement(tmp_path: Path)
     assert _read_database(databases["meter-reading"].path) == "変更後"
 
 
+def test_prepare_operation_rejects_inconsistent_safety_snapshot_pair(tmp_path: Path) -> None:
+    common = tmp_path / "common.db"
+    meter = tmp_path / "meter.db"
+    _create_database(common, "共通")
+    _create_database(meter, "検針")
+    observed: list[tuple[Path, Path]] = []
+
+    def reject_pair(meter_path: Path, common_path: Path | None) -> None:
+        assert common_path is not None
+        observed.append((meter_path, common_path))
+        assert meter_path != meter and common_path != common
+        assert (_read_database(meter_path), _read_database(common_path)) == ("検針", "共通")
+        raise ValueError("保全 DB の組が不正です")
+
+    databases = {
+        "common": RegisteredDatabase(common, _validate_database),
+        "meter-reading": RegisteredDatabase(meter, _validate_database, reject_pair),
+    }
+    pending = tmp_path / "recovery" / "pending.json"
+    safety = tmp_path / "backups" / "safety"
+    with pytest.raises(PendingRecoveryError, match="保全を準備できません"):
+        prepare_operation(
+            pending,
+            safety,
+            databases,
+            ["meter-reading"],
+            operation_id="d" * 32,
+            operation_kind="restore_bundle",
+            copy_database=copy_database,
+            create_and_verify_backup=lambda _: pytest.fail("不正な組で自動保全してはいけない"),
+        )
+    assert len(observed) == 1
+    assert not pending.exists()
+    assert _read_database(common) == "共通"
+    assert _read_database(meter) == "検針"
+
+
 def test_interrupted_recovery_can_be_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -31,11 +31,16 @@ from meter_reading_mini.core.contract_models import (
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     DailySchedule,
+    EveryTwoMonthsSchedule,
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
     MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
+    MonthlySchedule,
+    MonthlyScheduleSelectorType,
+    MonthParity,
     ScheduleItem,
+    WeeklySchedule,
 )
 from meter_reading_mini.core.schedule_settings import serialize_schedule
 from meter_reading_mini.db.backup import copy_database
@@ -132,6 +137,16 @@ def test_link_repository_is_append_only_and_restore_fails_closed(
             "計算方式",
         ),
         (
+            "UPDATE measurement_definitions SET location_id = 'other-location' "
+            "WHERE measurement_definition_id = 'linked'",
+            "場所・値形式・計算方式",
+        ),
+        (
+            "UPDATE measurement_definitions SET value_schema = 'power_factor_percent_phase' "
+            "WHERE measurement_definition_id = 'linked'",
+            "場所・値形式・計算方式",
+        ),
+        (
             "UPDATE measurement_definitions SET category = 'gas' "
             "WHERE measurement_definition_id = 'linked'",
             "カテゴリ",
@@ -165,6 +180,30 @@ def test_link_history_integrity_rejects_invalid_data(
     )
     conn.execute(statement)
     assert any(expected in reason for reason in check_business_integrity(conn))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE measurement_definition_links SET staff_id = 'invalid'",
+        "UPDATE measurement_definition_links SET staff_name = '  '",
+        "UPDATE measurement_definition_links SET reason = '  '",
+        "UPDATE measurement_definition_links SET source_definition_id = linked_definition_id",
+    ],
+)
+def test_link_history_integrity_rejects_corrupted_check_values(
+    linked_reading_database: sqlite3.Connection, statement: str
+) -> None:
+    conn = linked_reading_database
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    try:
+        conn.execute(statement)
+    finally:
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+    assert any(
+        "SQLite 整合性検査に失敗" in reason and "measurement_definition_links" in reason
+        for reason in check_business_integrity(conn, business_timezone=UTC)
+    )
 
 
 def test_link_history_rejects_overlapping_chains_and_direct_reassignment(
@@ -211,6 +250,78 @@ def test_link_history_rejects_overlapping_chains_and_direct_reassignment(
     )
     reasons = check_business_integrity(conn)
     assert not any("１段ではありません" in reason or "カテゴリ" in reason for reason in reasons)
+
+
+def test_link_history_allows_relink_and_non_overlapping_chain(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    for linked, effective, source in (
+        ("linked", "2026-02-05", None),
+        (DEFINITION_ID, "2026-02-05", "linked"),
+        (DEFINITION_ID, "2026-02-06", None),
+        ("linked", "2026-02-06", DEFINITION_ID),
+    ):
+        conn.execute(
+            "INSERT INTO measurement_definition_links VALUES (?, ?, ?, ?, '担当者', NULL, ?)",
+            (linked, effective, source, STAFF_ID, "2026-02-04 04:00:00"),
+        )
+    reasons = check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo"))
+    assert not any(
+        "解除せずに再設定" in reason or "１段ではありません" in reason for reason in reasons
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_cycle", "linked_cycle", "linked_schedule"),
+    [
+        ("daily_2x", "weekly", WeeklySchedule(2, ReadingSession.SESSION_0800)),
+        (
+            "daily_3x",
+            "monthly",
+            MonthlySchedule(MonthlyScheduleSelectorType.DAY_OF_MONTH, day_of_month=4),
+        ),
+        (
+            "daily_2x",
+            "every_two_months",
+            EveryTwoMonthsSchedule(
+                MonthlyScheduleSelectorType.DAY_OF_MONTH, MonthParity.EVEN, day_of_month=4
+            ),
+        ),
+    ],
+)
+def test_link_integrity_accepts_supported_cycle_combinations(
+    linked_reading_database: sqlite3.Connection,
+    source_cycle: str,
+    linked_cycle: str,
+    linked_schedule: WeeklySchedule | MonthlySchedule | EveryTwoMonthsSchedule,
+) -> None:
+    conn = linked_reading_database
+    sessions = [ReadingSession.SESSION_0800, ReadingSession.SESSION_1400]
+    if source_cycle == "daily_3x":
+        sessions.append(ReadingSession.SESSION_2200)
+    conn.execute(
+        "UPDATE measurement_definitions SET reading_cycle = ? WHERE measurement_definition_id = ?",
+        (source_cycle, DEFINITION_ID),
+    )
+    conn.execute(
+        "UPDATE measurement_definitions SET reading_cycle = ? "
+        "WHERE measurement_definition_id = 'linked'",
+        (linked_cycle,),
+    )
+    for definition_id, schedule in (
+        (
+            DEFINITION_ID,
+            serialize_schedule(DailySchedule(tuple(ScheduleItem(s) for s in sessions))),
+        ),
+        ("linked", serialize_schedule(linked_schedule)),
+    ):
+        conn.execute(
+            "UPDATE measurement_definition_schedules SET schedule_json = ? "
+            "WHERE measurement_definition_id = ?",
+            (schedule, definition_id),
+        )
+    assert check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo")) == []
 
 
 @pytest.fixture
@@ -346,6 +457,107 @@ def test_link_reading_integrity_rejects_mismatch(
     assert any(expected in reason for reason in check_business_integrity(linked_reading_database))
 
 
+@pytest.mark.parametrize(
+    "invalid_reference", ["other-definition", "other-day", "other-session", "other-time"]
+)
+def test_link_reading_rejects_wrong_source_reference(
+    linked_reading_database: sqlite3.Connection, invalid_reference: str
+) -> None:
+    conn = linked_reading_database
+    if invalid_reference == "other-definition":
+        definition_id = "linked"
+        scheduled = _at(4)
+    elif invalid_reference == "other-day":
+        definition_id = DEFINITION_ID
+        scheduled = datetime(2026, 2, 5, 4, tzinfo=UTC)
+    else:
+        definition_id = DEFINITION_ID
+        scheduled = _at(5) if invalid_reference == "other-time" else _at(4)
+    create_plan(
+        SQLiteRepository(conn), "wrong-source", scheduled, measurement_definition_id=definition_id
+    )
+    if invalid_reference == "other-session":
+        conn.execute(
+            "UPDATE planned_readings SET reading_session = '14:00' "
+            "WHERE planned_reading_id = 'wrong-source'"
+        )
+    conn.execute(
+        "UPDATE reading_transactions SET linked_source_planned_reading_id = 'wrong-source' "
+        "WHERE planned_reading_id = 'linked-plan'"
+    )
+    reasons = check_business_integrity(conn, business_timezone=UTC)
+    assert any("連動元が履歴・予定枠と一致しません" in reason for reason in reasons)
+
+
+def test_link_reference_is_rejected_outside_link_interval(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    conn.execute("UPDATE measurement_definition_links SET effective_from_date = '2026-02-05'")
+    reasons = check_business_integrity(conn, business_timezone=UTC)
+    assert any("連動元が履歴・予定枠と一致しません" in reason for reason in reasons)
+
+
+@pytest.mark.parametrize("state", ["skipped", "unreachable", "meter_fault"])
+def test_link_readings_accept_equal_non_measured_results(
+    linked_reading_database: sqlite3.Connection, state: str
+) -> None:
+    conn = linked_reading_database
+    conn.execute(
+        "UPDATE reading_transactions SET result_status = ?, raw_reading = NULL, "
+        "last_reading = NULL, usage_delta = NULL",
+        (state,),
+    )
+    assert check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo")) == []
+    conn.execute(
+        "UPDATE reading_transactions SET result_status = 'skipped' "
+        "WHERE planned_reading_id = 'linked-plan'"
+    )
+    if state != "skipped":
+        assert any(
+            "結果または連動元" in reason
+            for reason in check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo"))
+        )
+
+
+@pytest.mark.parametrize("superseded", ["source-plan", "linked-plan"])
+def test_link_reading_ignores_superseded_slots(
+    linked_reading_database: sqlite3.Connection, superseded: str
+) -> None:
+    conn = linked_reading_database
+    conn.execute(
+        "UPDATE planned_readings SET task_state = 'superseded' WHERE planned_reading_id = ?",
+        (superseded,),
+    )
+    reasons = check_business_integrity(conn, business_timezone=UTC)
+    if superseded == "source-plan":
+        assert any("対応する主定義の予定枠がありません" in reason for reason in reasons)
+    else:
+        assert not any("連動予定枠 linked-plan" in reason for reason in reasons)
+
+
+def test_link_reading_rejects_ambiguous_source_slots(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    create_plan(SQLiteRepository(linked_reading_database), "second-source", _at(5))
+    reasons = check_business_integrity(linked_reading_database, business_timezone=UTC)
+    assert any("対応する主定義の予定枠がありません" in reason for reason in reasons)
+
+
+def test_link_reading_rejects_different_result_status(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    conn.execute(
+        "UPDATE reading_transactions SET result_status = 'skipped', raw_reading = NULL, "
+        "last_reading = NULL, usage_delta = NULL WHERE planned_reading_id = 'linked-plan'"
+    )
+    assert any(
+        "結果または連動元" in reason
+        for reason in check_business_integrity(conn, business_timezone=UTC)
+    )
+
+
 def test_link_schedule_integrity_checks_future_history(
     linked_reading_database: sqlite3.Connection,
 ) -> None:
@@ -414,6 +626,49 @@ def test_link_assignment_start_accounts_for_negative_day_offset(
     assert any(
         "開始時点の割当が一致しません" in reason
         for reason in check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo"))
+    )
+
+
+def test_link_assignment_start_follows_weekly_schedule_history(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    conn.execute(
+        "UPDATE measurement_definitions SET reading_cycle = 'weekly' "
+        "WHERE measurement_definition_id = 'linked'"
+    )
+    conn.execute(
+        "UPDATE measurement_definition_schedules SET schedule_json = ? "
+        "WHERE measurement_definition_id = ?",
+        (
+            serialize_schedule(DailySchedule((ScheduleItem(ReadingSession.SESSION_0800, -3),))),
+            DEFINITION_ID,
+        ),
+    )
+    conn.execute(
+        "UPDATE measurement_definition_schedules SET schedule_json = ? "
+        "WHERE measurement_definition_id = 'linked'",
+        (serialize_schedule(WeeklySchedule(0, ReadingSession.SESSION_0800, -3)),),
+    )
+    conn.execute(
+        "UPDATE meter_assignments SET effective_from = '2026-02-03 12:00:00' "
+        "WHERE measurement_definition_id = 'linked'"
+    )
+    assert not any(
+        "開始時点の割当が一致しません" in reason
+        for reason in check_business_integrity(conn, business_timezone=UTC)
+    )
+    conn.execute(
+        "INSERT INTO measurement_definition_schedules VALUES ('linked', ?, ?, ?)",
+        (
+            "2026-02-05",
+            serialize_schedule(WeeklySchedule(4, ReadingSession.SESSION_0800, -3)),
+            "2026-02-04 04:00:00",
+        ),
+    )
+    assert any(
+        "開始時点の割当が一致しません" in reason
+        for reason in check_business_integrity(conn, business_timezone=UTC)
     )
 
 
@@ -503,7 +758,55 @@ def test_link_assignment_checks_later_changes_only_during_link(
     assert any("連動期間中の割当履歴が一致しません" in reason for reason in reasons)
 
 
-def test_link_reading_rejects_missing_result_and_reference_outside_interval(
+def test_link_assignment_accepts_matching_subsequent_assignments(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    conn.execute("UPDATE meter_assignments SET effective_to = '2026-02-05 00:00:00'")
+    for definition_id in (DEFINITION_ID, "linked"):
+        conn.execute(
+            "INSERT INTO meter_assignments "
+            "(measurement_definition_id, meter_id, effective_from, multiplier, rollover_value) "
+            "VALUES (?, ?, '2026-02-05 00:00:00', '1', '1000')",
+            (definition_id, METER_ID),
+        )
+    assert check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo")) == []
+
+
+def test_link_assignment_end_accounts_for_positive_day_offset(
+    linked_reading_database: sqlite3.Connection,
+) -> None:
+    conn = linked_reading_database
+    schedule = serialize_schedule(DailySchedule((ScheduleItem(ReadingSession.SESSION_0800, 1),)))
+    conn.execute("UPDATE measurement_definition_schedules SET schedule_json = ?", (schedule,))
+    conn.execute(
+        "INSERT INTO measurement_definition_links VALUES "
+        "('linked', '2026-02-06', NULL, ?, '担当者', NULL, '2026-02-04 04:00:00')",
+        (STAFF_ID,),
+    )
+    conn.execute("UPDATE meter_assignments SET effective_to = '2026-02-06 12:00:00'")
+    for definition_id, rollover in ((DEFINITION_ID, "1000"), ("linked", "2000")):
+        conn.execute(
+            "INSERT INTO meter_assignments "
+            "(measurement_definition_id, meter_id, effective_from, multiplier, rollover_value) "
+            "VALUES (?, ?, '2026-02-06 12:00:00', '1', ?)",
+            (definition_id, METER_ID, rollover),
+        )
+    reasons = check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo"))
+    assert any("連動期間中の割当履歴が一致しません" in reason for reason in reasons)
+    conn.execute(
+        "UPDATE meter_assignments SET effective_to = '2026-02-06 15:00:00' "
+        "WHERE effective_to = '2026-02-06 12:00:00'"
+    )
+    conn.execute(
+        "UPDATE meter_assignments SET effective_from = '2026-02-06 15:00:00' "
+        "WHERE effective_from = '2026-02-06 12:00:00'"
+    )
+    reasons = check_business_integrity(conn, business_timezone=ZoneInfo("Asia/Tokyo"))
+    assert not any("連動期間中の割当履歴が一致しません" in reason for reason in reasons)
+
+
+def test_link_reading_rejects_missing_result_and_reverse_reference(
     linked_reading_database: sqlite3.Connection,
 ) -> None:
     conn = linked_reading_database
@@ -694,10 +997,37 @@ def test_link_boundaries_require_matching_values_and_both_definitions(
         "最終値・初期値が一致しません" in reason for reason in check_business_integrity(conn)
     )
     conn.execute(
-        "UPDATE replacement_boundaries SET new_initial_reading = '6' "
+        "UPDATE replacement_boundaries SET new_initial_reading = '5.0', "
+        "old_final_reading = '120.00' "
+        "WHERE measurement_definition_id = 'linked'"
+    )
+    assert not any(
+        "最終値・初期値が一致しません" in reason for reason in check_business_integrity(conn)
+    )
+    for column, value in (("new_initial_reading", "6"), ("old_final_reading", "121")):
+        conn.execute(
+            f"UPDATE replacement_boundaries SET {column} = ? "
+            "WHERE measurement_definition_id = 'linked'",
+            (value,),
+        )
+        assert any(
+            "最終値・初期値が一致しません" in reason for reason in check_business_integrity(conn)
+        )
+        conn.execute(
+            f"UPDATE replacement_boundaries SET {column} = "
+            f"(SELECT {column} FROM replacement_boundaries WHERE measurement_definition_id = ?) "
+            "WHERE measurement_definition_id = 'linked'",
+            (DEFINITION_ID,),
+        )
+    conn.execute(
+        "UPDATE replacement_boundaries SET new_initial_reading = NULL "
         "WHERE measurement_definition_id = 'linked'"
     )
     assert any(
+        "最終値・初期値が一致しません" in reason for reason in check_business_integrity(conn)
+    )
+    conn.execute("UPDATE measurement_definition_links SET effective_from_date = '2026-02-05'")
+    assert not any(
         "最終値・初期値が一致しません" in reason for reason in check_business_integrity(conn)
     )
 
@@ -732,6 +1062,10 @@ def test_restore_rejects_source_reference_without_link_history(
     )
     reasons = check_business_integrity(conn)
     assert any("共通 DB の業務タイムゾーンが必要" in reason for reason in reasons)
+    assert any(
+        "連動元が履歴・予定枠と一致しません" in reason
+        for reason in check_business_integrity(conn, business_timezone=UTC)
+    )
 
 
 def test_legacy_location_name_conflict_is_a_warning_not_a_restore_blocker(

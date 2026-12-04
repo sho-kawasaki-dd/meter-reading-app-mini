@@ -133,6 +133,21 @@ def test_link_history_staff_must_exist_in_common_database(tmp_path: Path) -> Non
     validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
 
 
+def test_recovery_database_validation_checks_link_history_against_common(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    databases = register_recovery_databases(
+        paths,
+        meter_recovery_databases(paths.data_dir),
+        register_application(initialize_ui=False).database_migrations,
+    )
+    with pytest.raises(ValueError, match="連動履歴の担当者 ID"):
+        validate_recovery_databases(databases)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        conn.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
+    validate_recovery_databases(databases)
+
+
 def test_linked_database_is_restored_from_common_zip(tmp_path: Path) -> None:
     paths = _environment(tmp_path)
     _insert_link_history(paths)

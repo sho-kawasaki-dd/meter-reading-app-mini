@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -153,6 +154,33 @@ def test_schedule_containment_distinguishes_day_offsets_and_requires_history() -
         schedule_containment_violations(source, linked, date(2025, 12, 31))
     with pytest.raises(ValueError, match="終了日"):
         schedule_containment_violations(source, linked, start, start)
+
+
+def test_schedule_containment_rejects_wrong_history_and_invalid_future_schedule() -> None:
+    start = date(2026, 1, 1)
+    change = date(2026, 1, 10)
+    daily = serialize_schedule(DailySchedule((ScheduleItem(ReadingSession.SESSION_0800),)))
+    record = MeasurementDefinitionScheduleRecord("source", start, daily, _FIXED_CLOCK)
+    source = ScheduleHistory("source", ReadingCycle.DAILY_1X, (record,), ())
+    linked = ScheduleHistory(
+        "linked",
+        ReadingCycle.DAILY_1X,
+        (replace(record, measurement_definition_id="linked"),),
+        (),
+    )
+    with pytest.raises(ValueError, match="別の測定定義または周期"):
+        schedule_containment_violations(
+            replace(
+                source, definition_history=(replace(record, measurement_definition_id="other"),)
+            ),
+            linked,
+            start,
+        )
+    invalid_future = replace(record, effective_from_date=change, schedule_json="{}")
+    with pytest.raises(ScheduleHistoryResolutionError, match="スケジュール履歴が不正"):
+        schedule_containment_violations(
+            replace(source, definition_history=(record, invalid_future)), linked, start
+        )
 
 
 def _transaction_factory(conn: sqlite3.Connection):
