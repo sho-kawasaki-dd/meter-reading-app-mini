@@ -35,6 +35,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
     MeasurementDefinitionLinkRecord,
+    MeterAssignmentRecord,
     MeterMasterCreateRequest,
 )
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
@@ -191,6 +192,18 @@ def _state(conn: sqlite3.Connection) -> tuple[list[tuple], ...]:
             "replacement_boundaries",
         )
     )
+
+
+def _deny_commit(
+    action: int,
+    first_argument: str | None,
+    _second_argument: str | None,
+    _database: str | None,
+    _trigger: str | None,
+) -> int:
+    if action == sqlite3.SQLITE_TRANSACTION and first_argument == "COMMIT":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
 
 
 def test_condition_correction_accepts_negative_raw_only_reading(
@@ -450,6 +463,7 @@ def test_correction_rejects_initial_reading_even_without_measurements(
 
 def test_rollover_correction_applies_to_linked_assignment_group(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn, repository = file_database_repository
     writer, _ = build_services(conn, repository)
@@ -508,6 +522,33 @@ def test_rollover_correction_applies_to_linked_assignment_group(
         for _, proposed in preview.group_updates
     } == {DEFINITION_ID: Decimal("1000"), linked_id: Decimal("1000")}
 
+    before = _state(conn)
+    original_update = repository.update_assignment_calculation
+    update_count = 0
+
+    def fail_after_second_update(assignment: MeterAssignmentRecord) -> None:
+        nonlocal update_count
+        original_update(assignment)
+        update_count += 1
+        if update_count == 2:
+            raise RuntimeError("linked assignment update failed")
+
+    monkeypatch.setattr(repository, "update_assignment_calculation", fail_after_second_update)
+    with pytest.raises(RuntimeError, match="linked assignment update failed"):
+        service.correct_assignment(request, expected_preview=preview)
+    assert _state(conn) == before
+    monkeypatch.setattr(repository, "update_assignment_calculation", original_update)
+
+    service = _service(conn, repository, link_service=link_service)
+    conn.set_authorizer(_deny_commit)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            service.correct_assignment(request, expected_preview=preview)
+    finally:
+        conn.set_authorizer(None)
+    assert _state(conn) == before
+
+    service = _service(conn, repository, link_service=link_service)
     service.correct_assignment(request, expected_preview=preview)
     assert {
         item.measurement_definition_id: item.rollover_value
