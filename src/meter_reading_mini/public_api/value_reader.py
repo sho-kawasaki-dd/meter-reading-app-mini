@@ -40,6 +40,7 @@ from meter_reading_mini.core.timezone_settings import build_scheduled_at, normal
 from meter_reading_mini.core.work_package_download import (
     MissingPlannedReadingLogicalSlot,
     missing_planned_reading_logical_slots,
+    planned_reading_logical_slots_for_date,
     resolve_auto_close_through_business_date,
 )
 from meter_reading_mini.db.connection import read_transaction
@@ -369,6 +370,7 @@ def _read_item_value(
             item,
             business_date,
             formula,
+            definitions,
             repository,
             history,
             expected,
@@ -583,6 +585,7 @@ def _is_reading_day(
     item: MeterPublicReadItem,
     business_date: date,
     formula: AggregationFormulaRecord | None,
+    definitions: dict[str, MeasurementDefinitionRecord],
     repository: SQLiteRepository,
     history: ReadingHistoryService,
     expected: dict[str, tuple[_ExpectedReading, ...]],
@@ -601,6 +604,23 @@ def _is_reading_day(
         definition_ids = tuple(term.measurement_definition_id for term in current_version.terms)
 
     for definition_id in definition_ids:
+        definition = definitions.get(definition_id)
+        if (
+            definition is not None
+            and definition.is_active
+            and definition.reading_cycle is not None
+            and definition.generation_start_date is not None
+            and definition.generation_start_date <= business_date
+        ):
+            schedule = repository.get_planned_reading_generation_schedule(
+                definition_id,
+                definition.reading_cycle,
+                business_date,
+            )
+            if planned_reading_logical_slots_for_date(
+                business_date, definition.reading_cycle, schedule
+            ):
+                return True
         if any(
             slot.logical_slot.business_date == business_date
             for slot in expected.get(definition_id, ())

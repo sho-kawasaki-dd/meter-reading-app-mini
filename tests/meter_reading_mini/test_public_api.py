@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
+from importlib.resources import files
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,7 +37,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ReplacementUpsertRequest,
 )
 from meter_reading_mini.db.connection import connect, transaction
-from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema
+from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, migrate_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.public_api import create_reader
 from meter_reading_mini.public_api.contracts import (
@@ -77,6 +78,17 @@ def _create_current_database(path: Path) -> sqlite3.Connection:
         (_SOURCE_SERIES_ID,),
     )
     return connection
+
+
+def _create_v8_origin_database(path: Path) -> tuple[sqlite3.Connection, SQLiteRepository]:
+    connection = connect(path)
+    create_schema(
+        connection,
+        files("meter_reading_mini.db").joinpath("schema_v8.sql").read_text(encoding="utf-8"),
+        version=8,
+    )
+    _insert_series_id(connection)
+    return connection, SQLiteRepository(connection)
 
 
 def _reader(path: Path):
@@ -949,12 +961,30 @@ def test_missing_weekly_slot_is_combined_into_period_daily_and_formula_values(
     )
 
 
+@pytest.mark.parametrize(
+    ("reading_cycle", "schedule_json"),
+    [
+        (
+            ReadingCycle.MONTHLY,
+            '{"selector_type":"day_of_month","day_of_month":10,'
+            '"reading_session":"08:00","day_offset":0}',
+        ),
+        (
+            ReadingCycle.EVERY_TWO_MONTHS,
+            '{"selector_type":"day_of_month","month_parity":"even","day_of_month":10,'
+            '"reading_session":"08:00","day_offset":0}',
+        ),
+    ],
+)
 def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slots(
-    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
     tmp_path: Path,
+    request: pytest.FixtureRequest,
+    reading_cycle: ReadingCycle,
+    schedule_json: str,
 ) -> None:
-    connection, repository = file_database_repository
-    _insert_series_id(connection)
+    path = tmp_path / "meter-reading.db"
+    connection, repository = _create_v8_origin_database(path)
+    request.addfinalizer(connection.close)
     with transaction(connection):
         repository.create_meter_master(
             MeterMasterCreateRequest(
@@ -978,13 +1008,10 @@ def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slot
                 warning_threshold=None,
                 rollover_value=None,
                 calculation_method=CalculationMethod.DELTA,
-                reading_cycle=ReadingCycle.MONTHLY,
+                reading_cycle=reading_cycle,
                 purpose=Purpose.OPERATIONAL,
                 generation_start_date=date(2026, 2, 1),
-                initial_schedule_json=(
-                    '{"selector_type":"day_of_month","day_of_month":10,'
-                    '"reading_session":"08:00","day_offset":0}'
-                ),
+                initial_schedule_json=schedule_json,
                 initial_meter_id="monthly-api-meter",
             )
         )
@@ -1007,13 +1034,18 @@ def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slot
             (
                 "monthly-api-definition",
                 "2026-02-15",
-                '{"selector_type":"day_of_month","day_of_month":1,'
+                '{"selector_type":"day_of_month","month_parity":"even","day_of_month":1,'
                 '"reading_session":"14:00","day_offset":1}',
                 "2026-02-15 00:00:00",
             ),
         )
 
-    api = _reader(tmp_path / "meter-reading.db")
+    migrate_schema(connection, 8, SCHEMA_VERSION)
+    assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    monthly_date = repository.get_current_monthly_reading_date("monthly-api-definition", "2026-02")
+    assert monthly_date is not None
+    assert monthly_date.reading_date == date(2026, 2, 18)
+    api = _reader(path)
 
     def day_readings(target_date: date):
         return api.read_values(
@@ -1024,6 +1056,7 @@ def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slot
                         MeterPublicTargetType.DEFINITION,
                         "monthly-api-definition",
                         MeterPublicValueKind.DAY_READINGS,
+                        show_only_on_reading_days=True,
                     ),
                 ),
             )
@@ -1035,7 +1068,7 @@ def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slot
     assert override_day.day_readings[0].status is MeterPublicReadingStatus.NOT_GENERATED
     assert override_day.day_readings[0].reading_session == "14:00"
     assert override_day.day_readings[0].scheduled_at == datetime(2026, 2, 19, 5, tzinfo=UTC)
-    assert day_readings(date(2026, 2, 10)).status is MeterPublicValueStatus.NOT_APPLICABLE
+    assert day_readings(date(2026, 2, 10)).status is MeterPublicValueStatus.NOT_READING_DAY
 
     with transaction(connection):
         repository.append_monthly_reading_date(
@@ -1057,6 +1090,7 @@ def test_public_reader_applies_monthly_override_and_cancellation_to_missing_slot
     assert regular_day.day_readings[0].status is MeterPublicReadingStatus.NOT_GENERATED
     assert regular_day.day_readings[0].reading_session == "08:00"
     assert regular_day.day_readings[0].scheduled_at == datetime(2026, 2, 9, 23, tzinfo=UTC)
+    assert day_readings(date(2026, 2, 18)).status is MeterPublicValueStatus.NOT_READING_DAY
 
 
 def test_day_readings_preserves_power_factor_display_string(
@@ -1235,6 +1269,103 @@ def test_day_readings_exposes_exchange_boundaries_and_omits_superseded_slot(
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
 
 
+def test_show_only_reading_day_keeps_exchange_boundary_on_an_unscheduled_day(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    writer, _ = build_services(connection, repository)
+    _create_weekly_definition(repository, connection)
+    formula_service = AggregationFormulaService(
+        repository,
+        repository,
+        transaction_factory=partial(transaction, connection),
+        current_business_date_provider=lambda: date(2026, 2, 4),
+        clock=lambda: datetime(2026, 2, 4, 3, tzinfo=UTC),
+        id_provider=lambda: "weekly-replacement-formula",
+    )
+    formula = formula_service.create_formula(
+        AggregationFormulaCreateInput(
+            display_name="週次交換境界式",
+            unit="kWh",
+            category=Category.ELECTRICITY,
+            cycle_group=AggregationCycleGroup.WEEKLY,
+            purpose=Purpose.OPERATIONAL,
+            decimal_places=2,
+            initial_version=AggregationFormulaVersionInput(
+                date(2026, 1, 1),
+                True,
+                (AggregationFormulaTerm("weekly-definition", Decimal("1"), 0),),
+            ),
+        )
+    )
+    with transaction(connection):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id="weekly-replacement-meter",
+                location_id="weekly-location",
+                location_name="週次場所",
+                meter_name="週次交換後計器",
+                category=Category.ELECTRICITY,
+            )
+        )
+        replacement = ReplacementUpsertRequest(
+            replacement_event_id="weekly-unscheduled-replacement",
+            location_id="weekly-location",
+            old_meter_id="weekly-meter",
+            new_meter_id="weekly-replacement-meter",
+            replaced_at=datetime(2026, 2, 4, 4, tzinfo=UTC),
+            client_updated_at=datetime(2026, 2, 4, 4, tzinfo=UTC),
+            old_final_reading=None,
+            new_initial_reading=None,
+            updated_by="試験担当",
+            note=None,
+            definition_readings=(
+                ReplacementDefinitionReading(
+                    "weekly-definition",
+                    Decimal("120"),
+                    Decimal("5"),
+                ),
+            ),
+        )
+        repository.upsert_replacement(replacement)
+        repository.reflect_replacement(replacement)
+        writer.recalculate_after_replacement(replacement)
+
+    value = (
+        _reader(tmp_path / "meter-reading.db")
+        .read_values(
+            MeterPublicReadRequest(
+                date(2026, 2, 4),
+                (
+                    MeterPublicReadItem(
+                        MeterPublicTargetType.DEFINITION,
+                        "weekly-definition",
+                        MeterPublicValueKind.DAY_READINGS,
+                        show_only_on_reading_days=True,
+                    ),
+                    MeterPublicReadItem(
+                        MeterPublicTargetType.FORMULA,
+                        formula.formula_id,
+                        MeterPublicValueKind.PERIOD_TOTAL,
+                        show_only_on_reading_days=True,
+                    ),
+                ),
+            )
+        )
+        .values
+    )
+
+    value, formula_value = value
+    assert value.status is not MeterPublicValueStatus.NOT_READING_DAY
+    assert {reading.replacement_role for reading in value.day_readings} == {
+        MeterPublicReplacementRole.OLD_METER_FINAL,
+        MeterPublicReplacementRole.NEW_METER_INITIAL,
+    }
+    assert formula_value.status is not MeterPublicValueStatus.NOT_READING_DAY
+
+
 def test_read_values_warns_for_open_slots_after_but_not_before_cutoff(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
     tmp_path: Path,
@@ -1405,6 +1536,241 @@ def test_show_only_reading_day_filter_and_daily_compatibility(
         )
     ).values[0]
     assert legacy_daily.status is MeterPublicValueStatus.UNAVAILABLE
+
+
+def test_show_only_filter_uses_effective_schedule_and_day_offset_for_all_value_kinds(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    _create_weekly_definition(repository, connection)
+    with transaction(connection):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id="weekly-raw-meter",
+                location_id="weekly-raw-location",
+                location_name="週次生値場所",
+                meter_name="週次生値計器",
+                category=Category.ELECTRICITY,
+            )
+        )
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id="weekly-raw-definition",
+                location_id="weekly-raw-location",
+                display_name="週次生値測定",
+                category=Category.ELECTRICITY,
+                unit="kWh",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("1"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.RAW_ONLY,
+                reading_cycle=ReadingCycle.WEEKLY,
+                purpose=Purpose.OPERATIONAL,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=(
+                    '{"weekday":"monday","reading_session":"08:00","day_offset":0}'
+                ),
+                initial_meter_id="weekly-raw-meter",
+            )
+        )
+        for definition_id in ("weekly-definition", "weekly-raw-definition"):
+            connection.execute(
+                "INSERT INTO measurement_definition_schedules "
+                "(measurement_definition_id, effective_from_date, schedule_json, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    definition_id,
+                    "2026-02-04",
+                    '{"weekday":"wednesday","reading_session":"14:00","day_offset":1}',
+                    "2026-02-04 00:00:00",
+                ),
+            )
+
+    items = tuple(
+        MeterPublicReadItem(
+            MeterPublicTargetType.DEFINITION,
+            definition_id,
+            value_kind,
+            show_only_on_reading_days=True,
+        )
+        for definition_id, value_kinds in (
+            (
+                "weekly-definition",
+                (
+                    MeterPublicValueKind.PERIOD_TOTAL,
+                    MeterPublicValueKind.DAILY_USAGE,
+                    MeterPublicValueKind.DAY_READINGS,
+                ),
+            ),
+            (
+                "weekly-raw-definition",
+                (
+                    MeterPublicValueKind.DAY_READINGS,
+                    MeterPublicValueKind.PERIOD_MAX,
+                    MeterPublicValueKind.PERIOD_MIN,
+                ),
+            ),
+        )
+        for value_kind in value_kinds
+    )
+    api = _reader(tmp_path / "meter-reading.db")
+
+    monday = api.read_values(MeterPublicReadRequest(date(2026, 2, 2), items)).values
+    tuesday = api.read_values(MeterPublicReadRequest(date(2026, 2, 3), items)).values
+    switched_schedule_day = api.read_values(MeterPublicReadRequest(date(2026, 2, 4), items)).values
+    offset_calendar_day = api.read_values(MeterPublicReadRequest(date(2026, 2, 5), items)).values
+
+    assert all(value.status is not MeterPublicValueStatus.NOT_READING_DAY for value in monday)
+    assert all(value.status is MeterPublicValueStatus.NOT_READING_DAY for value in tuesday)
+    assert all(
+        value.status is not MeterPublicValueStatus.NOT_READING_DAY
+        for value in switched_schedule_day
+    )
+    assert all(
+        value.status is MeterPublicValueStatus.NOT_READING_DAY for value in offset_calendar_day
+    )
+    assert connection.execute("SELECT COUNT(*) FROM planned_readings").fetchone() == (0,)
+
+
+def test_formula_reading_day_uses_the_version_effective_on_the_requested_date(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+) -> None:
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    _create_weekly_definition(repository, connection)
+    with transaction(connection):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id="formula-weekly-meter",
+                location_id="formula-weekly-location",
+                location_name="集計式週次場所",
+                meter_name="集計式週次計器",
+                category=Category.ELECTRICITY,
+            )
+        )
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id="formula-weekly-definition",
+                location_id="formula-weekly-location",
+                display_name="集計式水曜測定",
+                category=Category.ELECTRICITY,
+                unit="kWh",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("1"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.WEEKLY,
+                purpose=Purpose.OPERATIONAL,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=(
+                    '{"weekday":"wednesday","reading_session":"08:00","day_offset":0}'
+                ),
+                initial_meter_id="formula-weekly-meter",
+            )
+        )
+    formula_service = AggregationFormulaService(
+        repository,
+        repository,
+        transaction_factory=partial(transaction, connection),
+        current_business_date_provider=lambda: date(2026, 2, 2),
+        clock=lambda: datetime(2026, 2, 4, 3, tzinfo=UTC),
+        id_provider=lambda: "weekly-reading-day-formula",
+    )
+    formula = formula_service.create_formula(
+        AggregationFormulaCreateInput(
+            display_name="週次検針日切替式",
+            unit="kWh",
+            category=Category.ELECTRICITY,
+            cycle_group=AggregationCycleGroup.WEEKLY,
+            purpose=Purpose.OPERATIONAL,
+            decimal_places=2,
+            initial_version=AggregationFormulaVersionInput(
+                date(2026, 1, 1),
+                True,
+                (AggregationFormulaTerm("weekly-definition", Decimal("1"), 0),),
+            ),
+        )
+    )
+    formula_service.save_version(
+        formula.formula_id,
+        AggregationFormulaVersionInput(
+            date(2026, 2, 3),
+            True,
+            (
+                AggregationFormulaTerm(
+                    "formula-weekly-definition",
+                    Decimal("1"),
+                    0,
+                ),
+            ),
+        ),
+    )
+
+    def read_formula(target_date: date, formula_id: str = formula.formula_id):
+        return (
+            _reader(tmp_path / "meter-reading.db")
+            .read_values(
+                MeterPublicReadRequest(
+                    target_date,
+                    (
+                        MeterPublicReadItem(
+                            MeterPublicTargetType.FORMULA,
+                            formula_id,
+                            MeterPublicValueKind.PERIOD_TOTAL,
+                            show_only_on_reading_days=True,
+                        ),
+                    ),
+                )
+            )
+            .values[0]
+        )
+
+    assert read_formula(date(2026, 2, 2)).status is not MeterPublicValueStatus.NOT_READING_DAY
+    assert read_formula(date(2026, 2, 3)).status is MeterPublicValueStatus.NOT_READING_DAY
+    assert read_formula(date(2026, 2, 4)).status is not MeterPublicValueStatus.NOT_READING_DAY
+
+    inactive_formula_service = AggregationFormulaService(
+        repository,
+        repository,
+        transaction_factory=partial(transaction, connection),
+        current_business_date_provider=lambda: date(2026, 2, 2),
+        clock=lambda: datetime(2026, 2, 4, 3, tzinfo=UTC),
+        id_provider=lambda: "inactive-version-reading-day-formula",
+    )
+    inactive_version_formula = inactive_formula_service.create_formula(
+        AggregationFormulaCreateInput(
+            display_name="版未適用日検証式",
+            unit="kWh",
+            category=Category.ELECTRICITY,
+            cycle_group=AggregationCycleGroup.WEEKLY,
+            purpose=Purpose.OPERATIONAL,
+            decimal_places=2,
+            initial_version=AggregationFormulaVersionInput(
+                date(2026, 1, 1),
+                True,
+                (AggregationFormulaTerm("weekly-definition", Decimal("1"), 0),),
+            ),
+        )
+    )
+    inactive_formula_service.save_version(
+        inactive_version_formula.formula_id,
+        AggregationFormulaVersionInput(
+            date(2026, 2, 3),
+            False,
+            (),
+        ),
+    )
+    assert (
+        read_formula(date(2026, 2, 3), inactive_version_formula.formula_id).status
+        is not MeterPublicValueStatus.NOT_READING_DAY
+    )
 
 
 def test_formula_value_exposes_each_version_applied_during_month(

@@ -62,6 +62,21 @@ class MissingPlannedReadingLogicalSlot:
     day_offset: int
 
 
+def planned_reading_logical_slots_for_date(
+    business_date: date,
+    reading_cycle: ReadingCycle,
+    schedule: ScheduleSettings,
+) -> tuple[MissingPlannedReadingLogicalSlot, ...]:
+    """生成規則から指定業務日の論理枠を純粋に算出する。"""
+
+    return tuple(
+        MissingPlannedReadingLogicalSlot(business_date, reading_session, day_offset)
+        for reading_session, day_offset in resolve_schedule_items(
+            reading_cycle, business_date, schedule
+        )
+    )
+
+
 def missing_planned_reading_logical_slots(
     from_business_date: date,
     through_business_date: date,
@@ -82,14 +97,10 @@ def missing_planned_reading_logical_slots(
     while current <= through_business_date:
         schedule = schedules.get(current)
         if schedule is not None:
-            for reading_session, day_offset in resolve_schedule_items(
-                reading_cycle, current, schedule
-            ):
-                key = (current, reading_session)
+            for slot in planned_reading_logical_slots_for_date(current, reading_cycle, schedule):
+                key = (slot.business_date, slot.reading_session)
                 if key not in present:
-                    missing.append(
-                        MissingPlannedReadingLogicalSlot(current, reading_session, day_offset)
-                    )
+                    missing.append(slot)
         current += timedelta(days=1)
     return tuple(missing)
 

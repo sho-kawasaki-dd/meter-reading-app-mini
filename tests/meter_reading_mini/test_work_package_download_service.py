@@ -21,10 +21,15 @@ from meter_reading_mini.core.errors import (
     ScheduleHistoryResolutionError,
 )
 from meter_reading_mini.core.meter_reading_sync_repositories import (
+    EveryTwoMonthsSchedule,
     MeasurementDefinitionCreateRequest,
     MeterMasterCreateRequest,
+    MonthlySchedule,
+    MonthlyScheduleSelectorType,
+    MonthParity,
     PlannedReadingCloseReason,
     PlannedReadingCreateRequest,
+    WeeklySchedule,
 )
 from meter_reading_mini.core.schedule_settings import ReleaseOffsetSettingsService
 from meter_reading_mini.core.timezone_settings import build_scheduled_at
@@ -35,6 +40,7 @@ from meter_reading_mini.core.work_package_download import (
     WorkPackageDownloadService,
     WorkPackageDownloadServiceError,
     _resolve_auto_close_through_business_date,
+    planned_reading_logical_slots_for_date,
 )
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
@@ -420,6 +426,71 @@ def test_work_package_groups_daily_weekly_monthly_and_every_two_month_slots(
     assert [
         task.measurement_definition_id for task in response.work_package.every_two_months_tasks
     ] == ["definition-two-month"]
+
+
+@pytest.mark.parametrize(
+    ("reading_cycle", "business_date", "schedule", "expected_offset"),
+    [
+        (
+            ReadingCycle.WEEKLY,
+            date(2026, 2, 2),
+            WeeklySchedule(0, ReadingSession.SESSION_0800, 1),
+            1,
+        ),
+        (
+            ReadingCycle.MONTHLY,
+            date(2026, 2, 28),
+            MonthlySchedule(
+                MonthlyScheduleSelectorType.DAY_OF_MONTH,
+                day_of_month=31,
+            ),
+            0,
+        ),
+        (
+            ReadingCycle.MONTHLY,
+            date(2026, 2, 9),
+            MonthlySchedule(
+                MonthlyScheduleSelectorType.NTH_WEEKDAY,
+                nth=2,
+                nth_weekday=0,
+            ),
+            0,
+        ),
+        (
+            ReadingCycle.MONTHLY,
+            date(2026, 2, 28),
+            MonthlySchedule(
+                MonthlyScheduleSelectorType.MONTH_EDGE,
+                edge="last",
+            ),
+            0,
+        ),
+        (
+            ReadingCycle.EVERY_TWO_MONTHS,
+            date(2026, 2, 28),
+            EveryTwoMonthsSchedule(
+                MonthlyScheduleSelectorType.MONTH_EDGE,
+                month_parity=MonthParity.EVEN,
+                edge="last",
+                day_offset=1,
+            ),
+            1,
+        ),
+    ],
+)
+def test_planned_logical_slots_for_date_use_generation_schedule_rules(
+    reading_cycle: ReadingCycle,
+    business_date: date,
+    schedule: WeeklySchedule | MonthlySchedule | EveryTwoMonthsSchedule,
+    expected_offset: int,
+) -> None:
+    slots = planned_reading_logical_slots_for_date(business_date, reading_cycle, schedule)
+
+    assert len(slots) == 1
+    assert slots[0].business_date == business_date
+    assert slots[0].reading_session is ReadingSession.SESSION_0800
+    assert slots[0].day_offset == expected_offset
+    assert planned_reading_logical_slots_for_date(date(2026, 2, 3), reading_cycle, schedule) == ()
 
 
 def test_backfill_fills_older_gaps_even_when_a_later_slot_already_exists(
