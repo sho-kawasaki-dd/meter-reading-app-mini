@@ -173,7 +173,7 @@ def read_values(
         )
         for item in request.items
     )
-    return MeterPublicReadResponse(description, values)
+    return MeterPublicReadResponse(description, values, read_catalog(connection))
 
 
 def _expected_missing_slots(
@@ -563,7 +563,13 @@ def _formula_versions_for_period(
     for index, version in enumerate(versions):
         next_start = versions[index + 1].effective_from_date if index + 1 < len(versions) else end
         if version.is_active and max(start, version.effective_from_date) < min(end, next_start):
-            applied.append(MeterPublicUsedFormulaVersion(formula_id, version.effective_from_date))
+            applied.append(
+                MeterPublicUsedFormulaVersion(
+                    formula_id,
+                    version.effective_from_date,
+                    tuple(sorted({term.measurement_definition_id for term in version.terms})),
+                )
+            )
     return tuple(applied)
 
 
@@ -777,7 +783,17 @@ def _used_formula_versions(result: AggregationResult) -> tuple[MeterPublicUsedFo
         effective = application.version.effective_from_date
         if effective not in seen:
             seen.add(effective)
-            versions.append(MeterPublicUsedFormulaVersion(result.target_id, effective))
+            versions.append(
+                MeterPublicUsedFormulaVersion(
+                    result.target_id,
+                    effective,
+                    tuple(
+                        sorted(
+                            {term.measurement_definition_id for term in application.version.terms}
+                        )
+                    ),
+                )
+            )
     return tuple(versions)
 
 

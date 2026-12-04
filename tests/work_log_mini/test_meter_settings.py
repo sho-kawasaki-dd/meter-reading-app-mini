@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -24,7 +24,13 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicFormulaVersion,
     MeterPublicPurpose,
     MeterPublicReadingCycle,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
+    MeterPublicTargetType,
+    MeterPublicUsedFormulaVersion,
+    MeterPublicValue,
     MeterPublicValueSchema,
+    MeterPublicValueStatus,
 )
 from work_log_mini.core.contracts import (
     ClientMeterItemRecord,
@@ -129,6 +135,9 @@ class _Reader:
 
     def list_catalog(self) -> MeterPublicCatalog:
         return _catalog()
+
+    def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+        raise NotImplementedError
 
 
 class _Common:
@@ -319,6 +328,9 @@ def test_meter_api_failure_keeps_saved_settings_available_for_deletion(meter_ser
         def list_catalog(self) -> MeterPublicCatalog:
             raise AssertionError("カタログ取得は describe 失敗後に呼ばれません。")
 
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            raise AssertionError("値の取得は describe 失敗後に呼ばれません。")
+
     unavailable = WorkLogService(
         _Common(),
         repository,
@@ -328,6 +340,185 @@ def test_meter_api_failure_keeps_saved_settings_available_for_deletion(meter_ser
     settings = unavailable.get_client_meter_settings(CLIENT_ID)
     assert settings.items == (configured,)
     assert settings.source_error == "検針 DB の移行が必要です。"
+
+
+def test_import_preview_requires_permission_for_all_applied_formula_versions(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, repository, _service = meter_service
+    requested_timezones: list[str] = []
+
+    class PreviewReader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            values = []
+            for item in request.items:
+                used_ids = (
+                    (DAILY_ID, WEEKLY_ID, RAW_ID)
+                    if item.target_id == FORMULA_ID
+                    else (item.target_id,)
+                )
+                versions = (
+                    (
+                        MeterPublicUsedFormulaVersion(FORMULA_ID, date(2026, 1, 1), (DAILY_ID,)),
+                        MeterPublicUsedFormulaVersion(
+                            FORMULA_ID, date(2026, 3, 1), (WEEKLY_ID, RAW_ID)
+                        ),
+                    )
+                    if item.target_type is MeterPublicTargetType.FORMULA
+                    else ()
+                )
+                values.append(
+                    MeterPublicValue(
+                        item.target_type,
+                        item.target_id,
+                        item.value_kind,
+                        MeterPublicValueStatus.NOT_READING_DAY
+                        if item.show_only_on_reading_days
+                        else MeterPublicValueStatus.CONFIRMED,
+                        None if item.show_only_on_reading_days else Decimal("0"),
+                        "kWh",
+                        2,
+                        date(2026, 4, 1),
+                        date(2026, 4, 2),
+                        used_measurement_definition_ids=used_ids,
+                        used_formula_versions=versions,
+                    )
+                )
+            return MeterPublicReadResponse(self.describe(), tuple(values), self.list_catalog())
+
+    def factory(timezone):
+        requested_timezones.append(str(timezone))
+        return PreviewReader()
+
+    service = WorkLogService(
+        _Common(), repository, meter_reader_factory=factory, meter_settings_repository=repository
+    )
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    items = [
+        _item(DAILY_ID, "definition", "daily_usage", 0),
+        _item(FORMULA_ID, "formula", "period_total", 1),
+        _item(RAW_ID, "definition", "day_readings", 2),
+        _item(WEEKLY_ID, "definition", "daily_usage", 3, only_reading_days=True),
+    ]
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], items)
+    incompatible = _item(WEEKLY_ID, "definition", "period_max", 4)
+    connection.execute(
+        "INSERT INTO client_meter_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            incompatible.item_id,
+            incompatible.client_id,
+            incompatible.source_series_id,
+            incompatible.target_type,
+            incompatible.target_id,
+            incompatible.value_kind,
+            int(incompatible.show_on_reading_days_only),
+            incompatible.label,
+            incompatible.display_order,
+        ),
+    )
+    changes = connection.total_changes
+    preview = service.preview_meter_import(journal.journal_id)
+    assert connection.total_changes == changes
+    assert preview[0].value is not None and preview[0].value.value == Decimal("0")
+    assert preview[1].value is None and preview[1].error is not None
+    assert WEEKLY_ID in preview[1].error and RAW_ID in preview[1].error
+    assert preview[2].value is None and preview[2].error == "取得元で削除・無効化"
+    assert preview[3].value is None and preview[3].error is not None
+    assert "未許可" in preview[3].error and WEEKLY_ID in preview[3].error
+    assert preview[4].value is None and preview[4].error is not None
+    assert "組み合わせ" in preview[4].error
+    assert requested_timezones[-1] == "Asia/Tokyo"
+
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID, RAW_ID], items)
+    preview = service.preview_meter_import(journal.journal_id)
+    assert preview[1].value is not None
+    assert preview[1].value.used_formula_versions[1].measurement_definition_ids == (
+        WEEKLY_ID,
+        RAW_ID,
+    )
+    assert preview[1].purpose == "operational"
+    assert preview[3].value is not None
+    assert preview[3].value.status is MeterPublicValueStatus.NOT_READING_DAY
+
+
+def test_import_preview_rejects_future_dates_and_inactive_clients(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 1, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 2), "staff")
+    with pytest.raises(WorkLogError, match="未来"):
+        service.preview_meter_import(journal.journal_id)
+    inactive = WorkLogService(
+        _Common(active=False), repository, meter_settings_repository=repository
+    )
+    with pytest.raises(WorkLogError, match="無効化"):
+        inactive.preview_meter_import(journal.journal_id)
+
+
+def test_import_preview_reports_missing_source_and_another_series(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    items = [
+        _item(DAILY_ID, "definition", "daily_usage", 0),
+        _item(WEEKLY_ID, "definition", "daily_usage", 1),
+    ]
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID], items)
+    connection.execute(
+        "UPDATE client_meter_items SET source_series_id = 'other-series' WHERE item_id = ?",
+        (items[0].item_id,),
+    )
+    connection.execute(
+        "UPDATE client_meter_items SET target_id = 'deleted' WHERE item_id = ?",
+        (items[1].item_id,),
+    )
+    changes = connection.total_changes
+    preview = service.preview_meter_import(journal.journal_id)
+    assert connection.total_changes == changes
+    assert preview[0].error == "取得元で削除・無効化 (別系統)"
+    assert preview[1].error == "取得元で削除・無効化"
+
+    unavailable = WorkLogService(_Common(), repository, meter_settings_repository=repository)
+    preview = unavailable.preview_meter_import(journal.journal_id)
+    assert all(item.value is None and item.error for item in preview)
+
+
+def test_import_preview_does_not_use_values_after_source_changes(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+
+    class ChangedReader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            return MeterPublicReadResponse(
+                MeterPublicApiDescription("other-series", 9), (), self.list_catalog()
+            )
+
+    changed = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _timezone: ChangedReader(),
+        meter_settings_repository=repository,
+    )
+    preview = changed.preview_meter_import(journal.journal_id)
+    assert preview[0].value is None
+    assert preview[0].error and "系統が変更" in preview[0].error
 
 
 class _DialogService:

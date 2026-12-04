@@ -7,6 +7,9 @@ from typing import Protocol
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
     MeterPublicCatalog,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
+    MeterPublicValue,
 )
 
 
@@ -130,6 +133,17 @@ class MeterCatalogReader(Protocol):
     def describe(self) -> MeterPublicApiDescription: ...
 
     def list_catalog(self) -> MeterPublicCatalog: ...
+
+    def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MeterImportPreviewItem:
+    item: ClientMeterItemRecord
+    description: MeterPublicApiDescription | None
+    purpose: str | None
+    value: MeterPublicValue | None
+    error: str | None
 
 
 @dataclass(frozen=True, slots=True)

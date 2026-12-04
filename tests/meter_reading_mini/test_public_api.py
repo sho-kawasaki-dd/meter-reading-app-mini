@@ -39,7 +39,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
 from meter_reading_mini.db.connection import connect, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, migrate_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
-from meter_reading_mini.public_api import create_reader
+from meter_reading_mini.public_api import create_reader, value_reader
 from meter_reading_mini.public_api.contracts import (
     METER_PUBLIC_API_VERSION,
     MeterPublicApiError,
@@ -160,6 +160,31 @@ def test_describe_uses_current_database_without_modifying_it(tmp_path: Path) -> 
         assert path.read_bytes() == before
     finally:
         writer.close()
+
+
+def test_read_values_catalog_uses_the_same_wal_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "meter-reading.db"
+    with closing(_create_current_database(path)) as writer:
+        _create_weekly_definition(SQLiteRepository(writer), writer)
+        read_catalog = value_reader.read_catalog
+
+        def change_before_catalog(connection: sqlite3.Connection):
+            writer.execute(
+                "UPDATE measurement_definitions SET display_name = ? "
+                "WHERE measurement_definition_id = ?",
+                ("変更後", "weekly-definition"),
+            )
+            return read_catalog(connection)
+
+        monkeypatch.setattr(value_reader, "read_catalog", change_before_catalog)
+        response = _reader(path).read_values(MeterPublicReadRequest(date(2026, 2, 1), ()))
+        assert response.catalog.definitions[0].display_name == "週次測定"
+        assert writer.execute(
+            "SELECT display_name FROM measurement_definitions WHERE measurement_definition_id = ?",
+            ("weekly-definition",),
+        ).fetchone() == ("変更後",)
 
 
 def test_missing_database_is_reported_without_creating_a_file(tmp_path: Path) -> None:
@@ -1855,8 +1880,8 @@ def test_formula_value_exposes_each_version_applied_during_month(
     )
 
     assert value.used_formula_versions == (
-        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 1, 15)),
-        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 2, 4)),
+        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 1, 15), (DEFINITION_ID,)),
+        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 2, 4), ("second-definition",)),
     )
     assert value.used_measurement_definition_ids == (
         "second-definition",

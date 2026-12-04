@@ -18,8 +18,12 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicApiError,
     MeterPublicCalculationMethod,
     MeterPublicCatalog,
+    MeterPublicDefinition,
+    MeterPublicFormula,
     MeterPublicFormulaCycleGroup,
     MeterPublicReadingCycle,
+    MeterPublicReadItem,
+    MeterPublicReadRequest,
     MeterPublicTargetType,
     MeterPublicValueKind,
     MeterPublicValueSchema,
@@ -47,6 +51,7 @@ from work_log_mini.core.contracts import (
     JournalSearchQuery,
     JournalSearchSourceText,
     MeterCatalogReader,
+    MeterImportPreviewItem,
     StaffRecord,
     StoredIncidentRecord,
     TemplateFieldRecord,
@@ -322,6 +327,182 @@ class WorkLogService:
             item_warnings,
             permission_warnings,
         )
+
+    def preview_meter_import(self, journal_id: str) -> tuple[MeterImportPreviewItem, ...]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        timezone = self._business_timezone()
+        if journal.business_date > utc_now().astimezone(timezone).date():
+            raise WorkLogError("未来の業務日の検針値は取得できません。")
+        repository = self._require_meter_settings_repository()
+        items = repository.list_client_meter_items(journal.client_id)
+        permissions = {
+            (permission.source_series_id, permission.measurement_definition_id)
+            for permission in repository.list_client_meter_permissions(journal.client_id)
+        }
+        if not items:
+            return ()
+        if self._meter_reader_factory is None:
+            return tuple(
+                MeterImportPreviewItem(item, None, None, None, "検針読取 API が未設定です。")
+                for item in items
+            )
+        try:
+            reader = self._meter_reader_factory(timezone)
+            description = reader.describe()
+            catalog = reader.list_catalog()
+            definitions = {item.measurement_definition_id: item for item in catalog.definitions}
+            formulas = {item.formula_id: item for item in catalog.formulas}
+            preliminary_errors = {
+                item.item_id: self._meter_import_target_error(
+                    item, description.source_series_id, definitions, formulas
+                )
+                for item in items
+            }
+            eligible = [item for item in items if preliminary_errors[item.item_id] is None]
+            response = (
+                reader.read_values(
+                    MeterPublicReadRequest(
+                        journal.business_date,
+                        tuple(
+                            MeterPublicReadItem(
+                                MeterPublicTargetType(item.target_type),
+                                item.target_id,
+                                MeterPublicValueKind(item.value_kind),
+                                item.show_on_reading_days_only,
+                            )
+                            for item in eligible
+                        ),
+                    )
+                )
+                if eligible
+                else None
+            )
+        except MeterPublicApiError as api_error:
+            return tuple(
+                MeterImportPreviewItem(item, None, None, None, f"取得失敗: {api_error}")
+                for item in items
+            )
+        if response is not None:
+            if response.description.source_series_id != description.source_series_id:
+                return tuple(
+                    MeterImportPreviewItem(
+                        item, None, None, None, "取得中に検針 DB の系統が変更されました。"
+                    )
+                    for item in items
+                )
+            if len(response.values) != len(eligible):
+                raise WorkLogError("検針値の応答件数が要求と一致しません。")
+            description = response.description
+            definitions = {
+                item.measurement_definition_id: item for item in response.catalog.definitions
+            }
+            formulas = {item.formula_id: item for item in response.catalog.formulas}
+        values = dict(
+            zip(
+                (item.item_id for item in eligible),
+                response.values if response else (),
+                strict=True,
+            )
+        )
+        preview: list[MeterImportPreviewItem] = []
+        for item in items:
+            value = values.get(item.item_id)
+            error = preliminary_errors[item.item_id]
+            purpose: str | None = None
+            if error is not None:
+                pass
+            elif value is None:
+                raise WorkLogError("検針値の応答がありません。")
+            elif (
+                value.target_type.value != item.target_type
+                or value.target_id != item.target_id
+                or value.value_kind.value != item.value_kind
+            ):
+                raise WorkLogError("検針値の応答対象が要求と一致しません。")
+            elif target_error := self._meter_import_target_error(
+                item, description.source_series_id, definitions, formulas
+            ):
+                error = target_error
+            elif item.target_type == "definition":
+                definition = definitions.get(item.target_id)
+                if definition is None:
+                    raise WorkLogError("検針値の測定定義が見つかりません。")
+                if value.used_measurement_definition_ids != (item.target_id,):
+                    raise WorkLogError("検針値の使用元測定定義が不正です。")
+                purpose = definition.purpose.value
+            else:
+                formula = formulas.get(item.target_id)
+                if formula is None or not value.used_formula_versions:
+                    error = "取得元で削除・無効化"
+                else:
+                    purpose = formula.purpose.value
+                    version_ids = {
+                        definition_id
+                        for version in value.used_formula_versions
+                        for definition_id in version.measurement_definition_ids
+                    }
+                    if (
+                        any(
+                            version.formula_id != item.target_id
+                            for version in value.used_formula_versions
+                        )
+                        or version_ids != set(value.used_measurement_definition_ids)
+                        or not version_ids
+                    ):
+                        raise WorkLogError("集計式の使用元測定定義が不正です。")
+            if error is None and value is not None:
+                unpermitted = sorted(
+                    definition_id
+                    for definition_id in value.used_measurement_definition_ids
+                    if (item.source_series_id, definition_id) not in permissions
+                )
+                if unpermitted:
+                    error = "未許可の測定定義: " + "、".join(unpermitted)
+            preview.append(
+                MeterImportPreviewItem(
+                    item, description, purpose, value if error is None else None, error
+                )
+            )
+        return tuple(preview)
+
+    @staticmethod
+    def _meter_import_target_error(
+        item: ClientMeterItemRecord,
+        source_series_id: str,
+        definitions: dict[str, MeterPublicDefinition],
+        formulas: dict[str, MeterPublicFormula],
+    ) -> str | None:
+        if item.source_series_id != source_series_id:
+            return "取得元で削除・無効化 (別系統)"
+        if item.target_type == MeterPublicTargetType.FORMULA:
+            return None if item.target_id in formulas else "取得元で削除・無効化"
+        definition = definitions.get(item.target_id)
+        if definition is None or not definition.is_active:
+            return "取得元で削除・無効化"
+        if item.value_kind in (MeterPublicValueKind.PERIOD_TOTAL, MeterPublicValueKind.DAILY_USAGE):
+            valid = (
+                definition.calculation_method is MeterPublicCalculationMethod.DELTA
+                and definition.value_schema is MeterPublicValueSchema.DECIMAL_STRING
+            )
+        elif item.value_kind == MeterPublicValueKind.DAY_READINGS:
+            valid = True
+        else:
+            valid = definition.value_schema is MeterPublicValueSchema.DECIMAL_STRING and (
+                definition.calculation_method is MeterPublicCalculationMethod.RAW_ONLY
+                or (
+                    definition.calculation_method is MeterPublicCalculationMethod.DELTA
+                    and definition.reading_cycle
+                    in {
+                        MeterPublicReadingCycle.DAILY_1X,
+                        MeterPublicReadingCycle.DAILY_2X,
+                        MeterPublicReadingCycle.DAILY_3X,
+                    }
+                )
+            )
+        return None if valid else "検針対象と値の種類の組み合わせが変更されています。"
 
     def save_client_meter_settings(
         self,
