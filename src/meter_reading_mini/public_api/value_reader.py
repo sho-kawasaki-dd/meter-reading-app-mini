@@ -1,0 +1,723 @@
+"""公開読取 API の値算出と契約変換。"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from meter_reading_mini.core.aggregation_contracts import (
+    AggregationFormulaRecord,
+    AggregationPeriodUnit,
+    AggregationResult,
+    AggregationTargetType,
+)
+from meter_reading_mini.core.contract_models import (
+    CalculationMethod,
+    ReadingCycle,
+    ResultStatus,
+    ValueSchema,
+)
+from meter_reading_mini.core.meter_reading_sync_repositories import (
+    MeasurementDefinitionRecord,
+    PlannedReadingTaskState,
+)
+from meter_reading_mini.core.reading_history import ReadingHistoryService
+from meter_reading_mini.core.reading_history_contracts import (
+    ReadingHistoryQuery,
+    ReadingHistoryRow,
+    ReadingHistoryRowKind,
+)
+from meter_reading_mini.core.reports import AggregationReportService
+from meter_reading_mini.db.connection import read_transaction
+from meter_reading_mini.db.repositories import SQLiteRepository
+from meter_reading_mini.public_api.contracts import (
+    MeterPublicApiDescription,
+    MeterPublicApiError,
+    MeterPublicApiErrorCode,
+    MeterPublicCalculationMethod,
+    MeterPublicCatalog,
+    MeterPublicCategory,
+    MeterPublicDefinition,
+    MeterPublicFormula,
+    MeterPublicFormulaCycleGroup,
+    MeterPublicFormulaTerm,
+    MeterPublicFormulaVersion,
+    MeterPublicInformation,
+    MeterPublicInformationCode,
+    MeterPublicMissingReason,
+    MeterPublicMissingReasonCode,
+    MeterPublicPurpose,
+    MeterPublicReading,
+    MeterPublicReadingCycle,
+    MeterPublicReadingStatus,
+    MeterPublicReadItem,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
+    MeterPublicReplacementRole,
+    MeterPublicTargetType,
+    MeterPublicUsedFormulaVersion,
+    MeterPublicValue,
+    MeterPublicValueKind,
+    MeterPublicValueSchema,
+    MeterPublicValueStatus,
+    MeterPublicWarning,
+    MeterPublicWarningCode,
+)
+
+
+def validate_request(request: MeterPublicReadRequest) -> None:
+    if (
+        not isinstance(request, MeterPublicReadRequest)
+        or type(request.business_date) is not date
+        or type(request.items) is not tuple
+    ):
+        raise MeterPublicApiError(
+            MeterPublicApiErrorCode.INVALID_REQUEST, "検針値の取得条件が不正です。"
+        )
+    for item in request.items:
+        if (
+            not isinstance(item, MeterPublicReadItem)
+            or type(item.target_id) is not str
+            or not item.target_id.strip()
+            or type(item.show_only_on_reading_days) is not bool
+        ):
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.INVALID_REQUEST, "検針値の取得対象が不正です。"
+            )
+        try:
+            MeterPublicTargetType(item.target_type)
+            MeterPublicValueKind(item.value_kind)
+        except (TypeError, ValueError) as error:
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.INVALID_REQUEST, "検針値の取得対象が不正です。"
+            ) from error
+
+
+def read_values(
+    connection: sqlite3.Connection,
+    description: MeterPublicApiDescription,
+    request: MeterPublicReadRequest,
+    *,
+    today: date,
+    timezone: ZoneInfo,
+    clock: Callable[[], datetime],
+) -> MeterPublicReadResponse:
+    repository = SQLiteRepository(
+        connection,
+        clock=clock,
+        business_timezone_provider=lambda: timezone,
+    )
+
+    def transaction_factory():
+        return read_transaction(connection)
+
+    reports = AggregationReportService(
+        repository,
+        read_transaction_factory=transaction_factory,
+        current_business_date_provider=lambda: today,
+        timezone_provider=lambda: timezone,
+        clock=clock,
+    )
+    history = ReadingHistoryService(
+        repository,
+        read_transaction_factory=transaction_factory,
+        current_business_date_provider=lambda: today,
+        timezone_provider=lambda: timezone,
+    )
+    definitions = {
+        item.measurement_definition_id: item
+        for item in repository.list_measurement_definitions(show_inactive=True)
+    }
+    formulas = {item.formula_id: item for item in repository.list_aggregation_formulas()}
+    values = tuple(
+        _read_item_value(item, request.business_date, definitions, formulas, reports, history)
+        for item in request.items
+    )
+    return MeterPublicReadResponse(description, values)
+
+
+def read_catalog(connection: sqlite3.Connection) -> MeterPublicCatalog:
+    repository = SQLiteRepository(connection)
+    location_names = {
+        item.location_id: " / ".join(item.location_names) or item.location_name
+        for item in repository.list_meter_locations()
+    }
+    definitions: list[MeterPublicDefinition] = []
+    for item in repository.list_measurement_definitions(show_inactive=True):
+        if (
+            item.location_id is None
+            or item.location_id not in location_names
+            or not item.display_name
+            or item.unit is None
+            or item.category is None
+            or item.purpose is None
+            or item.reading_cycle is None
+        ):
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.DATABASE_UNREADABLE,
+                f"測定定義の公開属性が不正です: {item.measurement_definition_id}",
+            )
+        try:
+            definitions.append(
+                MeterPublicDefinition(
+                    item.measurement_definition_id,
+                    item.display_name,
+                    item.location_id,
+                    location_names[item.location_id],
+                    item.unit,
+                    MeterPublicCategory(item.category.value),
+                    MeterPublicPurpose(item.purpose.value),
+                    MeterPublicCalculationMethod(item.calculation_method.value),
+                    MeterPublicValueSchema(item.value_schema.value),
+                    MeterPublicReadingCycle(item.reading_cycle.value),
+                    item.decimal_places,
+                    item.is_active,
+                )
+            )
+        except ValueError as error:
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.DATABASE_UNREADABLE,
+                f"測定定義の公開属性が不正です: {item.measurement_definition_id}",
+            ) from error
+
+    formulas: list[MeterPublicFormula] = []
+    for formula in repository.list_aggregation_formulas():
+        versions = []
+        for version in repository.list_aggregation_formula_versions(formula.formula_id):
+            versions.append(
+                MeterPublicFormulaVersion(
+                    version.effective_from_date,
+                    version.is_active,
+                    version.is_initial,
+                    tuple(
+                        MeterPublicFormulaTerm(
+                            term.measurement_definition_id, term.coefficient, term.sort_order
+                        )
+                        for term in version.terms
+                    ),
+                )
+            )
+        try:
+            formulas.append(
+                MeterPublicFormula(
+                    formula.formula_id,
+                    formula.display_name,
+                    formula.unit,
+                    MeterPublicCategory(formula.category.value),
+                    MeterPublicPurpose(formula.purpose.value),
+                    MeterPublicFormulaCycleGroup(formula.cycle_group.value),
+                    formula.decimal_places,
+                    tuple(versions),
+                )
+            )
+        except ValueError as error:
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.DATABASE_UNREADABLE,
+                f"集計式の公開属性が不正です: {formula.formula_id}",
+            ) from error
+    return MeterPublicCatalog(tuple(definitions), tuple(formulas))
+
+
+def _read_item_value(
+    item: MeterPublicReadItem,
+    business_date: date,
+    definitions: dict[str, MeasurementDefinitionRecord],
+    formulas: dict[str, AggregationFormulaRecord],
+    reports: AggregationReportService,
+    history: ReadingHistoryService,
+) -> MeterPublicValue:
+    target_type = MeterPublicTargetType(item.target_type)
+    value_kind = MeterPublicValueKind(item.value_kind)
+    definition = (
+        definitions.get(item.target_id) if target_type is MeterPublicTargetType.DEFINITION else None
+    )
+    formula = formulas.get(item.target_id) if target_type is MeterPublicTargetType.FORMULA else None
+    if definition is None and formula is None:
+        raise MeterPublicApiError(
+            MeterPublicApiErrorCode.INVALID_REQUEST,
+            f"検針対象が見つかりません: {item.target_id}",
+        )
+    _validate_target_kind(item, definition)
+    start, end = _value_period(business_date, value_kind)
+
+    if value_kind is MeterPublicValueKind.DAY_READINGS:
+        assert definition is not None
+        rows = history.get_history(
+            ReadingHistoryQuery(item.target_id, business_date, business_date)
+        ).rows
+        status, readings, missing = _day_readings(rows, definition)
+        return MeterPublicValue(
+            target_type,
+            item.target_id,
+            value_kind,
+            status,
+            None,
+            definition.unit or "",
+            definition.decimal_places,
+            start,
+            end,
+            missing_reasons=missing,
+            day_readings=readings,
+            used_measurement_definition_ids=(item.target_id,),
+        )
+
+    if value_kind in {MeterPublicValueKind.PERIOD_MAX, MeterPublicValueKind.PERIOD_MIN}:
+        assert definition is not None
+        return _read_extreme(item, definition, start, end, reports, history)
+
+    report = reports.get_target_report(
+        start,
+        end,
+        target_type=AggregationTargetType(target_type.value),
+        target_id=item.target_id,
+        unit=(
+            AggregationPeriodUnit.MONTH
+            if value_kind is MeterPublicValueKind.PERIOD_TOTAL
+            else AggregationPeriodUnit.DAY
+        ),
+    )
+    result = next(
+        (
+            result
+            for period in report.periods
+            for result in period.results
+            if result.target_id == item.target_id
+        ),
+        None,
+    )
+    if definition is not None:
+        unit, decimal_places = definition.unit or "", definition.decimal_places
+    else:
+        assert formula is not None
+        unit, decimal_places = formula.unit, formula.decimal_places
+    if result is None:
+        return MeterPublicValue(
+            target_type,
+            item.target_id,
+            value_kind,
+            MeterPublicValueStatus.NOT_APPLICABLE,
+            None,
+            unit,
+            decimal_places,
+            start,
+            end,
+        )
+    missing, warnings, information = _aggregate_annotations(result)
+    return MeterPublicValue(
+        target_type,
+        item.target_id,
+        value_kind,
+        _aggregate_status(result, missing),
+        result.value,
+        result.unit,
+        result.decimal_places,
+        start,
+        end,
+        missing_reasons=missing,
+        warnings=warnings,
+        information=information,
+        used_measurement_definition_ids=_used_definition_ids(result),
+        used_formula_versions=_used_formula_versions(result),
+    )
+
+
+def _validate_target_kind(
+    item: MeterPublicReadItem, definition: MeasurementDefinitionRecord | None
+) -> None:
+    value_kind = MeterPublicValueKind(item.value_kind)
+    if definition is None:
+        valid = value_kind in {
+            MeterPublicValueKind.PERIOD_TOTAL,
+            MeterPublicValueKind.DAILY_USAGE,
+        }
+    elif value_kind in {
+        MeterPublicValueKind.PERIOD_TOTAL,
+        MeterPublicValueKind.DAILY_USAGE,
+    }:
+        valid = (
+            definition.calculation_method is CalculationMethod.DELTA
+            and definition.value_schema is ValueSchema.DECIMAL_STRING
+        )
+    elif value_kind is MeterPublicValueKind.DAY_READINGS:
+        valid = True
+    else:
+        valid = definition.value_schema is ValueSchema.DECIMAL_STRING and (
+            definition.calculation_method is CalculationMethod.RAW_ONLY
+            or (
+                definition.calculation_method is CalculationMethod.DELTA
+                and definition.reading_cycle
+                in {ReadingCycle.DAILY_1X, ReadingCycle.DAILY_2X, ReadingCycle.DAILY_3X}
+            )
+        )
+    if not valid:
+        raise MeterPublicApiError(
+            MeterPublicApiErrorCode.INVALID_REQUEST,
+            f"検針対象と値の種類の組み合わせが不正です: {item.target_id}/{value_kind.value}",
+        )
+
+
+def _value_period(business_date: date, value_kind: MeterPublicValueKind) -> tuple[date, date]:
+    try:
+        end = business_date + timedelta(days=1)
+        if value_kind in {
+            MeterPublicValueKind.PERIOD_TOTAL,
+            MeterPublicValueKind.PERIOD_MAX,
+            MeterPublicValueKind.PERIOD_MIN,
+        }:
+            return date(business_date.year, business_date.month, 1), end
+        return business_date, end
+    except (OverflowError, ValueError) as error:
+        raise MeterPublicApiError(
+            MeterPublicApiErrorCode.INVALID_REQUEST, "検針値の期間を表現できません。"
+        ) from error
+
+
+def _aggregate_annotations(
+    result: AggregationResult,
+) -> tuple[
+    tuple[MeterPublicMissingReason, ...],
+    tuple[MeterPublicWarning, ...],
+    tuple[MeterPublicInformation, ...],
+]:
+    missing_counts: Counter[MeterPublicMissingReasonCode] = Counter()
+    warning_counts: Counter[MeterPublicWarningCode] = Counter()
+    information_counts: Counter[MeterPublicInformationCode] = Counter()
+    for issue in result.issues:
+        code = issue.code.value
+        if code.startswith("MISSING_"):
+            missing_counts[MeterPublicMissingReasonCode(code)] += 1
+        elif code.startswith("WARN_"):
+            warning_counts[MeterPublicWarningCode(code)] += 1
+        elif code.startswith("INFO_"):
+            information_counts[MeterPublicInformationCode(code)] += 1
+    if result.is_partial_application:
+        missing_counts[MeterPublicMissingReasonCode.PARTIAL_ITEMS] += 1
+    return (
+        tuple(MeterPublicMissingReason(code, count) for code, count in missing_counts.items()),
+        tuple(MeterPublicWarning(code, count) for code, count in warning_counts.items()),
+        tuple(MeterPublicInformation(code, count) for code, count in information_counts.items()),
+    )
+
+
+def _aggregate_status(
+    result: AggregationResult, missing: tuple[MeterPublicMissingReason, ...]
+) -> MeterPublicValueStatus:
+    if result.value is None:
+        return (
+            MeterPublicValueStatus.UNAVAILABLE if missing else MeterPublicValueStatus.NOT_APPLICABLE
+        )
+    return (
+        MeterPublicValueStatus.REFERENCE_WITH_MISSING
+        if missing
+        else MeterPublicValueStatus.CONFIRMED
+    )
+
+
+def _used_definition_ids(result: AggregationResult) -> tuple[str, ...]:
+    if result.target_type is AggregationTargetType.DEFINITION:
+        return (result.target_id,)
+    return tuple(
+        sorted(
+            {
+                term.measurement_definition_id
+                for application in result.applications
+                for term in application.version.terms
+            }
+        )
+    )
+
+
+def _used_formula_versions(result: AggregationResult) -> tuple[MeterPublicUsedFormulaVersion, ...]:
+    seen: set[date] = set()
+    versions: list[MeterPublicUsedFormulaVersion] = []
+    for application in result.applications:
+        effective = application.version.effective_from_date
+        if effective not in seen:
+            seen.add(effective)
+            versions.append(MeterPublicUsedFormulaVersion(result.target_id, effective))
+    return tuple(versions)
+
+
+def _read_extreme(
+    item: MeterPublicReadItem,
+    definition: MeasurementDefinitionRecord,
+    start: date,
+    end: date,
+    reports: AggregationReportService,
+    history: ReadingHistoryService,
+) -> MeterPublicValue:
+    value_kind = MeterPublicValueKind(item.value_kind)
+    if definition.calculation_method is CalculationMethod.RAW_ONLY:
+        rows = history.get_history(
+            ReadingHistoryQuery(item.target_id, start, end - timedelta(days=1))
+        ).rows
+        raw_candidates: list[tuple[Decimal, ReadingHistoryRow]] = []
+        missing_counts: Counter[MeterPublicMissingReasonCode] = Counter()
+        for row in rows:
+            if row.row_kind is not ReadingHistoryRowKind.READING or (
+                row.task_state is PlannedReadingTaskState.SUPERSEDED
+            ):
+                continue
+            if row.result_status is ResultStatus.MEASURED and row.raw_reading is not None:
+                raw_candidates.append((row.raw_reading, row))
+            elif row.result_status is ResultStatus.MEASURED:
+                raise ValueError(f"実測済みの予定枠に実測値がありません: {row.planned_reading_id}")
+            elif row.task_state in {
+                PlannedReadingTaskState.OPEN,
+                PlannedReadingTaskState.AUTO_CLOSED,
+            }:
+                missing_counts[MeterPublicMissingReasonCode.UNMEASURED] += 1
+            else:
+                missing_counts[MeterPublicMissingReasonCode.NON_MEASURED] += 1
+        if raw_candidates:
+            extreme_value = (
+                max(value for value, _ in raw_candidates)
+                if value_kind is MeterPublicValueKind.PERIOD_MAX
+                else min(value for value, _ in raw_candidates)
+            )
+            selected = min(
+                (row for value, row in raw_candidates if value == extreme_value),
+                key=lambda row: (
+                    row.at.astimezone(UTC),
+                    row.planned_reading_id or "",
+                ),
+            )
+            return MeterPublicValue(
+                MeterPublicTargetType.DEFINITION,
+                item.target_id,
+                value_kind,
+                (
+                    MeterPublicValueStatus.REFERENCE_WITH_MISSING
+                    if missing_counts
+                    else MeterPublicValueStatus.CONFIRMED
+                ),
+                extreme_value,
+                definition.unit or "",
+                definition.decimal_places,
+                start,
+                end,
+                missing_reasons=tuple(
+                    MeterPublicMissingReason(code, count) for code, count in missing_counts.items()
+                ),
+                occurrence_date=selected.business_date,
+                occurrence_at=selected.at.astimezone(UTC),
+                used_measurement_definition_ids=(item.target_id,),
+            )
+        return MeterPublicValue(
+            MeterPublicTargetType.DEFINITION,
+            item.target_id,
+            value_kind,
+            (
+                MeterPublicValueStatus.UNAVAILABLE
+                if missing_counts
+                else MeterPublicValueStatus.NOT_APPLICABLE
+            ),
+            None,
+            definition.unit or "",
+            definition.decimal_places,
+            start,
+            end,
+            missing_reasons=tuple(
+                MeterPublicMissingReason(code, count) for code, count in missing_counts.items()
+            ),
+            used_measurement_definition_ids=(item.target_id,),
+        )
+
+    report = reports.get_target_report(
+        start,
+        end,
+        target_type=AggregationTargetType.DEFINITION,
+        target_id=item.target_id,
+        unit=AggregationPeriodUnit.DAY,
+    )
+    daily_results = [
+        result
+        for period in report.periods
+        for result in period.results
+        if result.target_id == item.target_id
+    ]
+    excluded = sum(bool(result.missing_codes) for result in daily_results)
+    daily_candidates = [
+        (result.value, result)
+        for result in daily_results
+        if result.value is not None and not result.missing_codes
+    ]
+    if not daily_candidates:
+        return MeterPublicValue(
+            MeterPublicTargetType.DEFINITION,
+            item.target_id,
+            value_kind,
+            (
+                MeterPublicValueStatus.UNAVAILABLE
+                if excluded
+                else MeterPublicValueStatus.NOT_APPLICABLE
+            ),
+            None,
+            definition.unit or "",
+            definition.decimal_places,
+            start,
+            end,
+            excluded_day_count=excluded,
+            used_measurement_definition_ids=(item.target_id,),
+        )
+    chosen_value, chosen = (
+        max(daily_candidates, key=lambda pair: pair[0])
+        if value_kind is MeterPublicValueKind.PERIOD_MAX
+        else min(daily_candidates, key=lambda pair: pair[0])
+    )
+    chosen_period = next(period for period in report.periods if chosen in period.results)
+    missing, warnings, information = _merge_annotations(daily_results)
+    return MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        item.target_id,
+        value_kind,
+        (
+            MeterPublicValueStatus.REFERENCE_WITH_MISSING
+            if excluded
+            else MeterPublicValueStatus.CONFIRMED
+        ),
+        chosen_value,
+        chosen.unit,
+        chosen.decimal_places,
+        start,
+        end,
+        missing_reasons=missing,
+        warnings=warnings,
+        information=information,
+        occurrence_date=chosen_period.start,
+        excluded_day_count=excluded,
+        used_measurement_definition_ids=(item.target_id,),
+    )
+
+
+def _merge_annotations(
+    results: list[AggregationResult],
+) -> tuple[
+    tuple[MeterPublicMissingReason, ...],
+    tuple[MeterPublicWarning, ...],
+    tuple[MeterPublicInformation, ...],
+]:
+    missing: Counter[MeterPublicMissingReasonCode] = Counter()
+    warnings: Counter[MeterPublicWarningCode] = Counter()
+    information: Counter[MeterPublicInformationCode] = Counter()
+    for result in results:
+        value_missing, value_warnings, value_information = _aggregate_annotations(result)
+        missing.update({item.code: item.count for item in value_missing})
+        warnings.update({item.code: item.count for item in value_warnings})
+        information.update({item.code: item.count for item in value_information})
+    return (
+        tuple(MeterPublicMissingReason(code, count) for code, count in missing.items()),
+        tuple(MeterPublicWarning(code, count) for code, count in warnings.items()),
+        tuple(MeterPublicInformation(code, count) for code, count in information.items()),
+    )
+
+
+def _day_readings(
+    rows: tuple[ReadingHistoryRow, ...],
+    definition: MeasurementDefinitionRecord,
+) -> tuple[
+    MeterPublicValueStatus,
+    tuple[MeterPublicReading, ...],
+    tuple[MeterPublicMissingReason, ...],
+]:
+    readings: list[MeterPublicReading] = []
+    missing: Counter[MeterPublicMissingReasonCode] = Counter()
+    reading_count = 0
+    measured_count = 0
+    for row in rows:
+        if row.row_kind is ReadingHistoryRowKind.READING:
+            if row.task_state is PlannedReadingTaskState.SUPERSEDED:
+                continue
+            reading_count += 1
+            if row.result_status is ResultStatus.MEASURED:
+                status = MeterPublicReadingStatus.MEASURED
+                value: Decimal | str | None = (
+                    row.power_factor
+                    if definition.value_schema is ValueSchema.POWER_FACTOR_PERCENT_PHASE
+                    else row.raw_reading
+                )
+                if value is not None:
+                    measured_count += 1
+                else:
+                    raise ValueError(
+                        f"実測済みの予定枠に公開可能な値がありません: {row.planned_reading_id}"
+                    )
+            elif row.task_state is PlannedReadingTaskState.AUTO_CLOSED:
+                status = MeterPublicReadingStatus.AUTO_CLOSED
+                value = None
+                missing[MeterPublicMissingReasonCode.UNMEASURED] += 1
+            elif row.task_state is PlannedReadingTaskState.OPEN:
+                status = MeterPublicReadingStatus.UNMEASURED
+                value = None
+                missing[MeterPublicMissingReasonCode.UNMEASURED] += 1
+            elif row.result_status is ResultStatus.REPLACED:
+                status = MeterPublicReadingStatus.REPLACED
+                value = None
+                missing[MeterPublicMissingReasonCode.REPLACEMENT_READING] += 1
+            elif row.result_status is None:
+                raise ValueError(
+                    f"予定枠の状態に対応する検針結果がありません: {row.planned_reading_id}"
+                )
+            else:
+                status = MeterPublicReadingStatus(row.result_status.value)
+                value = None
+                missing[MeterPublicMissingReasonCode.NON_MEASURED] += 1
+            for issue in row.issues:
+                if issue.code.value == "HIST_ASSIGNMENT_PENDING":
+                    missing[MeterPublicMissingReasonCode.ASSIGNMENT_PENDING] += 1
+                elif issue.code.value == "HIST_NO_BASELINE":
+                    missing[MeterPublicMissingReasonCode.NO_BASELINE] += 1
+            readings.append(
+                MeterPublicReading(
+                    row.reading_session.value if row.reading_session else "",
+                    row.at.astimezone(UTC),
+                    status,
+                    value,
+                    row.planned_reading_id,
+                    row.meter_id,
+                )
+            )
+            continue
+
+        old = row.row_kind is ReadingHistoryRowKind.REPLACEMENT_OLD_FINAL
+        value = row.raw_reading
+        role = (
+            MeterPublicReplacementRole.OLD_METER_FINAL
+            if old
+            else MeterPublicReplacementRole.NEW_METER_INITIAL
+        )
+        readings.append(
+            MeterPublicReading(
+                "",
+                row.at.astimezone(UTC),
+                MeterPublicReadingStatus.REPLACED,
+                value,
+                meter_id=row.meter_id,
+                replacement_role=role,
+            )
+        )
+        if value is None:
+            missing[MeterPublicMissingReasonCode.REPLACEMENT_READING] += 1
+        else:
+            measured_count += 1
+        for issue in row.issues:
+            if issue.code.value == "HIST_ASSIGNMENT_PENDING":
+                missing[MeterPublicMissingReasonCode.ASSIGNMENT_PENDING] += 1
+
+    if reading_count == 0 and not readings:
+        status = MeterPublicValueStatus.NOT_APPLICABLE
+    elif measured_count == 0:
+        status = MeterPublicValueStatus.UNAVAILABLE
+    elif missing:
+        status = MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    else:
+        status = MeterPublicValueStatus.CONFIRMED
+    return (
+        status,
+        tuple(readings),
+        tuple(MeterPublicMissingReason(code, count) for code, count in missing.items()),
+    )

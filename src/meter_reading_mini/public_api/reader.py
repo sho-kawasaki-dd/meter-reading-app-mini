@@ -11,6 +11,7 @@ from typing import TypeVar
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from meter_reading_mini.core.timezone_settings import normalize_to_utc
 from meter_reading_mini.db.connection import connect_readonly, read_transaction
 from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION
 from meter_reading_mini.public_api.contracts import (
@@ -18,7 +19,13 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
     MeterPublicApiError,
     MeterPublicApiErrorCode,
+    MeterPublicCatalog,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
 )
+from meter_reading_mini.public_api.value_reader import read_catalog as _read_catalog
+from meter_reading_mini.public_api.value_reader import read_values as _read_values
+from meter_reading_mini.public_api.value_reader import validate_request as _validate_request
 
 _Result = TypeVar("_Result")
 _SnapshotOperation = Callable[[sqlite3.Connection, MeterPublicApiDescription], _Result]
@@ -41,6 +48,31 @@ class MeterReadingPublicReader:
         """接続先の系統・スキーマ・公開 API の版を返す。"""
 
         return self._read_snapshot(lambda _connection, description: description)
+
+    def list_catalog(self) -> MeterPublicCatalog:
+        """提出対象にできる測定定義と集計式を返す。"""
+
+        return self._read_snapshot(lambda connection, _description: _read_catalog(connection))
+
+    def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+        """指定された検針対象の値を一つの読取スナップショットから返す。"""
+        _validate_request(request)
+        today = normalize_to_utc(self._clock()).astimezone(self._business_timezone).date()
+        if request.business_date > today:
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.FUTURE_BUSINESS_DATE,
+                "未来の業務日の検針値は取得できません。",
+            )
+        return self._read_snapshot(
+            lambda connection, description: _read_values(
+                connection,
+                description,
+                request,
+                today=today,
+                timezone=self._business_timezone,
+                clock=self._clock,
+            )
+        )
 
     def _read_snapshot(self, operation: _SnapshotOperation[_Result]) -> _Result:
         try:

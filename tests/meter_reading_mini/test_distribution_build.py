@@ -104,6 +104,12 @@ def test_source_snapshot_rejects_unlisted_and_business_files(tmp_path: Path) -> 
 def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
     bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
+    assert {
+        "src/meter_reading_mini/public_api/__init__.py",
+        "src/meter_reading_mini/public_api/contracts.py",
+        "src/meter_reading_mini/public_api/reader.py",
+        "src/meter_reading_mini/public_api/value_reader.py",
+    } <= set(snapshot)
     assert "src/building_manager_mini/db/schema.sql" in snapshot
     assert "src/building_manager_mini/db/schema_v1.sql" in snapshot
     assert "_internal/building_manager_mini/db/schema.sql" in builder.read_allowlist(
