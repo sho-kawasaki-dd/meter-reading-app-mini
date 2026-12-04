@@ -859,6 +859,25 @@ def test_run_app_migrates_database_and_writes_log_to_app_paths(
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
+def test_run_app_migrates_v8_with_automatic_bundle(
+    tmp_path: Path, qapp: QApplication, restore_root_handlers: None
+) -> None:
+    paths = resolve_paths({DATA_DIR_ENV: str(tmp_path / "configured-data")})
+    _create_common_database(paths.common_db_path)
+    _create_meter_database(paths.db_path, 8)
+    errors: list[BaseException] = []
+    result = run_meter_host(
+        paths,
+        event_loop_runner=lambda application: 0,
+        startup_error_notifier=errors.append,
+    )
+    assert result == app_module.STARTUP_SUCCESS, errors
+    with closing(sqlite3.connect(paths.db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
+    assert not paths.recovery_pending_path.exists()
+
+
 def test_legacy_environment_alone_stops_before_creating_paths_or_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1026,7 +1045,7 @@ def test_meter_selection_migrates_unmigrated_database_once(
         assert backup is not None and backup.parent == paths.backup_root
         assert backup.is_file()
     common_after_first_run = paths.common_db_path.read_bytes()
-    # 汎用のアプリ DB 移行 (自動保全 ZIP) を経ず、初回移行だけで v8 になる
+    # 汎用のアプリ DB 移行 (自動保全 ZIP) を経ず、初回移行だけで最新版になる
     assert not list(paths.backup_root.glob("automatic-*.zip"))
 
     assert run() == app_module.STARTUP_SUCCESS

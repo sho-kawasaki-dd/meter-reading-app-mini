@@ -1,4 +1,4 @@
--- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 8)
+-- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 9)
 -- 将来の設備管理アプリ統合時にも備品在庫管理テーブルと衝突しない命名とする
 
 CREATE TABLE meter_app_metadata (
@@ -48,6 +48,34 @@ CREATE TABLE measurement_definitions (
   is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))
 );
 CREATE INDEX idx_measurement_defs_location ON measurement_definitions(location_id);
+
+CREATE TABLE measurement_definition_links (
+  linked_definition_id TEXT NOT NULL
+    REFERENCES measurement_definitions(measurement_definition_id),
+  effective_from_date TEXT NOT NULL CHECK (
+    length(effective_from_date) = 10
+    AND effective_from_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
+    AND substr(effective_from_date, 6, 2) BETWEEN '01' AND '12'
+  ),
+  source_definition_id TEXT
+    REFERENCES measurement_definitions(measurement_definition_id),
+  staff_id TEXT NOT NULL CHECK (
+    length(staff_id) = 36
+    AND substr(staff_id, 9, 1) = '-'
+    AND substr(staff_id, 14, 1) = '-'
+    AND substr(staff_id, 19, 1) = '-'
+    AND substr(staff_id, 24, 1) = '-'
+    AND length(replace(staff_id, '-', '')) = 32
+    AND staff_id NOT GLOB '*[^0-9a-f-]*'
+  ),
+  staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0),
+  reason TEXT CHECK (reason IS NULL OR length(trim(reason)) > 0),
+  recorded_at TEXT NOT NULL,
+  CHECK (source_definition_id IS NULL OR source_definition_id <> linked_definition_id),
+  PRIMARY KEY (linked_definition_id, effective_from_date)
+);
+CREATE INDEX idx_measurement_definition_links_source
+  ON measurement_definition_links(source_definition_id, effective_from_date);
 
 CREATE TABLE measurement_definition_schedules (
   measurement_definition_id TEXT NOT NULL
@@ -206,7 +234,12 @@ CREATE TABLE reading_transactions (
   signature TEXT NOT NULL,
   note TEXT,
   result_source TEXT NOT NULL CHECK (result_source IN ('mobile_html','manual')),
-  arrival_sequence INTEGER NOT NULL DEFAULT 1
+  arrival_sequence INTEGER NOT NULL DEFAULT 1,
+  linked_source_planned_reading_id TEXT REFERENCES planned_readings(planned_reading_id),
+  CHECK (
+    linked_source_planned_reading_id IS NULL
+    OR linked_source_planned_reading_id <> planned_reading_id
+  )
 );
 
 CREATE TABLE replacement_events (

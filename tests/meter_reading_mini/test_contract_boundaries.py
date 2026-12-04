@@ -32,6 +32,7 @@ CONTRACT_FILES = (
     "reading_comparison.py",
     "reading_history_contracts.py",
     "reading_values.py",
+    "schedule_containment.py",
 )
 CONTRACT_MODULES = {
     "meter_reading_mini.core.aggregation_contracts",
@@ -42,6 +43,7 @@ CONTRACT_MODULES = {
     "meter_reading_mini.core.reading_comparison",
     "meter_reading_mini.core.reading_history_contracts",
     "meter_reading_mini.core.reading_values",
+    "meter_reading_mini.core.schedule_containment",
 }
 DATABASE_CORE_IMPORTS = CONTRACT_MODULES | {"meter_reading_mini.core.timeutil"}
 LOCALTIME_LITERAL = re.compile(r"""(?i)(['"])localtime\1""")

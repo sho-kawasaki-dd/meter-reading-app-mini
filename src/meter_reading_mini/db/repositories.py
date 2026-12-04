@@ -55,6 +55,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
     HistoricalMeasuredReadingRecord,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeasurementDefinitionRecord,
     MeasurementDefinitionScheduleRecord,
     MeasurementDefinitionUpdateRequest,
@@ -1061,6 +1062,44 @@ class SQLiteRepository:
             ) from error
         return schedule
 
+    def list_measurement_definition_link_history(
+        self, linked_definition_id: str
+    ) -> list[MeasurementDefinitionLinkRecord]:
+        rows = self._conn.execute(
+            "SELECT linked_definition_id, effective_from_date, source_definition_id, "
+            "staff_id, staff_name, reason, recorded_at FROM measurement_definition_links "
+            "WHERE linked_definition_id = ? ORDER BY effective_from_date",
+            (linked_definition_id,),
+        )
+        return [
+            MeasurementDefinitionLinkRecord(
+                linked_definition_id=str(row[0]),
+                effective_from_date=_read_date(str(row[1])),
+                source_definition_id=str(row[2]) if row[2] is not None else None,
+                staff_id=str(row[3]),
+                staff_name=str(row[4]),
+                reason=str(row[5]) if row[5] is not None else None,
+                recorded_at=parse_utc(str(row[6])),
+            )
+            for row in rows
+        ]
+
+    def append_measurement_definition_link(self, record: MeasurementDefinitionLinkRecord) -> None:
+        self._execute(
+            "INSERT INTO measurement_definition_links "
+            "(linked_definition_id, effective_from_date, source_definition_id, "
+            "staff_id, staff_name, reason, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.linked_definition_id,
+                record.effective_from_date.isoformat(),
+                record.source_definition_id,
+                record.staff_id,
+                record.staff_name,
+                record.reason,
+                utc_now_str(record.recorded_at),
+            ),
+        )
+
     def get_current_monthly_reading_date(
         self, measurement_definition_id: str, target_month: str
     ) -> MonthlyReadingDateRecord | None:
@@ -1800,7 +1839,7 @@ class SQLiteRepository:
             ordinal = effective.toordinal()
             while ordinal < end_ordinal and ordinal <= date.max.toordinal():
                 day = date.fromordinal(ordinal)
-                items = self._schedule_items(request.reading_cycle, day, schedule)
+                items = self.resolve_schedule_items(request.reading_cycle, day, schedule)
                 if items:
                     try:
                         earliest = min(
@@ -3493,7 +3532,7 @@ class SQLiteRepository:
                 )
 
     @staticmethod
-    def _schedule_items(
+    def resolve_schedule_items(
         cycle: ReadingCycle, business_date: date, schedule: ScheduleSettings
     ) -> tuple[tuple[ReadingSession, int], ...]:
         if isinstance(schedule, DailySchedule):
@@ -3626,7 +3665,7 @@ class SQLiteRepository:
             schedule = self.get_planned_reading_generation_schedule(
                 measurement_definition_id, reading_cycle, day
             )
-            for session, day_offset in self._schedule_items(reading_cycle, day, schedule):
+            for session, day_offset in self.resolve_schedule_items(reading_cycle, day, schedule):
                 key = day, session
                 if key in desired:
                     raise ScheduleHistoryResolutionError(

@@ -626,8 +626,8 @@ def read(path):
     return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
 
 with read(root / "meter_reading" / "meter_reading.db") as meter:
-    if meter.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("検針 DB のスキーマ版が 8 ではありません。")
+    if meter.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("検針 DB のスキーマ版が 9 ではありません。")
     series = meter.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
 with read(root / "common" / "common.db") as common:
     if common.execute("PRAGMA user_version").fetchone()[0] != 2:
@@ -1202,7 +1202,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 8, "work-log": 2}
+versions = {"common": 2, "meter-reading": 9, "work-log": 2}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1701,7 +1701,7 @@ import sys
 from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]
-    if actual != 8:
+    if actual != 9:
         raise RuntimeError(f"空の保存先から作成した DB のスキーマ版が不正: {actual}")
 with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as connection:
     actual = connection.execute("PRAGMA user_version").fetchone()[0]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import zipfile
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
@@ -11,15 +12,28 @@ import pytest
 
 from building_manager_mini.core.backup_bundle import BackupBundleError, inspect_bundle_archive
 from building_manager_mini.db.backup_bundle import create_backup_bundle
+from building_manager_mini.db.backup_bundle_recovery import apply_prepared_bundle_restore
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
 from building_manager_mini.db.migrations import create_database
 from building_manager_mini.paths import AppPaths, ensure_dirs
-from building_manager_mini.startup import register_backup_databases
+from building_manager_mini.startup import (
+    StartupDatabaseError,
+    StartupDatabaseState,
+    migrate_registered_application_database,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_application_migration_rollback,
+    validate_recovery_databases,
+    validate_registered_database_state,
+)
 from meter_reading_mini import initial_migration
+from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION, open_database
 from meter_reading_mini.runtime import (
     meter_backup_databases,
+    meter_recovery_databases,
     migrate_meter_backup_candidate,
+    register_application,
     validate_meter_backup_against_common,
     validate_meter_backup_candidate,
 )
@@ -70,6 +84,118 @@ def test_meter_registration_exposes_the_current_database_only(tmp_path: Path) ->
     assert databases["meter-reading"].path == paths.db_path
 
 
+def _insert_link_history(paths: AppPaths) -> None:
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as conn:
+        conn.execute(
+            "INSERT INTO physical_meters "
+            "(meter_id, location_id, location_name, meter_name, category) "
+            "VALUES ('meter', 'l', '場所', '計器', 'water')"
+        )
+        for definition_id in ("source", "linked"):
+            conn.execute(
+                "INSERT INTO measurement_definitions "
+                "(measurement_definition_id, location_id, display_name, category, unit, "
+                "value_schema, multiplier, calculation_method, reading_cycle, purpose, "
+                "generation_start_date) "
+                "VALUES (?, 'l', '測定', 'water', 'm3', 'decimal_string', '1', "
+                "'delta', 'daily_1x', 'operational', '2026-01-01')",
+                (definition_id,),
+            )
+            conn.execute(
+                "INSERT INTO meter_assignments "
+                "(measurement_definition_id, meter_id, effective_from, multiplier) "
+                "VALUES (?, 'meter', '2025-12-31 15:00:00', '1')",
+                (definition_id,),
+            )
+            conn.execute(
+                "INSERT INTO measurement_definition_schedules VALUES (?, '2026-01-01', ?, "
+                "'2025-12-31 15:00:00')",
+                (definition_id, '{"reading_sessions":[{"reading_session":"08:00"}]}'),
+            )
+        conn.execute(
+            "INSERT INTO measurement_definition_links VALUES "
+            "('linked', '2026-01-01', 'source', ?, '担当者', NULL, '2026-01-01 00:00:00')",
+            (MISSING_STAFF_ID,),
+        )
+
+
+def test_link_history_staff_must_exist_in_common_database(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    recovery = meter_recovery_databases(paths.data_dir)["meter-reading"]
+    assert recovery.validate_against_common is not None
+    with pytest.raises(ValueError, match="共通 DB がありません"):
+        recovery.validate_against_common(paths.db_path, None)
+    with pytest.raises(ValueError, match="連動履歴の担当者 ID"):
+        validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        conn.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
+    validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+
+
+def test_recovery_database_validation_checks_link_history_against_common(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    databases = register_recovery_databases(
+        paths,
+        meter_recovery_databases(paths.data_dir),
+        register_application(initialize_ui=False).database_migrations,
+    )
+    with pytest.raises(ValueError, match="連動履歴の担当者 ID"):
+        validate_recovery_databases(databases)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as conn:
+        conn.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
+    validate_recovery_databases(databases)
+
+
+def test_linked_database_is_restored_from_common_zip(tmp_path: Path) -> None:
+    paths = _environment(tmp_path)
+    _insert_link_history(paths)
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        common.execute("INSERT INTO staff VALUES (?, '担当者', 1, '')", (MISSING_STAFF_ID,))
+    source = tmp_path / "linked.zip"
+    _create(paths, source)
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
+        meter.execute("UPDATE measurement_definitions SET display_name = '変更後'")
+    backup_databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+    recovery_databases = register_recovery_databases(
+        paths,
+        meter_recovery_databases(paths.data_dir),
+        register_application(initialize_ui=False).database_migrations,
+    )
+    dependencies = {"meter-reading": lambda: False}
+    with prepare_restore_bundle(
+        source,
+        backup_databases,
+        paths.data_dir,
+        business_date_dependencies=dependencies,
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    ) as prepared:
+        apply_prepared_bundle_restore(
+            prepared,
+            backup_databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="e" * 32,
+            app_version="0.3.0",
+            now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=lambda source, destination: copy_database(source, destination),
+            validate_set=lambda: validate_recovery_databases(recovery_databases),
+        )
+    with closing(sqlite3.connect(paths.db_path)) as meter:
+        assert meter.execute(
+            "SELECT display_name FROM measurement_definitions "
+            "WHERE measurement_definition_id='linked'"
+        ).fetchone() == ("測定",)
+        assert meter.execute("SELECT COUNT(*) FROM measurement_definition_links").fetchone() == (1,)
+
+
 def test_zip_contains_common_and_meter_databases_at_the_current_schema(tmp_path: Path) -> None:
     paths = _environment(tmp_path)
     destination = tmp_path / "backup.zip"
@@ -96,6 +222,76 @@ def test_zip_contains_only_common_database_before_meter_database_is_created(
     manifest = _create(paths, tmp_path / "backup.zip")
 
     assert [item.database_id for item in manifest.databases] == ["common"]
+
+
+@pytest.mark.parametrize("fail_after_migration", [False, True])
+def test_v8_registered_migration_preserves_backup_and_recovers_on_failure(
+    tmp_path: Path, fail_after_migration: bool
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    create_database(paths.common_db_path)
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
+        connection.executescript(
+            files("meter_reading_mini.db").joinpath("schema_v8.sql").read_text(encoding="utf-8")
+        )
+        connection.execute("PRAGMA user_version = 8")
+
+    registration = register_application(initialize_ui=False)
+    original = registration.database_migrations["meter-reading"]
+    recovery = register_recovery_databases(
+        paths, registration.recovery_databases(paths.data_dir), registration.database_migrations
+    )
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+
+    def migrate(path: Path) -> None:
+        assert paths.recovery_pending_path.exists()
+        original.migrate(path)
+        if fail_after_migration:
+            raise RuntimeError("移行後の検査に失敗")
+
+    migration = replace(original, migrate=migrate)
+    migrations = {"meter-reading": migration}
+
+    def validate_set() -> StartupDatabaseState:
+        return validate_registered_database_state(
+            paths, (registration,), recovery, backups, migrations
+        )
+
+    def validate_completed_set() -> None:
+        assert validate_set() == StartupDatabaseState.READY
+
+    assert validate_set() == StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+
+    def run() -> bool:
+        return migrate_registered_application_database(
+            paths,
+            "meter-reading",
+            migration,
+            recovery,
+            backups,
+            app_version="0.3.0",
+            validate_set=validate_completed_set,
+            validate_rollback_set=lambda: validate_application_migration_rollback(
+                paths, recovery, backups, migrations
+            ),
+        )
+
+    if fail_after_migration:
+        with pytest.raises(StartupDatabaseError, match="移行前の DB 状態へ戻しました"):
+            run()
+        assert original.read_schema_version(paths.db_path) == 8
+        assert validate_set() == StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+    else:
+        assert run()
+        assert original.read_schema_version(paths.db_path) == SCHEMA_VERSION
+        assert validate_set() == StartupDatabaseState.READY
+
+    assert not paths.recovery_pending_path.exists()
+    archives = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(archives) == 1
+    meter = inspect_bundle_archive(archives[0]).database("meter-reading")
+    assert meter is not None and meter.schema_version == 8
 
 
 def test_v1_common_backup_keeps_v1_and_migrates_only_restore_candidate(tmp_path: Path) -> None:
@@ -256,20 +452,24 @@ def test_candidate_migration_accepts_only_the_current_meter_schema(tmp_path: Pat
             check(legacy)
 
 
-def test_zip_with_v7_meter_database_is_migrated_only_in_the_restore_candidate(
+@pytest.mark.parametrize("version", [7, 8])
+def test_zip_with_old_meter_database_is_migrated_only_in_the_restore_candidate(
     tmp_path: Path,
+    version: int,
 ) -> None:
     paths = AppPaths.from_root(tmp_path / "data")
     ensure_dirs(paths)
     create_database(paths.common_db_path)
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
         connection.executescript(
-            files("meter_reading_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
+            files("meter_reading_mini.db")
+            .joinpath(f"schema_v{version}.sql")
+            .read_text(encoding="utf-8")
         )
-        connection.execute("PRAGMA user_version = 7")
+        connection.execute(f"PRAGMA user_version = {version}")
     before = paths.db_path.read_bytes()
     databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
-    destination = tmp_path / "v7-backup.zip"
+    destination = tmp_path / f"v{version}-backup.zip"
 
     manifest = create_backup_bundle(
         destination,
@@ -280,7 +480,7 @@ def test_zip_with_v7_meter_database_is_migrated_only_in_the_restore_candidate(
     )
 
     meter = manifest.database("meter-reading")
-    assert meter is not None and meter.schema_version == 7
+    assert meter is not None and meter.schema_version == version
     assert paths.db_path.read_bytes() == before
     with prepare_restore_bundle(
         destination,
@@ -294,7 +494,7 @@ def test_zip_with_v7_meter_database_is_migrated_only_in_the_restore_candidate(
             item for item in prepared.preview.databases if item.database_id == "meter-reading"
         )
         assert (candidate.source_schema_version, candidate.candidate_schema_version) == (
-            7,
+            version,
             SCHEMA_VERSION,
         )
         with closing(sqlite3.connect(prepared.candidate_paths["meter-reading"])) as connection:

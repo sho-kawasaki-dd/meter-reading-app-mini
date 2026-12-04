@@ -37,6 +37,22 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ScheduleSettingsRepository,
     WeeklySchedule,
 )
+from meter_reading_mini.core.schedule_containment import (
+    ScheduleContainmentViolation as ScheduleContainmentViolation,
+)
+from meter_reading_mini.core.schedule_containment import ScheduleHistory as ScheduleHistory
+from meter_reading_mini.core.schedule_containment import (
+    expected_daily_count as expected_daily_count,
+)
+from meter_reading_mini.core.schedule_containment import (
+    schedule_containment_violations as _schedule_containment_violations,
+)
+from meter_reading_mini.core.schedule_containment import (
+    validate_expected_daily_count as validate_expected_daily_count,
+)
+from meter_reading_mini.core.schedule_containment import (
+    validate_schedule_type_for_reading_cycle as validate_schedule_type_for_reading_cycle,
+)
 from meter_reading_mini.core.timeutil import utc_now
 from meter_reading_mini.core.timezone_settings import build_business_date_provider
 
@@ -173,35 +189,16 @@ def deserialize_schedule(reading_cycle: ReadingCycle, raw: str) -> ScheduleSetti
     return _deserialize_schedule(reading_cycle, raw)
 
 
-def validate_schedule_type_for_reading_cycle(
-    reading_cycle: ReadingCycle, schedule: ScheduleSettings
-) -> None:
-    """reading_cycle と schedule 型の対応を検証する。"""
-
-    if reading_cycle in _DAILY_CYCLES and not isinstance(schedule, DailySchedule):
-        raise ScheduleValidationError([f"{reading_cycle.value} には日次スケジュールが必要です。"])
-    if reading_cycle is ReadingCycle.WEEKLY and not isinstance(schedule, WeeklySchedule):
-        raise ScheduleValidationError(["weekly には週次スケジュールが必要です。"])
-    if reading_cycle is ReadingCycle.MONTHLY and not isinstance(schedule, MonthlySchedule):
-        raise ScheduleValidationError(["monthly には月次スケジュールが必要です。"])
-    if reading_cycle is ReadingCycle.EVERY_TWO_MONTHS and not isinstance(
-        schedule, EveryTwoMonthsSchedule
-    ):
-        raise ScheduleValidationError(["every_two_months には隔月スケジュールが必要です。"])
-    if isinstance(schedule, (MonthlySchedule, EveryTwoMonthsSchedule)):
-        if schedule.selector_type is MonthlyScheduleSelectorType.DAY_OF_MONTH and (
-            schedule.day_of_month is None or not 1 <= schedule.day_of_month <= 31
-        ):
-            raise ScheduleValidationError(["検針日は 1〜31 で指定してください。"])
-        if schedule.selector_type is MonthlyScheduleSelectorType.NTH_WEEKDAY and (
-            schedule.nth is None or not 1 <= schedule.nth <= 5
-        ):
-            raise ScheduleValidationError(["第何曜日は 1〜5 で指定してください。"])
-        if (
-            schedule.selector_type is MonthlyScheduleSelectorType.MONTH_EDGE
-            and schedule.edge not in ("first", "last")
-        ):
-            raise ScheduleValidationError(["月初・月末は first または last で指定してください。"])
+def schedule_containment_violations(
+    source: ScheduleHistory,
+    linked: ScheduleHistory,
+    from_date: date,
+    until_date: date | None = None,
+) -> list[ScheduleContainmentViolation]:
+    """連動期間を履歴の境界で区切り、検針時間・日付オフセットの包含を検査する。"""
+    return _schedule_containment_violations(
+        source, linked, from_date, until_date, deserialize_schedule
+    )
 
 
 def _parse_monthly_schedule(data: dict[str, object]) -> MonthlySchedule:
@@ -296,61 +293,6 @@ def _serialize_release_offset_days(offset_days: int) -> str:
 
 _DAILY_CYCLE_RE = re.compile(r"^daily_(\d+)x$")
 _DAILY_CYCLES = frozenset({cycle for cycle in ReadingCycle if _DAILY_CYCLE_RE.match(cycle.value)})
-
-
-def expected_daily_count(reading_cycle: ReadingCycle) -> int:
-    """指定された `reading_cycle` の日次期待件数を返す。
-
-    日次以外の cycle では 0 を返す。
-    日次系は `daily_Nx` の形式をパースして N を返す設計とすることで
-    将来の `daily_4x` 等を容易に扱えるようにする。
-    """
-
-    m = _DAILY_CYCLE_RE.match(reading_cycle.value)
-    if not m:
-        return 0
-    return int(m.group(1))
-
-
-def validate_expected_daily_count(reading_cycle: ReadingCycle, schedule: ScheduleSettings) -> None:
-    """日次スケジュールの件数不足・超過・重複を検証する。
-
-    違反があれば `ScheduleValidationError` を投げる。
-    """
-
-    # 日次系に関係ない場合は何もしない
-    if reading_cycle not in _DAILY_CYCLES:
-        return
-
-    if not isinstance(schedule, DailySchedule):
-        # 型整合性は別の validator でチェック済みのはずなのでここでは無視する
-        return
-
-    errors: list[str] = []
-    expected = expected_daily_count(reading_cycle)
-    current = len(schedule.reading_items)
-
-    if current < expected:
-        errors.append(
-            f"{reading_cycle.value} は {expected} 件の検針時刻を選択する必要があります"
-            f"（現在 {current} 件）。"
-        )
-    if current > expected:
-        errors.append(
-            f"{reading_cycle.value} は {expected} 件の検針時刻のみ許可されています"
-            f"（現在 {current} 件）。"
-        )
-
-    # 重複検査
-    sessions = [item.reading_session for item in schedule.reading_items]
-    duplicates = sorted({s for s in sessions if sessions.count(s) > 1})
-    if duplicates:
-        errors.append(
-            "同一の検針時刻が重複しています: " + ", ".join(s.value for s in duplicates) + "。"
-        )
-
-    if errors:
-        raise ScheduleValidationError(errors)
 
 
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ from meter_reading_mini.core.contract_models import (
     ValueSchema,
 )
 from meter_reading_mini.core.errors import (
+    DomainError,
     InactiveMasterError,
     InvalidTimezoneError,
     MasterInUseError,
@@ -30,6 +31,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     DailySchedule,
     EveryTwoMonthsSchedule,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeasurementDefinitionUpdateRequest,
     MeterMasterCreateRequest,
     MeterMasterUpdateRequest,
@@ -62,6 +64,49 @@ from meter_reading_mini.db.repositories import (
 )
 
 READ_AT = datetime(2026, 2, 4, 8, 0, tzinfo=UTC)
+
+
+def test_measurement_definition_link_repository_is_append_only(
+    sqlite_repository: SQLiteRepository,
+    sample_master: tuple[str, str],
+) -> None:
+    _, definition_id = sample_master
+    record = MeasurementDefinitionLinkRecord(
+        linked_definition_id=definition_id,
+        effective_from_date=date(2026, 2, 4),
+        source_definition_id=None,
+        staff_id="00000000-0000-0000-0000-000000000001",
+        staff_name="担当",
+        reason="解除",
+        recorded_at=READ_AT,
+    )
+    sqlite_repository.append_measurement_definition_link(record)
+
+    with pytest.raises(DomainError):
+        sqlite_repository.append_measurement_definition_link(replace(record, staff_name="別の担当"))
+
+    assert sqlite_repository.list_measurement_definition_link_history(definition_id) == [record]
+    assert not hasattr(sqlite_repository, "update_measurement_definition_link")
+    assert not hasattr(sqlite_repository, "delete_measurement_definition_link")
+
+
+def test_measurement_definition_link_repository_converts_constraint_errors(
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    record = MeasurementDefinitionLinkRecord(
+        linked_definition_id="missing-definition",
+        effective_from_date=date(2026, 2, 4),
+        source_definition_id=None,
+        staff_id="00000000-0000-0000-0000-000000000001",
+        staff_name="担当",
+        reason=None,
+        recorded_at=READ_AT,
+    )
+
+    with pytest.raises(DomainError) as error:
+        sqlite_repository.append_measurement_definition_link(record)
+
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
 
 
 def test_history_repository_reads_complete_timeline_and_audit(
@@ -539,48 +584,53 @@ def test_schedule_item_matching_for_weekly_monthly_and_bimonthly(
 ) -> None:
     repository = SQLiteRepository(memory_conn)
     weekly = WeeklySchedule(weekday=0, reading_session=ReadingSession.SESSION_0800)
-    assert repository._schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 2), weekly) == (
+    assert repository.resolve_schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 2), weekly) == (
         (ReadingSession.SESSION_0800, 0),
     )
-    assert repository._schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 3), weekly) == ()
+    assert repository.resolve_schedule_items(ReadingCycle.WEEKLY, date(2026, 2, 3), weekly) == ()
 
     month_end = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
         day_of_month=31,
         reading_session=ReadingSession.SESSION_0800,
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_end) == (
-        (ReadingSession.SESSION_0800, 0),
-    )
+    assert repository.resolve_schedule_items(
+        ReadingCycle.MONTHLY, date(2026, 2, 28), month_end
+    ) == ((ReadingSession.SESSION_0800, 0),)
     second_monday = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.NTH_WEEKDAY,
         nth=2,
         nth_weekday=0,
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 9), second_monday)
+    assert repository.resolve_schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 9), second_monday)
     month_edge = MonthlySchedule(
         selector_type=MonthlyScheduleSelectorType.MONTH_EDGE,
         edge="last",
     )
-    assert repository._schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_edge)
+    assert repository.resolve_schedule_items(ReadingCycle.MONTHLY, date(2026, 2, 28), month_edge)
 
     odd_month = EveryTwoMonthsSchedule(
         selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
         month_parity=MonthParity.ODD,
         day_of_month=1,
     )
-    assert repository._schedule_items(ReadingCycle.EVERY_TWO_MONTHS, date(2026, 3, 1), odd_month)
+    assert repository.resolve_schedule_items(
+        ReadingCycle.EVERY_TWO_MONTHS, date(2026, 3, 1), odd_month
+    )
     assert (
-        repository._schedule_items(ReadingCycle.EVERY_TWO_MONTHS, date(2026, 2, 1), odd_month) == ()
+        repository.resolve_schedule_items(
+            ReadingCycle.EVERY_TWO_MONTHS, date(2026, 2, 1), odd_month
+        )
+        == ()
     )
     with pytest.raises(ValidationError, match="日付"):
-        repository._schedule_items(
+        repository.resolve_schedule_items(
             ReadingCycle.MONTHLY,
             date(2026, 2, 1),
             MonthlySchedule(selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH),
         )
     with pytest.raises(ValidationError, match="曜日"):
-        repository._schedule_items(
+        repository.resolve_schedule_items(
             ReadingCycle.MONTHLY,
             date(2026, 2, 1),
             MonthlySchedule(selector_type=MonthlyScheduleSelectorType.NTH_WEEKDAY),

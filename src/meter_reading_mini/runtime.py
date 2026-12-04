@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow
@@ -154,7 +155,7 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
             return False
         with inspect_database_readonly(paths.db_path) as connection:
             version = _inspect_meter_schema(connection)
-            if version not in (7, SCHEMA_VERSION):
+            if version not in (7, 8, SCHEMA_VERSION):
                 raise CommonSettingsError("検針 DB が未移行のためタイムゾーンを変更できません。")
             return SQLiteRepository(connection).has_business_date_dependencies()
     except (OSError, sqlite3.Error, ValueError, DomainError) as error:
@@ -163,7 +164,9 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
         ) from error
 
 
-def validate_meter_reading_database(path: Path) -> None:
+def validate_meter_reading_database(
+    path: Path, *, defer_link_assignment_check: bool = False
+) -> None:
     with inspect_database_readonly(path.absolute()) as connection:
         version = _inspect_meter_schema(connection)
         integrity_reasons = check_sqlite_integrity(connection)
@@ -179,7 +182,9 @@ def validate_meter_reading_database(path: Path) -> None:
         except DomainError as error:
             raise ValueError(f"検針 DB の移行前検査に失敗しました: {error}") from error
         if version > LEGACY_SCHEMA_VERSION:
-            business_reasons = check_business_integrity(connection)
+            business_reasons = check_business_integrity(
+                connection, defer_link_assignment_check=defer_link_assignment_check
+            )
             if business_reasons:
                 raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(business_reasons))
 
@@ -202,7 +207,40 @@ class MeterRuntimeDependencies:
 
 def meter_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
-    return {_APPLICATION_ID: RegisteredDatabase(paths.db_path, validate_meter_reading_database)}
+    return {
+        _APPLICATION_ID: RegisteredDatabase(
+            paths.db_path,
+            _validate_meter_database_for_pair,
+            _validate_meter_recovery_against_common,
+        )
+    }
+
+
+def _validate_meter_database_for_pair(path: Path) -> None:
+    validate_meter_reading_database(path, defer_link_assignment_check=True)
+
+
+def _has_link_data(meter: sqlite3.Connection) -> bool:
+    return (
+        meter.execute(
+            "SELECT 1 FROM measurement_definition_links "
+            "UNION ALL SELECT 1 FROM reading_transactions "
+            "WHERE linked_source_planned_reading_id IS NOT NULL LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _validate_meter_recovery_against_common(meter_path: Path, common_path: Path | None) -> None:
+    with inspect_database_readonly(meter_path.absolute()) as meter:
+        if _inspect_meter_schema(meter) < 9:
+            return
+        has_links = _has_link_data(meter)
+    if not has_links:
+        return
+    if common_path is None:
+        raise ValueError("連動データの検査に必要な共通 DB がありません。")
+    validate_meter_backup_against_common(meter_path, common_path)
 
 
 def _read_meter_schema_version(path: Path) -> int:
@@ -220,18 +258,19 @@ def _read_legacy_meter_schema_version(path: Path) -> int:
 
 def _require_backup_candidate_version(path: Path) -> int:
     version = _read_meter_schema_version(path)
-    if version not in (7, SCHEMA_VERSION):
+    if version not in (7, 8, SCHEMA_VERSION):
         raise ValueError(
-            "ZIP で収録・復元できる検針 DB はスキーマ版 7 または "
+            "ZIP で収録・復元できる検針 DB はスキーマ版 7、8 または "
             f"{SCHEMA_VERSION} のみです: {version}"
         )
     return version
 
 
 def migrate_meter_backup_candidate(path: Path) -> None:
-    if _require_backup_candidate_version(path) == 7:
+    version = _require_backup_candidate_version(path)
+    if version < SCHEMA_VERSION:
         with closing(connect(path)) as connection:
-            migrate_schema(connection, 7, SCHEMA_VERSION)
+            migrate_schema(connection, version, SCHEMA_VERSION)
 
 
 def read_meter_application_schema_version(path: Path) -> int:
@@ -251,10 +290,10 @@ def validate_meter_application_schema_version(path: Path, version: int) -> None:
 
 def migrate_meter_application_database(path: Path) -> None:
     version = read_meter_application_schema_version(path)
-    if version != 7:
-        raise ValueError(f"登録アプリ DB の汎用移行対象は v7 のみです: v{version}")
+    if version not in (7, 8):
+        raise ValueError(f"登録アプリ DB の汎用移行対象は v7・v8 のみです: v{version}")
     with closing(connect(path)) as connection:
-        migrate_schema(connection, 7, SCHEMA_VERSION)
+        migrate_schema(connection, version, SCHEMA_VERSION)
 
 
 def validate_meter_application_against_common(
@@ -265,9 +304,9 @@ def validate_meter_application_against_common(
 
 
 def validate_meter_backup_candidate(path: Path) -> None:
-    # 候補は変更せず現在の版のまま検査する (v7 の移行は migrate_meter_backup_candidate)
+    # 連動割当は、続く共通 DB との組検査でタイムゾーンを指定して検査する。
     _require_backup_candidate_version(path)
-    validate_meter_reading_database(path)
+    validate_meter_reading_database(path, defer_link_assignment_check=True)
 
 
 def validate_meter_backup_against_common(meter_path: Path, common_path: Path) -> None:
@@ -279,6 +318,14 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
             if _inspect_meter_schema(meter) <= LEGACY_SCHEMA_VERSION:
                 return
             require_correction_staff_in_common(meter, common)
+            if _inspect_meter_schema(meter) >= 9 and _has_link_data(meter):
+                try:
+                    timezone = ZoneInfo(SQLiteSettingsRepository(common).get_timezone())
+                except (ValueError, ZoneInfoNotFoundError) as error:
+                    raise ValueError("共通 DB の業務タイムゾーンが不正です。") from error
+                reasons = check_business_integrity(meter, business_timezone=timezone)
+                if reasons:
+                    raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(reasons))
             series_row = meter.execute(
                 "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
             ).fetchone()
@@ -504,7 +551,7 @@ def register_application(
         database_migrations={
             _APPLICATION_ID: ApplicationDatabaseMigration(
                 current_version=SCHEMA_VERSION,
-                supported_legacy_versions=frozenset({7}),
+                supported_legacy_versions=frozenset({7, 8}),
                 externally_migrated_versions=frozenset({1, 2, 3, 4, 5, 6}),
                 read_schema_version=read_meter_application_schema_version,
                 validate_schema_version=validate_meter_application_schema_version,

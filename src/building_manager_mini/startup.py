@@ -39,6 +39,7 @@ from building_manager_mini.db.recovery import (
     pending_operation_kind,
     prepare_operation,
     recover_pending,
+    validate_registered_database_references,
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
@@ -525,7 +526,9 @@ def register_recovery_databases(
                 )
             specification.validate_schema_version(path, version)
 
-        wrapped_databases[identifier] = RegisteredDatabase(database.path, validate_version_aware)
+        wrapped_databases[identifier] = RegisteredDatabase(
+            database.path, validate_version_aware, database.validate_against_common
+        )
     return {
         "common": RegisteredDatabase(paths.common_db_path, _validate_common_database),
         **wrapped_databases,
@@ -733,7 +736,8 @@ def validate_application_migration_rollback(
 
 
 def validate_recovery_databases(databases: Mapping[str, RegisteredDatabase]) -> None:
-    for database in databases.values():
+    present: dict[str, Path] = {}
+    for identifier, database in databases.items():
         try:
             info = database.path.lstat()
         except FileNotFoundError:
@@ -741,10 +745,12 @@ def validate_recovery_databases(databases: Mapping[str, RegisteredDatabase]) -> 
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"DB が通常の単独ファイルではありません: {database.path}")
         database.validate(database.path)
+        present[identifier] = database.path
     common = databases.get("common")
     if common is not None and _database_present(common.path):
         with inspect_database_readonly(common.path) as conn:
             validate_schema(conn)
+    validate_registered_database_references(databases, present)
 
 
 def recover_pending_at_startup(
