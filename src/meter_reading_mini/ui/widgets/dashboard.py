@@ -11,14 +11,16 @@ from pathlib import Path
 
 from PySide6.QtCharts import QCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
 from PySide6.QtCore import QDate, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
+    QCompleter,
     QDateEdit,
     QDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -48,7 +50,12 @@ from meter_reading_mini.ui.aggregation_display import (
     display_value,
     result_state,
 )
-from meter_reading_mini.ui.aggregation_export import save_aggregation_csv, save_chart_png
+from meter_reading_mini.ui.aggregation_export import (
+    aggregation_filename_target,
+    save_aggregation_csv,
+    save_chart_png,
+)
+from meter_reading_mini.ui.chart_ticks import calculate_chart_ticks
 from meter_reading_mini.ui.csv_export import export_csv_with_dialog, export_file_with_dialog
 from meter_reading_mini.ui.dialogs.aggregation_json_export_dialog import (
     AggregationJsonExportDialog,
@@ -74,6 +81,17 @@ _STATUS_LABELS = {
 }
 
 
+class _TargetSearchLineEdit(QLineEdit):
+    searchAccepted = Signal()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.searchAccepted.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class DashboardWindow(QDialog):
     data_changed = Signal()
 
@@ -91,6 +109,7 @@ class DashboardWindow(QDialog):
         self._open_common_settings = open_common_settings
         self._report: AggregationReport | None = None
         self._targets: dict[str, _Target] = {}
+        self._target_names: dict[str, str] = {}
         self._rows: list[_PeriodResult] = []
         self._pending_issues: list[AggregationIssue] = []
         self._chart_available = False
@@ -106,6 +125,8 @@ class DashboardWindow(QDialog):
         layout = QVBoxLayout(content)
 
         filters = QGridLayout()
+        filters.setObjectName("aggregationFilters")
+        filters.setHorizontalSpacing(8)
         today = services.current_datetime().date()
         self.start_date = QDateEdit(qdate(today.replace(day=1)))
         self.end_date = QDateEdit(qdate(today))
@@ -133,8 +154,9 @@ class DashboardWindow(QDialog):
                 ("集計単位", self.unit_combo),
             )
         ):
-            filters.addWidget(QLabel(label), 0, column * 2)
-            filters.addWidget(widget, 0, column * 2 + 1)
+            label_column = column * 3
+            filters.addWidget(QLabel(label), 0, label_column)
+            filters.addWidget(widget, 0, label_column + 1)
         for column, (label, widget) in enumerate(
             (
                 ("目的", self.purpose_combo),
@@ -142,13 +164,30 @@ class DashboardWindow(QDialog):
                 ("場所", self.location_combo),
             )
         ):
-            filters.addWidget(QLabel(label), 1, column * 2)
-            filters.addWidget(widget, 1, column * 2 + 1)
+            label_column = column * 3
+            filters.addWidget(QLabel(label), 1, label_column)
+            filters.addWidget(widget, 1, label_column + 1)
+        for column in (2, 5):
+            filters.setColumnMinimumWidth(column, 20)
+        for column in (1, 4, 7):
+            filters.setColumnStretch(column, 1)
         layout.addLayout(filters)
         selection = QHBoxLayout()
         self.refresh_button = QPushButton("集計を取得")
         self.target_combo = QComboBox()
         self.target_combo.setObjectName("aggregationTarget")
+        self.target_combo.setEditable(True)
+        target_line_edit = _TargetSearchLineEdit(self.target_combo)
+        self.target_combo.setLineEdit(target_line_edit)
+        self.target_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = QCompleter(self.target_combo.model(), self.target_combo)
+        self.target_combo.setCompleter(completer)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        target_line_edit.setPlaceholderText("系列名・ID で絞り込み")
+        target_line_edit.editingFinished.connect(self._finish_target_edit)
+        target_line_edit.searchAccepted.connect(self._finish_target_edit)
         selection.addWidget(self.refresh_button)
         selection.addWidget(QLabel("表示する系列"))
         selection.addWidget(self.target_combo, 1)
@@ -159,6 +198,7 @@ class DashboardWindow(QDialog):
         self.notice_label = QLabel(
             "目的ごとに別系列で表示します。測定定義と式を合算しません。"
             "直接集計には現在の単位・カテゴリ・目的が過去にも適用されます。"
+            "読値のみ・力率の測定定義は集計対象外のため系列に表示しません。"
         )
         self.notice_label.setWordWrap(True)
         layout.addWidget(self.notice_label)
@@ -285,10 +325,12 @@ class DashboardWindow(QDialog):
     def invalidate(self, *_args: object) -> None:
         self._report = None
         self._targets.clear()
+        self._target_names.clear()
         self._rows.clear()
         self._pending_issues.clear()
         with QSignalBlocker(self.target_combo), QSignalBlocker(self.period_table):
             self.target_combo.clear()
+            self.target_combo.setEditText("")
             self.period_table.setRowCount(0)
         self.details_table.setRowCount(0)
         self.detail_text.clear()
@@ -296,6 +338,7 @@ class DashboardWindow(QDialog):
         self.correction_button.setEnabled(False)
         self.csv_button.setEnabled(False)
         self.png_button.setEnabled(False)
+        self.target_combo.setEnabled(False)
         self._clear_chart()
         self.chart_note.clear()
         self.status_label.setText(
@@ -331,14 +374,19 @@ class DashboardWindow(QDialog):
         with QSignalBlocker(self.target_combo):
             for period in report.periods:
                 for result in period.results:
+                    if result.exclusion_reason:
+                        continue
                     key = f"{result.target_type.value}:{result.target_id}"
                     if key not in self._targets:
                         self._targets[key] = (result.target_type, result.target_id)
+                        self._target_names[key] = result.display_name
                         self.target_combo.addItem(
                             f"{TARGET_LABELS[result.target_type]}: {result.display_name} "
                             f"({result.unit}) [{result.target_id}]",
                             key,
                         )
+            self.target_combo.setEnabled(bool(self._targets))
+            self._restore_target_edit_text()
         self.status_label.setText(
             f"現在業務日: {report.as_of}。終了日は含む指定で、集計の終了境界は翌日です。"
             if self._targets
@@ -349,6 +397,22 @@ class DashboardWindow(QDialog):
     def _selected_target(self) -> _Target | None:
         key = self.target_combo.currentData()
         return self._targets.get(key) if isinstance(key, str) else None
+
+    def _finish_target_edit(self) -> None:
+        text = self.target_combo.currentText().casefold()
+        matches = [
+            index
+            for index in range(self.target_combo.count())
+            if text in self.target_combo.itemText(index).casefold()
+        ]
+        if len(matches) == 1:
+            self.target_combo.setCurrentIndex(matches[0])
+        self._restore_target_edit_text()
+
+    def _restore_target_edit_text(self) -> None:
+        index = self.target_combo.currentIndex()
+        text = self.target_combo.itemText(index) if index >= 0 else ""
+        self.target_combo.setEditText(text)
 
     def _target_changed(self, *_args: object) -> None:
         succeeded, _ = run_guarded(self, self._display_target)
@@ -471,51 +535,40 @@ class DashboardWindow(QDialog):
                 + "）。正確な値は表または CSV で確認してください。"
             )
             return
-        values = [value for value in points if value is not None]
+        values = [
+            result.value
+            for _, result in self._rows
+            if result is not None and result.value is not None
+        ]
         if not values:
             self.chart_note.setText("表示できる数値がありません。")
             return
-        low, high = min(values), max(values)
-        span = high - low
+        low = min(value for value in values if value is not None)
+        high = max(value for value in values if value is not None)
+        span = float(high) - float(low)
         if not math.isfinite(span):
             self.chart_note.setText(
                 "値の範囲が描画可能範囲外です。表または CSV を確認してください。"
             )
             return
-        if low == high:
-            padding = abs(low) * 0.05 if low else 1.0
-            if padding == 0.0:
-                padding = math.ulp(low)
-        else:
-            padding = span * 0.05
-        minimum, maximum = low - padding, high + padding
+        ticks = calculate_chart_ticks(low, high)
+        if ticks is None:
+            self.chart_note.setText(
+                "描画精度では目盛りを区別できません。正確な値は表または CSV で確認してください。"
+            )
+            return
+        minimum, maximum = float(ticks.minimum), float(ticks.maximum)
+        interval = float(ticks.interval)
         if (
             not math.isfinite(minimum)
             or not math.isfinite(maximum)
             or minimum >= maximum
             or not math.isfinite(maximum - minimum)
+            or not math.isfinite(interval)
+            or interval <= 0
         ):
             self.chart_note.setText(
                 "値の範囲が描画可能範囲外です。表または CSV を確認してください。"
-            )
-            return
-        ticks = [minimum + (maximum - minimum) * (index / 4) for index in range(5)]
-        if any(left >= right for left, right in zip(ticks, ticks[1:], strict=False)):
-            self.chart_note.setText(
-                "描画精度では目盛りを区別できません。正確な値は表または CSV で確認してください。"
-            )
-            return
-        precision = next(
-            (
-                digits
-                for digits in range(6, 18)
-                if len({format(tick, f".{digits}g") for tick in ticks}) == len(ticks)
-            ),
-            None,
-        )
-        if precision is None:
-            self.chart_note.setText(
-                "描画精度では目盛りを区別できません。正確な値は表または CSV で確認してください。"
             )
             return
         axis_x = QCategoryAxis()
@@ -533,8 +586,11 @@ class DashboardWindow(QDialog):
         axis_x.setRange(0.5, len(points) + 0.5)
         axis_y = QValueAxis()
         axis_y.setTitleText(escape(target_result.unit) if target_result is not None else "")
-        axis_y.setLabelFormat(f"%.{precision}g")
-        axis_y.setTickCount(len(ticks))
+        axis_y.setLabelFormat(f"%.{ticks.decimal_places}f")
+        axis_y.setTickType(QValueAxis.TickType.TicksDynamic)
+        axis_y.setTickAnchor(minimum)
+        axis_y.setTickInterval(interval)
+        axis_y.setMinorTickCount(0)
         axis_y.setRange(minimum, maximum)
         self.chart.addAxis(axis_x, Qt.AlignmentFlag.AlignBottom)
         self.chart.addAxis(axis_y, Qt.AlignmentFlag.AlignLeft)
@@ -585,9 +641,7 @@ class DashboardWindow(QDialog):
             lines.append("欠測系の理由があるため参考値です。")
         if result.is_partial_application:
             lines.append("式が期間の一部だけに適用されています。全期間の完全な値ではありません。")
-        if result.exclusion_reason:
-            lines.append(result.exclusion_reason)
-        elif not result.details and result.value is None:
+        if not result.details and result.value is None:
             lines.append("この有効期間に予定枠・交換境界はありません。")
         if result.missing_definition_ids:
             lines.append("使用量のない式項目: " + "、".join(result.missing_definition_ids))
@@ -714,16 +768,16 @@ class DashboardWindow(QDialog):
         path = export_csv_with_dialog(
             self,
             "表示中の集計",
-            "meter_aggregation",
+            f"meter_aggregation_{self._selected_filename_target(target)}",
             export,
         )
         if path is not None:
             QMessageBox.information(self, "CSV 出力", f"CSV を保存しました。\n{path}")
 
     def _export_png(self) -> None:
-        if self._report is None or not self._chart_available:
-            raise ValidationError("描画できる集計グラフを再取得してください。")
         report, target = self._report, self._selected_target()
+        if report is None or target is None or not self._chart_available:
+            raise ValidationError("描画できる集計グラフを再取得してください。")
 
         def export(output: Path) -> None:
             if (
@@ -739,13 +793,17 @@ class DashboardWindow(QDialog):
         path = export_file_with_dialog(
             self,
             "表示中のグラフ",
-            "meter_aggregation",
+            f"meter_aggregation_{self._selected_filename_target(target)}",
             ".png",
             "PNG ファイル (*.png)",
             export,
         )
         if path is not None:
             QMessageBox.information(self, "PNG 出力", f"PNG を保存しました。\n{path}")
+
+    def _selected_filename_target(self, target: _Target) -> str:
+        key = f"{target[0].value}:{target[1]}"
+        return aggregation_filename_target(self._target_names[key], target[1])
 
     def _export_json(self) -> None:
         AggregationJsonExportDialog(self._services, self).exec()

@@ -29,10 +29,28 @@ from meter_reading_mini.core.contract_models import Category, Purpose
 from meter_reading_mini.core.errors import FileOutputError, ValidationError
 from meter_reading_mini.ui import aggregation_export, atomic_write
 from meter_reading_mini.ui.aggregation_display import display_value
-from meter_reading_mini.ui.aggregation_export import CSV_HEADERS, aggregation_csv
+from meter_reading_mini.ui.aggregation_export import (
+    CSV_HEADERS,
+    aggregation_csv,
+    aggregation_filename_target,
+)
 
 DAY = date(2026, 2, 1)
 NOW = datetime(2026, 2, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("display_name", "target_id", "expected"),
+    [
+        ("A/B  C?.", "id", "A_B_C_"),
+        ("名" * 45, "id", "名" * 40),
+        ("...", "fallback-id", "fallback-id"),
+    ],
+)
+def test_aggregation_filename_target_is_sanitized_and_limited(
+    display_name: str, target_id: str, expected: str
+) -> None:
+    assert aggregation_filename_target(display_name, target_id) == expected
 
 
 @pytest.mark.parametrize(
