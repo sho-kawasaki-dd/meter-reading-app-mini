@@ -23,11 +23,13 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
     MeasurementDefinitionCreateInput,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionScheduleRecord,
     MeterMasterCreateRequest,
     MonthlySchedule,
     MonthlyScheduleSelectorType,
     MonthParity,
     PlannedReadingCreateRequest,
+    ReadingCycleScheduleDefaultRecord,
     ScheduleItem,
     ScheduleSettings,
     WeeklySchedule,
@@ -38,10 +40,13 @@ from meter_reading_mini.core.schedule_settings import (
     CutoffSettingsService,
     MeasurementDefinitionScheduleService,
     ReleaseOffsetSettingsService,
+    ScheduleContainmentViolation,
+    ScheduleHistory,
     ScheduleSettingsService,
     _default_daily_schedule_for_count,
     deserialize_schedule,
     expected_daily_count,
+    schedule_containment_violations,
     serialize_schedule,
     validate_expected_daily_count,
     validate_schedule_type_for_reading_cycle,
@@ -54,6 +59,100 @@ from meter_reading_mini.db.repositories import SQLiteRepository
 _CURRENT_BUSINESS_DATE = date(2026, 2, 4)
 _FIXED_CLOCK = datetime(2026, 2, 4, 3, 0, tzinfo=UTC)
 _CURRENT_TIMEZONE = ZoneInfo("Asia/Tokyo")
+
+
+def test_schedule_containment_splits_history_and_uses_defaults_after_reset() -> None:
+    start = date(2026, 1, 1)
+    day_10 = date(2026, 1, 10)
+    day_20 = date(2026, 1, 20)
+    end = date(2026, 2, 1)
+    item_08 = ScheduleItem(ReadingSession.SESSION_0800)
+    item_14 = ScheduleItem(ReadingSession.SESSION_1400, -1)
+    source = ScheduleHistory(
+        "source",
+        ReadingCycle.DAILY_1X,
+        (
+            MeasurementDefinitionScheduleRecord(
+                "source", start, serialize_schedule(DailySchedule((item_08,))), _FIXED_CLOCK
+            ),
+            MeasurementDefinitionScheduleRecord("source", day_10, None, _FIXED_CLOCK),
+        ),
+        (
+            ReadingCycleScheduleDefaultRecord(
+                ReadingCycle.DAILY_1X,
+                start,
+                serialize_schedule(DailySchedule((item_14,))),
+                _FIXED_CLOCK,
+            ),
+        ),
+    )
+    linked = ScheduleHistory(
+        "linked",
+        ReadingCycle.WEEKLY,
+        (),
+        (
+            ReadingCycleScheduleDefaultRecord(
+                ReadingCycle.WEEKLY,
+                start,
+                serialize_schedule(WeeklySchedule(0, item_08.reading_session)),
+                _FIXED_CLOCK,
+            ),
+            ReadingCycleScheduleDefaultRecord(
+                ReadingCycle.WEEKLY,
+                day_20,
+                serialize_schedule(WeeklySchedule(0, item_14.reading_session, -1)),
+                _FIXED_CLOCK,
+            ),
+        ),
+    )
+    assert schedule_containment_violations(source, linked, start, end) == [
+        ScheduleContainmentViolation(day_10, day_20, frozenset({item_08}))
+    ]
+    assert schedule_containment_violations(source, linked, day_20) == []
+
+
+def test_schedule_containment_distinguishes_day_offsets_and_requires_history() -> None:
+    start = date(2026, 1, 1)
+    item = ScheduleItem(ReadingSession.SESSION_0800)
+    source = ScheduleHistory(
+        "source",
+        ReadingCycle.DAILY_1X,
+        (
+            MeasurementDefinitionScheduleRecord(
+                "source", start, serialize_schedule(DailySchedule((item,))), _FIXED_CLOCK
+            ),
+        ),
+        (),
+    )
+    linked = ScheduleHistory(
+        "linked",
+        ReadingCycle.MONTHLY,
+        (
+            MeasurementDefinitionScheduleRecord(
+                "linked",
+                start,
+                serialize_schedule(
+                    MonthlySchedule(
+                        MonthlyScheduleSelectorType.DAY_OF_MONTH,
+                        day_of_month=1,
+                        reading_session=ReadingSession.SESSION_0800,
+                        day_offset=-1,
+                    )
+                ),
+                _FIXED_CLOCK,
+            ),
+        ),
+        (),
+    )
+    assert schedule_containment_violations(source, linked, start) == [
+        ScheduleContainmentViolation(
+            start, None, frozenset({ScheduleItem(ReadingSession.SESSION_0800, -1)})
+        )
+    ]
+    with pytest.raises(ScheduleHistoryResolutionError, match="スケジュール履歴"):
+        schedule_containment_violations(source, linked, date(2025, 12, 31))
+    with pytest.raises(ValueError, match="終了日"):
+        schedule_containment_violations(source, linked, start, start)
 
 
 def _transaction_factory(conn: sqlite3.Connection):

@@ -11,6 +11,7 @@ import logging
 import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import TypeGuard
 
@@ -171,6 +172,100 @@ def deserialize_schedule(reading_cycle: ReadingCycle, raw: str) -> ScheduleSetti
     """JSON 文字列を reading_cycle に応じた ScheduleSettings へ変換する public helper。"""
 
     return _deserialize_schedule(reading_cycle, raw)
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleHistory:
+    measurement_definition_id: str
+    reading_cycle: ReadingCycle
+    definition_history: tuple[MeasurementDefinitionScheduleRecord, ...]
+    default_history: tuple[ReadingCycleScheduleDefaultRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleContainmentViolation:
+    from_date: date
+    until_date: date | None
+    missing_items: frozenset[ScheduleItem]
+
+
+def _schedule_for_history(history: ScheduleHistory, business_date: date) -> ScheduleSettings:
+    definitions = [
+        item for item in history.definition_history if item.effective_from_date <= business_date
+    ]
+    definition = max(definitions, key=lambda item: item.effective_from_date, default=None)
+    raw = definition.schedule_json if definition is not None else None
+    if raw is None:
+        defaults = [
+            item for item in history.default_history if item.effective_from_date <= business_date
+        ]
+        default = max(defaults, key=lambda item: item.effective_from_date, default=None)
+        raw = default.schedule_json if default is not None else None
+    if raw is None:
+        raise ScheduleHistoryResolutionError(
+            history.measurement_definition_id,
+            business_date.isoformat(),
+            business_date.isoformat(),
+            "適用可能なスケジュール履歴がありません",
+        )
+    try:
+        return deserialize_schedule(history.reading_cycle, raw)
+    except (TypeError, ValueError, ScheduleValidationError) as error:
+        raise ScheduleHistoryResolutionError(
+            history.measurement_definition_id,
+            business_date.isoformat(),
+            business_date.isoformat(),
+            f"スケジュール履歴が不正です: {error}",
+        ) from error
+
+
+def schedule_containment_violations(
+    source: ScheduleHistory,
+    linked: ScheduleHistory,
+    from_date: date,
+    until_date: date | None = None,
+) -> list[ScheduleContainmentViolation]:
+    """連動期間を履歴の境界で区切り、検針時間・日付オフセットの包含を検査する。"""
+    if until_date is not None and until_date <= from_date:
+        raise ValueError("連動期間の終了日は開始日より後にしてください。")
+    for history in (source, linked):
+        if any(
+            item.measurement_definition_id != history.measurement_definition_id
+            for item in history.definition_history
+        ) or any(item.reading_cycle != history.reading_cycle for item in history.default_history):
+            raise ValueError("別の測定定義または周期のスケジュール履歴が含まれています。")
+
+    boundaries = {from_date}
+    for history in (source, linked):
+        for item in (*history.definition_history, *history.default_history):
+            if item.effective_from_date > from_date and (
+                until_date is None or item.effective_from_date < until_date
+            ):
+                boundaries.add(item.effective_from_date)
+    starts = sorted(boundaries)
+    violations: list[ScheduleContainmentViolation] = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else until_date
+        source_schedule = _schedule_for_history(source, start)
+        linked_schedule = _schedule_for_history(linked, start)
+        source_items = (
+            frozenset(source_schedule.reading_items)
+            if isinstance(source_schedule, DailySchedule)
+            else frozenset(
+                {ScheduleItem(source_schedule.reading_session, source_schedule.day_offset)}
+            )
+        )
+        linked_items = (
+            frozenset(linked_schedule.reading_items)
+            if isinstance(linked_schedule, DailySchedule)
+            else frozenset(
+                {ScheduleItem(linked_schedule.reading_session, linked_schedule.day_offset)}
+            )
+        )
+        missing = linked_items - source_items
+        if missing:
+            violations.append(ScheduleContainmentViolation(start, end, missing))
+    return violations
 
 
 def validate_schedule_type_for_reading_cycle(
