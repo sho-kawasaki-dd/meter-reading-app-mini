@@ -73,7 +73,7 @@ COMMON_DATABASE_ID = "common"
 def require_correction_staff_in_common(
     meter: sqlite3.Connection, common: sqlite3.Connection
 ) -> None:
-    """訂正記録と月別検針日が参照する担当者がすべて共通 DB にあることを検査する。"""
+    """監査履歴が参照する担当者がすべて共通 DB にあることを検査する。"""
     repo = SQLiteSettingsRepository(common)
     for staff_id in list_correction_staff_ids(meter):
         if repo.get_staff(staff_id) is None:
@@ -85,6 +85,15 @@ def require_correction_staff_in_common(
         for (staff_id,) in meter.execute("SELECT DISTINCT staff_id FROM monthly_reading_dates"):
             if repo.get_staff(str(staff_id)) is None:
                 raise MigrationError(f"月別検針日の担当者 ID が共通 DB にありません: {staff_id}")
+    table = meter.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'measurement_definition_links'"
+    ).fetchone()
+    if table is not None:
+        for (staff_id,) in meter.execute(
+            "SELECT DISTINCT staff_id FROM measurement_definition_links"
+        ):
+            if repo.get_staff(str(staff_id)) is None:
+                raise MigrationError(f"連動履歴の担当者 ID が共通 DB にありません: {staff_id}")
 
 
 def validate_meter_common_references(

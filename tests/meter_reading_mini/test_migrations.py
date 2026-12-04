@@ -287,6 +287,60 @@ def test_migrates_one_version_and_creates_timestamped_backup(tmp_path: Path) -> 
         conn.close()
 
 
+def test_v8_to_v9_rebuild_preserves_reading_and_frozen_schema(tmp_path: Path) -> None:
+    from meter_reading_mini.runtime import migrate_meter_application_database
+
+    path = tmp_path / "v8.db"
+    _create_schema_version(path, 8)
+    with closing(migrations.connect(path)) as conn:
+        conn.execute(
+            "INSERT INTO physical_meters VALUES ('m', 'l', '場所', '計器', 'water', NULL, 1)"
+        )
+        conn.execute(
+            "INSERT INTO measurement_definitions VALUES "
+            "('d', 'l', 'm', '測定', 'water', 'm3', 'decimal_string', '1', 2, NULL, "
+            "NULL, 'delta', 'daily_1x', 'operational', '2026-01-01', 1)"
+        )
+        conn.execute(
+            "INSERT INTO planned_readings "
+            "(planned_reading_id, measurement_definition_id, meter_id, location_id, "
+            "business_date, release_date, reading_session, scheduled_at, task_state) "
+            "VALUES ('p', 'd', 'm', 'l', '2026-01-01', '2026-01-01', '08:00', "
+            "'2025-12-31 23:00:00', 'completed')"
+        )
+        conn.execute(
+            "INSERT INTO reading_transactions VALUES "
+            "('p', 'measured', '2025-12-31 23:00:00', '2025-12-31 23:00:00', "
+            "'12', '10', '2', NULL, 'device', '担当者', 'signature', NULL, 'manual', 3)"
+        )
+        before = conn.execute("SELECT * FROM reading_transactions").fetchone()
+        assert inspect_schema(conn, 8) == []
+    migrate_meter_application_database(path)
+    with closing(migrations.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert inspect_schema(conn, SCHEMA_VERSION) == []
+        assert conn.execute("SELECT * FROM reading_transactions").fetchone() == (*before, None)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_v9_rebuild_failure_rolls_back_schema_and_data(tmp_path: Path) -> None:
+    path = tmp_path / "v8.db"
+    _create_schema_version(path, 8)
+    with closing(migrations.connect(path)) as conn:
+
+        def fail_after_rebuild(connection: sqlite3.Connection) -> None:
+            migrations._migrate_definition_links(connection)
+            raise RuntimeError("移行中断")
+
+        with pytest.raises(RuntimeError, match="移行中断"):
+            migrations.migrate_schema(
+                conn, 8, 9, {9: MigrationStep(fail_after_rebuild, rebuilds_tables=True)}
+            )
+        assert conn.execute("PRAGMA user_version").fetchone() == (8,)
+        assert inspect_schema(conn, 8) == []
+        assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+
 def test_migration_precheck_failure_aborts_before_backup(tmp_path: Path) -> None:
     path = tmp_path / "meter_reading.db"
     _create_database(path, schema_sql=_schema_v1_sql(), version=1)
@@ -505,8 +559,8 @@ def test_initial_migration_builds_unpublished_candidates_for_every_legacy_versio
     ):
         assert set(tmp_path.iterdir()) == {source, candidate.common_path.parent}
         assert common.execute("PRAGMA user_version").fetchone() == (2,)
-        assert meter.execute("PRAGMA user_version").fetchone() == (8,)
-        assert inspect_schema(meter, 8) == []
+        assert meter.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert inspect_schema(meter, SCHEMA_VERSION) == []
         assert check_business_integrity(meter) == []
         assert source.read_bytes() == original
         series_id = candidate.source_series_id
@@ -534,7 +588,12 @@ def test_initial_migration_builds_unpublished_candidates_for_every_legacy_versio
             == []
         )
         for query, rows in business_rows.items():
-            assert meter.execute(query).fetchall() == rows
+            expected = (
+                [(*row, None) for row in rows]
+                if query == "SELECT * FROM reading_transactions"
+                else rows
+            )
+            assert meter.execute(query).fetchall() == expected
     assert set(tmp_path.iterdir()) == {source}
     assert source.read_bytes() == original
 
@@ -726,8 +785,8 @@ def test_v6_to_v7_migration_preserves_business_data_and_uses_supplied_uuids(
 
     with closing(connect_memory()) as new_database:
         create_schema(new_database)
-        assert inspect_schema(new_database, 8) == []
-        assert migrations._read_schema_spec(new_database) == SCHEMA_SPECS[8]
+        assert inspect_schema(new_database, SCHEMA_VERSION) == []
+        assert migrations._read_schema_spec(new_database) == SCHEMA_SPECS[SCHEMA_VERSION]
 
 
 @pytest.mark.parametrize(

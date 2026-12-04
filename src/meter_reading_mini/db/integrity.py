@@ -789,9 +789,10 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
     with read_transaction(conn):
         version_row = conn.execute("PRAGMA user_version").fetchone()
         version = int(version_row[0]) if version_row is not None else 0
-        if version not in (7, SCHEMA_VERSION):
+        if version not in (7, 8, SCHEMA_VERSION):
             return [
-                f"業務整合性検査にはスキーマ版 7 または {SCHEMA_VERSION} が必要です: 版 {version}"
+                f"業務整合性検査にはスキーマ版 7、8 または {SCHEMA_VERSION} が必要です:"
+                f" 版 {version}"
             ]
         schema_reasons = inspect_schema(conn, version)
         if schema_reasons:
@@ -809,6 +810,16 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         _check_aggregation_formulas(conn, reasons)
         _check_reading_routes(conn, reasons)
         _check_monthly_reading_dates(conn, reasons)
+        if version >= 9 and (
+            conn.execute("SELECT 1 FROM measurement_definition_links LIMIT 1").fetchone()
+            is not None
+            or conn.execute(
+                "SELECT 1 FROM reading_transactions "
+                "WHERE linked_source_planned_reading_id IS NOT NULL LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            reasons.append("連動データの復元検査は未実装のため復元できません。")
         return reasons
 
 

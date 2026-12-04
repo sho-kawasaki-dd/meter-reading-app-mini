@@ -187,6 +187,7 @@ src/meter_reading_mini/db/schema_v4.sql
 src/meter_reading_mini/db/schema_v5.sql
 src/meter_reading_mini/db/schema_v6.sql
 src/meter_reading_mini/db/schema_v7.sql
+src/meter_reading_mini/db/schema_v8.sql
 src/meter_reading_mini/initial_migration.py
 src/meter_reading_mini/installation_guard.py
 src/meter_reading_mini/restart.py

@@ -215,6 +215,17 @@ class ReadingCycleScheduleDefaultRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class MeasurementDefinitionLinkRecord:
+    linked_definition_id: str
+    effective_from_date: date
+    source_definition_id: str | None
+    staff_id: str
+    staff_name: str
+    reason: str | None
+    recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class MonthlyReadingDateRecord:
     measurement_definition_id: str
     target_month: str
@@ -928,6 +939,16 @@ class ReadingCycleScheduleDefaultsRepository(Protocol):
     def list_measurement_definitions_using_cycle_default(
         self, reading_cycle: ReadingCycle, from_business_date: date
     ) -> list[str]: ...
+
+
+class MeasurementDefinitionLinkRepository(Protocol):
+    def list_measurement_definition_link_history(
+        self, linked_definition_id: str
+    ) -> list[MeasurementDefinitionLinkRecord]: ...
+
+    def append_measurement_definition_link(
+        self, record: MeasurementDefinitionLinkRecord
+    ) -> None: ...
 
 
 class MonthlyReadingDateRepository(Protocol):

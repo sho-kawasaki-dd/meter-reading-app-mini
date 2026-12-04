@@ -22,7 +22,7 @@ from meter_reading_mini.core.timeutil import parse_utc, utc_now_str
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MIN_SUPPORTED_SCHEMA_VERSION = 1
 
 
@@ -452,6 +452,40 @@ def _migrate_reading_route(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
+def _migrate_definition_links(conn: sqlite3.Connection) -> None:
+    ddl = next(
+        table.sql for table in SCHEMA_SPECS[9].tables if table.name == "reading_transactions"
+    )
+    conn.execute(
+        ddl.replace("CREATE TABLE reading_transactions", "CREATE TABLE reading_transactions_v9", 1)
+    )
+    columns = (
+        "planned_reading_id, result_status, recorded_at, client_updated_at, raw_reading, "
+        "last_reading, usage_delta, structured_payload_json, device_id, updated_by, signature, "
+        "note, result_source, arrival_sequence"
+    )
+    conn.execute(
+        f"INSERT INTO reading_transactions_v9 ({columns}) "
+        f"SELECT {columns} FROM reading_transactions"
+    )
+    conn.execute("DROP TABLE reading_transactions")
+    conn.execute("ALTER TABLE reading_transactions_v9 RENAME TO reading_transactions")
+    conn.execute(
+        next(
+            table.sql
+            for table in SCHEMA_SPECS[9].tables
+            if table.name == "measurement_definition_links"
+        )
+    )
+    conn.execute(
+        next(
+            index.sql
+            for index in SCHEMA_SPECS[9].indexes
+            if index.name == "idx_measurement_definition_links_source"
+        )
+    )
+
+
 def _validate_uuid(value: object, *, label: str) -> str:
     if not isinstance(value, str):
         raise MigrationError(f"{label} は UUID 形式の文字列で指定してください。")
@@ -592,6 +626,7 @@ MIGRATIONS: dict[int, MigrationStep | str] = {
     "reason TEXT CHECK (reason IS NULL OR length(trim(reason)) > 0), "
     "recorded_at TEXT NOT NULL, "
     "PRIMARY KEY (measurement_definition_id, target_month, revision));",
+    9: MigrationStep(_migrate_definition_links, rebuilds_tables=True),
 }
 
 SCHEMA_SPECS: dict[int, SchemaSpec] = {
@@ -633,6 +668,9 @@ SCHEMA_SPECS: dict[int, SchemaSpec] = {
         files("meter_reading_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
     ),
     8: _schema_spec_from_ddl(
+        files("meter_reading_mini.db").joinpath("schema_v8.sql").read_text(encoding="utf-8")
+    ),
+    9: _schema_spec_from_ddl(
         files("meter_reading_mini.db").joinpath("schema.sql").read_text(encoding="utf-8")
     ),
 }

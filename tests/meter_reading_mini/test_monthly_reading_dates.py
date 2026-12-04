@@ -222,7 +222,7 @@ def _set_definition_inactive(
         repository.set_measurement_definition_active(definition_id, False)
 
 
-def test_v7_schema_is_frozen_and_migrates_to_v8(
+def test_v7_schema_is_frozen_and_migrates_to_latest(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "meter-v7.db"
@@ -247,7 +247,6 @@ def test_v7_schema_is_frozen_and_migrates_to_v8(
     )
     try:
         assert migrated.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert SCHEMA_VERSION == 8
         assert inspect_schema(migrated, SCHEMA_VERSION) == []
         assert migrated.execute("SELECT COUNT(*) FROM monthly_reading_dates").fetchone() == (0,)
     finally:

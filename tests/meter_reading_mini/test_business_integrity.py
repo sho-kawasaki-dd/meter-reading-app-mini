@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -24,9 +25,11 @@ from meter_reading_mini.core.contract_models import (
     ResultStatus,
     ValueSchema,
 )
+from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
 )
 from meter_reading_mini.db.backup import copy_database
@@ -53,6 +56,44 @@ from .reading_service_helpers import (
 
 def _at(hour: int) -> datetime:
     return datetime(2026, 2, 4, hour, tzinfo=UTC)
+
+
+def test_link_repository_is_append_only_and_restore_fails_closed(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    build_services(conn, repository)
+    conn.execute(
+        "INSERT INTO measurement_definitions "
+        "SELECT 'linked', location_id, meter_id, display_name, category, unit, value_schema, "
+        "multiplier, decimal_places, warning_threshold, rollover_value, calculation_method, "
+        "reading_cycle, purpose, generation_start_date, is_active FROM measurement_definitions "
+        "WHERE measurement_definition_id = ?",
+        (DEFINITION_ID,),
+    )
+    link = MeasurementDefinitionLinkRecord(
+        "linked",
+        date(2026, 2, 4),
+        DEFINITION_ID,
+        STAFF_ID,
+        "担当者",
+        None,
+        _at(4),
+    )
+    repository.append_measurement_definition_link(link)
+    assert repository.list_measurement_definition_link_history("linked") == [link]
+    with pytest.raises(ValidationError, match="データベース制約"):
+        repository.append_measurement_definition_link(link)
+    with pytest.raises(ValidationError, match="データベース制約"):
+        repository.append_measurement_definition_link(
+            replace(link, effective_from_date=date(2026, 2, 5), source_definition_id="linked")
+        )
+    release = replace(link, effective_from_date=date(2026, 2, 6), source_definition_id=None)
+    repository.append_measurement_definition_link(release)
+    assert repository.list_measurement_definition_link_history("linked") == [link, release]
+    assert any(
+        "連動データの復元検査は未実装" in reason for reason in check_business_integrity(conn)
+    )
 
 
 @pytest.fixture
@@ -152,6 +193,19 @@ def test_backup_business_check_accepts_real_history_without_writing(
     finally:
         readonly.close()
     assert hashlib.sha256(backup_path.read_bytes()).digest() == original_hash
+
+
+def test_restore_rejects_source_reference_without_link_history(
+    prepared_database: tuple[sqlite3.Connection, str],
+) -> None:
+    conn, successor = prepared_database
+    conn.execute(
+        "UPDATE reading_transactions SET linked_source_planned_reading_id = 'old-reading' "
+        "WHERE planned_reading_id = ?",
+        (successor,),
+    )
+    reasons = check_business_integrity(conn)
+    assert any("連動データの復元検査は未実装" in reason for reason in reasons)
 
 
 def test_legacy_location_name_conflict_is_a_warning_not_a_restore_blocker(

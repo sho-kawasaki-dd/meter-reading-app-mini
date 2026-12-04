@@ -55,6 +55,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
     HistoricalMeasuredReadingRecord,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeasurementDefinitionRecord,
     MeasurementDefinitionScheduleRecord,
     MeasurementDefinitionUpdateRequest,
@@ -1060,6 +1061,44 @@ class SQLiteRepository:
                 f"スケジュール履歴が不正です: {error}",
             ) from error
         return schedule
+
+    def list_measurement_definition_link_history(
+        self, linked_definition_id: str
+    ) -> list[MeasurementDefinitionLinkRecord]:
+        rows = self._conn.execute(
+            "SELECT linked_definition_id, effective_from_date, source_definition_id, "
+            "staff_id, staff_name, reason, recorded_at FROM measurement_definition_links "
+            "WHERE linked_definition_id = ? ORDER BY effective_from_date",
+            (linked_definition_id,),
+        )
+        return [
+            MeasurementDefinitionLinkRecord(
+                linked_definition_id=str(row[0]),
+                effective_from_date=_read_date(str(row[1])),
+                source_definition_id=str(row[2]) if row[2] is not None else None,
+                staff_id=str(row[3]),
+                staff_name=str(row[4]),
+                reason=str(row[5]) if row[5] is not None else None,
+                recorded_at=parse_utc(str(row[6])),
+            )
+            for row in rows
+        ]
+
+    def append_measurement_definition_link(self, record: MeasurementDefinitionLinkRecord) -> None:
+        self._execute(
+            "INSERT INTO measurement_definition_links "
+            "(linked_definition_id, effective_from_date, source_definition_id, "
+            "staff_id, staff_name, reason, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.linked_definition_id,
+                record.effective_from_date.isoformat(),
+                record.source_definition_id,
+                record.staff_id,
+                record.staff_name,
+                record.reason,
+                utc_now_str(record.recorded_at),
+            ),
+        )
 
     def get_current_monthly_reading_date(
         self, measurement_definition_id: str, target_month: str
