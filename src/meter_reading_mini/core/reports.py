@@ -898,6 +898,112 @@ class AggregationReportService:
                 start, end, effective_end, today, unit, purpose, category, location_id
             )
 
+    def get_target_report(
+        self,
+        start: date,
+        end: date,
+        *,
+        target_type: AggregationTargetType,
+        target_id: str,
+        unit: AggregationPeriodUnit = AggregationPeriodUnit.DAY,
+    ) -> AggregationReport:
+        """指定した測定定義または集計式だけを目的別に集計する。"""
+        if type(start) is not date or type(end) is not date or start >= end:
+            raise ValidationError("集計期間は開始日以上・終了日未満の日付で指定してください。")
+        if type(target_id) is not str or not target_id.strip():
+            raise ValidationError("集計対象 ID が不正です。")
+        try:
+            target_type = AggregationTargetType(target_type)
+            unit = AggregationPeriodUnit(unit)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("集計対象種別または集計単位が不正です。") from exc
+
+        with self._read_transaction_factory():
+            today = self._current_business_date_provider()
+            if type(today) is not date:
+                raise ValidationError("現在業務日は日付でなければなりません。")
+            try:
+                effective_end = min(end, today + timedelta(days=1))
+            except OverflowError as exc:
+                raise ValidationError("現在業務日の翌日を表現できません。") from exc
+            if start >= effective_end:
+                if target_type is AggregationTargetType.DEFINITION:
+                    definition = next(
+                        (
+                            item
+                            for item in self._repository.list_measurement_definitions(
+                                show_inactive=True
+                            )
+                            if item.measurement_definition_id == target_id
+                        ),
+                        None,
+                    )
+                    if definition is None:
+                        raise ValidationError(f"測定定義が見つかりません: {target_id}")
+                    purpose = _definition_metadata(definition)[3]
+                else:
+                    formula = next(
+                        (
+                            item
+                            for item in self._repository.list_aggregation_formulas()
+                            if item.formula_id == target_id
+                        ),
+                        None,
+                    )
+                    if formula is None:
+                        raise ValidationError(f"集計式が見つかりません: {target_id}")
+                    purpose = formula.purpose
+                return AggregationReport(start, end, today, purpose, ())
+
+            data = self._load_data(
+                start,
+                effective_end,
+                None,
+                None,
+                None,
+                target_type=target_type,
+                target_id=target_id,
+            )
+            if target_type is AggregationTargetType.DEFINITION:
+                target = next(
+                    (
+                        definition
+                        for definition in data.direct
+                        if definition.measurement_definition_id == target_id
+                    ),
+                    None,
+                )
+                if target is None:
+                    raise ValidationError(f"測定定義が見つかりません: {target_id}")
+                purpose = _definition_metadata(target)[3]
+            else:
+                selection = next(
+                    (item for item in data.selections if item.formula.formula_id == target_id),
+                    None,
+                )
+                if selection is None:
+                    raise ValidationError(f"集計式が見つかりません: {target_id}")
+                purpose = selection.formula.purpose
+
+            periods: list[AggregationPeriod] = []
+            cursor = start
+            while cursor < effective_end:
+                _, nominal_end = period_boundaries(cursor, unit)
+                period_end = min(effective_end, nominal_end)
+                period = self._build_period(data, cursor, period_end, today, unit)
+                periods.append(
+                    replace(
+                        period,
+                        results=tuple(
+                            result
+                            for result in period.results
+                            if result.target_type is target_type and result.target_id == target_id
+                        ),
+                    )
+                )
+                cursor = period_end
+            return AggregationReport(start, end, today, purpose, tuple(periods))
+
     def get_export_snapshot(self, spec: AggregationExportPeriodSpec) -> AggregationExportSnapshot:
         if type(spec.anchor) is not date:
             raise ValidationError("出力期間は集計単位と日付で指定してください。")
@@ -966,6 +1072,8 @@ class AggregationReportService:
         location_id: str | None,
         *,
         timezone: tzinfo | None = None,
+        target_type: AggregationTargetType | None = None,
+        target_id: str | None = None,
     ) -> _AggregationData:
         definitions = {
             definition.measurement_definition_id: definition
@@ -973,6 +1081,11 @@ class AggregationReportService:
         }
         direct: list[MeasurementDefinitionRecord] = []
         for definition in definitions.values():
+            if target_type is AggregationTargetType.FORMULA or (
+                target_type is AggregationTargetType.DEFINITION
+                and definition.measurement_definition_id != target_id
+            ):
+                continue
             _, definition_category, _, definition_purpose = _definition_metadata(definition)
             if (
                 (purpose is None or definition_purpose == purpose)
@@ -983,6 +1096,10 @@ class AggregationReportService:
 
         selections: list[_FormulaSelection] = []
         for formula in self._repository.list_aggregation_formulas():
+            if target_type is AggregationTargetType.DEFINITION or (
+                target_type is AggregationTargetType.FORMULA and formula.formula_id != target_id
+            ):
+                continue
             if (purpose is not None and formula.purpose != purpose) or (
                 category is not None and formula.category != category
             ):

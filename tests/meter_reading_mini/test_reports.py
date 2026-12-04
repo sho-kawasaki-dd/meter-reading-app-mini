@@ -64,6 +64,17 @@ from meter_reading_mini.core.reading_history_contracts import (
 from meter_reading_mini.core.reports import AggregationReportService
 from meter_reading_mini.db.connection import connect, read_transaction, transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
+from meter_reading_mini.public_api import create_reader
+from meter_reading_mini.public_api.contracts import (
+    MeterPublicMissingReason,
+    MeterPublicMissingReasonCode,
+    MeterPublicReadItem,
+    MeterPublicReadRequest,
+    MeterPublicReplacementRole,
+    MeterPublicTargetType,
+    MeterPublicValueKind,
+    MeterPublicValueStatus,
+)
 
 from .conftest import build_test_staff_repository
 
@@ -143,6 +154,7 @@ class Scenario:
         meter_id: str | None = None,
         value: str | None = None,
         status: ResultStatus = ResultStatus.MEASURED,
+        session: ReadingSession = ReadingSession.SESSION_0800,
     ) -> None:
         scheduled_at = at or datetime.combine(business_date, time(3, tzinfo=UTC))
         self.repository.create_planned_reading_if_missing(
@@ -153,7 +165,7 @@ class Scenario:
                 location_id=self.locations[definition_id],
                 business_date=business_date,
                 release_date=business_date,
-                reading_session=ReadingSession.SESSION_0800,
+                reading_session=session,
                 scheduled_at=scheduled_at,
             )
         )
@@ -293,6 +305,313 @@ def test_exact_formula_purpose_location_and_direct_series(scenario: Scenario) ->
     )
     assert [item.target_id for item in billing.periods[0].results] == ["b"]
     assert operational.periods[0].results[0].uses_current_attributes
+
+
+def test_target_report_selects_one_target_and_uses_its_purpose(scenario: Scenario) -> None:
+    scenario.definition("operational", purpose=Purpose.OPERATIONAL)
+    scenario.definition("billing", purpose=Purpose.BILLING)
+    scenario.plan("op-base", "operational", date(2026, 2, 9), value="0")
+    scenario.plan("billing-base", "billing", date(2026, 2, 9), value="0")
+    scenario.plan("op-day", "operational", date(2026, 2, 10), value="100")
+    scenario.plan("billing-day", "billing", date(2026, 2, 10), value="7")
+    scenario.formula(
+        "billing-formula",
+        (("billing", "2"),),
+        purpose=Purpose.BILLING,
+        effective=date(2026, 2, 1),
+    )
+
+    direct = scenario.context.aggregation_reports.get_target_report(
+        date(2026, 2, 10),
+        date(2026, 2, 11),
+        target_type=AggregationTargetType.DEFINITION,
+        target_id="billing",
+    )
+    formula = scenario.context.aggregation_reports.get_target_report(
+        date(2026, 2, 10),
+        date(2026, 2, 11),
+        target_type=AggregationTargetType.FORMULA,
+        target_id="billing-formula",
+    )
+
+    assert direct.purpose is Purpose.BILLING
+    assert [(item.target_id, item.value) for item in direct.periods[0].results] == [
+        ("billing", Decimal("7"))
+    ]
+    assert formula.purpose is Purpose.BILLING
+    assert [(item.target_id, item.value) for item in formula.periods[0].results] == [
+        ("billing-formula", Decimal("14"))
+    ]
+
+
+def test_public_reader_calculates_values_using_existing_services(
+    scenario: Scenario, tmp_path: Path
+) -> None:
+    scenario.definition("daily")
+    scenario.definition(
+        "raw",
+        cycle=ReadingCycle.DAILY_3X,
+        calculation=CalculationMethod.RAW_ONLY,
+        schema=ValueSchema.DECIMAL_STRING,
+    )
+    formula_service = scenario.formula(
+        "formula",
+        (("daily", "2"),),
+        effective=date(2026, 2, 1),
+        registered=date(2026, 2, 3),
+    )
+    formula_service.save_version(
+        "formula",
+        scenario.version(date(2026, 2, 3), (("daily", "3"),)),
+    )
+    scenario.definition("zero")
+    scenario.definition("empty")
+    scenario.definition("replacement")
+    scenario.meter("replacement-new-meter", "location-replacement")
+    scenario.plan("daily-base", "daily", date(2026, 2, 1), value="0")
+    scenario.plan("daily-read", "daily", date(2026, 2, 2), value="5")
+    scenario.plan("zero-base", "zero", date(2026, 2, 1), value="100")
+    scenario.plan("zero-read", "zero", date(2026, 2, 2), value="100")
+    scenario.plan(
+        "daily-skipped",
+        "daily",
+        date(2026, 2, 3),
+        status=ResultStatus.SKIPPED,
+    )
+    scenario.plan(
+        "raw-first",
+        "raw",
+        date(2026, 2, 1),
+        at=datetime(2026, 2, 1, 3, tzinfo=UTC),
+        value="8.125",
+    )
+    scenario.plan(
+        "raw-second",
+        "raw",
+        date(2026, 2, 2),
+        at=datetime(2026, 2, 2, 3, tzinfo=UTC),
+        value="7",
+    )
+    scenario.plan(
+        "raw-second-max",
+        "raw",
+        date(2026, 2, 2),
+        at=datetime(2026, 2, 2, 4, tzinfo=UTC),
+        value="8.125",
+        session=ReadingSession.SESSION_1400,
+    )
+    scenario.plan(
+        "raw-skipped",
+        "raw",
+        date(2026, 2, 2),
+        at=datetime(2026, 2, 2, 22, tzinfo=UTC),
+        status=ResultStatus.SKIPPED,
+        session=ReadingSession.SESSION_2200,
+    )
+    scenario.plan(
+        "raw-third",
+        "raw",
+        date(2026, 2, 3),
+        at=datetime(2026, 2, 3, 3, tzinfo=UTC),
+        value="7",
+    )
+    scenario.plan("replacement-before", "replacement", date(2026, 2, 1), value="100")
+    scenario.plan(
+        "replacement-fault",
+        "replacement",
+        date(2026, 2, 2),
+        at=datetime(2026, 2, 2, 4, tzinfo=UTC),
+        status=ResultStatus.METER_FAULT,
+    )
+    scenario.context.meter_replacement.register_replacement(
+        MeterReplacementInput(
+            old_meter_id="meter-replacement",
+            new_meter_id="replacement-new-meter",
+            replaced_at=datetime(2026, 2, 2, 3, tzinfo=UTC),
+            old_final_reading=Decimal("110"),
+            new_initial_reading=Decimal("1"),
+            staff_id=scenario.staff_id,
+        )
+    )
+    scenario.plan(
+        "replacement-after",
+        "replacement",
+        date(2026, 2, 2),
+        at=datetime(2026, 2, 2, 4, tzinfo=UTC),
+        meter_id="replacement-new-meter",
+        value="8",
+    )
+    scenario.conn.execute(
+        "INSERT OR REPLACE INTO meter_app_metadata (singleton, source_series_id) "
+        "VALUES (1, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')"
+    )
+    database_path = tmp_path / "public-api.db"
+    snapshot = connect(database_path)
+    try:
+        scenario.conn.backup(snapshot)
+    finally:
+        snapshot.close()
+    reader = create_reader(database_path, scenario.timezone, lambda: NOW)
+    catalog = reader.list_catalog()
+    assert {item.measurement_definition_id for item in catalog.definitions} == {
+        "daily",
+        "empty",
+        "raw",
+        "replacement",
+        "zero",
+    }
+    assert catalog.formulas[0].versions[0].terms[0].measurement_definition_id == "daily"
+
+    response = reader.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 2),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "daily",
+                    MeterPublicValueKind.PERIOD_TOTAL,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "daily",
+                    MeterPublicValueKind.DAILY_USAGE,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.FORMULA,
+                    "formula",
+                    MeterPublicValueKind.DAILY_USAGE,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "daily",
+                    MeterPublicValueKind.PERIOD_MAX,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "zero",
+                    MeterPublicValueKind.DAILY_USAGE,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "empty",
+                    MeterPublicValueKind.DAILY_USAGE,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "raw",
+                    MeterPublicValueKind.PERIOD_MAX,
+                ),
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "raw",
+                    MeterPublicValueKind.PERIOD_MIN,
+                ),
+            ),
+        )
+    )
+
+    total, daily, formula, daily_maximum, zero, empty, raw_maximum, raw_minimum = response.values
+    assert total.value == Decimal("5")
+    assert total.period_start_date == date(2026, 2, 1)
+    assert total.period_end_date == date(2026, 2, 3)
+    assert daily.value == Decimal("5")
+    assert daily.status is MeterPublicValueStatus.CONFIRMED
+    assert formula.value == Decimal("10")
+    assert formula.used_measurement_definition_ids == ("daily",)
+    assert formula.used_formula_versions[0].effective_from_date == date(2026, 2, 1)
+    assert daily_maximum.value == Decimal("5")
+    assert daily_maximum.occurrence_date == date(2026, 2, 2)
+    assert daily_maximum.excluded_day_count > 0
+    assert zero.value == Decimal("0")
+    assert zero.status is MeterPublicValueStatus.CONFIRMED
+    assert empty.value is None
+    assert empty.status is MeterPublicValueStatus.UNAVAILABLE
+    assert empty.missing_reasons == (
+        MeterPublicMissingReason(MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED, 1),
+    )
+    assert raw_maximum.value == Decimal("8.125")
+    assert raw_maximum.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    assert raw_maximum.missing_reasons[0].code.value == "MISSING_NON_MEASURED"
+    assert raw_maximum.occurrence_date == date(2026, 2, 1)
+    assert raw_maximum.occurrence_at == datetime(2026, 2, 1, 3, tzinfo=UTC)
+    assert raw_minimum.value == Decimal("7")
+    assert raw_minimum.occurrence_date == date(2026, 2, 2)
+
+    skipped_response = reader.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 3),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "daily",
+                    MeterPublicValueKind.DAY_READINGS,
+                ),
+            ),
+        )
+    )
+    skipped = skipped_response.values[0]
+    assert skipped.status is MeterPublicValueStatus.UNAVAILABLE
+    assert skipped.day_readings[0].status.value == "skipped"
+    assert skipped.missing_reasons[0].code.value == "MISSING_NON_MEASURED"
+
+    replacement_readings = reader.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 2),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "replacement",
+                    MeterPublicValueKind.DAY_READINGS,
+                ),
+            ),
+        )
+    ).values[0]
+    assert replacement_readings.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    assert {
+        row.replacement_role
+        for row in replacement_readings.day_readings
+        if row.replacement_role is not None
+    } == {
+        MeterPublicReplacementRole.OLD_METER_FINAL,
+        MeterPublicReplacementRole.NEW_METER_INITIAL,
+    }
+    assert all(
+        row.planned_reading_id != "replacement-fault" for row in replacement_readings.day_readings
+    )
+    assert any(
+        row.value == Decimal("8") and row.meter_id == "replacement-new-meter"
+        for row in replacement_readings.day_readings
+    )
+    replacement_usage = reader.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 2),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.DEFINITION,
+                    "replacement",
+                    MeterPublicValueKind.DAILY_USAGE,
+                ),
+            ),
+        )
+    ).values[0]
+    assert replacement_usage.value == Decimal("17")
+
+    switched_formula = reader.read_values(
+        MeterPublicReadRequest(
+            date(2026, 2, 3),
+            (
+                MeterPublicReadItem(
+                    MeterPublicTargetType.FORMULA,
+                    "formula",
+                    MeterPublicValueKind.PERIOD_TOTAL,
+                ),
+            ),
+        )
+    ).values[0]
+    assert switched_formula.value == Decimal("10")
+    assert tuple(
+        version.effective_from_date for version in switched_formula.used_formula_versions
+    ) == (date(2026, 2, 1), date(2026, 2, 3))
 
 
 def test_carryover_gap_auto_closed_and_late_recalculation(scenario: Scenario) -> None:

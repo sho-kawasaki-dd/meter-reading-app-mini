@@ -126,6 +126,10 @@ src/meter_reading_mini/app.py
 src/meter_reading_mini/app_context.py
 src/meter_reading_mini/assets/meter-reading-mini.ico
 src/meter_reading_mini/config.py
+src/meter_reading_mini/public_api/__init__.py
+src/meter_reading_mini/public_api/contracts.py
+src/meter_reading_mini/public_api/reader.py
+src/meter_reading_mini/public_api/value_reader.py
 src/meter_reading_mini/core/__init__.py
 src/meter_reading_mini/core/aggregation_contracts.py
 src/meter_reading_mini/core/aggregation_export_contracts.py
@@ -346,6 +350,7 @@ tests/meter_reading_mini/test_mobile_reading_storage.py
 tests/meter_reading_mini/test_mobile_reading_storage_faults.py
 tests/meter_reading_mini/test_monthly_reading_dates.py
 tests/meter_reading_mini/test_previous_reading.py
+tests/meter_reading_mini/test_public_api.py
 tests/meter_reading_mini/test_qt_charts_smoke.py
 tests/meter_reading_mini/test_reading_comparison.py
 tests/meter_reading_mini/test_reading_history.py
