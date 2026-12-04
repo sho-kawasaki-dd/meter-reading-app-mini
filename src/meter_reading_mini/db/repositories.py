@@ -846,10 +846,18 @@ class SQLiteRepository:
             "p.close_reason, p.superseded_by_planned_reading_id, r.result_status, "
             "r.raw_reading, r.last_reading, r.usage_delta, r.structured_payload_json, "
             "r.recorded_at, r.updated_by, r.result_source, r.note, "
-            "m.meter_name, m.meter_serial, m.is_active "
+            "m.meter_name, m.meter_serial, m.is_active, "
+            "r.linked_source_planned_reading_id, source_d.display_name, "
+            "source_r.result_status, source_r.raw_reading, source_r.structured_payload_json "
             "FROM planned_readings AS p "
             "LEFT JOIN reading_transactions AS r ON r.planned_reading_id = p.planned_reading_id "
             "LEFT JOIN physical_meters AS m ON m.meter_id = p.meter_id "
+            "LEFT JOIN planned_readings AS source_p "
+            "ON source_p.planned_reading_id = r.linked_source_planned_reading_id "
+            "LEFT JOIN measurement_definitions AS source_d "
+            "ON source_d.measurement_definition_id = source_p.measurement_definition_id "
+            "LEFT JOIN reading_transactions AS source_r "
+            "ON source_r.planned_reading_id = source_p.planned_reading_id "
             "WHERE p.measurement_definition_id = ? "
             "ORDER BY p.scheduled_at, p.planned_reading_id",
             (measurement_definition_id,),
@@ -891,6 +899,13 @@ class SQLiteRepository:
                         meter_name=_history_text(row[19]),
                         meter_serial=_history_optional_text(row[20]),
                         meter_is_active=_history_bool(row[21]),
+                        linked_source_planned_reading_id=_history_optional_text(row[22]),
+                        linked_source_display_name=_history_optional_text(row[23]),
+                        linked_source_result_status=(
+                            ResultStatus(_history_text(row[24])) if row[24] is not None else None
+                        ),
+                        linked_source_raw_reading=_read_decimal(_history_optional_text(row[25])),
+                        linked_source_structured_payload_json=_history_optional_text(row[26]),
                     )
                 )
             except (TypeError, ValueError) as exc:

@@ -45,6 +45,7 @@ CSV_HEADERS = (
     "交換ID",
     "予定枠ID",
     "警告・情報コード",
+    "連動元予定枠 ID",
 )
 _NUMERIC_COLUMNS = frozenset({14, 15, 18, 19, 20})
 
@@ -115,6 +116,7 @@ def reading_history_csv(history: ReadingHistory, timezone: tzinfo) -> str:
             row.replacement_event_id or "",
             row.planned_reading_id or "",
             ";".join(issue.code.value for issue in row.issues),
+            row.linked_source_planned_reading_id or "",
         )
         writer.writerow(
             value if index in _NUMERIC_COLUMNS else escape_csv_text(value)

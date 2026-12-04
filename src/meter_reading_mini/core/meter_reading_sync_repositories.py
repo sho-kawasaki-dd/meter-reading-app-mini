@@ -170,6 +170,11 @@ class ReadingHistoryReadingRecord:
     meter_name: str
     meter_serial: str | None
     meter_is_active: bool
+    linked_source_planned_reading_id: str | None = None
+    linked_source_display_name: str | None = None
+    linked_source_result_status: ResultStatus | None = None
+    linked_source_raw_reading: Decimal | None = None
+    linked_source_structured_payload_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

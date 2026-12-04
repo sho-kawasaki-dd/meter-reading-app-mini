@@ -42,6 +42,7 @@ HEADERS = (
     "備考",
     "交換ID",
     "予定枠ID",
+    "連動元",
     "警告・情報",
 )
 ROW_LABELS = {
@@ -57,6 +58,7 @@ WARNING_CODES = frozenset(
         ReadingHistoryCode.ASSIGNMENT_PENDING,
         ReadingHistoryCode.REPLACEMENT_FINAL_MISSING,
         ReadingHistoryCode.REPLACEMENT_INITIAL_MISSING,
+        ReadingHistoryCode.LINK_MISMATCH,
     }
 )
 
@@ -100,6 +102,11 @@ def _values(row: ReadingHistoryRow, timezone: tzinfo) -> tuple[str, ...]:
         row.note or "",
         row.replacement_event_id or "",
         row.planned_reading_id or "",
+        (
+            f"{row.linked_source_display_name or '主定義'} [{row.linked_source_planned_reading_id}]"
+            if row.linked_source_planned_reading_id is not None
+            else ""
+        ),
         " / ".join(issue.message for issue in row.issues),
     )
 
