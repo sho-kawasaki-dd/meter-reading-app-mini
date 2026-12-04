@@ -783,6 +783,69 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
             )
 
 
+def _check_link_history(conn: sqlite3.Connection, reasons: list[str]) -> None:
+    definitions = {
+        row[0]: row[1:]
+        for row in conn.execute(
+            "SELECT measurement_definition_id, location_id, value_schema, calculation_method, "
+            "category, decimal_places, reading_cycle FROM measurement_definitions"
+        )
+    }
+    histories: dict[str, list[tuple[date, str | None]]] = {}
+    uuid_pattern = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+    for linked, effective, source, staff_id, staff_name, reason, recorded_at in conn.execute(
+        "SELECT linked_definition_id, effective_from_date, source_definition_id, "
+        "staff_id, staff_name, reason, recorded_at "
+        "FROM measurement_definition_links ORDER BY linked_definition_id, effective_from_date"
+    ):
+        label = f"連動履歴 {linked}/{effective}"
+        day = _read_business_date(effective, f"{label}の適用開始日", reasons)
+        _read_datetime(recorded_at, f"{label}の記録日時", reasons)
+        if not isinstance(staff_id, str) or uuid_pattern.fullmatch(staff_id) is None:
+            reasons.append(f"{label}の担当者 UUID が不正です。")
+        if not isinstance(staff_name, str) or not staff_name.strip():
+            reasons.append(f"{label}の担当者名が空です。")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            reasons.append(f"{label}の理由が空白だけです。")
+        if linked not in definitions or (source is not None and source not in definitions):
+            reasons.append(f"{label}の測定定義が存在しません。")
+            continue
+        if day is not None:
+            histories.setdefault(linked, []).append((day, source))
+        if source is None:
+            continue
+        linked_def, source_def = definitions[linked], definitions[source]
+        if linked == source:
+            reasons.append(f"{label}の主定義と連動定義が同じです。")
+        if source_def[5] not in ("daily_1x", "daily_2x", "daily_3x"):
+            reasons.append(f"{label}の主定義の周期が日次ではありません。")
+        if linked_def[5] not in ("daily_1x", "weekly", "monthly", "every_two_months"):
+            reasons.append(f"{label}の連動定義の周期が不正です。")
+        if linked_def[:3] != source_def[:3]:
+            reasons.append(f"{label}の場所・値形式・計算方式が一致しません。")
+
+    intervals: list[tuple[str, str, date, date | None]] = []
+    for linked, history in histories.items():
+        for index, (start, source) in enumerate(history):
+            if source is None:
+                continue
+            if index > 0 and history[index - 1][1] is not None:
+                reasons.append(f"連動履歴 {linked}/{start} は解除せずに再設定されています。")
+            end = history[index + 1][0] if index + 1 < len(history) else None
+            intervals.append((linked, source, start, end))
+            if end is None and definitions[linked][3:5] != definitions[source][3:5]:
+                reasons.append(
+                    f"未解除の連動 {linked}/{source} のカテゴリ・小数桁数が一致しません。"
+                )
+
+    for linked, source, start, end in intervals:
+        for other_linked, _, other_start, other_end in intervals:
+            if source != other_linked:
+                continue
+            if (end is None or other_start < end) and (other_end is None or start < other_end):
+                reasons.append(f"連動 {linked}/{source} は連動期間が重なり１段ではありません。")
+
+
 def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
     """最新版へ移行した DB を変更せず、復元に必要な業務整合性を検査する。"""
 
@@ -810,6 +873,8 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         _check_aggregation_formulas(conn, reasons)
         _check_reading_routes(conn, reasons)
         _check_monthly_reading_dates(conn, reasons)
+        if version >= 9:
+            _check_link_history(conn, reasons)
         if version >= 9 and (
             conn.execute("SELECT 1 FROM measurement_definition_links LIMIT 1").fetchone()
             is not None

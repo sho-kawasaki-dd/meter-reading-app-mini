@@ -96,6 +96,104 @@ def test_link_repository_is_append_only_and_restore_fails_closed(
     )
 
 
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        (
+            "UPDATE measurement_definition_links SET effective_from_date = '2026-02-30'",
+            "適用開始日",
+        ),
+        (
+            "UPDATE measurement_definition_links SET recorded_at = '2026-02-04 04:00:00.1'",
+            "記録日時",
+        ),
+        (
+            "UPDATE measurement_definitions SET reading_cycle = 'weekly' "
+            "WHERE measurement_definition_id = 'test-definition'",
+            "主定義の周期",
+        ),
+        (
+            "UPDATE measurement_definitions SET calculation_method = 'raw_only' "
+            "WHERE measurement_definition_id = 'linked'",
+            "計算方式",
+        ),
+        (
+            "UPDATE measurement_definitions SET category = 'gas' "
+            "WHERE measurement_definition_id = 'linked'",
+            "カテゴリ",
+        ),
+    ],
+)
+def test_link_history_integrity_rejects_invalid_data(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    statement: str,
+    expected: str,
+) -> None:
+    conn, repository = file_database_repository
+    build_services(conn, repository)
+    conn.execute(
+        "INSERT INTO measurement_definitions "
+        "SELECT 'linked', location_id, meter_id, display_name, category, unit, value_schema, "
+        "multiplier, decimal_places, warning_threshold, rollover_value, calculation_method, "
+        "reading_cycle, purpose, generation_start_date, is_active FROM measurement_definitions "
+        "WHERE measurement_definition_id = ?",
+        (DEFINITION_ID,),
+    )
+    repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "linked", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当者", None, _at(4)
+        )
+    )
+    conn.execute(statement)
+    assert any(expected in reason for reason in check_business_integrity(conn))
+
+
+def test_link_history_rejects_overlapping_chains_and_direct_reassignment(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    build_services(conn, repository)
+    for definition_id in ("linked", "other"):
+        conn.execute(
+            "INSERT INTO measurement_definitions "
+            "SELECT ?, location_id, meter_id, display_name, category, unit, value_schema, "
+            "multiplier, decimal_places, warning_threshold, rollover_value, calculation_method, "
+            "reading_cycle, purpose, generation_start_date, is_active FROM measurement_definitions "
+            "WHERE measurement_definition_id = ?",
+            (definition_id, DEFINITION_ID),
+        )
+    for linked, start, source in (
+        ("linked", date(2026, 2, 4), DEFINITION_ID),
+        ("linked", date(2026, 2, 5), "other"),
+        (DEFINITION_ID, date(2026, 2, 4), "other"),
+    ):
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(linked, start, source, STAFF_ID, "担当者", None, _at(4))
+        )
+    reasons = check_business_integrity(conn)
+    assert any("解除せずに再設定" in reason for reason in reasons)
+    assert any("１段ではありません" in reason for reason in reasons)
+    conn.execute(
+        "DELETE FROM measurement_definition_links "
+        "WHERE linked_definition_id = 'linked' AND effective_from_date = '2026-02-05'"
+    )
+    conn.execute(
+        "UPDATE measurement_definition_links SET source_definition_id = NULL "
+        "WHERE linked_definition_id = 'test-definition' AND effective_from_date = '2026-02-04'"
+    )
+    conn.execute(
+        "UPDATE measurement_definitions SET category = 'gas' "
+        "WHERE measurement_definition_id = 'test-definition'"
+    )
+    repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "linked", date(2026, 2, 6), None, STAFF_ID, "担当者", None, _at(4)
+        )
+    )
+    reasons = check_business_integrity(conn)
+    assert not any("１段ではありません" in reason or "カテゴリ" in reason for reason in reasons)
+
+
 @pytest.fixture
 def prepared_database(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
