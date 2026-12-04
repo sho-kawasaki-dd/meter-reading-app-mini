@@ -424,6 +424,8 @@ class MonthlyReadingDateService:
             )
             if resolve_schedule_items(cycle, day, schedule):
                 return day
+            if day == month_end:
+                break
             day += timedelta(days=1)
         return None
 

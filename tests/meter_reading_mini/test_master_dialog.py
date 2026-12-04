@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QItemSelectionModel, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,21 +31,25 @@ from meter_reading_mini.core.aggregation_contracts import (
     AggregationFormulaVersionInput,
 )
 from meter_reading_mini.core.contract_models import (
+    CalculationMethod,
     Category,
     Purpose,
     ReadingCycle,
     ReadingSession,
     ResultStatus,
+    ValueSchema,
 )
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     DailySchedule,
     ManualReadingInput,
+    MeasurementDefinitionCreateRequest,
     MeasurementDefinitionRecord,
     MeterMasterCreateInput,
     MeterMasterRecord,
     ScheduleItem,
     StaffRecord,
 )
+from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
 from meter_reading_mini.ui.dialogs.settings_dialog import SettingsDialog
@@ -53,6 +57,7 @@ from meter_reading_mini.ui.display_settings import DisplaySettings, apply_displa
 from meter_reading_mini.ui.main_window import MainWindow
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.aggregation_formula_page import AggregationFormulaPage
+from meter_reading_mini.ui.widgets.monthly_reading_date_page import MonthlyReadingDateDialog
 
 from .conftest import TEST_STAFF_ID, TestStaffRepository, build_test_staff_repository
 from .reading_service_helpers import (
@@ -64,6 +69,7 @@ from .reading_service_helpers import (
     create_plan,
 )
 from .test_assignment_calculation_settings import _setup_replacement
+from .test_monthly_reading_dates import _create_monthly_definition
 
 
 @dataclass
@@ -216,6 +222,296 @@ def test_staff_page_only_reads_common_staff(master_data: MasterData) -> None:
     assert staff_id is not None and staff_id.text() == TEST_STAFF_ID
     assert not hasattr(page, "save_button")
     assert master_data.dialog.correction_page.staff_combo.findData(TEST_STAFF_ID) >= 0
+
+
+def test_monthly_reading_date_tab_register_preview_and_history(
+    master_data: MasterData, qtbot: QtBot
+) -> None:
+    with transaction(master_data.connection):
+        master_data.repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id="monthly-ui-definition",
+                location_id=LOCATION_ID,
+                display_name="月別UI測定",
+                category=Category.WATER,
+                unit="m3",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("1"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.MONTHLY,
+                purpose=Purpose.OPERATIONAL,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=(
+                    '{"selector_type":"day_of_month","day_of_month":10,'
+                    '"reading_session":"08:00","day_offset":0}'
+                ),
+                initial_meter_id=METER_ID,
+            )
+        )
+
+    page = master_data.dialog.monthly_reading_date_page
+    page.month_edit.setDate(QDate(2026, 3, 1))
+    page.reload()
+    _select_row(page.table, "monthly-ui-definition")
+
+    assert page.register_button.isEnabled()
+    assert page.cancel_button.isEnabled()
+
+    dialog = MonthlyReadingDateDialog(
+        master_data.services,
+        master_data.dialog._staff_memory,
+        "2026-03",
+        ("monthly-ui-definition",),
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(TEST_STAFF_ID))
+    dialog.reading_date_edit.setDate(QDate(2026, 3, 18))
+    dialog._preview_request()
+    assert dialog.preview_text.toPlainText()
+    assert dialog.apply_button.isEnabled()
+    dialog._apply()
+
+    history = master_data.services.monthly_reading_dates.list_history(
+        "monthly-ui-definition", "2026-03"
+    )
+    assert len(history) == 1
+    assert history[0].reading_date == date(2026, 3, 18)
+
+
+def test_monthly_page_month_selection_inactive_and_history(
+    master_data: MasterData, qtbot: QtBot
+) -> None:
+    for definition_id in ("b", "a"):
+        _create_monthly_definition(
+            master_data.connection, master_data.repository, definition_id=definition_id
+        )
+    _create_monthly_definition(
+        master_data.connection,
+        master_data.repository,
+        definition_id="odd",
+        cycle=ReadingCycle.EVERY_TWO_MONTHS,
+        schedule_json=(
+            '{"selector_type":"day_of_month","month_parity":"odd","day_of_month":10,'
+            '"reading_session":"08:00","day_offset":0}'
+        ),
+    )
+    page = master_data.dialog.monthly_reading_date_page
+    assert master_data.dialog.tabs.tabText(2) == "月別検針日"
+    assert page.target_month() == "2026-03"
+    page.reload()
+    keys = []
+    for row in range(page.table.rowCount()):
+        item = page.table.item(row, 0)
+        assert item is not None
+        keys.append(item.data(Qt.ItemDataRole.UserRole))
+    assert keys == ["a", "b", "odd"]
+    page.month_edit.setDate(QDate(2026, 4, 1))
+    _select_row(page.table, "odd")
+    item = page.table.item(2, 8)
+    assert item is not None and item.text() == "対象外"
+
+    page.month_edit.setDate(QDate(2035, 3, 1))
+    _select_row(page.table, "a")
+    assert page.register_button.isEnabled()
+    assert page.history_text.toPlainText() == "履歴はありません。"
+    page.table.selectionModel().select(
+        page.table.model().index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+    assert page.history_text.toPlainText() == "1 件選択すると履歴を表示します"
+    page.month_edit.setDate(QDate(9999, 12, 1))
+    assert page.target_month() == "9999-12"
+    assert not master_data.messages
+    page.month_edit.setDate(QDate(2026, 1, 1))
+    _select_row(page.table, "a")
+    assert not page.register_button.isEnabled()
+    assert not page.cancel_button.isEnabled()
+    page.month_edit.setDate(QDate(2026, 2, 1))
+    _select_row(page.table, "a")
+    assert page.register_button.isEnabled()
+
+    registration = MonthlyReadingDateDialog(
+        master_data.services, master_data.dialog._staff_memory, "2026-03", ("a",)
+    )
+    qtbot.addWidget(registration)
+    registration.staff_combo.setCurrentIndex(registration.staff_combo.findData(TEST_STAFF_ID))
+    registration.reading_date_edit.setDate(QDate(2026, 3, 18))
+    registration._preview_request()
+    registration._apply()
+    master_data.connection.execute(
+        "UPDATE measurement_definitions SET is_active = 0 WHERE measurement_definition_id = ?",
+        ("a",),
+    )
+    page.reload()
+    assert page.table.rowCount() == 2
+    page.include_inactive.setChecked(True)
+    page.month_edit.setDate(QDate(2026, 3, 1))
+    _select_row(page.table, "a")
+    assert not page.register_button.isEnabled()
+    assert page.cancel_button.isEnabled()
+    cancellation = MonthlyReadingDateDialog(
+        master_data.services,
+        master_data.dialog._staff_memory,
+        "2026-03",
+        ("a",),
+        cancel=True,
+    )
+    qtbot.addWidget(cancellation)
+    cancellation._preview_request()
+    assert cancellation.apply_button.isEnabled()
+    cancellation._apply()
+    history = master_data.services.monthly_reading_dates.list_history("a", "2026-03")
+    assert history[-1].reading_date is None
+
+
+def test_monthly_dialog_batch_preview_noop_rejection_and_memory(
+    master_data: MasterData, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for definition_id in ("a", "b"):
+        _create_monthly_definition(
+            master_data.connection, master_data.repository, definition_id=definition_id
+        )
+    memory = master_data.dialog._staff_memory
+    service = master_data.services.monthly_reading_dates
+
+    def make_dialog(ids: tuple[str, ...], *, cancel: bool = False) -> MonthlyReadingDateDialog:
+        dialog = MonthlyReadingDateDialog(
+            master_data.services, memory, "2026-03", ids, cancel=cancel
+        )
+        qtbot.addWidget(dialog)
+        return dialog
+
+    first = make_dialog(("a",))
+    first.staff_combo.setCurrentIndex(first.staff_combo.findData(TEST_STAFF_ID))
+    first.reading_date_edit.setDate(QDate(2026, 3, 18))
+    first._preview_request()
+    first._apply()
+    page = master_data.dialog.monthly_reading_date_page
+    page.month_edit.setDate(QDate(2026, 3, 1))
+    page.reload()
+    _select_row(page.table, "a")
+    page.table.selectionModel().select(
+        page.table.model().index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+
+    def execute_batch(batch: MonthlyReadingDateDialog) -> int:
+        assert batch.staff_combo.currentData() == TEST_STAFF_ID
+        batch.reading_date_edit.setDate(QDate(2026, 3, 18))
+        batch._preview_request()
+        assert "変更なし" in batch.preview_text.toPlainText()
+        assert "変更あり" in batch.preview_text.toPlainText()
+        assert batch.apply_button.isEnabled()
+        batch.reason_edit.setText("変更")
+        assert not batch.apply_button.isEnabled()
+        assert not batch.preview_text.toPlainText()
+        batch._preview_request()
+        batch._apply()
+        return int(batch.result())
+
+    monkeypatch.setattr(MonthlyReadingDateDialog, "exec", execute_batch)
+    page.register_button.click()
+    assert len(service.list_history("a", "2026-03")) == 1
+    assert len(service.list_history("b", "2026-03")) == 1
+
+    cancel_one = make_dialog(("a",), cancel=True)
+    cancel_one._preview_request()
+    cancel_one._apply()
+    page.reload()
+    _select_row(page.table, "a")
+    page.table.selectionModel().select(
+        page.table.model().index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+
+    def execute_cancel(batch: MonthlyReadingDateDialog) -> int:
+        batch._preview_request()
+        assert "変更なし" in batch.preview_text.toPlainText()
+        assert batch.apply_button.isEnabled()
+        batch._apply()
+        return int(batch.result())
+
+    monkeypatch.setattr(MonthlyReadingDateDialog, "exec", execute_cancel)
+    page.cancel_button.click()
+    empty_cancel = make_dialog(("a", "b"), cancel=True)
+    empty_cancel._preview_request()
+    assert not empty_cancel.apply_button.isEnabled()
+
+    rejected = make_dialog(("a", "missing"))
+    rejected.reason_edit.setText("   ")
+    rejected._preview_request()
+    assert "拒否" in rejected.preview_text.toPlainText()
+    assert "空白" in rejected.preview_text.toPlainText()
+    assert not rejected.apply_button.isEnabled()
+    assert len(service.list_history("a", "2026-03")) == 2
+
+
+def test_monthly_page_reload_and_errors(
+    master_data: MasterData, monkeypatch: pytest.MonkeyPatch, qtbot: QtBot, tmp_path: Path
+) -> None:
+    _create_monthly_definition(master_data.connection, master_data.repository, definition_id="a")
+    page = master_data.dialog.monthly_reading_date_page
+    page.reload()
+    calls: list[str] = []
+    original = page.reload
+
+    def reload_page() -> None:
+        calls.append("reload")
+        original()
+
+    monkeypatch.setattr(page, "reload", reload_page)
+    master_data.dialog.meter_page.saved.emit()
+    master_data.dialog.definition_page.saved.emit()
+    master_data.dialog.staff_page.saved.emit()
+    master_data.dialog.tabs.setCurrentWidget(master_data.dialog.monthly_reading_date_tab)
+    assert len(calls) == 4
+    window = MainWindow(master_data.services, display_settings_path=tmp_path / "settings.json")
+    qtbot.addWidget(window)
+    master_data.dialog.setParent(window)
+    window.reload_common_settings()
+    assert len(calls) == 5
+
+    def fail_history(*_args: object) -> None:
+        raise RuntimeError("test")
+
+    monkeypatch.setattr(master_data.services.monthly_reading_dates, "list_history", fail_history)
+    _select_row(page.table, "a")
+    assert "予期しないエラー" in master_data.messages[-1]
+
+
+def test_monthly_page_saved_updates_main_planned_readings(
+    master_data: MasterData, monkeypatch: pytest.MonkeyPatch, qtbot: QtBot, tmp_path: Path
+) -> None:
+    _create_monthly_definition(master_data.connection, master_data.repository, definition_id="a")
+    page = master_data.dialog.monthly_reading_date_page
+    page.month_edit.setDate(QDate(2026, 2, 1))
+    _select_row(page.table, "a")
+    window = MainWindow(master_data.services, display_settings_path=tmp_path / "settings.json")
+    qtbot.addWidget(window)
+    master_data.dialog.saved.connect(window.notify_dialog_saved)
+
+    def execute(dialog: MonthlyReadingDateDialog) -> int:
+        dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(TEST_STAFF_ID))
+        dialog.reading_date_edit.setDate(QDate(2026, 2, 4))
+        dialog._preview_request()
+        assert dialog.apply_button.isEnabled()
+        dialog._apply()
+        return int(dialog.result())
+
+    monkeypatch.setattr(MonthlyReadingDateDialog, "exec", execute)
+    page.register_button.click()
+    assert master_data.connection.execute(
+        "SELECT business_date, task_state FROM planned_readings "
+        "WHERE measurement_definition_id = ?",
+        ("a",),
+    ).fetchall() == [("2026-02-04", "open")]
+    assert any(reading.measurement_definition_id == "a" for reading in window._all_readings)
+    _select_row(page.table, "a")
+    assert "2026-02-04" in page.history_text.toPlainText()
 
 
 def test_formula_reference_blocks_definition_change_with_visible_error(
@@ -1119,8 +1415,9 @@ def test_dialog_controls_fit_and_are_reachable_at_150_percent(
     assert master.width() <= 1280 and master.height() <= 680
     for index, target in (
         (0, master.meter_page.rename_button),
-        (2, master.formula_page.save_version_button),
-        (3, master.correction_page.apply_button),
+        (2, master.monthly_reading_date_page.register_button),
+        (3, master.formula_page.save_version_button),
+        (4, master.correction_page.apply_button),
     ):
         master.tabs.setCurrentIndex(index)
         area = master.tabs.widget(index)
