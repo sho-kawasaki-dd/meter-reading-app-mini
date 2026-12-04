@@ -49,7 +49,10 @@ class ReplacementDefinitionEditor(QGroupBox):
         )
         self.definition = definition
         self.old_assignment = old_assignment
+        self._reading_source: ReplacementDefinitionEditor | None = None
+        self._reading_source_name: str | None = None
         form = QFormLayout(self)
+        self._form = form
         old_conditions = QLabel(_conditions(old_assignment))
         old_conditions.setWordWrap(True)
         form.addRow("旧条件（変更不可）", old_conditions)
@@ -85,11 +88,45 @@ class ReplacementDefinitionEditor(QGroupBox):
         self.old_final_edit.textChanged.connect(lambda *_: self.changed.emit())
         self.new_initial_edit.textChanged.connect(lambda *_: self.changed.emit())
 
+    def set_linked_reading_source(
+        self, source: ReplacementDefinitionEditor, source_name: str
+    ) -> None:
+        if source is self:
+            return
+        previous_source = self._reading_source
+        if previous_source is not None and previous_source is not source:
+            previous_source.changed.disconnect(self._refresh_linked_reading_notice)
+        self._reading_source = source
+        self._reading_source_name = source_name
+        for field in (self.old_final_edit, self.new_initial_edit):
+            label = self._form.labelForField(field)
+            if label is not None:
+                label.hide()
+            field.hide()
+        if not hasattr(self, "_linked_reading_notice"):
+            self._linked_reading_notice = QLabel()
+            self._linked_reading_notice.setWordWrap(True)
+            self._form.addRow("連動読値", self._linked_reading_notice)
+        if previous_source is not source:
+            source.changed.connect(self._refresh_linked_reading_notice)
+        self._refresh_linked_reading_notice()
+
+    def _refresh_linked_reading_notice(self) -> None:
+        source = self._reading_source
+        if source is None or not hasattr(self, "_linked_reading_notice"):
+            return
+        self._linked_reading_notice.setText(
+            f"{self._reading_source_name or source.title()} の入力を共用します。"
+            f"旧 {source.old_final_edit.text() or '未入力'} / "
+            f"新 {source.new_initial_edit.text() or '未入力'}"
+        )
+
     def definition_reading(self) -> ReplacementDefinitionReading:
+        source = self._reading_source or self
         return ReplacementDefinitionReading(
             self.definition.measurement_definition_id,
-            self.old_final_edit.decimal_value(),
-            self.new_initial_edit.decimal_value(),
+            source.old_final_edit.decimal_value(),
+            source.new_initial_edit.decimal_value(),
         )
 
     def new_terms(self) -> AssignmentCalculationTerms:

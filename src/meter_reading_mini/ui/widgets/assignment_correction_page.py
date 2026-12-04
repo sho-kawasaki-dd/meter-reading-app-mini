@@ -315,8 +315,33 @@ class AssignmentCorrectionPage(QWidget):
             f"{_decimal_text(preview.proposed.multiplier)}",
             f"ロールオーバー: {_decimal_text(preview.current.rollover_value)} → "
             f"{_decimal_text(preview.proposed.rollover_value)}",
+            (
+                f"連動グループへの同時適用: {len(preview.group_updates)} 件"
+                if len(preview.group_updates) > 1
+                else "連動グループへの同時適用: なし"
+            ),
             f"再計算: 実測 {len(preview.readings)} 件 / 交換境界 {len(preview.boundaries)} 件",
         ]
+        definitions = {
+            item.measurement_definition_id: item
+            for item in self._services.measurement_definitions.list_measurement_definitions(
+                show_inactive=True
+            )
+        }
+        if len(preview.group_updates) > 1:
+            for old, proposed in preview.group_updates:
+                definition = definitions.get(old.measurement_definition_id)
+                name = (
+                    definition.display_name
+                    if definition is not None
+                    else old.measurement_definition_id
+                )
+                lines.append(
+                    f"連動グループ: {name} [{old.measurement_definition_id}] / "
+                    f"{old.meter_id} / {self._period(old)}: ロールオーバー "
+                    f"{_decimal_text(old.rollover_value)} → "
+                    f"{_decimal_text(proposed.rollover_value)}"
+                )
         lines.extend(
             f"実測 {item.planned_reading_id}: 使用量 {_decimal_text(item.old_usage_delta)} → "
             f"{_decimal_text(item.new_usage_delta)}"
@@ -343,7 +368,7 @@ class AssignmentCorrectionPage(QWidget):
         if not confirm(
             self,
             "計算条件の訂正",
-            "表示した割当期間と再計算結果を確認しましたか？ 訂正履歴を保存します。",
+            "表示した連動グループへの同時適用と再計算結果を確認しましたか？ 訂正履歴を保存します。",
         ):
             return
         self._invalidate_preview()

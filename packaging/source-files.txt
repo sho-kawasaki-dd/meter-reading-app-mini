@@ -200,11 +200,13 @@ src/meter_reading_mini/ui/aggregation_display.py
 src/meter_reading_mini/ui/aggregation_export.py
 src/meter_reading_mini/ui/atomic_write.py
 src/meter_reading_mini/ui/csv_export.py
+src/meter_reading_mini/ui/definition_link_helpers.py
 src/meter_reading_mini/ui/dialog_placement.py
 src/meter_reading_mini/ui/dialogs/__init__.py
 src/meter_reading_mini/ui/dialogs/aggregation_json_export_dialog.py
 src/meter_reading_mini/ui/dialogs/direct_reading_dialog.py
 src/meter_reading_mini/ui/dialogs/master_dialog.py
+src/meter_reading_mini/ui/dialogs/measurement_definition_link_dialog.py
 src/meter_reading_mini/ui/dialogs/meter_replacement_dialog.py
 src/meter_reading_mini/ui/dialogs/mobile_reading_dialog.py
 src/meter_reading_mini/ui/dialogs/reading_history_dialog.py
@@ -322,6 +324,7 @@ tests/meter_reading_mini/test_main_window.py
 tests/meter_reading_mini/test_manual_test_data.py
 tests/meter_reading_mini/test_master_dialog.py
 tests/meter_reading_mini/test_measurement_definition_link_service.py
+tests/meter_reading_mini/test_measurement_definition_link_ui.py
 tests/meter_reading_mini/test_measurement_definition_schedule_service.py
 tests/meter_reading_mini/test_meter_master_service.py
 tests/meter_reading_mini/test_meter_reading_sync_service.py

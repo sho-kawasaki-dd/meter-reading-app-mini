@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -34,8 +35,14 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionUpdateRequest,
 )
 from meter_reading_mini.core.schedule_settings import serialize_schedule
+from meter_reading_mini.ui.definition_link_helpers import linked_definitions_at
+from meter_reading_mini.ui.dialogs.measurement_definition_link_dialog import (
+    MeasurementDefinitionLinkDialog,
+    link_history_line,
+)
 from meter_reading_mini.ui.error_handling import run_guarded
 from meter_reading_mini.ui.models.reading_overview_model import CATEGORY_LABELS, PURPOSE_LABELS
+from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.decimal_line_edit import DecimalLineEdit
 from meter_reading_mini.ui.widgets.form_helpers import (
     python_date,
@@ -67,9 +74,16 @@ METHOD_LABELS = {
 class DefinitionMasterPage(QWidget):
     saved = Signal()
 
-    def __init__(self, services: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        services: AppContext,
+        parent: QWidget | None = None,
+        *,
+        staff_memory: StaffSelectionMemory | None = None,
+    ) -> None:
         super().__init__(parent)
         self._services = services
+        self._staff_memory = staff_memory or StaffSelectionMemory()
         self._editing_id: str | None = None
         self._current_meter_id: str | None = None
         self._loading_form = False
@@ -93,6 +107,7 @@ class DefinitionMasterPage(QWidget):
         self.detail_tabs = QTabWidget()
         self.detail_tabs.addTab(scroll_area(self._build_form()), "測定定義")
         self.detail_tabs.addTab(scroll_area(self._build_schedule()), "スケジュール")
+        self.detail_tabs.addTab(scroll_area(self._build_link_details()), "検針連動")
         layout.addWidget(self.detail_tabs, 1)
 
         self.show_inactive.toggled.connect(lambda: run_guarded(self, self.reload))
@@ -225,6 +240,102 @@ class DefinitionMasterPage(QWidget):
         self.schedule_panel.saved.connect(self.saved.emit)
         return self.schedule_panel
 
+    def _build_link_details(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.link_source_label = QLabel("連動元（主定義）: —")
+        self.link_source_label.setWordWrap(True)
+        layout.addWidget(self.link_source_label)
+        actions = QHBoxLayout()
+        self.link_configure_button = QPushButton("連動の設定…")
+        self.link_unlink_button = QPushButton("連動の解除…")
+        actions.addWidget(self.link_configure_button)
+        actions.addWidget(self.link_unlink_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        layout.addWidget(QLabel("連動履歴"))
+        self.link_history_text = QPlainTextEdit()
+        self.link_history_text.setObjectName("definitionLinkHistory")
+        self.link_history_text.setReadOnly(True)
+        self.link_history_text.setMinimumHeight(140)
+        layout.addWidget(self.link_history_text)
+        layout.addStretch()
+        self.link_configure_button.clicked.connect(lambda: run_guarded(self, self._configure_link))
+        self.link_unlink_button.clicked.connect(lambda: run_guarded(self, self._unlink))
+        return page
+
+    def _refresh_link_details(self) -> None:
+        definition_id = self._editing_id
+        self.link_configure_button.setEnabled(False)
+        self.link_unlink_button.setEnabled(False)
+        self.link_source_label.setText("連動元（主定義）: —")
+        self.link_history_text.clear()
+        self.detail_tabs.setTabEnabled(2, definition_id is not None)
+        if definition_id is None:
+            return
+        history = self._services.measurement_definition_links.list_history(definition_id)
+        active = history[-1] if history else None
+        definitions = {
+            item.measurement_definition_id: item
+            for item in self._services.measurement_definitions.list_measurement_definitions(
+                show_inactive=True
+            )
+        }
+        source_id = active.source_definition_id if active is not None else None
+        source = definitions.get(source_id or "")
+        if active is None or source_id is None:
+            self.link_source_label.setText("連動元（主定義）: なし")
+        else:
+            self.link_source_label.setText(
+                f"連動元（主定義）: {source.display_name if source else source_id} "
+                f"[{source_id}] / 適用開始日 {active.effective_from_date:%Y/%m/%d}"
+            )
+        timezone = self._services.timezone_provider()
+        self.link_history_text.setPlainText(
+            "\n".join(link_history_line(item, definitions, timezone) for item in history)
+            or "連動履歴はありません。"
+        )
+        self.link_unlink_button.setEnabled(source_id is not None)
+        self.link_configure_button.setEnabled(
+            source_id is None and not linked_definitions_at(self._services, definition_id, date.max)
+        )
+
+    def _configure_link(self) -> None:
+        definition_id = self._editing_id
+        if definition_id is None:
+            raise ValidationError("連動を設定する測定定義を選択してください。")
+        definition = self._services.measurement_definitions.get_measurement_definition(
+            definition_id
+        )
+        if definition is None:
+            raise ValidationError(f"測定定義が見つかりません: {definition_id}")
+        dialog = MeasurementDefinitionLinkDialog(
+            self._services, definition, self._staff_memory, self
+        )
+        if dialog.exec():
+            self._refresh_link_details()
+            self.saved.emit()
+
+    def _unlink(self) -> None:
+        definition_id = self._editing_id
+        if definition_id is None:
+            raise ValidationError("連動を解除する測定定義を選択してください。")
+        definition = self._services.measurement_definitions.get_measurement_definition(
+            definition_id
+        )
+        if definition is None:
+            raise ValidationError(f"測定定義が見つかりません: {definition_id}")
+        dialog = MeasurementDefinitionLinkDialog(
+            self._services,
+            definition,
+            self._staff_memory,
+            self,
+            unlink=True,
+        )
+        if dialog.exec():
+            self._refresh_link_details()
+            self.saved.emit()
+
     def refresh_references(self) -> None:
         locations = self._services.meter_master.list_locations()
         current = self.location_combo.currentData()
@@ -323,6 +434,8 @@ class DefinitionMasterPage(QWidget):
         self.schedule_panel.set_subjects(self._schedule_subjects())
         if self._editing_id is not None and not found:
             self._new_definition()
+        else:
+            self._refresh_link_details()
 
     def _set_immutable(self, immutable: bool) -> None:
         for widget in (
@@ -372,6 +485,7 @@ class DefinitionMasterPage(QWidget):
         self._update_initial_reading_availability()
         self.id_label.setText("新規登録")
         self.active_button.setEnabled(False)
+        self._refresh_link_details()
 
     def _load_selected(self) -> None:
         definition_id = selected_id(self.table)
@@ -449,6 +563,7 @@ class DefinitionMasterPage(QWidget):
         self.active_button.setText("無効化" if definition.is_active else "再有効化")
         self.active_button.setEnabled(True)
         self._set_immutable(True)
+        self._refresh_link_details()
 
     def _confirm_discard_creation_schedule(self) -> bool:
         return not self._schedule_dirty or confirm(

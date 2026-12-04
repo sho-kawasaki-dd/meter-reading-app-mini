@@ -1,0 +1,430 @@
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+import pytest
+from PySide6.QtCore import QDate
+from PySide6.QtWidgets import QMessageBox
+from pytestqt.qtbot import QtBot
+
+from meter_reading_mini.app_context import AppContext, create_app_context
+from meter_reading_mini.core.contract_models import (
+    CalculationMethod,
+    Category,
+    Purpose,
+    ReadingCycle,
+    ResultStatus,
+    ValueSchema,
+)
+from meter_reading_mini.core.meter_reading_sync_repositories import (
+    ManualReadingInput,
+    MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
+    MeterMasterCreateRequest,
+)
+from meter_reading_mini.core.previous_reading import PreviousReadingSource
+from meter_reading_mini.core.reading_preview import ManualReadingPreview
+from meter_reading_mini.db.connection import transaction
+from meter_reading_mini.db.repositories import SQLiteRepository
+from meter_reading_mini.ui.dialogs.direct_reading_dialog import DirectReadingDialog
+from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
+from meter_reading_mini.ui.dialogs.measurement_definition_link_dialog import (
+    MeasurementDefinitionLinkDialog,
+)
+from meter_reading_mini.ui.dialogs.meter_replacement_dialog import MeterReplacementDialog
+from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
+from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentCorrectionPage
+
+from .conftest import build_test_staff_repository
+from .reading_service_helpers import (
+    DEFINITION_ID,
+    LOCATION_ID,
+    METER_ID,
+    STAFF_ID,
+    build_services,
+    create_plan,
+)
+
+NOW = datetime(2026, 2, 5, 0, 0, tzinfo=UTC)
+LINKED_ID = "definition-link-ui-linked"
+
+
+@pytest.fixture
+def messages(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    result: list[str] = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: result.append(text))
+    monkeypatch.setattr(QMessageBox, "critical", lambda parent, title, text: result.append(text))
+    return result
+
+
+def _linked_services(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    *,
+    existing_link: bool = True,
+) -> tuple[sqlite3.Connection, SQLiteRepository, AppContext]:
+    connection, repository = file_database_repository
+    build_services(connection, repository, multiplier=Decimal("2"), enable_links=True)
+    with transaction(connection):
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id=LINKED_ID,
+                location_id=LOCATION_ID,
+                display_name="請求用水量",
+                category=Category.WATER,
+                unit="m3",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("3"),
+                decimal_places=2,
+                warning_threshold=Decimal("100"),
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.MONTHLY,
+                purpose=Purpose.BILLING,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=None,
+                initial_meter_id=METER_ID,
+            )
+        )
+        create_plan(repository, "link-source-plan", datetime(2026, 2, 4, 5, tzinfo=UTC))
+        create_plan(
+            repository,
+            "link-linked-plan",
+            datetime(2026, 2, 4, 5, tzinfo=UTC),
+            measurement_definition_id=LINKED_ID,
+        )
+        if existing_link:
+            repository.append_measurement_definition_link(
+                MeasurementDefinitionLinkRecord(
+                    linked_definition_id=LINKED_ID,
+                    effective_from_date=date(2026, 2, 1),
+                    source_definition_id=DEFINITION_ID,
+                    staff_id=STAFF_ID,
+                    staff_name="試験担当",
+                    reason=None,
+                    recorded_at=NOW,
+                )
+            )
+    services = create_app_context(
+        connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+    )
+    return connection, repository, services
+
+
+def test_link_dialog_filters_candidates_previews_and_invalidates(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    messages: list[str],
+) -> None:
+    _connection, _repository, services = _linked_services(
+        file_database_repository, existing_link=False
+    )
+    services.reading_writer.save_manual_reading(
+        ManualReadingInput(
+            "link-source-plan",
+            ResultStatus.MEASURED,
+            datetime(2026, 2, 4, 5, tzinfo=UTC),
+            Decimal("100"),
+            None,
+        ),
+        staff_id=STAFF_ID,
+    )
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+
+    dialog.effective_date.setDate(QDate(2026, 2, 1))
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    assert dialog.source_combo.findData(DEFINITION_ID) > 0
+    assert "同じ定義です" in dialog.excluded_text.toPlainText()
+    dialog.source_combo.setCurrentIndex(dialog.source_combo.findData(DEFINITION_ID))
+    dialog.preview_button.click()
+    assert dialog.apply_button.isEnabled()
+    assert "主定義の結果を連動定義へ書き写す" in dialog.preview_text.toPlainText()
+
+    dialog.reason_edit.setText("請求用に連動")
+    assert not dialog.apply_button.isEnabled()
+    assert not dialog.preview_text.toPlainText()
+    dialog.preview_button.click()
+    dialog.apply_button.click()
+
+    assert messages == []
+    assert dialog.result() == int(dialog.DialogCode.Accepted)
+    history = services.measurement_definition_links.list_history(LINKED_ID)
+    assert len(history) == 1
+    assert history[0].source_definition_id == DEFINITION_ID
+    assert history[0].reason == "請求用に連動"
+    assert _connection.execute(
+        "SELECT raw_reading FROM reading_transactions WHERE planned_reading_id = ?",
+        ("link-linked-plan",),
+    ).fetchone() == ("100",)
+
+
+def test_link_dialog_excludes_mismatching_existing_results(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+) -> None:
+    _connection, _repository, services = _linked_services(
+        file_database_repository, existing_link=False
+    )
+    for planned_id, value in (("link-source-plan", "100"), ("link-linked-plan", "101")):
+        services.reading_writer.save_manual_reading(
+            ManualReadingInput(
+                planned_id,
+                ResultStatus.MEASURED,
+                datetime(2026, 2, 4, 5, tzinfo=UTC),
+                Decimal(value),
+                None,
+            ),
+            staff_id=STAFF_ID,
+        )
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    dialog.effective_date.setDate(QDate(2026, 2, 1))
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+
+    assert dialog.source_combo.findData(DEFINITION_ID) == -1
+    assert "主定義と連動定義の既存結果が一致しません" in dialog.excluded_text.toPlainText()
+
+
+def test_link_dialog_reports_unexpected_preview_errors(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    messages: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connection, _repository, services = _linked_services(file_database_repository)
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory(), unlink=True)
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+
+    def fail_preview(_change: object) -> None:
+        raise RuntimeError("連動プレビュー障害")
+
+    monkeypatch.setattr(services.measurement_definition_links, "preview", fail_preview)
+    dialog.preview_button.click()
+
+    assert "予期しないエラーが発生しました" in messages[-1]
+    assert not dialog.apply_button.isEnabled()
+
+
+@pytest.mark.parametrize(
+    ("results", "action_label"),
+    [
+        ((), "両方に結果がないため変更しない"),
+        (
+            (("link-source-plan", "100"), ("link-linked-plan", "100")),
+            "一致する既存結果に連動元を記録する",
+        ),
+        ((("link-linked-plan", "100"),), "連動定義の結果を主定義へ移して両方を連動させる"),
+    ],
+)
+def test_link_dialog_previews_each_existing_result_treatment(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    results: tuple[tuple[str, str], ...],
+    action_label: str,
+) -> None:
+    _connection, _repository, services = _linked_services(
+        file_database_repository, existing_link=False
+    )
+    for planned_id, value in results:
+        services.reading_writer.save_manual_reading(
+            ManualReadingInput(
+                planned_id,
+                ResultStatus.MEASURED,
+                datetime(2026, 2, 4, 5, tzinfo=UTC),
+                Decimal(value),
+                None,
+            ),
+            staff_id=STAFF_ID,
+        )
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    dialog.effective_date.setDate(QDate(2026, 2, 1))
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    dialog.source_combo.setCurrentIndex(dialog.source_combo.findData(DEFINITION_ID))
+    dialog.preview_button.click()
+
+    assert dialog.apply_button.isEnabled()
+    assert action_label in dialog.preview_text.toPlainText()
+
+
+def test_master_page_shows_link_source_and_history(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+) -> None:
+    _connection, _repository, services = _linked_services(file_database_repository)
+    dialog = MasterDialog(services, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    page = dialog.definition_page
+    definition = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert definition is not None
+    page._load_definition(definition)
+
+    assert "試験測定対象" in page.link_source_label.text()
+    assert "2026/02/01" in page.link_source_label.text()
+    assert "試験担当" in page.link_history_text.toPlainText()
+    assert page.link_unlink_button.isEnabled()
+
+
+def test_direct_input_from_linked_slot_previews_and_saves_both_definitions(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    messages: list[str],
+) -> None:
+    connection, _repository, services = _linked_services(file_database_repository)
+    reading = next(
+        item
+        for item in services.reading_overview.get_overview(date(2026, 2, 4)).readings
+        if item.planned_reading_id == "link-linked-plan"
+    )
+    dialog = DirectReadingDialog(services, reading, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    assert "主定義" in dialog.information_label.text()
+
+    dialog.value_edit.setText("110")
+
+    assert dialog.save_button.isEnabled(), dialog.preview_text.toPlainText()
+    assert "主定義: 試験測定対象" in dialog.preview_text.toPlainText()
+    assert "連動定義: 請求用水量" in dialog.preview_text.toPlainText()
+    dialog.save_button.click()
+
+    assert messages == []
+    assert connection.execute(
+        "SELECT p.measurement_definition_id, r.raw_reading, r.linked_source_planned_reading_id "
+        "FROM planned_readings p JOIN reading_transactions r USING (planned_reading_id) "
+        "WHERE p.planned_reading_id IN ('link-source-plan', 'link-linked-plan') "
+        "ORDER BY p.measurement_definition_id"
+    ).fetchall() == [
+        (LINKED_ID, "110", "link-source-plan"),
+        (DEFINITION_ID, "110", None),
+    ]
+
+
+def test_direct_input_blocks_save_when_linked_preview_has_an_error(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connection, _repository, services = _linked_services(file_database_repository)
+    reading = next(
+        item
+        for item in services.reading_overview.get_overview(date(2026, 2, 4)).readings
+        if item.planned_reading_id == "link-linked-plan"
+    )
+    dialog = DirectReadingDialog(services, reading, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    dialog.value_edit.setText("110")
+    assert dialog.save_button.isEnabled()
+
+    linked_preview = ManualReadingPreview(
+        None,
+        PreviousReadingSource.NONE,
+        None,
+        False,
+        False,
+        "連動定義の後続再計算に失敗しました。",
+    )
+    preview = ManualReadingPreview(
+        None,
+        PreviousReadingSource.NONE,
+        None,
+        False,
+        False,
+        "連動定義で検証エラーがあります。",
+        (("link-linked-plan", linked_preview),),
+    )
+    monkeypatch.setattr(
+        services.reading_preview, "preview_manual_reading", lambda _request: preview
+    )
+    dialog.note_edit.setPlainText("再確認")
+
+    assert not dialog.save_button.isEnabled()
+    assert "連動定義の後続再計算に失敗しました" in dialog.preview_text.toPlainText()
+
+
+def test_replacement_ui_uses_one_boundary_pair_for_linked_group(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    messages: list[str],
+) -> None:
+    connection, repository, services = _linked_services(file_database_repository)
+    with transaction(connection):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id="replacement-ui-new",
+                location_id=LOCATION_ID,
+                location_name="試験場所",
+                meter_name="新メーター",
+                category=Category.WATER,
+            )
+        )
+    dialog = MeterReplacementDialog(
+        services,
+        StaffSelectionMemory(),
+        location_id=LOCATION_ID,
+        old_meter_id=METER_ID,
+    )
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    page = dialog.registration_page
+    page.replaced_at.set_datetime(datetime(2026, 2, 4, 5, tzinfo=UTC))
+    page.new_meter_combo.setCurrentIndex(page.new_meter_combo.findData("replacement-ui-new"))
+
+    source_editor = page.definition_editors[DEFINITION_ID]
+    linked_editor = page.definition_editors[LINKED_ID]
+    source_editor.old_final_edit.setText("120")
+    source_editor.new_initial_edit.setText("5")
+    assert linked_editor.old_final_edit.isHidden()
+    request = page._request()
+    assert {
+        (item.old_final_reading, item.new_initial_reading) for item in request.definition_readings
+    } == {(Decimal("120"), Decimal("5"))}
+
+    page.preview_button.click()
+    assert page.apply_button.isEnabled(), page.preview_text.toPlainText()
+    page.apply_button.click()
+    assert messages == []
+    history_page = dialog.history_page
+    assert history_page._loaded is not None
+    history_source = history_page.definition_editors[DEFINITION_ID]
+    history_linked = history_page.definition_editors[LINKED_ID]
+    assert history_linked.old_final_edit.isHidden()
+    history_source.old_final_edit.setText("121")
+    history_source.new_initial_edit.setText("6")
+    correction = history_page._request()
+    assert {
+        (item.old_final_reading, item.new_initial_reading)
+        for item in correction.definition_readings
+    } == {(Decimal("121"), Decimal("6"))}
+
+
+def test_assignment_correction_previews_group_rollover_updates(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+) -> None:
+    _connection, _repository, services = _linked_services(file_database_repository)
+    page = AssignmentCorrectionPage(services, StaffSelectionMemory())
+    qtbot.addWidget(page)
+    page.definition_combo.setCurrentIndex(page.definition_combo.findData(DEFINITION_ID))
+    page.staff_combo.setCurrentIndex(page.staff_combo.findData(STAFF_ID))
+    page.rollover_edit.setText("1000")
+    page.reason_edit.setText("連動グループ共通の補正")
+    page.preview_button.click()
+
+    assert page._previewed is not None
+    assert len(page._previewed[1].group_updates) == 2
+    assert "連動グループへの同時適用: 2 件" in page.preview_text.toPlainText()
+    assert LINKED_ID in page.preview_text.toPlainText()

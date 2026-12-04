@@ -192,6 +192,16 @@ class MeasurementDefinitionLinkService:
     def list_history(self, linked_definition_id: str) -> list[MeasurementDefinitionLinkRecord]:
         return self._repository.list_measurement_definition_link_history(linked_definition_id)
 
+    def get_source_definition_id(
+        self, linked_definition_id: str, business_date: date
+    ) -> str | None:
+        return self._repository.get_link_source_definition(linked_definition_id, business_date)
+
+    def list_linked_definition_ids(
+        self, source_definition_id: str, business_date: date
+    ) -> list[str]:
+        return self._repository.list_linked_definition_ids(source_definition_id, business_date)
+
     def preview(self, change: MeasurementDefinitionLinkChange) -> MeasurementDefinitionLinkPreview:
         normalized = self._normalize_change(change)
         with self._transaction_factory():
