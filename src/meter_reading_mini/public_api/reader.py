@@ -57,7 +57,8 @@ class MeterReadingPublicReader:
     def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
         """指定された検針対象の値を一つの読取スナップショットから返す。"""
         _validate_request(request)
-        today = normalize_to_utc(self._clock()).astimezone(self._business_timezone).date()
+        current_time = normalize_to_utc(self._clock())
+        today = current_time.astimezone(self._business_timezone).date()
         if request.business_date > today:
             raise MeterPublicApiError(
                 MeterPublicApiErrorCode.FUTURE_BUSINESS_DATE,
@@ -70,7 +71,7 @@ class MeterReadingPublicReader:
                 request,
                 today=today,
                 timezone=self._business_timezone,
-                clock=self._clock,
+                clock=lambda: current_time,
             )
         )
 

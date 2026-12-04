@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from meter_reading_mini.core.aggregation_contracts import (
+    AggregationCycleGroup,
     AggregationFormulaRecord,
+    AggregationFormulaVersionRecord,
     AggregationPeriodUnit,
     AggregationResult,
     AggregationTargetType,
@@ -32,6 +35,13 @@ from meter_reading_mini.core.reading_history_contracts import (
     ReadingHistoryRowKind,
 )
 from meter_reading_mini.core.reports import AggregationReportService
+from meter_reading_mini.core.schedule_settings import CutoffSettingsService
+from meter_reading_mini.core.timezone_settings import build_scheduled_at, normalize_to_utc
+from meter_reading_mini.core.work_package_download import (
+    MissingPlannedReadingLogicalSlot,
+    missing_planned_reading_logical_slots,
+    resolve_auto_close_through_business_date,
+)
 from meter_reading_mini.db.connection import read_transaction
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.public_api.contracts import (
@@ -67,6 +77,14 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicWarning,
     MeterPublicWarningCode,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ExpectedReading:
+    definition_id: str
+    logical_slot: MissingPlannedReadingLogicalSlot
+    scheduled_at: datetime
+    meter_id: str
 
 
 def validate_request(request: MeterPublicReadRequest) -> None:
@@ -133,11 +151,93 @@ def read_values(
         for item in repository.list_measurement_definitions(show_inactive=True)
     }
     formulas = {item.formula_id: item for item in repository.list_aggregation_formulas()}
+    cutoff_settings = CutoffSettingsService(repository, transaction_factory=transaction_factory)
+    current_datetime = normalize_to_utc(clock()).astimezone(timezone)
+    cutoff_through = resolve_auto_close_through_business_date(
+        current_datetime=current_datetime,
+        cutoff_time=cutoff_settings.get_cutoff_time(),
+    )
     values = tuple(
-        _read_item_value(item, request.business_date, definitions, formulas, reports, history)
+        _read_item_value(
+            item,
+            request.business_date,
+            definitions,
+            formulas,
+            repository,
+            reports,
+            history,
+            timezone,
+            cutoff_through,
+        )
         for item in request.items
     )
     return MeterPublicReadResponse(description, values)
+
+
+def _expected_missing_slots(
+    repository: SQLiteRepository,
+    definition_ids: Collection[str],
+    start: date,
+    end: date,
+    timezone: ZoneInfo,
+) -> dict[str, tuple[_ExpectedReading, ...]]:
+    if start >= end:
+        return {}
+    last_date = end - timedelta(days=1)
+    requested = set(definition_ids)
+    result: dict[str, tuple[_ExpectedReading, ...]] = {}
+    for definition in repository.list_planned_reading_generation_definitions():
+        if definition.measurement_definition_id not in requested:
+            continue
+        first_date = max(start, definition.generation_start_date)
+        if first_date > last_date:
+            continue
+        existing = repository.list_planned_reading_logical_slots(
+            definition.measurement_definition_id,
+            first_date,
+            last_date,
+        )
+        existing_keys = {
+            (slot.business_date, slot.reading_session)
+            for slot in existing
+            if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
+        }
+        schedules = {}
+        current = first_date
+        while current <= last_date:
+            schedules[current] = repository.get_planned_reading_generation_schedule(
+                definition.measurement_definition_id,
+                definition.reading_cycle,
+                current,
+            )
+            current += timedelta(days=1)
+        missing = missing_planned_reading_logical_slots(
+            first_date,
+            last_date,
+            definition.reading_cycle,
+            schedules,
+            existing_keys,
+        )
+        expected: list[_ExpectedReading] = []
+        for slot in missing:
+            scheduled_at = build_scheduled_at(
+                slot.business_date,
+                slot.reading_session.value,
+                day_offset=slot.day_offset,
+                tzinfo=timezone,
+            )
+            expected.append(
+                _ExpectedReading(
+                    definition.measurement_definition_id,
+                    slot,
+                    scheduled_at.astimezone(UTC),
+                    repository.get_meter_id_for_planned_reading(
+                        definition.measurement_definition_id, scheduled_at
+                    ),
+                )
+            )
+        result[definition.measurement_definition_id] = tuple(expected)
+    return result
 
 
 def read_catalog(connection: sqlite3.Connection) -> MeterPublicCatalog:
@@ -227,8 +327,11 @@ def _read_item_value(
     business_date: date,
     definitions: dict[str, MeasurementDefinitionRecord],
     formulas: dict[str, AggregationFormulaRecord],
+    repository: SQLiteRepository,
     reports: AggregationReportService,
     history: ReadingHistoryService,
+    timezone: ZoneInfo,
+    cutoff_through: date,
 ) -> MeterPublicValue:
     target_type = MeterPublicTargetType(item.target_type)
     value_kind = MeterPublicValueKind(item.value_kind)
@@ -243,13 +346,64 @@ def _read_item_value(
         )
     _validate_target_kind(item, definition)
     start, end = _value_period(business_date, value_kind)
+    used_definition_ids = (
+        (item.target_id,)
+        if definition is not None
+        else _formula_definition_ids(repository, item.target_id, start, end)
+    )
+    expected = _expected_missing_slots(repository, used_definition_ids, start, end, timezone)
+    used_formula_versions = (
+        ()
+        if formula is None
+        else _formula_versions_for_period(repository, item.target_id, start, end)
+    )
+
+    is_daily_target = (
+        definition is not None
+        and definition.reading_cycle
+        in {ReadingCycle.DAILY_1X, ReadingCycle.DAILY_2X, ReadingCycle.DAILY_3X}
+    ) or (formula is not None and formula.cycle_group is AggregationCycleGroup.DAILY)
+    if item.show_only_on_reading_days and not (
+        is_daily_target
+        or _is_reading_day(
+            item,
+            business_date,
+            formula,
+            repository,
+            history,
+            expected,
+        )
+    ):
+        if definition is not None:
+            unit, decimal_places = definition.unit or "", definition.decimal_places
+        else:
+            assert formula is not None
+            unit, decimal_places = formula.unit, formula.decimal_places
+        return MeterPublicValue(
+            target_type,
+            item.target_id,
+            value_kind,
+            MeterPublicValueStatus.NOT_READING_DAY,
+            None,
+            unit,
+            decimal_places,
+            start,
+            end,
+            used_measurement_definition_ids=used_definition_ids,
+            used_formula_versions=used_formula_versions,
+        )
 
     if value_kind is MeterPublicValueKind.DAY_READINGS:
         assert definition is not None
         rows = history.get_history(
             ReadingHistoryQuery(item.target_id, business_date, business_date)
         ).rows
-        status, readings, missing = _day_readings(rows, definition)
+        status, readings, missing, warnings = _day_readings(
+            rows,
+            definition,
+            expected.get(item.target_id, ()),
+            cutoff_through,
+        )
         return MeterPublicValue(
             target_type,
             item.target_id,
@@ -261,13 +415,23 @@ def _read_item_value(
             start,
             end,
             missing_reasons=missing,
+            warnings=warnings,
             day_readings=readings,
             used_measurement_definition_ids=(item.target_id,),
         )
 
     if value_kind in {MeterPublicValueKind.PERIOD_MAX, MeterPublicValueKind.PERIOD_MIN}:
         assert definition is not None
-        return _read_extreme(item, definition, start, end, reports, history)
+        return _read_extreme(
+            item,
+            definition,
+            start,
+            end,
+            reports,
+            history,
+            expected.get(item.target_id, ()),
+            cutoff_through,
+        )
 
     report = reports.get_target_report(
         start,
@@ -305,8 +469,17 @@ def _read_item_value(
             decimal_places,
             start,
             end,
+            used_measurement_definition_ids=used_definition_ids,
+            used_formula_versions=used_formula_versions,
         )
     missing, warnings, information = _aggregate_annotations(result)
+    expected_count = _missing_expected_count(result, expected)
+    stale_open_count = _stale_open_warning_count(
+        history, used_definition_ids, start, end, cutoff_through, result
+    )
+    missing, warnings = _with_startup_annotations(
+        missing, warnings, expected_count, stale_open_count
+    )
     return MeterPublicValue(
         target_type,
         item.target_id,
@@ -320,8 +493,8 @@ def _read_item_value(
         missing_reasons=missing,
         warnings=warnings,
         information=information,
-        used_measurement_definition_ids=_used_definition_ids(result),
-        used_formula_versions=_used_formula_versions(result),
+        used_measurement_definition_ids=used_definition_ids or _used_definition_ids(result),
+        used_formula_versions=used_formula_versions or _used_formula_versions(result),
     )
 
 
@@ -374,6 +547,151 @@ def _value_period(business_date: date, value_kind: MeterPublicValueKind) -> tupl
         raise MeterPublicApiError(
             MeterPublicApiErrorCode.INVALID_REQUEST, "検針値の期間を表現できません。"
         ) from error
+
+
+def _formula_versions_for_period(
+    repository: SQLiteRepository,
+    formula_id: str,
+    start: date,
+    end: date,
+) -> tuple[MeterPublicUsedFormulaVersion, ...]:
+    versions = repository.list_aggregation_formula_versions(formula_id)
+    applied: list[MeterPublicUsedFormulaVersion] = []
+    for index, version in enumerate(versions):
+        next_start = versions[index + 1].effective_from_date if index + 1 < len(versions) else end
+        if version.is_active and max(start, version.effective_from_date) < min(end, next_start):
+            applied.append(MeterPublicUsedFormulaVersion(formula_id, version.effective_from_date))
+    return tuple(applied)
+
+
+def _formula_definition_ids(
+    repository: SQLiteRepository,
+    formula_id: str,
+    start: date,
+    end: date,
+) -> tuple[str, ...]:
+    versions = repository.list_aggregation_formula_versions(formula_id)
+    definition_ids: set[str] = set()
+    for index, version in enumerate(versions):
+        next_start = versions[index + 1].effective_from_date if index + 1 < len(versions) else end
+        if version.is_active and max(start, version.effective_from_date) < min(end, next_start):
+            definition_ids.update(term.measurement_definition_id for term in version.terms)
+    return tuple(sorted(definition_ids))
+
+
+def _is_reading_day(
+    item: MeterPublicReadItem,
+    business_date: date,
+    formula: AggregationFormulaRecord | None,
+    repository: SQLiteRepository,
+    history: ReadingHistoryService,
+    expected: dict[str, tuple[_ExpectedReading, ...]],
+) -> bool:
+    if formula is None:
+        definition_ids = (item.target_id,)
+    else:
+        current_version: AggregationFormulaVersionRecord | None = None
+        for version in repository.list_aggregation_formula_versions(formula.formula_id):
+            if version.effective_from_date <= business_date:
+                current_version = version
+            else:
+                break
+        if current_version is None or not current_version.is_active:
+            return True
+        definition_ids = tuple(term.measurement_definition_id for term in current_version.terms)
+
+    for definition_id in definition_ids:
+        if any(
+            slot.logical_slot.business_date == business_date
+            for slot in expected.get(definition_id, ())
+        ):
+            return True
+        if any(
+            slot.task_state is not PlannedReadingTaskState.SUPERSEDED
+            for slot in repository.list_planned_reading_logical_slots(
+                definition_id, business_date, business_date
+            )
+        ):
+            return True
+        rows = history.get_history(
+            ReadingHistoryQuery(definition_id, business_date, business_date)
+        ).rows
+        if any(row.row_kind is not ReadingHistoryRowKind.READING for row in rows):
+            return True
+    return False
+
+
+def _missing_expected_count(
+    result: AggregationResult,
+    expected: dict[str, tuple[_ExpectedReading, ...]],
+) -> int:
+    if result.target_type is AggregationTargetType.DEFINITION:
+        return len(expected.get(result.target_id, ()))
+
+    count = 0
+    for application in result.applications:
+        term_ids = {term.measurement_definition_id for term in application.version.terms}
+        for definition_id in term_ids:
+            count += sum(
+                application.start <= slot.logical_slot.business_date < application.end
+                for slot in expected.get(definition_id, ())
+            )
+    return count
+
+
+def _with_startup_annotations(
+    missing: tuple[MeterPublicMissingReason, ...],
+    warnings: tuple[MeterPublicWarning, ...],
+    missing_slot_count: int,
+    stale_open_count: int,
+) -> tuple[tuple[MeterPublicMissingReason, ...], tuple[MeterPublicWarning, ...]]:
+    missing_counts = Counter({item.code: item.count for item in missing})
+    warning_counts = Counter({item.code: item.count for item in warnings})
+    if missing_slot_count:
+        missing_counts[MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED] += (
+            missing_slot_count
+        )
+        warning_counts[MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN] += missing_slot_count
+    if stale_open_count:
+        warning_counts[MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN] += stale_open_count
+    return (
+        tuple(MeterPublicMissingReason(code, count) for code, count in missing_counts.items()),
+        tuple(MeterPublicWarning(code, count) for code, count in warning_counts.items()),
+    )
+
+
+def _stale_open_warning_count(
+    history: ReadingHistoryService,
+    definition_ids: Collection[str],
+    start: date,
+    end: date,
+    cutoff_through: date,
+    result: AggregationResult | None = None,
+) -> int:
+    if start >= end:
+        return 0
+    count = 0
+    for definition_id in definition_ids:
+        rows = history.get_history(
+            ReadingHistoryQuery(definition_id, start, end - timedelta(days=1))
+        ).rows
+        count += sum(
+            row.row_kind is ReadingHistoryRowKind.READING
+            and row.task_state is PlannedReadingTaskState.OPEN
+            and row.business_date <= cutoff_through
+            and (
+                result is None
+                or result.target_type is AggregationTargetType.DEFINITION
+                or any(
+                    application.start <= row.business_date < application.end
+                    and definition_id
+                    in {term.measurement_definition_id for term in application.version.terms}
+                    for application in result.applications
+                )
+            )
+            for row in rows
+        )
+    return count
 
 
 def _aggregate_annotations(
@@ -449,6 +767,8 @@ def _read_extreme(
     end: date,
     reports: AggregationReportService,
     history: ReadingHistoryService,
+    expected: tuple[_ExpectedReading, ...],
+    cutoff_through: date,
 ) -> MeterPublicValue:
     value_kind = MeterPublicValueKind(item.value_kind)
     if definition.calculation_method is CalculationMethod.RAW_ONLY:
@@ -457,6 +777,7 @@ def _read_extreme(
         ).rows
         raw_candidates: list[tuple[Decimal, ReadingHistoryRow]] = []
         missing_counts: Counter[MeterPublicMissingReasonCode] = Counter()
+        stale_open_count = 0
         for row in rows:
             if row.row_kind is not ReadingHistoryRowKind.READING or (
                 row.task_state is PlannedReadingTaskState.SUPERSEDED
@@ -471,8 +792,27 @@ def _read_extreme(
                 PlannedReadingTaskState.AUTO_CLOSED,
             }:
                 missing_counts[MeterPublicMissingReasonCode.UNMEASURED] += 1
+                if (
+                    row.task_state is PlannedReadingTaskState.OPEN
+                    and row.business_date <= cutoff_through
+                ):
+                    stale_open_count += 1
             else:
                 missing_counts[MeterPublicMissingReasonCode.NON_MEASURED] += 1
+        if expected:
+            missing_counts[MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED] += len(
+                expected
+            )
+        warnings = (
+            (
+                MeterPublicWarning(
+                    MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN,
+                    len(expected) + stale_open_count,
+                ),
+            )
+            if expected or stale_open_count
+            else ()
+        )
         if raw_candidates:
             extreme_value = (
                 max(value for value, _ in raw_candidates)
@@ -503,6 +843,7 @@ def _read_extreme(
                 missing_reasons=tuple(
                     MeterPublicMissingReason(code, count) for code, count in missing_counts.items()
                 ),
+                warnings=warnings,
                 occurrence_date=selected.business_date,
                 occurrence_at=selected.at.astimezone(UTC),
                 used_measurement_definition_ids=(item.target_id,),
@@ -524,6 +865,7 @@ def _read_extreme(
             missing_reasons=tuple(
                 MeterPublicMissingReason(code, count) for code, count in missing_counts.items()
             ),
+            warnings=warnings,
             used_measurement_definition_ids=(item.target_id,),
         )
 
@@ -534,18 +876,33 @@ def _read_extreme(
         target_id=item.target_id,
         unit=AggregationPeriodUnit.DAY,
     )
-    daily_results = [
-        result
+    daily_result_pairs = [
+        (period.start, result)
         for period in report.periods
         for result in period.results
         if result.target_id == item.target_id
     ]
-    excluded = sum(bool(result.missing_codes) for result in daily_results)
+    daily_results = [result for _, result in daily_result_pairs]
+    expected_dates = {slot.logical_slot.business_date for slot in expected}
+    incomplete_dates = {
+        business_date for business_date, result in daily_result_pairs if result.missing_codes
+    }
+    excluded_dates = expected_dates | incomplete_dates
+    excluded = len(excluded_dates)
     daily_candidates = [
-        (result.value, result)
-        for result in daily_results
-        if result.value is not None and not result.missing_codes
+        (result.value, result, business_date)
+        for business_date, result in daily_result_pairs
+        if result.value is not None
+        and not result.missing_codes
+        and business_date not in expected_dates
     ]
+    missing, warnings, information = _merge_annotations(daily_results)
+    missing, warnings = _with_startup_annotations(
+        missing,
+        warnings,
+        len(expected),
+        _stale_open_warning_count(history, (item.target_id,), start, end, cutoff_through),
+    )
     if not daily_candidates:
         return MeterPublicValue(
             MeterPublicTargetType.DEFINITION,
@@ -561,16 +918,16 @@ def _read_extreme(
             definition.decimal_places,
             start,
             end,
+            missing_reasons=missing,
+            warnings=warnings,
             excluded_day_count=excluded,
             used_measurement_definition_ids=(item.target_id,),
         )
-    chosen_value, chosen = (
+    chosen_value, chosen, chosen_date = (
         max(daily_candidates, key=lambda pair: pair[0])
         if value_kind is MeterPublicValueKind.PERIOD_MAX
         else min(daily_candidates, key=lambda pair: pair[0])
     )
-    chosen_period = next(period for period in report.periods if chosen in period.results)
-    missing, warnings, information = _merge_annotations(daily_results)
     return MeterPublicValue(
         MeterPublicTargetType.DEFINITION,
         item.target_id,
@@ -588,7 +945,7 @@ def _read_extreme(
         missing_reasons=missing,
         warnings=warnings,
         information=information,
-        occurrence_date=chosen_period.start,
+        occurrence_date=chosen_date,
         excluded_day_count=excluded,
         used_measurement_definition_ids=(item.target_id,),
     )
@@ -619,13 +976,17 @@ def _merge_annotations(
 def _day_readings(
     rows: tuple[ReadingHistoryRow, ...],
     definition: MeasurementDefinitionRecord,
+    expected: tuple[_ExpectedReading, ...],
+    cutoff_through: date,
 ) -> tuple[
     MeterPublicValueStatus,
     tuple[MeterPublicReading, ...],
     tuple[MeterPublicMissingReason, ...],
+    tuple[MeterPublicWarning, ...],
 ]:
     readings: list[MeterPublicReading] = []
     missing: Counter[MeterPublicMissingReasonCode] = Counter()
+    warnings: Counter[MeterPublicWarningCode] = Counter()
     reading_count = 0
     measured_count = 0
     for row in rows:
@@ -654,6 +1015,8 @@ def _day_readings(
                 status = MeterPublicReadingStatus.UNMEASURED
                 value = None
                 missing[MeterPublicMissingReasonCode.UNMEASURED] += 1
+                if row.business_date <= cutoff_through:
+                    warnings[MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN] += 1
             elif row.result_status is ResultStatus.REPLACED:
                 status = MeterPublicReadingStatus.REPLACED
                 value = None
@@ -708,6 +1071,19 @@ def _day_readings(
             if issue.code.value == "HIST_ASSIGNMENT_PENDING":
                 missing[MeterPublicMissingReasonCode.ASSIGNMENT_PENDING] += 1
 
+    for slot in expected:
+        missing[MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED] += 1
+        warnings[MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN] += 1
+        readings.append(
+            MeterPublicReading(
+                slot.logical_slot.reading_session.value,
+                slot.scheduled_at,
+                MeterPublicReadingStatus.NOT_GENERATED,
+                None,
+                meter_id=slot.meter_id,
+            )
+        )
+
     if reading_count == 0 and not readings:
         status = MeterPublicValueStatus.NOT_APPLICABLE
     elif measured_count == 0:
@@ -716,8 +1092,16 @@ def _day_readings(
         status = MeterPublicValueStatus.REFERENCE_WITH_MISSING
     else:
         status = MeterPublicValueStatus.CONFIRMED
+    readings.sort(
+        key=lambda item: (
+            item.scheduled_at or datetime.min.replace(tzinfo=UTC),
+            item.planned_reading_id or "",
+            item.replacement_role.value if item.replacement_role is not None else "",
+        )
+    )
     return (
         status,
         tuple(readings),
         tuple(MeterPublicMissingReason(code, count) for code, count in missing.items()),
+        tuple(MeterPublicWarning(code, count) for code, count in warnings.items()),
     )

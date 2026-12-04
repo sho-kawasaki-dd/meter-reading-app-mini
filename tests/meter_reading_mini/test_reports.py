@@ -66,6 +66,8 @@ from meter_reading_mini.db.connection import connect, read_transaction, transact
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.public_api import create_reader
 from meter_reading_mini.public_api.contracts import (
+    MeterPublicMissingReason,
+    MeterPublicMissingReasonCode,
     MeterPublicReadItem,
     MeterPublicReadRequest,
     MeterPublicReplacementRole,
@@ -523,7 +525,10 @@ def test_public_reader_calculates_values_using_existing_services(
     assert zero.value == Decimal("0")
     assert zero.status is MeterPublicValueStatus.CONFIRMED
     assert empty.value is None
-    assert empty.status is MeterPublicValueStatus.NOT_APPLICABLE
+    assert empty.status is MeterPublicValueStatus.UNAVAILABLE
+    assert empty.missing_reasons == (
+        MeterPublicMissingReason(MeterPublicMissingReasonCode.PLANNED_READING_NOT_GENERATED, 1),
+    )
     assert raw_maximum.value == Decimal("8.125")
     assert raw_maximum.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
     assert raw_maximum.missing_reasons[0].code.value == "MISSING_NON_MEASURED"

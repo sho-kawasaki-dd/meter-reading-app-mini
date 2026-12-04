@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import calendar
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
 
 from meter_reading_mini.core.contract_models import (
@@ -50,6 +51,47 @@ MASTER_COUNT_WARN_THRESHOLD = 2000
 BusinessDateProvider = Callable[[], date]
 CurrentDateTimeProvider = Callable[[], datetime]
 CutoffTimeProvider = Callable[[], time]
+
+
+@dataclass(frozen=True, slots=True)
+class MissingPlannedReadingLogicalSlot:
+    """生成規則上は存在するが、まだ作成されていない論理枠。"""
+
+    business_date: date
+    reading_session: ReadingSession
+    day_offset: int
+
+
+def missing_planned_reading_logical_slots(
+    from_business_date: date,
+    through_business_date: date,
+    reading_cycle: ReadingCycle,
+    schedules: Mapping[date, ScheduleSettings],
+    existing_keys: Collection[tuple[date, ReadingSession]],
+) -> tuple[MissingPlannedReadingLogicalSlot, ...]:
+    """同じ生成規則と既存論理キーから、未生成の予定枠を純粋に算出する。"""
+
+    if type(from_business_date) is not date or type(through_business_date) is not date:
+        raise ValueError("予定枠の期間は日付で指定してください。")
+    if from_business_date > through_business_date:
+        return ()
+
+    present = set(existing_keys)
+    missing: list[MissingPlannedReadingLogicalSlot] = []
+    current = from_business_date
+    while current <= through_business_date:
+        schedule = schedules.get(current)
+        if schedule is not None:
+            for reading_session, day_offset in resolve_schedule_items(
+                reading_cycle, current, schedule
+            ):
+                key = (current, reading_session)
+                if key not in present:
+                    missing.append(
+                        MissingPlannedReadingLogicalSlot(current, reading_session, day_offset)
+                    )
+        current += timedelta(days=1)
+    return tuple(missing)
 
 
 class WorkPackageDownloadServiceError(DomainError):
@@ -132,50 +174,54 @@ class PlannedReadingGeneratorService:
                     for slot in existing_slots
                     if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
                 )
+                schedules: dict[date, ScheduleSettings] = {}
                 current_business_date = definition_start
                 while current_business_date <= chunk_end:
-                    schedule = self._repository.get_planned_reading_generation_schedule(
-                        definition.measurement_definition_id,
-                        definition.reading_cycle,
-                        current_business_date,
-                    )
-                    for reading_session, day_offset in resolve_schedule_items(
-                        definition.reading_cycle, current_business_date, schedule
-                    ):
-                        logical_key = (current_business_date, reading_session)
-                        if logical_key in existing_keys:
-                            continue
-                        scheduled_at = build_scheduled_at(
+                    schedules[current_business_date] = (
+                        self._repository.get_planned_reading_generation_schedule(
+                            definition.measurement_definition_id,
+                            definition.reading_cycle,
                             current_business_date,
-                            reading_session.value,
-                            day_offset=day_offset,
-                            tzinfo=scheduled_tzinfo,
                         )
-                        meter_id = self._repository.get_meter_id_for_planned_reading(
-                            definition.measurement_definition_id, scheduled_at
-                        )
-                        effective_business_date = current_business_date + timedelta(days=day_offset)
-                        release_date = self._release_date_calculator.compute_release_date(
-                            effective_business_date, reading_session
-                        )
-                        planned_reading_requests.append(
-                            PlannedReadingCreateRequest(
-                                planned_reading_id=_build_planned_reading_id(
-                                    definition.measurement_definition_id,
-                                    current_business_date,
-                                    reading_session,
-                                ),
-                                measurement_definition_id=definition.measurement_definition_id,
-                                meter_id=meter_id,
-                                location_id=definition.location_id,
-                                business_date=current_business_date,
-                                release_date=release_date,
-                                reading_session=reading_session,
-                                scheduled_at=scheduled_at,
-                                day_offset=day_offset,
-                            )
-                        )
+                    )
                     current_business_date += timedelta(days=1)
+                for slot in missing_planned_reading_logical_slots(
+                    definition_start,
+                    chunk_end,
+                    definition.reading_cycle,
+                    schedules,
+                    existing_keys,
+                ):
+                    scheduled_at = build_scheduled_at(
+                        slot.business_date,
+                        slot.reading_session.value,
+                        day_offset=slot.day_offset,
+                        tzinfo=scheduled_tzinfo,
+                    )
+                    meter_id = self._repository.get_meter_id_for_planned_reading(
+                        definition.measurement_definition_id, scheduled_at
+                    )
+                    effective_business_date = slot.business_date + timedelta(days=slot.day_offset)
+                    release_date = self._release_date_calculator.compute_release_date(
+                        effective_business_date, slot.reading_session
+                    )
+                    planned_reading_requests.append(
+                        PlannedReadingCreateRequest(
+                            planned_reading_id=_build_planned_reading_id(
+                                definition.measurement_definition_id,
+                                slot.business_date,
+                                slot.reading_session,
+                            ),
+                            measurement_definition_id=definition.measurement_definition_id,
+                            meter_id=meter_id,
+                            location_id=definition.location_id,
+                            business_date=slot.business_date,
+                            release_date=release_date,
+                            reading_session=slot.reading_session,
+                            scheduled_at=scheduled_at,
+                            day_offset=slot.day_offset,
+                        )
+                    )
             if planned_reading_requests:
                 generated = self._repository.create_planned_readings_if_missing(
                     planned_reading_requests
@@ -219,7 +265,7 @@ class PlannedReadingLifecycleService:
         """現在業務日時と締め時刻に基づき、期限を過ぎた open 枠を自動クローズする。"""
 
         current_datetime = self._current_datetime_provider()
-        through_business_date = _resolve_auto_close_through_business_date(
+        through_business_date = resolve_auto_close_through_business_date(
             current_datetime=current_datetime,
             cutoff_time=self._cutoff_time_provider(),
         )
@@ -371,6 +417,17 @@ def _resolve_auto_close_through_business_date(
     if current_datetime < cutoff_boundary:
         closable_through_business_date = current_business_date - timedelta(days=2)
     return closable_through_business_date
+
+
+def resolve_auto_close_through_business_date(
+    *,
+    current_datetime: datetime,
+    cutoff_time: time,
+) -> date:
+    return _resolve_auto_close_through_business_date(
+        current_datetime=current_datetime,
+        cutoff_time=cutoff_time,
+    )
 
 
 def resolve_schedule_items(
