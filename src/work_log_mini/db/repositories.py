@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -27,6 +28,28 @@ from work_log_mini.core.errors import WorkLogError
 from work_log_mini.db.connection import transaction
 
 
+def list_meter_content(connection: sqlite3.Connection, journal_id: str) -> list[dict[str, object]]:
+    return [
+        {
+            "display_order": int(row[0]),
+            "label": str(row[1]),
+            "value_kind": str(row[2]),
+            "target_type": str(row[3]),
+            "purpose": str(row[4]),
+            "period_start_date": str(row[5]),
+            "period_end_date": str(row[6]),
+            "show_on_reading_days_only": bool(row[7]),
+            "value": json.loads(str(row[8])),
+        }
+        for row in connection.execute(
+            "SELECT display_order, label, value_kind, target_type, purpose, "
+            "period_start_date, period_end_date, show_on_reading_days_only, value_json "
+            "FROM journal_meter_items WHERE journal_id = ? ORDER BY display_order",
+            (journal_id,),
+        )
+    ]
+
+
 class SQLiteJournalRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -35,6 +58,9 @@ class SQLiteJournalRepository:
     def transaction(self) -> Generator[None]:
         with transaction(self._connection):
             yield
+
+    def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
+        return list_meter_content(self._connection, journal_id)
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         rows = self._connection.execute(

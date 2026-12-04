@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from PIL import Image
@@ -20,6 +21,7 @@ from work_log_mini.core.content_hash import (
 )
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
+    _journal_content,
     _parse_utc,
     _validate_date,
     _validate_field_value,
@@ -608,6 +610,36 @@ def test_meter_item_integrity_checks_normalization_hash_and_related_rows(
         _insert_meter_item(connection)
 
     validate_database(path)
+
+
+def test_meter_items_participate_in_content_hash_and_tampering_is_rejected(
+    tmp_path: Path,
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        assert (
+            _journal_content(
+                connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+            )
+            == EMPTY_CONTENT
+        )
+        _insert_meter_item(connection)
+        content = _journal_content(
+            connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+        )
+        assert content["meter_items"]
+        digest = calculate_content_hash(content)
+        connection.execute("UPDATE journals SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
+
+    validate_against_common(work_log_path, common_path)
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("UPDATE journal_meter_items SET label = '改ざん'")
+    with pytest.raises(ValueError, match="内容ハッシュ"):
+        validate_against_common(work_log_path, common_path)
 
 
 @pytest.mark.parametrize(

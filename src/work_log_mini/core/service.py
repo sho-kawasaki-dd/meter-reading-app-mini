@@ -68,6 +68,8 @@ def _ignore_staff_selection(_staff_id: str | None) -> None:
 class JournalRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
+    def list_meter_content(self, journal_id: str) -> list[dict[str, object]]: ...
+
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
 
     def list_journal_search_data(
@@ -966,7 +968,7 @@ class WorkLogService:
                     )
                 )
             content_hash = self._content_hash(
-                current.client_id, current.business_date, normalized, timezone
+                current.client_id, current.business_date, normalized, timezone, current.journal_id
             )
             if content_hash == current.content_hash:
                 return current
@@ -1211,6 +1213,7 @@ class WorkLogService:
         business_date: date,
         fields: Sequence[JournalFieldRecord],
         timezone: ZoneInfo,
+        journal_id: str | None = None,
     ) -> str:
         start, end = local_date_utc_range(business_date, timezone)
         content_fields: list[Mapping[str, object]] = [
@@ -1229,7 +1232,12 @@ class WorkLogService:
             end.strftime(_UTC_FORMAT),
         )
         return calculate_content_hash(
-            build_journal_content(business_date.isoformat(), content_fields, incidents)
+            build_journal_content(
+                business_date.isoformat(),
+                content_fields,
+                incidents,
+                self._journals.list_meter_content(journal_id) if journal_id is not None else (),
+            )
         )
 
     def _normalize_incident(
@@ -1432,7 +1440,11 @@ class WorkLogService:
             if journal is None:
                 raise WorkLogError("個別対応事項が関連する日誌を読み込めません。")
             content_hash = self._content_hash(
-                journal.client_id, journal.business_date, journal.fields, timezone
+                journal.client_id,
+                journal.business_date,
+                journal.fields,
+                timezone,
+                journal.journal_id,
             )
             if content_hash != journal.content_hash:
                 self._journals.update_journal_for_incident(

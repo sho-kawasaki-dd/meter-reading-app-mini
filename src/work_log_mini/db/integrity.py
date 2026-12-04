@@ -24,6 +24,7 @@ from work_log_mini.core.content_hash import (
 )
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
+from work_log_mini.db.repositories import list_meter_content
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -512,7 +513,10 @@ def _journal_content(
         incidents.append(
             build_incident_content(str(row[1]), str(row[2]), str(row[3]), staff, submitted_photos)
         )
-    return build_journal_content(business_date.isoformat(), fields, incidents)
+    meter_items = (
+        list_meter_content(connection, journal_id) if _read_schema_version(connection) >= 2 else ()
+    )
+    return build_journal_content(business_date.isoformat(), fields, incidents, meter_items)
 
 
 def validate_against_common(

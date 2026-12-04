@@ -50,6 +50,10 @@ class CommonSettings:
 
 
 class Journals:
+    def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
+        del journal_id
+        return []
+
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         return (
             [JournalListRecord("journal", date(2026, 4, 1), 2, "2026-04-01 01:00:00", "担当")]
