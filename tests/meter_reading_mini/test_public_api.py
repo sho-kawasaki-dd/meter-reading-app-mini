@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, date, datetime
@@ -53,11 +54,13 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicReplacementRole,
     MeterPublicTargetType,
     MeterPublicUsedFormulaVersion,
+    MeterPublicValue,
     MeterPublicValueKind,
     MeterPublicValueStatus,
     MeterPublicWarning,
     MeterPublicWarningCode,
 )
+from work_log_mini.core.meter_values import serialize_meter_value, validate_meter_value
 
 from .reading_service_helpers import (
     DEFINITION_ID,
@@ -68,6 +71,11 @@ from .reading_service_helpers import (
 
 _SOURCE_SERIES_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 _UPDATED_SOURCE_SERIES_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+
+def _validate_work_log_snapshot(value: MeterPublicValue) -> None:
+    value_json, _, _ = serialize_meter_value(value)
+    validate_meter_value(json.loads(value_json), value.value_kind.value)
 
 
 def _create_current_database(path: Path) -> sqlite3.Connection:
@@ -397,6 +405,7 @@ def test_read_values_preserves_zero_usage(
     assert value.status is MeterPublicValueStatus.CONFIRMED
     assert value.value == Decimal("0")
     assert value.missing_reasons == ()
+    _validate_work_log_snapshot(value)
 
 
 def test_read_values_keeps_decimal_precision_across_rollover(
@@ -604,6 +613,7 @@ def test_period_total_includes_exchange_usage_with_or_without_new_initial_value(
 
     assert value.value == expected_total
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    _validate_work_log_snapshot(value)
 
 
 @pytest.mark.parametrize(
@@ -741,6 +751,7 @@ def test_daily_period_extreme_excludes_unmeasured_and_uncreated_days(
     assert value.occurrence_date == expected_date
     assert value.excluded_day_count == 2
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    _validate_work_log_snapshot(value)
 
 
 def test_daily_period_extreme_counts_uncreated_days_after_generation_started(
@@ -1193,6 +1204,7 @@ def test_day_readings_preserves_power_factor_display_string(
 
     assert value.day_readings[0].value == "95.5%（遅れ）"
     assert value.status is MeterPublicValueStatus.CONFIRMED
+    _validate_work_log_snapshot(value)
 
     with pytest.raises(MeterPublicApiError) as error:
         _reader(tmp_path / "meter-reading.db").read_values(

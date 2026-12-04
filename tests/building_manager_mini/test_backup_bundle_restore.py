@@ -6,9 +6,10 @@ import json
 import sqlite3
 import zipfile
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 import pytest
 from PIL import Image
@@ -39,10 +40,11 @@ from building_manager_mini.startup import (
     validate_application_migration_rollback,
     validate_registered_database_state,
 )
-from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.core.content_hash import calculate_content_hash, calculate_meter_comparison_hash
 from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
 from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.integrity import _journal_content
 from work_log_mini.db.migrations import create_database as create_work_log_database
 from work_log_mini.runtime import register_application as register_work_log_application
 from work_log_mini.runtime import work_log_backup_databases
@@ -600,6 +602,53 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
         closing(connect_work_log(paths.work_log_db_path)) as work_log,
         work_log_transaction(work_log),
     ):
+        value = {
+            "status": "該当なし",
+            "value": None,
+            "unit": "kWh",
+            "decimal_places": 2,
+            "missing_reasons": [],
+            "warnings": [],
+            "occurrence_date": None,
+            "occurrence_at": None,
+            "excluded_day_count": 0,
+            "day_readings": [],
+        }
+        sources = [{"measurement_definition_id": "definition", "formula_effective_from_date": None}]
+        work_log.execute(
+            "INSERT INTO journal_meter_items VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "meter-item",
+                "journal",
+                "client-item",
+                0,
+                "検針値",
+                "day_readings",
+                "definition",
+                "definition",
+                "operational",
+                0,
+                "meter-reading",
+                "series",
+                7,
+                1,
+                "2026-01-01",
+                "2026-01-02",
+                "2026-01-01 01:00:00",
+                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                calculate_meter_comparison_hash(value, sources),
+            ),
+        )
+        work_log.execute(
+            "INSERT INTO journal_meter_item_sources VALUES (?, ?, ?, ?)",
+            ("source", "meter-item", "definition", None),
+        )
+        digest = calculate_content_hash(
+            _journal_content(work_log, "journal", date(2026, 1, 1), ZoneInfo("Asia/Tokyo"))
+        )
+        work_log.execute("UPDATE journals SET content_hash = ?", (digest,))
+        work_log.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
         work_log.execute(
             "INSERT INTO incident_photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -670,6 +719,26 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
     apply(result.automatic_backup_path, "b" * 32)
 
     assert {path: _dump_database(path) for path in database_paths} == before_restore
+
+    with zipfile.ZipFile(source) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(entries[MANIFEST_NAME])
+    item = next(entry for entry in manifest["databases"] if entry["database_id"] == "work-log")
+    candidate = tmp_path / "tampered.db"
+    candidate.write_bytes(entries[item["archive_path"]])
+    with closing(sqlite3.connect(candidate, autocommit=True)) as connection:
+        connection.execute("UPDATE journal_meter_items SET label = '改ざん'")
+    altered = candidate.read_bytes()
+    item["sha256"] = hashlib.sha256(altered).hexdigest()
+    item["size"] = len(altered)
+    entries[item["archive_path"]] = altered
+    entries[MANIFEST_NAME] = json.dumps(manifest).encode()
+    tampered = tmp_path / "tampered.zip"
+    with zipfile.ZipFile(tampered, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    with pytest.raises(BackupBundleError, match="内容ハッシュ"):
+        _prepare(tampered, databases, paths.data_dir, dependencies=dependencies)
 
 
 def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path) -> None:

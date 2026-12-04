@@ -22,6 +22,7 @@ from work_log_mini.core.content_hash import (
     calculate_meter_comparison_hash,
     is_content_hash,
 )
+from work_log_mini.core.meter_values import validate_meter_value
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
 from work_log_mini.db.repositories import list_meter_content
@@ -230,6 +231,7 @@ def _validate_meter_tables(connection: sqlite3.Connection) -> None:
             raise ValueError(f"検針データの期間が不正です: {item_id}")
         _parse_utc(row[14], "検針データの取得日時")
         value = _parse_canonical_meter_value(row[15], item_id)
+        validate_meter_value(value, str(row[3]))
         if not isinstance(row[16], str) or _METER_HASH.fullmatch(row[16]) is None:
             raise ValueError(f"検針データの比較用ハッシュが不正です: {item_id}")
         items.add(item_id)

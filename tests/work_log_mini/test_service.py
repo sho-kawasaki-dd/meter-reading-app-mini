@@ -15,6 +15,7 @@ from work_log_mini.core.contracts import (
     IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterItemRecord,
     JournalRecord,
     JournalSearchIncidentRecord,
     JournalSearchSourceText,
@@ -50,9 +51,24 @@ class CommonSettings:
 
 
 class Journals:
+    def list_journal_search_meter_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, int, str, str, str]]:
+        del client_id, start_date, end_date
+        return []
+
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
         del journal_id
         return []
+
+    def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
+        del journal_id
+        return []
+
+    def replace_journal_meter_items(
+        self, journal_id: str, items: list[JournalMeterItemRecord]
+    ) -> None:
+        del journal_id, items
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         return (
@@ -276,8 +292,9 @@ class Journals:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        reason: str = "journal_saved",
     ) -> None:
-        del journal_id, saved_at, staff_id, staff_name, content_hash, fields
+        del journal_id, saved_at, staff_id, staff_name, content_hash, fields, reason
 
 
 def test_service_lists_all_clients_in_display_order() -> None:

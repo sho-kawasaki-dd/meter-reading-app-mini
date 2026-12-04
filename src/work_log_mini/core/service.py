@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, TypeGuard
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -28,7 +30,11 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicValueKind,
     MeterPublicValueSchema,
 )
-from work_log_mini.core.content_hash import build_journal_content, calculate_content_hash
+from work_log_mini.core.content_hash import (
+    build_journal_content,
+    calculate_content_hash,
+    calculate_meter_comparison_hash,
+)
 from work_log_mini.core.contracts import (
     ClientMeterItemRecord,
     ClientMeterPermissionRecord,
@@ -44,6 +50,7 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterItemRecord,
     JournalRecord,
     JournalSearchHit,
     JournalSearchIncidentRecord,
@@ -58,6 +65,12 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.journal_search import match_search_texts, parse_search_terms
+from work_log_mini.core.meter_values import (
+    format_meter_information,
+    format_meter_value,
+    serialize_meter_value,
+    validate_meter_value,
+)
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -70,16 +83,30 @@ def _ignore_staff_selection(_staff_id: str | None) -> None:
     return
 
 
+def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
 class JournalRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]: ...
+
+    def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
+
+    def replace_journal_meter_items(
+        self, journal_id: str, items: list[JournalMeterItemRecord]
+    ) -> None: ...
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
 
     def list_journal_search_data(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> tuple[list[JournalListRecord], list[JournalSearchSourceText]]: ...
+
+    def list_journal_search_meter_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, int, str, str, str]]: ...
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -230,6 +257,7 @@ class JournalRepository(Protocol):
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        reason: str = "journal_saved",
     ) -> None: ...
 
 
@@ -467,6 +495,95 @@ class WorkLogService:
                 )
             )
         return tuple(preview)
+
+    def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_existing_client(journal.client_id)
+        return self._journals.list_journal_meter_items(journal_id)
+
+    def format_meter_item(self, value_json: str, value_kind: str) -> str:
+        return format_meter_value(value_json, value_kind, self._business_timezone())
+
+    def format_meter_preview(self, preview: MeterImportPreviewItem) -> str:
+        if preview.value is None:
+            raise WorkLogError("表示する検針値がありません。")
+        try:
+            value_json, _, _ = serialize_meter_value(preview.value)
+            display = self.format_meter_item(value_json, preview.item.value_kind)
+            information = format_meter_information(preview.value.information)
+            return f"{display} / {information}" if information else display
+        except ValueError as error:
+            raise WorkLogError(f"検針値を表示できません: {error}") from error
+
+    def merge_meter_import(
+        self,
+        journal_id: str,
+        current: list[JournalMeterItemRecord],
+        selected: Sequence[MeterImportPreviewItem],
+    ) -> list[JournalMeterItemRecord]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        merged = list(current)
+        positions = {
+            (item.source_series_id, item.target_type, item.target_id, item.value_kind): index
+            for index, item in enumerate(merged)
+        }
+        selected_keys: set[tuple[str, str, str, str]] = set()
+        retrieved_at = utc_now().strftime(_UTC_FORMAT)
+        for preview in selected:
+            item, description, value = preview.item, preview.description, preview.value
+            if (
+                preview.error is not None
+                or description is None
+                or value is None
+                or preview.purpose is None
+                or item.client_id != journal.client_id
+                or item.source_series_id != description.source_series_id
+                or (item.target_type, item.target_id, item.value_kind)
+                != (value.target_type.value, value.target_id, value.value_kind.value)
+            ):
+                raise WorkLogError("選択できない検針項目が含まれています。")
+            key = (item.source_series_id, item.target_type, item.target_id, item.value_kind)
+            if key in selected_keys:
+                raise WorkLogError("検針項目が重複しています。")
+            selected_keys.add(key)
+            index = positions.get(key)
+            try:
+                value_json, comparison_hash, sources = serialize_meter_value(value)
+            except ValueError as error:
+                raise WorkLogError(f"検針値を保存形式に変換できません: {error}") from error
+            snapshot = JournalMeterItemRecord(
+                journal_meter_item_id=(
+                    merged[index].journal_meter_item_id if index is not None else str(uuid4())
+                ),
+                client_meter_item_id=item.item_id,
+                display_order=index if index is not None else len(merged),
+                label=item.label,
+                value_kind=item.value_kind,
+                target_type=item.target_type,
+                target_id=item.target_id,
+                purpose=preview.purpose,
+                show_on_reading_days_only=item.show_on_reading_days_only,
+                source_series_id=item.source_series_id,
+                source_schema_version=description.schema_version,
+                source_api_version=description.api_version,
+                period_start_date=value.period_start_date.isoformat(),
+                period_end_date=value.period_end_date.isoformat(),
+                retrieved_at=retrieved_at,
+                value_json=value_json,
+                comparison_hash=comparison_hash,
+                sources=sources,
+            )
+            if index is None:
+                positions[key] = len(merged)
+                merged.append(snapshot)
+            else:
+                merged[index] = snapshot
+        return [replace(item, display_order=order) for order, item in enumerate(merged)]
 
     @staticmethod
     def _meter_import_target_error(
@@ -1011,6 +1128,31 @@ class WorkLogService:
             if source.journal_id in sources_by_journal:
                 sources_by_journal[source.journal_id].append(source)
 
+        for (
+            journal_id,
+            order,
+            label,
+            value_kind,
+            value_json,
+        ) in self._journals.list_journal_search_meter_items(
+            query.client_id, query.start_date, query.end_date
+        ):
+            try:
+                content: object = json.loads(value_json)
+                if not _is_json_object(content):
+                    raise ValueError("検針値がオブジェクトではありません。")
+                validate_meter_value(content, value_kind)
+                if content.get("status") == "検針日以外" or journal_id not in sources_by_journal:
+                    continue
+                text = format_meter_value(value_json, value_kind, timezone, for_search=True)
+            except ValueError as error:
+                raise WorkLogError("日誌の検針データが不正です。") from error
+            sources_by_journal[journal_id].append(
+                JournalSearchSourceText(
+                    journal_id, "meter", f"検針『{label}』", f"{label} {text}", (1, 0, order)
+                )
+            )
+
         incidents = self._journals.list_journal_search_incidents(
             query.client_id,
             None if start_utc is None else start_utc.strftime(_UTC_FORMAT),
@@ -1116,6 +1258,7 @@ class WorkLogService:
         journal_id: str,
         fields: list[JournalFieldInput],
         staff_id: str,
+        meter_items: list[JournalMeterItemRecord] | None = None,
     ) -> JournalRecord:
         staff = self._require_active_staff(staff_id)
         timezone = self._business_timezone()
@@ -1148,6 +1291,16 @@ class WorkLogService:
                         note,
                     )
                 )
+            previous_items = self._journals.list_journal_meter_items(journal_id)
+            meter_changed = False
+            if meter_items is not None:
+                normalized_items = [
+                    replace(item, display_order=order) for order, item in enumerate(meter_items)
+                ]
+                self._validate_journal_meter_items(current, previous_items, normalized_items)
+                meter_changed = normalized_items != previous_items
+                if meter_changed:
+                    self._journals.replace_journal_meter_items(journal_id, normalized_items)
             content_hash = self._content_hash(
                 current.client_id, current.business_date, normalized, timezone, current.journal_id
             )
@@ -1160,11 +1313,141 @@ class WorkLogService:
                 staff_name=staff.display_name,
                 content_hash=content_hash,
                 fields=normalized,
+                reason="meter_imported" if meter_changed else "journal_saved",
             )
         updated = self._journals.get_journal_by_id(journal_id)
         if updated is None:
             raise WorkLogError("保存した日誌を読み込めません。")
         return updated
+
+    def _validate_journal_meter_items(
+        self,
+        journal: JournalRecord,
+        previous: list[JournalMeterItemRecord],
+        items: list[JournalMeterItemRecord],
+    ) -> None:
+        old_by_id = {item.journal_meter_item_id: item for item in previous}
+        ids: set[str] = set()
+        targets: set[tuple[str, str, str, str]] = set()
+        changed: list[JournalMeterItemRecord] = []
+        for item in items:
+            key = (item.source_series_id, item.target_type, item.target_id, item.value_kind)
+            if (
+                not item.journal_meter_item_id
+                or item.journal_meter_item_id in ids
+                or key in targets
+            ):
+                raise WorkLogError("日誌の検針項目が不正または重複しています。")
+            ids.add(item.journal_meter_item_id)
+            targets.add(key)
+            original = old_by_id.get(item.journal_meter_item_id)
+            if original is not None:
+                old_key = (
+                    original.source_series_id,
+                    original.target_type,
+                    original.target_id,
+                    original.value_kind,
+                )
+                if old_key != key:
+                    raise WorkLogError("日誌の検針項目の取得対象は変更できません。")
+                if replace(item, display_order=original.display_order) == original:
+                    continue
+            changed.append(item)
+        if not changed:
+            return
+        repository = self._require_meter_settings_repository()
+        settings = {
+            item.item_id: item for item in repository.list_client_meter_items(journal.client_id)
+        }
+        permissions = {
+            (permission.source_series_id, permission.measurement_definition_id)
+            for permission in repository.list_client_meter_permissions(journal.client_id)
+        }
+        for item in changed:
+            setting = settings.get(item.client_meter_item_id)
+            if setting is None or (
+                setting.source_series_id,
+                setting.target_type,
+                setting.target_id,
+                setting.value_kind,
+            ) != (item.source_series_id, item.target_type, item.target_id, item.value_kind):
+                raise WorkLogError("検針項目の設定が変更されています。再取込してください。")
+            if not item.sources or any(
+                (item.source_series_id, source.measurement_definition_id) not in permissions
+                for source in item.sources
+            ):
+                raise WorkLogError("検針の提出許可が変更されています。再取込してください。")
+            source_keys = {
+                (source.measurement_definition_id, source.formula_effective_from_date)
+                for source in item.sources
+            }
+            if (
+                len(source_keys) != len(item.sources)
+                or not item.label.strip()
+                or item.purpose not in {"operational", "billing", "audit"}
+                or type(item.show_on_reading_days_only) is not bool
+                or type(item.source_schema_version) is not int
+                or item.source_schema_version < 1
+                or type(item.source_api_version) is not int
+                or item.source_api_version < 1
+            ):
+                raise WorkLogError("検針データの写しが不正です。")
+            if item.target_type == "definition" and (
+                len(item.sources) != 1
+                or item.sources[0].measurement_definition_id != item.target_id
+                or item.sources[0].formula_effective_from_date is not None
+            ):
+                raise WorkLogError("検針の使用元測定定義が不正です。")
+            if item.target_type == "formula" and any(
+                source.formula_effective_from_date is None for source in item.sources
+            ):
+                raise WorkLogError("集計式の使用版が不正です。")
+            try:
+                start = date.fromisoformat(item.period_start_date)
+                end = date.fromisoformat(item.period_end_date)
+                expected_start = (
+                    journal.business_date.replace(day=1)
+                    if item.value_kind in {"period_total", "period_max", "period_min"}
+                    else journal.business_date
+                )
+                timestamp = datetime.strptime(item.retrieved_at, _UTC_FORMAT)
+                if (
+                    start.isoformat() != item.period_start_date
+                    or end.isoformat() != item.period_end_date
+                    or start != expected_start
+                    or end != journal.business_date + timedelta(days=1)
+                    or timestamp.strftime(_UTC_FORMAT) != item.retrieved_at
+                ):
+                    raise ValueError("検針期間または取得日時が不正です。")
+                for source in item.sources:
+                    if source.formula_effective_from_date is not None:
+                        effective = date.fromisoformat(source.formula_effective_from_date)
+                        if effective.isoformat() != source.formula_effective_from_date:
+                            raise ValueError("集計式の適用日が不正です。")
+                value: object = json.loads(item.value_json)
+                canonical = json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                source_data = [
+                    {
+                        "measurement_definition_id": source.measurement_definition_id,
+                        "formula_effective_from_date": source.formula_effective_from_date,
+                    }
+                    for source in item.sources
+                ]
+                if (
+                    not _is_json_object(value)
+                    or canonical != item.value_json
+                    or calculate_meter_comparison_hash(value, source_data) != item.comparison_hash
+                ):
+                    raise ValueError("比較用ハッシュまたは正規化形式が不正です。")
+                validate_meter_value(value, item.value_kind)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise WorkLogError(f"検針データの写しが不正です: {error}") from error
 
     def list_incidents(self, client_id: str, business_date: date) -> list[IncidentRecord]:
         self._require_existing_client(client_id)

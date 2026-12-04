@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from meter_reading_mini.public_api.contracts import (
@@ -22,32 +26,53 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicFormulaCycleGroup,
     MeterPublicFormulaTerm,
     MeterPublicFormulaVersion,
+    MeterPublicInformation,
+    MeterPublicInformationCode,
+    MeterPublicMissingReason,
+    MeterPublicMissingReasonCode,
     MeterPublicPurpose,
+    MeterPublicReading,
     MeterPublicReadingCycle,
+    MeterPublicReadingStatus,
     MeterPublicReadRequest,
     MeterPublicReadResponse,
+    MeterPublicReplacementRole,
     MeterPublicTargetType,
     MeterPublicUsedFormulaVersion,
     MeterPublicValue,
+    MeterPublicValueKind,
     MeterPublicValueSchema,
     MeterPublicValueStatus,
+    MeterPublicWarning,
+    MeterPublicWarningCode,
 )
 from work_log_mini.core.contracts import (
     ClientMeterItemRecord,
     ClientMeterPermissionRecord,
     ClientMeterSettings,
     ClientRecord,
+    JournalFieldInput,
+    JournalSearchQuery,
+    MeterImportPreviewItem,
     StaffRecord,
+    TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.meter_values import (
+    format_meter_value,
+    serialize_meter_value,
+    validate_meter_value,
+)
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect, transaction
+from work_log_mini.db.integrity import validate_database
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.ui.meter_settings_dialog import (
     MeterItemEditorDialog,
     MeterSettingsDialog,
 )
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 SERIES_ID = "00000000-0000-4000-8000-000000000002"
@@ -190,6 +215,27 @@ def _item(
         only_reading_days,
         f"表示 {order}",
         order,
+    )
+
+
+def _import_candidate(item: ClientMeterItemRecord, amount: str) -> MeterImportPreviewItem:
+    return MeterImportPreviewItem(
+        item,
+        MeterPublicApiDescription(SERIES_ID, 9),
+        "operational",
+        MeterPublicValue(
+            MeterPublicTargetType.DEFINITION,
+            item.target_id,
+            MeterPublicValueKind.DAILY_USAGE,
+            MeterPublicValueStatus.CONFIRMED,
+            Decimal(amount),
+            "kWh",
+            2,
+            date(2026, 4, 1),
+            date(2026, 4, 2),
+            used_measurement_definition_ids=(item.target_id,),
+        ),
+        None,
     )
 
 
@@ -519,6 +565,436 @@ def test_import_preview_does_not_use_values_after_source_changes(
     preview = changed.preview_meter_import(journal.journal_id)
     assert preview[0].value is None
     assert preview[0].error and "系統が変更" in preview[0].error
+
+
+def test_meter_snapshots_save_replace_and_remove_with_journal_versions(
+    meter_service, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+
+    staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "0")])
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
+    saved = service.save_journal(journal.journal_id, [], "staff", staged)
+    assert saved.revision == 2
+    assert connection.execute(
+        "SELECT reason FROM journal_revisions WHERE revision = 2"
+    ).fetchone() == ("meter_imported",)
+    stored = service.get_journal_meter_items(journal.journal_id)
+    assert len(stored) == 1
+    snapshot_id = stored[0].journal_meter_item_id
+    assert '"value":"0"' in stored[0].value_json
+    validate_database(tmp_path / "work_log.db")
+
+    connection.execute(
+        "INSERT INTO journal_meter_item_reviews VALUES (?, 1, 'kept', '差分あり', NULL, "
+        "'staff', '担当', '2026-04-02 00:00:00')",
+        (snapshot_id,),
+    )
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, 0, 1, tzinfo=UTC)
+    )
+    reimported = service.merge_meter_import(
+        journal.journal_id, stored, [_import_candidate(item, "0")]
+    )
+    assert reimported[0].journal_meter_item_id == snapshot_id
+    assert service.save_journal(journal.journal_id, [], "staff", reimported).revision == 2
+    with_info = _import_candidate(item, "0")
+    assert with_info.value is not None
+    with_info = replace(
+        with_info,
+        value=replace(
+            with_info.value,
+            information=(MeterPublicInformation(MeterPublicInformationCode.CARRYOVER, 1),),
+        ),
+    )
+    assert "繰越" in service.format_meter_preview(with_info)
+    informed = service.merge_meter_import(journal.journal_id, reimported, [with_info])
+    assert informed[0].value_json == reimported[0].value_json
+    assert informed[0].comparison_hash == reimported[0].comparison_hash
+    assert service.save_journal(journal.journal_id, [], "staff", informed).revision == 2
+    changed = service.merge_meter_import(
+        journal.journal_id, reimported, [_import_candidate(item, "1.25")]
+    )
+    assert service.save_journal(journal.journal_id, [], "staff", changed).revision == 3
+    assert connection.execute(
+        "SELECT COUNT(*) FROM journal_meter_item_reviews WHERE journal_meter_item_id = ?",
+        (snapshot_id,),
+    ).fetchone() == (1,)
+    assert service.save_journal(journal.journal_id, [], "staff", []).revision == 4
+    assert repository.list_journal_meter_items(journal.journal_id) == []
+
+
+def test_meter_and_field_changes_share_revision_reason_and_hidden_items_affect_hash(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, _, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    service.replace_template_fields(CLIENT_ID, [TemplateFieldRecord("field", "欄", "text", 0)])
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(WEEKLY_ID, "definition", "daily_usage", 0, only_reading_days=True)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [WEEKLY_ID], [item])
+    candidate = _import_candidate(item, "0")
+    assert candidate.value is not None
+    hidden = replace(
+        candidate,
+        value=replace(candidate.value, status=MeterPublicValueStatus.NOT_READING_DAY, value=None),
+    )
+    staged = service.merge_meter_import(journal.journal_id, [], [hidden])
+    saved = service.save_journal(
+        journal.journal_id, [JournalFieldInput("field", "同時変更", None)], "staff", staged
+    )
+    assert saved.revision == 2 and saved.content_hash != journal.content_hash
+    assert connection.execute(
+        "SELECT reason FROM journal_revisions WHERE revision = 2"
+    ).fetchone() == ("meter_imported",)
+    changed = service.save_journal(
+        journal.journal_id, [JournalFieldInput("field", "欄のみ", None)], "staff", staged
+    )
+    assert changed.revision == 3
+    assert connection.execute(
+        "SELECT reason FROM journal_revisions WHERE revision = 3"
+    ).fetchone() == ("journal_saved",)
+    removed = service.save_journal(
+        journal.journal_id, [JournalFieldInput("field", "欄のみ", None)], "staff", []
+    )
+    assert removed.revision == 4 and removed.content_hash != changed.content_hash
+
+
+def test_meter_snapshot_preserves_power_factor_display_value() -> None:
+    value = MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        RAW_ID,
+        MeterPublicValueKind.DAY_READINGS,
+        MeterPublicValueStatus.CONFIRMED,
+        None,
+        "%",
+        2,
+        date(2026, 4, 1),
+        date(2026, 4, 2),
+        day_readings=(
+            MeterPublicReading(
+                "08:00",
+                datetime(2026, 4, 1, tzinfo=UTC),
+                MeterPublicReadingStatus.MEASURED,
+                "95.5%（遅れ）",
+            ),
+        ),
+        used_measurement_definition_ids=(RAW_ID,),
+    )
+    serialized, _comparison_hash, _sources = serialize_meter_value(value)
+    content = json.loads(serialized)
+    validate_meter_value(content, "day_readings")
+    assert content["day_readings"][0]["display_value"] == "95.5%（遅れ）"
+    assert content["day_readings"][0]["decimal_value"] is None
+
+
+def test_meter_display_preserves_missing_readings_and_local_times() -> None:
+    value = MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        DAILY_ID,
+        MeterPublicValueKind.DAY_READINGS,
+        MeterPublicValueStatus.REFERENCE_WITH_MISSING,
+        None,
+        "kWh",
+        2,
+        date(2026, 4, 1),
+        date(2026, 4, 2),
+        missing_reasons=(MeterPublicMissingReason(MeterPublicMissingReasonCode.UNMEASURED, 1),),
+        warnings=(MeterPublicWarning(MeterPublicWarningCode.NEGATIVE, 1),),
+        day_readings=(
+            MeterPublicReading(
+                "午前",
+                datetime(2026, 3, 31, 23, tzinfo=UTC),
+                MeterPublicReadingStatus.REPLACED,
+                Decimal("10.50"),
+                replacement_role=MeterPublicReplacementRole.OLD_METER_FINAL,
+            ),
+            MeterPublicReading(
+                "午後",
+                datetime(2026, 4, 1, 4, tzinfo=UTC),
+                MeterPublicReadingStatus.AUTO_CLOSED,
+                None,
+            ),
+        ),
+        used_measurement_definition_ids=(DAILY_ID,),
+    )
+    serialized, _, _ = serialize_meter_value(value)
+    shown = format_meter_value(serialized, "day_readings", ZoneInfo("Asia/Tokyo"))
+    assert "2026-04-01 08:00:00" in shown
+    assert "旧メーター最終値" in shown and "10.50 kWh" in shown
+    assert "自動締切・未検針" in shown and "負の値" in shown
+    search = format_meter_value(serialized, "day_readings", ZoneInfo("Asia/Tokyo"), for_search=True)
+    assert "未検針" in search and "負の値" not in search
+    assert "2026-04-01 08:00:00" not in search
+
+
+def test_extreme_display_shows_occurrence_and_excluded_days() -> None:
+    value = MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        DAILY_ID,
+        MeterPublicValueKind.PERIOD_MAX,
+        MeterPublicValueStatus.REFERENCE_WITH_MISSING,
+        Decimal("15.25"),
+        "kWh",
+        2,
+        date(2026, 4, 1),
+        date(2026, 4, 2),
+        missing_reasons=(MeterPublicMissingReason(MeterPublicMissingReasonCode.UNMEASURED, 1),),
+        occurrence_date=date(2026, 4, 1),
+        occurrence_at=datetime(2026, 3, 31, 23, tzinfo=UTC),
+        excluded_day_count=1,
+        used_measurement_definition_ids=(DAILY_ID,),
+    )
+    serialized, _, _ = serialize_meter_value(value)
+    shown = format_meter_value(serialized, "period_max", ZoneInfo("Asia/Tokyo"))
+    assert "15.25 kWh" in shown
+    assert "発生: 2026-04-01 08:00:00" in shown
+    assert "除外: 1 日" in shown and "未検針" in shown
+
+
+def test_meter_snapshot_save_rechecks_permissions(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, _repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "1")])
+    service.delete_client_meter_permission(CLIENT_ID, SERIES_ID, DAILY_ID)
+    with pytest.raises(WorkLogError, match="提出許可"):
+        service.save_journal(journal.journal_id, [], "staff", staged)
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
+    assert connection.execute("SELECT revision FROM journals").fetchone() == (1,)
+
+
+def test_meter_import_ui_stages_saves_hides_and_removes_items(
+    meter_service, monkeypatch: pytest.MonkeyPatch, qapp
+) -> None:
+    connection, repository, _service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: pytest.fail("警告ダイアログ"))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_args: pytest.fail("エラーダイアログ"))
+
+    class PreviewReader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            values = tuple(
+                MeterPublicValue(
+                    item.target_type,
+                    item.target_id,
+                    item.value_kind,
+                    MeterPublicValueStatus.NOT_READING_DAY
+                    if item.show_only_on_reading_days
+                    else MeterPublicValueStatus.CONFIRMED,
+                    None if item.show_only_on_reading_days else Decimal("0"),
+                    "kWh",
+                    2,
+                    date(2026, 4, 1),
+                    date(2026, 4, 2),
+                    used_measurement_definition_ids=(item.target_id,),
+                )
+                for item in request.items
+            )
+            return MeterPublicReadResponse(self.describe(), values, self.list_catalog())
+
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: PreviewReader(),
+        meter_settings_repository=repository,
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    items = [
+        _item(DAILY_ID, "definition", "daily_usage", 0),
+        _item(WEEKLY_ID, "definition", "daily_usage", 1, only_reading_days=True),
+    ]
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID], items)
+    page = WorkLogPage(service)
+    assert not page.meter_import_button.isEnabled()
+    page.staff_combo.setCurrentIndex(0)
+    page.business_date_edit.setDate(QDate(2026, 4, 1))
+    page._open_selected_date()
+    assert page.meter_import_button.isEnabled()
+
+    monkeypatch.setattr(
+        "work_log_mini.ui.work_log_page._MeterImportDialog.exec",
+        lambda _self: QDialog.DialogCode.Rejected,
+    )
+    page._import_meter()
+    assert not page.has_unsaved_changes()
+
+    def accept(dialog):
+        assert dialog.items.count() == 2
+        assert "検針日以外" in dialog.items.item(1).text()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr("work_log_mini.ui.work_log_page._MeterImportDialog.exec", accept)
+    page._import_meter()
+    assert page.has_unsaved_changes()
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
+    assert page.meter_list.count() == 1
+    assert "1 件" in page.meter_summary.text()
+    page.meter_show_hidden.setChecked(True)
+    assert page.meter_list.count() == 2
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Discard)
+    page._open_selected_date()
+    assert not page.has_unsaved_changes()
+    assert page.meter_list.count() == 0
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
+    page._import_meter()
+    page.save_changes()
+    assert not page.has_unsaved_changes()
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (2,)
+    saved = service.get_journal(CLIENT_ID, journal.business_date)
+    assert saved is not None and saved.revision == 2
+
+    def reject_reader(_timezone):
+        raise AssertionError("検索時に検針 DB を参照してはいけません。")
+
+    search_service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=reject_reader,
+        meter_settings_repository=repository,
+    )
+    hits = search_service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "表示 0"))
+    assert len(hits) == 1 and hits[0].matches[0].source_type == "meter"
+    assert search_service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "表示 1")) == []
+
+    before = service.get_journal_meter_items(journal.journal_id)
+    reordered = [items[1], replace(items[0], label="変更後")]
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID], reordered)
+
+    def accept_one(dialog):
+        dialog.items.item(0).setCheckState(Qt.CheckState.Unchecked)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr("work_log_mini.ui.work_log_page._MeterImportDialog.exec", accept_one)
+    page._import_meter()
+    assert page.has_unsaved_changes()
+    page.save_changes()
+    after = service.get_journal_meter_items(journal.journal_id)
+    assert [item.journal_meter_item_id for item in after] == [
+        item.journal_meter_item_id for item in before
+    ]
+    assert [item.label for item in after] == ["変更後", items[1].label]
+    saved = service.get_journal(CLIENT_ID, journal.business_date)
+    assert saved is not None and saved.revision == 3
+
+    page.meter_list.setCurrentRow(0)
+    page._remove_meter_item()
+    assert page.has_unsaved_changes()
+    page.save_changes()
+    assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (1,)
+    saved = service.get_journal(CLIENT_ID, journal.business_date)
+    assert saved is not None and saved.revision == 4
+    page.close()
+
+
+def test_meter_import_ui_is_read_only_for_inactive_client(
+    meter_service, monkeypatch: pytest.MonkeyPatch, qapp
+) -> None:
+    _connection, repository, service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 1, tzinfo=UTC)
+    )
+    service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    inactive_service = WorkLogService(
+        _Common(active=False), repository, meter_settings_repository=repository
+    )
+    page = WorkLogPage(inactive_service)
+    assert not page.meter_import_button.isEnabled()
+    assert not page.meter_remove_button.isEnabled()
+    page._import_meter()
+    page._remove_meter_item()
+    assert not page.has_unsaved_changes()
+    page.close()
+
+
+@pytest.mark.parametrize("failure_point", ["item", "sources", "revision", "commit"])
+def test_meter_snapshot_save_rolls_back_all_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+        service = WorkLogService(
+            _Common(),
+            repository,
+            meter_reader_factory=lambda _zone: _Reader(),
+            meter_settings_repository=repository,
+        )
+        monkeypatch.setattr(
+            "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+        )
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+        item = _item(DAILY_ID, "definition", "daily_usage", 0)
+        service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+        staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "1")])
+        execute = repository._execute_write
+        executemany = repository._executemany_write
+        update = repository.update_journal
+
+        def fail_write(query: str, values: tuple[object, ...]):
+            result = execute(query, values)
+            if failure_point == "item" and query.startswith("INSERT INTO journal_meter_items "):
+                raise RuntimeError("写し保存の失敗")
+            return result
+
+        def fail_sources(query: str, values: list[tuple[object, ...]]) -> None:
+            executemany(query, values)
+            if failure_point == "sources" and query.startswith(
+                "INSERT INTO journal_meter_item_sources"
+            ):
+                raise RuntimeError("使用元保存の失敗")
+
+        def fail_revision(**kwargs):
+            update(**kwargs)
+            if failure_point == "revision":
+                raise RuntimeError("版上げの失敗")
+            if failure_point == "commit":
+                connection.execute("PRAGMA defer_foreign_keys = ON")
+                connection.execute(
+                    "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "missing",
+                        1,
+                        "2026-04-02 00:00:00",
+                        "staff",
+                        "担当",
+                        "0" * 64,
+                        1,
+                        "journal_saved",
+                    ),
+                )
+
+        monkeypatch.setattr(repository, "_execute_write", fail_write)
+        monkeypatch.setattr(repository, "_executemany_write", fail_sources)
+        monkeypatch.setattr(repository, "update_journal", fail_revision)
+        with pytest.raises((RuntimeError, sqlite3.IntegrityError)):
+            service.save_journal(journal.journal_id, [], "staff", staged)
+        assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM journal_meter_item_sources").fetchone() == (
+            0,
+        )
+        assert connection.execute("SELECT revision, content_hash FROM journals").fetchone() == (
+            1,
+            journal.content_hash,
+        )
+        assert connection.execute("SELECT COUNT(*) FROM journal_revisions").fetchone() == (1,)
 
 
 class _DialogService:
