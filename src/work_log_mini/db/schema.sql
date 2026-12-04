@@ -53,7 +53,9 @@ CREATE TABLE journal_revisions (
         length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'
     ),
     content_hash_version INTEGER NOT NULL CHECK (content_hash_version = 1),
-    reason TEXT NOT NULL CHECK (reason IN ('journal_saved', 'incident_changed')),
+    reason TEXT NOT NULL CHECK (
+        reason IN ('journal_saved', 'incident_changed', 'meter_imported')
+    ),
     PRIMARY KEY (journal_id, revision)
 );
 
@@ -147,6 +149,108 @@ CREATE TABLE handover_note_reads (
     PRIMARY KEY (note_id, staff_id)
 );
 
+CREATE TABLE client_meter_permissions (
+    client_id TEXT NOT NULL,
+    source_series_id TEXT NOT NULL,
+    measurement_definition_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (client_id, source_series_id, measurement_definition_id)
+);
+
+CREATE TABLE client_meter_items (
+    item_id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    source_series_id TEXT NOT NULL,
+    target_type TEXT NOT NULL CHECK (target_type IN ('definition', 'formula')),
+    target_id TEXT NOT NULL,
+    value_kind TEXT NOT NULL CHECK (
+        value_kind IN ('period_total', 'daily_usage', 'day_readings', 'period_max', 'period_min')
+    ),
+    show_on_reading_days_only INTEGER NOT NULL CHECK (show_on_reading_days_only IN (0, 1)),
+    label TEXT NOT NULL CHECK (length(trim(label)) > 0),
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    CHECK (
+        (target_type = 'definition')
+        OR (target_type = 'formula' AND value_kind IN ('period_total', 'daily_usage'))
+    ),
+    UNIQUE (client_id, display_order),
+    UNIQUE (client_id, source_series_id, target_type, target_id, value_kind)
+);
+
+CREATE TABLE journal_meter_items (
+    journal_meter_item_id TEXT PRIMARY KEY,
+    journal_id TEXT NOT NULL REFERENCES journals(journal_id) ON DELETE CASCADE,
+    client_meter_item_id TEXT NOT NULL,
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    label TEXT NOT NULL CHECK (length(trim(label)) > 0),
+    value_kind TEXT NOT NULL CHECK (
+        value_kind IN ('period_total', 'daily_usage', 'day_readings', 'period_max', 'period_min')
+    ),
+    target_type TEXT NOT NULL CHECK (target_type IN ('definition', 'formula')),
+    target_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK (purpose IN ('operational', 'billing', 'audit')),
+    show_on_reading_days_only INTEGER NOT NULL CHECK (show_on_reading_days_only IN (0, 1)),
+    source_application TEXT NOT NULL CHECK (source_application = 'meter-reading'),
+    source_series_id TEXT NOT NULL,
+    source_schema_version INTEGER NOT NULL CHECK (source_schema_version >= 1),
+    source_api_version INTEGER NOT NULL CHECK (source_api_version >= 1),
+    period_start_date TEXT NOT NULL CHECK (
+        length(period_start_date) = 10
+        AND period_start_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    ),
+    period_end_date TEXT NOT NULL CHECK (
+        length(period_end_date) = 10
+        AND period_end_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    ),
+    retrieved_at TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    comparison_hash TEXT NOT NULL CHECK (
+        length(comparison_hash) = 64 AND comparison_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    CHECK (
+        (target_type = 'definition')
+        OR (target_type = 'formula' AND value_kind IN ('period_total', 'daily_usage'))
+    ),
+    CHECK (period_start_date < period_end_date),
+    UNIQUE (journal_id, display_order),
+    UNIQUE (journal_id, source_series_id, target_type, target_id, value_kind)
+);
+
+CREATE TABLE journal_meter_item_sources (
+    source_id TEXT PRIMARY KEY,
+    journal_meter_item_id TEXT NOT NULL
+        REFERENCES journal_meter_items(journal_meter_item_id) ON DELETE CASCADE,
+    measurement_definition_id TEXT NOT NULL,
+    formula_effective_from_date TEXT CHECK (
+        formula_effective_from_date IS NULL
+        OR (
+            length(formula_effective_from_date) = 10
+            AND formula_effective_from_date
+                GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        )
+    ),
+    UNIQUE (journal_meter_item_id, measurement_definition_id, formula_effective_from_date)
+);
+
+CREATE TABLE journal_meter_item_reviews (
+    journal_meter_item_id TEXT NOT NULL
+        REFERENCES journal_meter_items(journal_meter_item_id) ON DELETE CASCADE,
+    review_number INTEGER NOT NULL CHECK (review_number >= 1),
+    selection TEXT NOT NULL CHECK (selection IN ('kept', 'updated')),
+    comparison_state TEXT NOT NULL,
+    reviewed_latest_hash TEXT CHECK (
+        reviewed_latest_hash IS NULL
+        OR (
+            length(reviewed_latest_hash) = 64
+            AND reviewed_latest_hash NOT GLOB '*[^0-9a-f]*'
+        )
+    ),
+    staff_id TEXT NOT NULL,
+    staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0),
+    reviewed_at TEXT NOT NULL,
+    PRIMARY KEY (journal_meter_item_id, review_number)
+);
+
 CREATE INDEX incidents_client_period ON incidents(client_id, starts_at, ends_at);
 CREATE INDEX handover_notes_visible ON handover_notes(state, due_date, created_at);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

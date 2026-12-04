@@ -12,8 +12,10 @@ from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationDatabaseMigration,
     ApplicationRegistration,
     ApplicationRuntime,
+    BackupDatabase,
     RegisteredDatabase,
 )
 from building_manager_mini.core.backup_bundle import BundleRestorePreview
@@ -218,6 +220,159 @@ def test_host_migrates_common_v1_before_opening_selected_application(
     with closing(sqlite3.connect(paths.common_db_path)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (2,)
     assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
+
+
+@pytest.mark.parametrize("entry", ["application", "settings", "backup_restore"])
+def test_host_migrates_registered_application_database_before_each_entry(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    migrations.create_database(paths.common_db_path)
+    database_path = paths.data_dir / "example.db"
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database_path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sample (value) VALUES ('before')")
+        connection.execute("PRAGMA user_version = 1")
+    events: list[str] = []
+
+    def read_version(path: Path) -> int:
+        with closing(sqlite3.connect(path)) as connection:
+            return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+    def validate_version(path: Path, version: int) -> None:
+        with closing(sqlite3.connect(path)) as connection:
+            if connection.execute("PRAGMA user_version").fetchone() != (version,):
+                raise ValueError("schema version mismatch")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(sample)")}
+            expected = {"id", "value"} | ({"source"} if version == 2 else set())
+            if columns != expected:
+                raise ValueError("schema mismatch")
+
+    def migrate(path: Path) -> None:
+        with closing(sqlite3.connect(path, autocommit=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("ALTER TABLE sample ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+            connection.execute("PRAGMA user_version = 2")
+            connection.execute("COMMIT")
+        if path.resolve() == database_path.resolve():
+            events.append("database.migrated")
+
+    migration = ApplicationDatabaseMigration(
+        current_version=2,
+        supported_legacy_versions=frozenset({1}),
+        read_schema_version=read_version,
+        validate_schema_version=validate_version,
+        validate_against_common=lambda path, _common, version: validate_version(path, version),
+        migrate=migrate,
+    )
+    backup_database = BackupDatabase(
+        path=database_path,
+        read_schema_version=read_version,
+        migrate_candidate=lambda path: migrate(path) if read_version(path) == 1 else None,
+        validate_candidate=lambda path: validate_version(path, read_version(path)),
+        validate_against_common=lambda _path, _common: None,
+    )
+    page = QWidget()
+    registration = _registration(events, page)
+    registration = replace(
+        registration,
+        recovery_databases=lambda _root: {
+            "example": RegisteredDatabase(database_path, lambda path: validate_version(path, 2))
+        },
+        backup_databases=lambda _root: {"example": backup_database},
+        database_migrations={"example": migration},
+    )
+    hosts: list[ApplicationHostWindow] = []
+
+    class SettingsDialog:
+        def __init__(self, *_args, **_kwargs) -> None:
+            events.append("settings.open")
+
+        def exec(self) -> None:
+            events.append("settings.exec")
+
+        def deleteLater(self) -> None:
+            pass
+
+    class BackupDialog:
+        def __init__(self, *_args, **_kwargs) -> None:
+            events.append("backup.open")
+
+        def exec(self) -> None:
+            events.append("backup.exec")
+
+        def deleteLater(self) -> None:
+            pass
+
+    monkeypatch.setattr("building_manager_mini.ui.host_runner.CommonSettingsDialog", SettingsDialog)
+    monkeypatch.setattr("building_manager_mini.ui.host_runner.BackupRestoreDialog", BackupDialog)
+
+    def create_host(
+        applications: Sequence[ApplicationChoice],
+        *,
+        opener: Callable[[str], QWidget],
+        on_selected: Callable[[str], None],
+        on_error: Callable[[Exception], None],
+        can_leave: Callable[[str, QWidget], bool],
+        last_application: str | None = None,
+    ) -> ApplicationHostWindow:
+        host = ApplicationHostWindow(
+            applications,
+            opener=opener,
+            on_selected=on_selected,
+            on_error=on_error,
+            can_leave=can_leave,
+            last_application=last_application,
+        )
+        hosts.append(host)
+        return host
+
+    def run_loop(_application: QApplication) -> int:
+        host = hosts[0]
+        if entry == "settings":
+            host.common_settings_requested.emit()
+        elif entry == "backup_restore":
+            host.selection.backup_restore_button.click()
+        else:
+            assert host.current_page is page
+        return 0
+
+    def select_application(
+        applications: Sequence[ApplicationChoice],
+        *,
+        last_application: str | None = None,
+    ) -> str | None:
+        del applications, last_application
+        return "example"
+
+    result = run_host(
+        (registration,),
+        paths,
+        dependencies=HostDependencies(
+            path_resolver=lambda _environment: StartupPaths(paths, None),
+            directory_ensurer=lambda paths: None,
+            logging_configurator=lambda **_kwargs: None,
+            application_factory=lambda: qapp,
+            application_selector=select_application if entry == "application" else None,
+            event_loop_runner=run_loop,
+            application_window_factory=create_host,
+            backup_restore_service_factory=create_backup_restore_service,
+        ),
+    )
+
+    assert result == 0
+    assert events.count("database.migrated") == 1
+    assert read_version(database_path) == 2
+    required_event = {
+        "application": "screen.open",
+        "settings": "settings.exec",
+        "backup_restore": "backup.exec",
+    }[entry]
+    assert events.index("database.migrated") < events.index(required_event)
 
 
 def test_unknown_selected_application_fails_and_releases_both_locks(

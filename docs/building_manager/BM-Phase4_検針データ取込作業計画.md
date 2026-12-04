@@ -139,7 +139,8 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 ### 3.6 バックアップ・復元
 
-- 業務日誌の候補検査に v2 の表を加える: 提出値の正規化 JSON (`value_json`) の形式と再正規化の一致、比較用ハッシュ (`comparison_hash`) の再計算一致、Decimal 文字列、値の種類と対象種別の組合せ、使用した測定定義の行の有無、確認記録の選択・最新値ハッシュ (削除・別系統の `NULL` 許容を含む) と担当者の写し。日誌の内容ハッシュの再計算に取込項目を含める。
+- 業務日誌の候補検査に v2 の表を加える: 提出値の正規化 JSON (`value_json`) の形式と再正規化の一致、比較用ハッシュ (`comparison_hash`) の再計算一致、Decimal 文字列、値の種類と対象種別の組合せ、使用した測定定義の行の有無、確認記録の選択・最新値ハッシュ (削除・別系統の `NULL` 許容を含む) と担当者の写し。日誌の内容ハッシュの再計算に取込項目を含める変更は、内容ハッシュの算出関数の変更 (3.3 節) と合わせて PR ④ で行う。PR ② では内容ハッシュの算出関数と候補検査の再計算を変更せず、移行後の v2 で取込項目がない日誌のハッシュが BM-Phase 3 と同じであることだけを確認する。
+- `value_json` の検査は 2 段階で実装する。PR ② では公開読取 API の契約 (PR ①) に依存しない構造の検査に限定する: JSON オブジェクトであること、正規化関数で再正規化した結果が保存値と一致すること (キー順・区切りの固定)、数値が有限の plain decimal 文字列であること (`float` を含まない)、日付・時刻の文字列形式、`comparison_hash` の再計算一致。状態 (`確定` 等) の値、不足理由 (`MISSING_*`)・警告 (`WARN_*`) のコード、値の種類ごとの項目構成 (発生日・除外日数・当日の実測値の一覧等) の検査は、PR ① の契約が確定した後に PR ④ で追加する。PR ② では状態やコードの値の一覧を独自に定義しない。
 - `migrate_candidate` は業務日誌 v1 の一時コピーを v2 へ移行してから検査する。v2 を超える版は拒否する。
 - 検針 DB との値の差は候補検査で拒否せず、復元後に編集画面の差分注記で示す。
 
@@ -148,7 +149,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | 未着手 |
-| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | 未着手 |
+| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A～C 完了・D 一部完了 (必須 CI 未確認) |
 | ③ | `feature/bm-phase4-client-meter-settings` | クライアント別の提出許可・記載項目の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase4-meter-import` | 取込のプレビュー・確定・保存・版上げ・内容ハッシュ | 未着手 |
 | ⑤ | `feature/bm-phase4-diff-notes` | 差分注記・確認記録・アプリ切替／復元後の再比較、フェーズ完了確認 | 未着手 |
@@ -200,29 +201,38 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 #### A. 共通基盤の移行契約
 
-- [ ] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にアプリ DB の版上げ移行の拡張点 (3.5 節: 旧版の版別検査および対共通 DB 整合検査を含む) を追加する。拡張点を持たないアプリ (検針) の動作が変わらないことをテストする。
-- [ ] 起動時の DB 状態判定 ([startup.py](../../src/building_manager_mini/startup.py) の `validate_registered_database_state`・`inspect_startup_databases`) に「アプリ DB の移行が必要」を加える。対応する旧版を異常とせず、未対応版は DB を変更せずに中止する。共通 DB v1 と旧版アプリ DB が同時にある場合に、共通 DB の移行 → 判定のやり直し → アプリ DB の移行の順になることをテストする。
-- [ ] 移行の保全手順 (全登録 DB の保全 → 自動保全 ZIP → 中断記録 `pending.json` [`format_version: 1` のまま `operation_kind = "application_migration"`、対象 DB の識別名は `targets` の `modified = True`] → 1 トランザクションの移行 → 完了検査) を共通 DB v1 の移行と共通化して実装する。アプリ選択・共通設定・バックアップ／復元の各入口 ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) で `validate_registered_database_state` → 共通 DB 移行 → アプリ DB 移行の同じ手順になることを確認する。
-- [ ] 中断復旧: 旧版の版別検査と旧版の対共通 DB 整合検査で巻き戻しを検査し、現行版専用の検査を使わないことをテストする。移行の各段階 (自動保全 ZIP 確定前・中断記録確定直後・移行コミット後の完了検査前) で子プロセスを強制終了し、共通入口からの再起動で移行前の v1 に戻って再移行するか、完了した v2 で通常起動することを確認する。巻き戻し中は中断記録を残し、検査完了前に画面を開かない。
+- [x] 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) にアプリ DB の版上げ移行の拡張点 (3.5 節: 旧版の版別検査および対共通 DB 整合検査を含む) を追加する。拡張点を持たないアプリ (検針) の動作が変わらないことをテストする。
+- [x] 起動時の DB 状態判定 ([startup.py](../../src/building_manager_mini/startup.py) の `validate_registered_database_state`・`inspect_startup_databases`) に「アプリ DB の移行が必要」を加える。対応する旧版を異常とせず、未対応版は DB を変更せずに中止する。共通 DB v1 と旧版アプリ DB が同時にある場合に、共通 DB の移行 → 判定のやり直し → アプリ DB の移行の順になることをテストする。
+- [x] 移行の保全手順 (全登録 DB の保全 → 自動保全 ZIP → 中断記録 `pending.json` [`format_version: 1` のまま `operation_kind = "application_migration"`、対象 DB の識別名は `targets` の `modified = True`] → 1 トランザクションの移行 → 完了検査) を共通 DB v1 の移行と共通化して実装する。アプリ選択・共通設定・バックアップ／復元の各入口 ([host_runner.py](../../src/building_manager_mini/ui/host_runner.py)) で `validate_registered_database_state` → 共通 DB 移行 → アプリ DB 移行の同じ手順になることを確認する。
+- [x] 中断復旧: 旧版の版別検査と旧版の対共通 DB 整合検査で巻き戻しを検査し、現行版専用の検査を使わないことをテストする。移行の各段階 (自動保全 ZIP 確定前・中断記録確定直後・移行コミット後の完了検査前) で子プロセスを強制終了し、共通入口からの再起動で移行前の v1 に戻って再移行するか、完了した v2 で通常起動することを確認する。巻き戻し中は中断記録を残し、検査完了前に画面を開かない。
 
 #### B. 業務日誌 DB v2
 
-- [ ] 現行の `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (3.2 節の表、`journal_revisions.reason` の拡張)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを [migrations.py](../../src/work_log_mini/db/migrations.py) に追加する。
-- [ ] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致すること、移行で既存日誌の内容ハッシュ・版数が変わらないことをテストする。
-- [ ] 業務日誌の登録 ([runtime.py](../../src/work_log_mini/runtime.py)) に移行の拡張点を実装し、`has_business_date_dependencies`・復旧用の単体検査・対共通 DB 整合検査が v1・v2 を読取専用で扱えるようにする。
+- [x] 現行の `schema.sql` を `schema_v1.sql` に凍結し、`schema.sql` を v2 (3.2 節の表、`journal_revisions.reason` の拡張)・`SCHEMA_VERSION = 2` とする。版別検査定義と v1 → v2 の移行ステップを [migrations.py](../../src/work_log_mini/db/migrations.py) に追加する。
+- [x] 移行・`PRAGMA user_version` の更新・版別検査を 1 トランザクションで行い、失敗時は全体をロールバックする。新規作成した v2 と移行した v2 の到達スキーマが一致すること、移行で既存日誌の内容ハッシュ・版数が変わらないことをテストする。
+- [x] 業務日誌の登録 ([runtime.py](../../src/work_log_mini/runtime.py)) に移行の拡張点を実装し、`has_business_date_dependencies`・復旧用の単体検査・対共通 DB 整合検査が v1・v2 を読取専用で扱えるようにする。
 
 #### C. 候補検査・バックアップ
 
-- [ ] [integrity.py](../../src/work_log_mini/db/integrity.py) に 3.6 節の v2 の検査を追加する。表ごとの不正値 (JSON 形式・再正規化不一致・ハッシュ不一致・不正な Decimal・組合せ不正・使用した測定定義の欠落・確認記録の不正) をテストする。
-- [ ] `migrate_candidate` で業務日誌 v1 の候補を一時コピー上で v2 へ移行して検査する。BM-Phase 3 の 3 DB ZIP・BM-Phase 2 の 2 DB ZIP・共通 DB のみ ZIP の復元が引き続き成功することをテストする。
-- [ ] 業務日誌 v1 の現行 DB で起動し、自動保全 ZIP (v1 を収録) が作られて v2 へ移行されること、その自動保全 ZIP から復元できることをテストする。
+- [x] [integrity.py](../../src/work_log_mini/db/integrity.py) に 3.6 節の v2 の検査を追加する。`value_json` は 3.6 節の構造の検査だけとし、状態・コード・値の種類ごとの項目構成の検査は PR ④ へ送る。表ごとの不正値 (JSON 形式・再正規化不一致・ハッシュ不一致・不正な Decimal・組合せ不正・使用した測定定義の欠落・確認記録の不正) をテストする。
+- [x] `migrate_candidate` で業務日誌 v1 の候補を一時コピー上で v2 へ移行して検査する。BM-Phase 3 の 3 DB ZIP・BM-Phase 2 の 2 DB ZIP・共通 DB のみ ZIP の復元が引き続き成功することをテストする。
+- [x] 業務日誌 v1 の現行 DB で起動し、自動保全 ZIP (v1 を収録) が作られて v2 へ移行されること、その自動保全 ZIP から復元できることをテストする。
 
 #### D. 配布物・品質ゲート・PR
 
-- [ ] 配布物を更新する: [spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・`scripts/build_windows.py` に業務日誌の `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の業務日誌 DB の版の期待値を 2 にする。
-- [ ] Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通・検針・業務日誌) を確認する。
-- [ ] Windows exe を新しい出力先へ再ビルドし、一時保存先で業務日誌 v1 からの移行 (自動保全 ZIP の作成)・BM-Phase 3 の 3 DB ZIP の復元を確認する。
+- [x] 配布物を更新する: [spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・`scripts/build_windows.py` に業務日誌の `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の業務日誌 DB の版の期待値を 2 にする。
+- [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通・検針・業務日誌) を確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で業務日誌 v1 からの移行 (自動保全 ZIP の作成)・BM-Phase 3 の 3 DB ZIP の復元を確認する。
 - [ ] 必須 CI の成功を確認する。
+
+### PR ② D とは独立した後続作業: Windows exe 検証の担当者セル操作
+
+- 状態: 対応済み (2026-12-04)。PR ② D の業務日誌 v1 移行・移行前 ZIP・BM-Phase 3 の 3 DB ZIP 復元確認とは分けて対応した。
+- 発見した事象 (2026-12-04): [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) は上記の PR ② D の確認を通過した後、旧検針 DB v6 の単体復元シナリオで担当者対応表を操作中に終了する。`Get-StaffCellEditor` が担当者名セルの `ControlType.Edit` をタイムアウト内に取得できず、実行全体が失敗する。UI 操作自体の不具合か、UI Automation のセル編集開始・フォーカス検出の問題かは未確定。
+- 調査結果: 新しい exe を再ビルドし、新しい一時保存先で旧検針 DB v6 の単体復元シナリオだけを自動操作で 4 回実行したところ、すべて成功した。`verify_windows_exe.ps1` 全体も再現せず終了コード 0 で完了した。UI Automation のフォーカス取得 (`FocusedElement`) は OS のフォアグラウンド状態に依存するため、初回の失敗は実行中の別ウィンドウ操作などによる単発の取りこぼしと判断した。UI の不具合は確認できていない。
+- [x] 新しい一時保存先で旧検針 DB v6 の単体復元シナリオを単独再現し、担当者対応表での手動操作と自動操作の結果を比較する。自動操作は再現せず、手動操作の比較は不要と判断した。
+- [x] [Get-StaffCellEditor](../../scripts/verify_windows_exe.ps1) の対象セル・編集開始操作・フォーカス要素・UI Automation 上の矩形を確認する。セルのクリックを最大 3 回まで再試行し、失敗時にセルの矩形と実際のフォーカス要素を例外メッセージへ含めるよう修正した。
+- [x] 修正後に旧検針 DB v6 の担当者追加・復元シナリオと `verify_windows_exe.ps1` 全体を再実行し、スクリプトが終了コード 0 で完了することを確認する。
 
 ### PR ③ クライアント別の提出許可・記載項目
 
@@ -238,8 +248,9 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 - [ ] 取込の Service: 選択中クライアントの記載項目を公開読取 API で読み取り、提出許可 (直接指定の測定定義、集計式は対象期間に適用された全版の全構成項目) を検証する。場所による絞り込みで許可済みとみなさず、未許可の項目を含む値は取り込まない。業務タイムゾーンは操作開始時の値を固定し、検針の読取にも同じ値を渡す。論理削除済みクライアントの日誌では取込・項目除外を拒否する。
 - [ ] プレビュー画面: 日誌を作成 (`create_journal`) して編集画面を開いた状態でのみ「検針データを取込」を有効にする (未作成日誌・閲覧専用クライアントでは無効)。項目ごとの値・状態・不足理由・警告・発生日 (発生日時)・除外日数・`purpose`・期間を表示し、選択できない項目 (未許可・別系統・削除済み・取得失敗) は理由を表示する。プレビュー中は業務日誌 DB を変更しないことをテストする。
 - [ ] 確定した項目を未保存の変更として編集画面に反映し (同一項目は `(source_series_id, target_type, target_id, value_kind)` で照合して写し ID を維持した置換、既存写しの表示順を維持し新規項目を設定順で末尾追記して 0 始まりの連番に詰める)、日誌の保存で写し (`value_json`・`comparison_hash`)・取得元情報・使用した測定定義を同じトランザクションで保存する (3.3 節)。保存せずに閉じた場合は破棄されることをテストする。未保存の変更として既存のアプリ切替・クライアント切替・終了時の確認の対象にする。
-- [ ] 内容ハッシュと `reason`: 取込項目がある日誌だけ提出値の正規化 JSON (`value_json`) を `meter_items` として加え、取込項目のない日誌のハッシュが BM-Phase 3 と同じであることをテストする。同じ値の再取込では版が変わらず、値が変わった取込・項目の除外で 1 回だけ版上げされ、保存トランザクション内で `journal_meter_items` に変更があれば `reason = 'meter_imported'` (テンプレート欄との同時保存を含む)、テンプレート欄のみなら `'journal_saved'` になることをテストする。検針データの写しがある日誌に対して個別対応事項を作成・編集・削除・写真変更しても `meter_items` を含めて内容ハッシュが再計算・版上げされ、`validate_against_common` に通ることをテストする。
+- [ ] 内容ハッシュと `reason`: 取込項目がある日誌だけ提出値の正規化 JSON (`value_json`) を `meter_items` として加え、取込項目のない日誌のハッシュが BM-Phase 3 と同じであることをテストする。同じ値の再取込では版が変わらず、値が変わった取込・項目の除外で 1 回だけ版上げされ、保存トランザクション内で `journal_meter_items` に変更があれば `reason = 'meter_imported'` (テンプレート欄との同時保存を含む)、テンプレート欄のみなら `'journal_saved'` になることをテストする。検針データの写しがある日誌に対して個別対応事項を作成・編集・削除・写真変更しても `meter_items` を含めて内容ハッシュが再計算・版上げされ、`validate_against_common` に通ることをテストする。[integrity.py](../../src/work_log_mini/db/integrity.py) の候補検査の内容ハッシュ再計算も同じ関数で `meter_items` を含め、取込項目のある日誌を含む ZIP の復元が成功すること、写しを改ざんした候補を内容ハッシュ不一致で拒否することをテストする (3.6 節)。
 - [ ] 写しの保存後・使用した測定定義の書込中・版上げの途中・COMMIT で失敗した場合に、写し・日誌・履歴がすべてロールバックされることをテストする。
+- [ ] [integrity.py](../../src/work_log_mini/db/integrity.py) の `value_json` 検査に、PR ① で確定した契約に基づく意味の検査 (状態の値・不足理由と警告のコード・値の種類ごとの項目構成・状態と値の有無の対応) を追加する (3.6 節)。不正な状態・未知のコード・項目の欠落や余剰を含む候補を拒否し、取込で保存した写しが検査を通ることをテストする。
 - [ ] 編集画面の「検針データ」欄: 写しの値・状態・不足理由・期間を表示し、項目を日誌から外す操作を提供する。数値は Decimal 文字列のまま表示し、未検針・`auto_closed`・欠測・警告を 0 として表示しない。`検針日以外` の写しは通常表示から省き、件数と展開表示だけを提供する。
 - [ ] 検針日のみ表示: 週次の項目を設定したクライアントで、検針日には値、検針日以外には `検針日以外` の写しが保存され、編集画面の通常表示に出ないことをテストする。`検針日以外` の写しも内容ハッシュに含まれることをテストする。
 - [ ] [業務日誌 記載事項検索](../work_log/implemented/業務日誌記載事項検索計画.md) が完了している場合は、同書 4 章に従い検針の写しを検索ソースに追加する (ラベル・値の表示文字列・状態・不足理由。`検針日以外` の写しは対象外)。取得元の検針 DB を検索のために読まないことをテストする。未完了の場合は同書の作業項目として引き継ぐ。

@@ -14,6 +14,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationDatabaseMigration,
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
@@ -54,13 +55,16 @@ from building_manager_mini.startup import (
     InstanceLockFactory,
     LoggingConfigurator,
     StartupDatabaseError,
+    StartupDatabaseState,
     StartupLockUnavailable,
     acquire_startup_locks,
     initialize_shared_startup,
     migrate_common_database_v1,
+    migrate_registered_application_database,
     recover_pending_at_startup,
     register_backup_databases,
     register_recovery_databases,
+    validate_application_migration_rollback,
     validate_common_migration_rollback,
     validate_recovery_databases,
     validate_registered_database_state,
@@ -371,6 +375,7 @@ def run_host(
                 with ExitStack() as resources:
                     resources.callback(lock.release)
                     application_databases: dict[str, Any] = {}
+                    application_migrations: dict[str, ApplicationDatabaseMigration] = {}
                     for registration in registrations:
                         for database_id, database in registration.recovery_databases(
                             resolved_paths.data_dir
@@ -380,8 +385,17 @@ def run_host(
                                     f"復旧対象 DB の識別名が重複しています: {database_id}"
                                 )
                             application_databases[database_id] = database
+                        migration_overlap = set(application_migrations) & set(
+                            registration.database_migrations
+                        )
+                        if migration_overlap:
+                            raise ValueError(
+                                f"アプリ DB 移行の識別名が重複しています: "
+                                f"{sorted(migration_overlap)[0]}"
+                            )
+                        application_migrations.update(registration.database_migrations)
                     recovery_databases = register_recovery_databases(
-                        resolved_paths, application_databases
+                        resolved_paths, application_databases, application_migrations
                     )
 
                     def collect_registered_backup_databases() -> dict[str, BackupDatabase]:
@@ -399,13 +413,17 @@ def run_host(
                             resolved_paths, application_backup_databases
                         )
 
-                    def inspect_registered_database_state() -> None:
-                        validate_registered_database_state(
+                    def inspect_registered_database_state() -> StartupDatabaseState:
+                        return validate_registered_database_state(
                             resolved_paths,
                             tuple(registrations),
                             recovery_databases,
                             collect_registered_backup_databases(),
+                            application_migrations,
                         )
+
+                    def validate_registered_database_set() -> None:
+                        inspect_registered_database_state()
 
                     def recover_interrupted_operation() -> None:
                         def validate_common_migration() -> None:
@@ -413,6 +431,15 @@ def run_host(
                                 resolved_paths,
                                 recovery_databases,
                                 collect_registered_backup_databases(),
+                                application_migrations,
+                            )
+
+                        def validate_application_migration() -> None:
+                            validate_application_migration_rollback(
+                                resolved_paths,
+                                recovery_databases,
+                                collect_registered_backup_databases(),
+                                application_migrations,
                             )
 
                         if deps.recovery_handler is None:
@@ -420,12 +447,14 @@ def run_host(
                                 resolved_paths,
                                 recovery_databases,
                                 validate_common_migration=validate_common_migration,
+                                validate_application_migration=validate_application_migration,
                             )
                         else:
                             recover_pending_at_startup(
                                 resolved_paths,
                                 recovery_databases,
                                 validate_common_migration=validate_common_migration,
+                                validate_application_migration=validate_application_migration,
                                 recovery_handler=deps.recovery_handler,
                             )
 
@@ -493,16 +522,55 @@ def run_host(
                             recovery_databases,
                             backup_databases,
                             app_version=deps.app_version or version("building-manager-mini"),
-                            validate_set=lambda: validate_recovery_databases(recovery_databases),
+                            validate_set=validate_registered_database_set,
                             validate_rollback_set=lambda: validate_common_migration_rollback(
-                                resolved_paths, recovery_databases, backup_databases
+                                resolved_paths,
+                                recovery_databases,
+                                backup_databases,
+                                application_migrations,
                             ),
+                            application_migrations=application_migrations,
                         )
+
+                    def migrate_application_databases_if_needed() -> None:
+                        backup_databases = collect_registered_backup_databases()
+                        for database_id, migration in application_migrations.items():
+                            migrate_registered_application_database(
+                                resolved_paths,
+                                database_id,
+                                migration,
+                                recovery_databases,
+                                backup_databases,
+                                app_version=deps.app_version or version("building-manager-mini"),
+                                validate_set=validate_registered_database_set,
+                                validate_rollback_set=lambda: (
+                                    validate_application_migration_rollback(
+                                        resolved_paths,
+                                        recovery_databases,
+                                        backup_databases,
+                                        application_migrations,
+                                    )
+                                ),
+                            )
+
+                    def prepare_registered_databases() -> None:
+                        inspect_registered_database_state()
+                        migrate_common_database_if_needed()
+                        inspect_registered_database_state()
+                        migrate_application_databases_if_needed()
+                        state = inspect_registered_database_state()
+                        if state != StartupDatabaseState.READY:
+                            raise StartupDatabaseError(
+                                "登録アプリ DB の移行後も通常起動できる状態ではありません。"
+                            )
+                        for registration in registrations:
+                            registration.prepare_common_settings(
+                                resolved_paths, legacy_database_path
+                            )
 
                     def open_common_settings() -> None:
                         try:
-                            inspect_registered_database_state()
-                            migrate_common_database_if_needed()
+                            prepare_registered_databases()
                             with open_settings_service(
                                 resolved_paths, legacy_database_path, registrations
                             ) as service:
@@ -526,11 +594,7 @@ def run_host(
                         try:
                             inspect_registered_database_state()
                             if prepare_databases:
-                                migrate_common_database_if_needed()
-                                for registration in registrations:
-                                    registration.prepare_common_settings(
-                                        resolved_paths, legacy_database_path
-                                    )
+                                prepare_registered_databases()
                         except StartupDatabaseError as error:
                             restore_only_reason = str(error)
                         except Exception as error:
@@ -645,10 +709,7 @@ def run_host(
                             registration = registrations_by_id[application_id]
                         except KeyError as error:
                             raise LookupError(f"未登録のアプリです: {application_id}") from error
-                        inspect_registered_database_state()
-                        migrate_common_database_if_needed()
-                        for item in registrations:
-                            item.prepare_common_settings(resolved_paths, legacy_database_path)
+                        prepare_registered_databases()
                         runtime = runtimes.get(application_id)
                         shutdown_runtime_callback: Callable[[], None] | None = None
                         if runtime is None:

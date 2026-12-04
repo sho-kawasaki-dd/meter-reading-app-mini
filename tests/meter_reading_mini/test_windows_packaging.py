@@ -61,6 +61,12 @@ def _populate_distribution(directory: Path) -> None:
     (directory / work_log_schema).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / build_windows.WORK_LOG_SCHEMA).read_bytes()
     )
+    work_log_schema_v1 = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V1
+    (directory / work_log_schema_v1).write_bytes(
+        (
+            build_windows.ROOT / "src" / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V1
+        ).read_bytes()
+    )
 
 
 @pytest.mark.parametrize(
@@ -238,12 +244,26 @@ def test_frozen_v4_schema_is_included_in_pyinstaller_spec() -> None:
     assert '"METADATA"' in spec_source
     assert 'common_package / "db" / "schema.sql"' in spec_source
     assert 'common_package / "db" / "schema_v1.sql"' in spec_source
+    assert 'work_log_package / "db" / "schema.sql"' in spec_source
+    assert 'work_log_package / "db" / "schema_v1.sql"' in spec_source
 
 
 @pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
 def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, name: str) -> None:
     _populate_distribution(tmp_path)
     schema = tmp_path / build_windows.INTERNAL / "building_manager_mini" / "db" / name
+    schema.unlink()
+    with pytest.raises(RuntimeError, match="実行時資産が不足"):
+        build_windows._validate_distribution(tmp_path)
+    schema.write_text("stale", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ソースと一致しません"):
+        build_windows._validate_distribution(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
+def test_distribution_rejects_missing_or_changed_work_log_schema(tmp_path: Path, name: str) -> None:
+    _populate_distribution(tmp_path)
+    schema = tmp_path / build_windows.INTERNAL / "work_log_mini" / "db" / name
     schema.unlink()
     with pytest.raises(RuntimeError, match="実行時資産が不足"):
         build_windows._validate_distribution(tmp_path)

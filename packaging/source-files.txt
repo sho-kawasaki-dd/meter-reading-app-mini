@@ -248,6 +248,7 @@ src/work_log_mini/db/integrity.py
 src/work_log_mini/db/migrations.py
 src/work_log_mini/db/repositories.py
 src/work_log_mini/db/schema.sql
+src/work_log_mini/db/schema_v1.sql
 src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
@@ -258,6 +259,7 @@ src/work_log_mini/ui/work_log_page.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
+tests/building_manager_mini/test_application_migrations.py
 tests/building_manager_mini/test_backup_bundle.py
 tests/building_manager_mini/test_backup_restore_dialog.py
 tests/building_manager_mini/test_backup_restore_service.py

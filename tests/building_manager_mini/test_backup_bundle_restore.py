@@ -32,11 +32,19 @@ from building_manager_mini.db.backup_bundle_restore import (
 from building_manager_mini.db.migrations import create_database, open_database
 from building_manager_mini.db.recovery import RegisteredDatabase
 from building_manager_mini.paths import AppPaths, ensure_dirs
-from building_manager_mini.startup import register_backup_databases
+from building_manager_mini.startup import (
+    migrate_registered_application_database,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_application_migration_rollback,
+    validate_registered_database_state,
+)
 from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.runtime import register_application as register_work_log_application
 from work_log_mini.runtime import work_log_backup_databases
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -103,6 +111,13 @@ def _create_bundle(path: Path, databases) -> BundleManifest:
         app_version="0.3.0",
         now=lambda: NOW,
     )
+
+
+def _create_work_log_v1(path: Path) -> None:
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for statement in work_log_migrations._statements(work_log_migrations._schema_sql(1)):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
 
 
 def _archive_identity(path: Path) -> str:
@@ -655,6 +670,106 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
     apply(result.automatic_backup_path, "b" * 32)
 
     assert {path: _dump_database(path) for path in database_paths} == before_restore
+
+
+def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path) -> None:
+    paths, databases = _environment(tmp_path)
+    _create_work_log_v1(paths.work_log_db_path)
+    databases.update(work_log_backup_databases(paths.data_dir))
+    source = tmp_path / "phase-three-v1.zip"
+    _create_bundle(source, databases)
+
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+    with _prepare(source, databases, paths.data_dir, dependencies=dependencies) as prepared:
+        preview = next(
+            item for item in prepared.preview.databases if item.database_id == "work-log"
+        )
+        assert preview.source_schema_version == 1
+        assert preview.candidate_schema_version == 2
+        with closing(
+            sqlite3.connect(
+                f"{prepared.candidate_paths['work-log'].resolve().as_uri()}?mode=ro",
+                uri=True,
+                autocommit=True,
+            )
+        ) as candidate:
+            assert candidate.execute("PRAGMA user_version").fetchone() == (2,)
+            assert candidate.execute(
+                "SELECT max_photo_count FROM work_log_settings"
+            ).fetchone() == (10,)
+
+
+def test_v1_startup_backup_is_restorable_after_application_migration(tmp_path: Path) -> None:
+    paths, _ = _environment(tmp_path)
+    _create_work_log_v1(paths.work_log_db_path)
+    registration = register_work_log_application()
+    migrations = registration.database_migrations
+    recovery_databases = register_recovery_databases(
+        paths,
+        registration.recovery_databases(paths.data_dir),
+        migrations,
+    )
+    backup_databases = register_backup_databases(
+        paths,
+        registration.backup_databases(paths.data_dir),
+    )
+
+    def validate_set() -> None:
+        validate_registered_database_state(
+            paths, (registration,), recovery_databases, backup_databases, migrations
+        )
+
+    validate_set()
+    migration = migrations["work-log"]
+    assert migrate_registered_application_database(
+        paths,
+        "work-log",
+        migration,
+        recovery_databases,
+        backup_databases,
+        app_version="0.3.0",
+        validate_set=validate_set,
+        validate_rollback_set=lambda: validate_application_migration_rollback(
+            paths, recovery_databases, backup_databases, migrations
+        ),
+    )
+    assert migration.read_schema_version(paths.work_log_db_path) == 2
+    automatic_bundles = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_bundles) == 1
+    work_log_archive = inspect_bundle_archive(automatic_bundles[0]).database("work-log")
+    assert work_log_archive is not None
+    assert work_log_archive.schema_version == 1
+
+    dependencies = {"work-log": lambda: False}
+    with _prepare(
+        automatic_bundles[0],
+        backup_databases,
+        paths.data_dir,
+        dependencies=dependencies,
+    ) as prepared:
+        work_log_preview = next(
+            item for item in prepared.preview.databases if item.database_id == "work-log"
+        )
+        assert work_log_preview.source_schema_version == 1
+        assert work_log_preview.candidate_schema_version == 2
+        apply_prepared_bundle_restore(
+            prepared,
+            backup_databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="c" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    assert migration.read_schema_version(paths.work_log_db_path) == 2
 
 
 @pytest.mark.parametrize("include_meter", [False, True])
