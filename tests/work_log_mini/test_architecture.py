@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -80,6 +82,25 @@ def test_meter_public_api_contract_uses_only_standard_library_imports() -> None:
     path = METER_PUBLIC_API / "contracts.py"
     for module in _imports(path):
         assert module.split(".", maxsplit=1)[0] in sys.stdlib_module_names, module
+
+
+def test_importing_public_contract_does_not_load_meter_implementation() -> None:
+    script = (
+        "import sys; "
+        "import meter_reading_mini.public_api.contracts; "
+        "assert not any(name.startswith(('meter_reading_mini.core', "
+        "'meter_reading_mini.db', 'PySide6')) for name in sys.modules)"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_meter_public_api_does_not_import_qt() -> None:
