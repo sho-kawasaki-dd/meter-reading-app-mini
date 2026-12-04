@@ -52,9 +52,7 @@ class ApplicationDatabaseMigration:
         if (
             type(self.externally_migrated_versions) is not frozenset
             or any(
-                type(version) is not int
-                or version < 1
-                or version >= self.current_version
+                type(version) is not int or version < 1 or version >= self.current_version
                 for version in self.externally_migrated_versions
             )
             or bool(self.externally_migrated_versions & self.supported_legacy_versions)

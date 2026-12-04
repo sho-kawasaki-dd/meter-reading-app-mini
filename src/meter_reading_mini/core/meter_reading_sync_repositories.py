@@ -227,6 +227,35 @@ class MonthlyReadingDateRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class MonthlyPlannedSlotRecord:
+    business_date: date
+    task_state: PlannedReadingTaskState
+
+
+def apply_monthly_reading_date_override(
+    schedule: ScheduleSettings, reading_date: date
+) -> ScheduleSettings:
+    """月別検針日で通常規則を置き換えたスケジュールを返す。月次・隔月以外はそのまま返す。"""
+
+    if isinstance(schedule, MonthlySchedule):
+        return MonthlySchedule(
+            selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
+            day_of_month=reading_date.day,
+            reading_session=schedule.reading_session,
+            day_offset=schedule.day_offset,
+        )
+    if isinstance(schedule, EveryTwoMonthsSchedule):
+        return EveryTwoMonthsSchedule(
+            selector_type=MonthlyScheduleSelectorType.DAY_OF_MONTH,
+            month_parity=schedule.month_parity,
+            day_of_month=reading_date.day,
+            reading_session=schedule.reading_session,
+            day_offset=schedule.day_offset,
+        )
+    return schedule
+
+
+@dataclass(frozen=True, slots=True)
 class ReadingSessionReleaseOffsetRecord:
     reading_session: ReadingSession
     effective_from_date: date
@@ -908,29 +937,42 @@ class MonthlyReadingDateRepository(Protocol):
         self, measurement_definition_id: str
     ) -> MeasurementDefinitionRecord | None: ...
 
+    def list_measurement_definitions(
+        self, *, show_inactive: bool = False
+    ) -> list[MeasurementDefinitionRecord]: ...
+
+    def list_meter_locations(self) -> list[MeterLocationRecord]: ...
+
     def get_current_monthly_reading_date(
         self, measurement_definition_id: str, target_month: str
     ) -> MonthlyReadingDateRecord | None: ...
 
-    def list_monthly_reading_dates(
-        self, target_month: str
-    ) -> list[MonthlyReadingDateRecord]: ...
+    def list_monthly_reading_dates(self, target_month: str) -> list[MonthlyReadingDateRecord]: ...
 
-    def list_future_monthly_reading_dates(
-        self, through_month: str
-    ) -> list[MonthlyReadingDateRecord]: ...
+    def list_future_monthly_reading_dates(self, from_month: str) -> list[MonthlyReadingDateRecord]:
+        """対象月が from_month 以降で、最新の履歴が検針日を持つ登録を返す。"""
+        ...
 
     def list_monthly_reading_date_history(
         self, measurement_definition_id: str, target_month: str
     ) -> list[MonthlyReadingDateRecord]: ...
 
-    def append_monthly_reading_date(
-        self, record: MonthlyReadingDateRecord
-    ) -> None: ...
+    def append_monthly_reading_date(self, record: MonthlyReadingDateRecord) -> None: ...
 
-    def list_monthly_reading_date_planned_states(
+    def list_monthly_reading_date_planned_slots(
         self, measurement_definition_id: str, target_month: str
-    ) -> tuple[str, ...]: ...
+    ) -> list[MonthlyPlannedSlotRecord]:
+        """対象月の予定枠 (superseded を除く) の業務日と状態を返す。"""
+        ...
+
+    def get_regular_planned_reading_generation_schedule(
+        self,
+        measurement_definition_id: str,
+        reading_cycle: ReadingCycle,
+        business_date: date,
+    ) -> ScheduleSettings:
+        """月別検針日を適用しない通常規則のスケジュールを返す。"""
+        ...
 
 
 class ReadingSessionReleaseOffsetsRepository(Protocol):
@@ -1508,8 +1550,10 @@ __all__ = [
     "MeasurementDefinitionQueryRepository",
     "MeasurementDefinitionRecord",
     "MeasurementDefinitionScheduleRecord",
+    "MonthlyPlannedSlotRecord",
     "MonthlyReadingDateRecord",
     "MonthlyReadingDateRepository",
+    "apply_monthly_reading_date_override",
     "HistoricalMeasuredReadingLookupRepository",
     "HistoricalMeasuredReadingRecord",
     "MeasurementDefinitionScheduleRepository",

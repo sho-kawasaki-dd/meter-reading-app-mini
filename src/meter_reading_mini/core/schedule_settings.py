@@ -464,26 +464,51 @@ def _deserialize_default_history(
             f"スケジュール履歴が不正です: {error}",
         ) from error
 
+
 def _validate_every_two_month_overrides(
     repository: MonthlyReadingDateRepository | None,
-    schedule: ScheduleSettings,
-    as_of_month: str,
+    business_date: date,
+    *,
+    measurement_definition_id: str | None = None,
 ) -> None:
-    if repository is None or not isinstance(schedule, EveryTwoMonthsSchedule):
+    """保存後の履歴で、現在業務日以降の月別検針日が隔月の奇偶月と矛盾しないか検査する。"""
+
+    if repository is None:
         return
     conflicts: list[str] = []
-    for record in repository.list_future_monthly_reading_dates(as_of_month):
-        if record.reading_date is None:
+    for record in repository.list_future_monthly_reading_dates(business_date.strftime("%Y-%m")):
+        reading_date = record.reading_date
+        if reading_date is None or reading_date < business_date:
             continue
-        month_number = int(record.target_month[-2:])
-        actual_parity = MonthParity.ODD if month_number % 2 == 1 else MonthParity.EVEN
-        if actual_parity is not schedule.month_parity:
-            conflicts.append(
-                f"{record.measurement_definition_id}/{record.target_month}"
+        if (
+            measurement_definition_id is not None
+            and record.measurement_definition_id != measurement_definition_id
+        ):
+            continue
+        definition = repository.get_measurement_definition(record.measurement_definition_id)
+        if definition is None or definition.reading_cycle is not ReadingCycle.EVERY_TWO_MONTHS:
+            continue
+        label = f"{record.measurement_definition_id}/{record.target_month}" + (
+            "(無効な測定定義)" if not definition.is_active else ""
+        )
+        try:
+            schedule = repository.get_regular_planned_reading_generation_schedule(
+                record.measurement_definition_id, ReadingCycle.EVERY_TWO_MONTHS, reading_date
             )
+        except ScheduleHistoryResolutionError:
+            conflicts.append(label)
+            continue
+        if not isinstance(schedule, EveryTwoMonthsSchedule):
+            continue
+        actual_parity = MonthParity.ODD if reading_date.month % 2 == 1 else MonthParity.EVEN
+        if actual_parity is not schedule.month_parity:
+            conflicts.append(label)
     if conflicts:
         raise ScheduleValidationError(
-            ["隔月の奇偶月と月別検針日の対象月が矛盾します: " + "、".join(conflicts)]
+            [
+                "隔月の奇偶月と月別検針日の対象月が矛盾します。"
+                "月別検針日を取消してから変更してください: " + "、".join(conflicts)
+            ]
         )
 
 
@@ -536,17 +561,16 @@ class ScheduleSettingsService:
         effective_date = _resolve_effective_date(
             effective_from_date, self._current_business_date_provider
         )
-        _validate_every_two_month_overrides(
-            self._monthly_reading_date_repository,
-            schedule,
-            effective_date.strftime("%Y-%m"),
-        )
         with self._transaction_factory():
             self._repository.save_reading_cycle_schedule_default(
                 reading_cycle,
                 effective_date,
                 serialize_schedule(schedule),
                 created_at=self._clock(),
+            )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
             )
             for (
                 measurement_definition_id
@@ -650,17 +674,17 @@ class MeasurementDefinitionScheduleService:
         effective_date = _resolve_effective_date(
             effective_from_date, self._current_business_date_provider
         )
-        _validate_every_two_month_overrides(
-            self._monthly_reading_date_repository,
-            schedule,
-            effective_date.strftime("%Y-%m"),
-        )
         with self._transaction_factory():
             self._repository.upsert_measurement_definition_schedule(
                 measurement_definition_id,
                 serialize_schedule(schedule),
                 effective_from_date=effective_date,
                 created_at=self._clock(),
+            )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
+                measurement_definition_id=measurement_definition_id,
             )
             superseded_count, generated_count = (
                 self._recomposition_repository.recompose_future_planned_readings(
@@ -690,19 +714,19 @@ class MeasurementDefinitionScheduleService:
             effective_from_date, self._current_business_date_provider
         )
         with self._transaction_factory():
-            default_schedule = _deserialize_default_history(
+            _deserialize_default_history(
                 self._schedule_defaults_repository, reading_cycle, effective_date
-            )
-            _validate_every_two_month_overrides(
-                self._monthly_reading_date_repository,
-                default_schedule,
-                effective_date.strftime("%Y-%m"),
             )
             self._repository.upsert_measurement_definition_schedule(
                 measurement_definition_id,
                 None,
                 effective_from_date=effective_date,
                 created_at=self._clock(),
+            )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                self._current_business_date_provider(),
+                measurement_definition_id=measurement_definition_id,
             )
             self._recomposition_repository.recompose_future_planned_readings(
                 measurement_definition_id, from_business_date=effective_date

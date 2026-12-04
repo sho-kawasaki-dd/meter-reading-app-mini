@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -28,11 +29,11 @@ from meter_reading_mini.core.contract_models import (
 from meter_reading_mini.core.errors import FormulaValidationError, ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import EveryTwoMonthsSchedule
 from meter_reading_mini.core.reading_values import validate_initial_reading, validate_reading_value
-from meter_reading_mini.core.schedule_settings import deserialize_schedule
 from meter_reading_mini.core.timeutil import parse_utc
 from meter_reading_mini.db.backup import check_sqlite_integrity
 from meter_reading_mini.db.connection import read_transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, inspect_schema
+from meter_reading_mini.db.repositories import deserialize_schedule_json
 
 _DECIMAL_FIELDS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
     "measurement_definitions": (
@@ -667,9 +668,7 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
     ).fetchone()
     if table is None:
         return
-    uuid_pattern = __import__("re").compile(
-        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
-    )
+    uuid_pattern = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
     for row in conn.execute(
         "SELECT m.measurement_definition_id, m.target_month, m.revision, m.reading_date, "
         "m.staff_id, m.staff_name, m.reason, m.recorded_at, d.reading_cycle "
@@ -696,9 +695,8 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
         if reading_date is not None:
             try:
                 parsed_date = date.fromisoformat(str(reading_date))
-                if (
-                    parsed_date.isoformat() != reading_date
-                    or str(reading_date)[0:7] != str(target_month)
+                if parsed_date.isoformat() != reading_date or str(reading_date)[0:7] != str(
+                    target_month
                 ):
                     raise ValueError
             except ValueError:
@@ -746,7 +744,10 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
     ):
         if str(cycle) != ReadingCycle.EVERY_TWO_MONTHS.value:
             continue
-        parsed_reading_date = date.fromisoformat(str(reading_date))
+        try:
+            parsed_reading_date = date.fromisoformat(str(reading_date))
+        except ValueError:
+            continue  # 日付の不正は全履歴行の検査で報告済み
         effective_date = parsed_reading_date
         schedule_json_row = conn.execute(
             "SELECT schedule_json FROM measurement_definition_schedules "
@@ -767,7 +768,7 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
             )
             continue
         try:
-            schedule = deserialize_schedule(
+            schedule = deserialize_schedule_json(
                 ReadingCycle.EVERY_TWO_MONTHS, str(schedule_json_row[0])
             )
             if isinstance(schedule, EveryTwoMonthsSchedule):
@@ -776,7 +777,7 @@ def _check_monthly_reading_dates(conn: sqlite3.Connection, reasons: list[str]) -
                     reasons.append(
                         f"隔月の奇偶月と月別検針日が矛盾します: {definition_id}/{target_month}"
                     )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, ValidationError):
             reasons.append(
                 f"隔月の月別検針日のスケジュール履歴が不正です: {definition_id}/{target_month}"
             )
@@ -789,7 +790,9 @@ def check_business_integrity(conn: sqlite3.Connection) -> list[str]:
         version_row = conn.execute("PRAGMA user_version").fetchone()
         version = int(version_row[0]) if version_row is not None else 0
         if version not in (7, SCHEMA_VERSION):
-            return [f"業務整合性検査にはスキーマ版 7 または {SCHEMA_VERSION} が必要です: 版 {version}"]
+            return [
+                f"業務整合性検査にはスキーマ版 7 または {SCHEMA_VERSION} が必要です: 版 {version}"
+            ]
         schema_reasons = inspect_schema(conn, version)
         if schema_reasons:
             return [f"スキーマが不正です: {reason}" for reason in schema_reasons]

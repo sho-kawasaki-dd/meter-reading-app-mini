@@ -201,7 +201,7 @@ def validate_legacy_restore_startup_state(
         raise LegacyRestorePlanError(
             "共通 DB がないため旧単体復元を開始できません。共通入口から状態を確認してください。"
         )
-    if meter_database_schema_version is not None and meter_database_schema_version != 7:
+    if meter_database_schema_version is not None and meter_database_schema_version < 7:
         raise LegacyRestorePlanError("検針 DB が現行版ではないため旧単体復元を開始できません。")
     if (
         meter_database_schema_version is None

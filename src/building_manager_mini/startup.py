@@ -154,10 +154,9 @@ def inspect_startup_databases(
             if version == migration.current_version:
                 database.validate(database.path)
                 continue
-            if (
-                version not in migration.supported_legacy_versions
-                and version not in migration.externally_migrated_versions
-            ):
+            if version in migration.externally_migrated_versions:
+                continue
+            if version not in migration.supported_legacy_versions:
                 raise StartupDatabaseError(
                     f"登録アプリ DB のスキーマ版が未対応です: "
                     f"{identifier} v{version}\n{_RECOVERY_GUIDANCE}"
@@ -333,10 +332,7 @@ def migrate_registered_application_database(
         return False
     if version in migration.externally_migrated_versions:
         return False
-    if (
-        version not in migration.supported_legacy_versions
-        and version not in migration.externally_migrated_versions
-    ):
+    if version not in migration.supported_legacy_versions:
         raise StartupDatabaseError(
             f"登録アプリ DB のスキーマ版が未対応です: {database_id} v{version}\n"
             "DB は変更していません。\n" + _RECOVERY_GUIDANCE
@@ -517,13 +513,13 @@ def register_recovery_databases(
             specification: ApplicationDatabaseMigration = migration,
         ) -> None:
             version = specification.read_schema_version(path)
-            if version == specification.current_version:
+            if (
+                version == specification.current_version
+                or version in specification.externally_migrated_versions
+            ):
                 registered.validate(path)
                 return
-            if (
-                version not in specification.supported_legacy_versions
-                and version not in specification.externally_migrated_versions
-            ):
+            if version not in specification.supported_legacy_versions:
                 raise StartupDatabaseError(
                     f"登録アプリ DB のスキーマ版が未対応です: {version}\n" + _RECOVERY_GUIDANCE
                 )
@@ -585,13 +581,7 @@ def validate_registered_database_state(
             if (
                 common_version == 1
                 and database.path.absolute() not in legacy_paths
-                and (
-                    migration is None
-                    or (
-                        version not in migration.supported_legacy_versions
-                        and version not in migration.externally_migrated_versions
-                    )
-                )
+                and (migration is None or version not in migration.supported_legacy_versions)
             ):
                 raise StartupDatabaseError(
                     f"共通 DB v1 と同時に復元できない登録アプリ DB が存在します: "
@@ -599,6 +589,11 @@ def validate_registered_database_state(
                 )
             if migration is not None:
                 if version in migration.supported_legacy_versions:
+                    if common_version is None:
+                        raise StartupDatabaseError(
+                            f"共通 DB がありませんが登録アプリの DB が存在します: {database.path}\n"
+                            + _RECOVERY_GUIDANCE
+                        )
                     migration.validate_against_common(database.path, paths.common_db_path, version)
                 elif version == migration.current_version and common_version is None:
                     continue
@@ -645,10 +640,7 @@ def _has_application_migration_required(
             continue
         if version in migration.externally_migrated_versions:
             continue
-        if (
-            version not in migration.supported_legacy_versions
-            and version not in migration.externally_migrated_versions
-        ):
+        if version not in migration.supported_legacy_versions:
             raise StartupDatabaseError(
                 f"登録アプリ DB のスキーマ版が未対応です: {identifier} v{version}\n"
                 + _RECOVERY_GUIDANCE

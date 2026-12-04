@@ -91,6 +91,7 @@ def test_context_rejects_inconsistent_meter_state_and_invalid_timezone() -> None
     [
         (True, None, False, False, True),
         (True, 7, True, False, True),
+        (True, 8, True, False, True),
         (True, None, True, True, True),
         (True, None, True, False, False),
         (False, 7, False, False, False),

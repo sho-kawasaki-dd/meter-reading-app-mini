@@ -902,11 +902,13 @@ def test_legacy_environment_error_is_explained_without_stderr(
 @pytest.mark.parametrize(
     ("source_application", "current_version", "legacy_version", "expected_detail"),
     [
+        (None, SCHEMA_VERSION, None, "共通 DB がありません"),
         (None, 7, None, "共通 DB がありません"),
         ("other-app", None, 6, "旧単体復元"),
         ("other-app", 6, None, "共通 DB があるのに"),
         ("meter-reading", None, None, "担当者移行記録がありますが"),
         (None, None, 7, "旧保存先に移行済みの検針 DB"),
+        (None, None, SCHEMA_VERSION, "旧保存先に移行済みの検針 DB"),
     ],
 )
 def test_meter_selection_rejects_states_without_touching_databases(
@@ -1024,6 +1026,8 @@ def test_meter_selection_migrates_unmigrated_database_once(
         assert backup is not None and backup.parent == paths.backup_root
         assert backup.is_file()
     common_after_first_run = paths.common_db_path.read_bytes()
+    # 汎用のアプリ DB 移行 (自動保全 ZIP) を経ず、初回移行だけで v8 になる
+    assert not list(paths.backup_root.glob("automatic-*.zip"))
 
     assert run() == app_module.STARTUP_SUCCESS
     assert len(completed) == 1

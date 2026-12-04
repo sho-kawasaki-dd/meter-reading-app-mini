@@ -82,13 +82,9 @@ def require_correction_staff_in_common(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monthly_reading_dates'"
     ).fetchone()
     if table is not None:
-        for (staff_id,) in meter.execute(
-            "SELECT DISTINCT staff_id FROM monthly_reading_dates"
-        ):
+        for (staff_id,) in meter.execute("SELECT DISTINCT staff_id FROM monthly_reading_dates"):
             if repo.get_staff(str(staff_id)) is None:
-                raise MigrationError(
-                    f"月別検針日の担当者 ID が共通 DB にありません: {staff_id}"
-                )
+                raise MigrationError(f"月別検針日の担当者 ID が共通 DB にありません: {staff_id}")
 
 
 def validate_meter_common_references(

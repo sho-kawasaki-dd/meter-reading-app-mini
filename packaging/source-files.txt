@@ -335,6 +335,7 @@ tests/meter_reading_mini/test_mobile_reading_roundtrip.py
 tests/meter_reading_mini/test_mobile_reading_sheet.py
 tests/meter_reading_mini/test_mobile_reading_storage.py
 tests/meter_reading_mini/test_mobile_reading_storage_faults.py
+tests/meter_reading_mini/test_monthly_reading_dates.py
 tests/meter_reading_mini/test_previous_reading.py
 tests/meter_reading_mini/test_qt_charts_smoke.py
 tests/meter_reading_mini/test_reading_comparison.py

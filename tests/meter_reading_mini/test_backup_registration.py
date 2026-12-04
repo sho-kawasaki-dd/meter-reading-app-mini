@@ -254,3 +254,52 @@ def test_candidate_migration_accepts_only_the_current_meter_schema(tmp_path: Pat
     for check in (migrate_meter_backup_candidate, validate_meter_backup_candidate):
         with pytest.raises(ValueError, match="スキーマ版"):
             check(legacy)
+
+
+def test_zip_with_v7_meter_database_is_migrated_only_in_the_restore_candidate(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    create_database(paths.common_db_path)
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
+        connection.executescript(
+            files("meter_reading_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
+        )
+        connection.execute("PRAGMA user_version = 7")
+    before = paths.db_path.read_bytes()
+    databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+    destination = tmp_path / "v7-backup.zip"
+
+    manifest = create_backup_bundle(
+        destination,
+        databases,
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+    meter = manifest.database("meter-reading")
+    assert meter is not None and meter.schema_version == 7
+    assert paths.db_path.read_bytes() == before
+    with prepare_restore_bundle(
+        destination,
+        databases,
+        paths.data_dir,
+        business_date_dependencies={"meter-reading": lambda: False},
+        safety_margin_bytes=0,
+        safety_margin_ratio=0,
+    ) as prepared:
+        candidate = next(
+            item for item in prepared.preview.databases if item.database_id == "meter-reading"
+        )
+        assert (candidate.source_schema_version, candidate.candidate_schema_version) == (
+            7,
+            SCHEMA_VERSION,
+        )
+        with closing(sqlite3.connect(prepared.candidate_paths["meter-reading"])) as connection:
+            assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+            assert connection.execute("SELECT COUNT(*) FROM monthly_reading_dates").fetchone() == (
+                0,
+            )
+    assert paths.db_path.read_bytes() == before

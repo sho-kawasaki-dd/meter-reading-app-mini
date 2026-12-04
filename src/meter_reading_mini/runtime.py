@@ -170,9 +170,7 @@ def validate_meter_reading_database(path: Path) -> None:
         if integrity_reasons:
             raise ValueError("検針 DB の整合性が不正です: " + "、".join(integrity_reasons))
         target_version = (
-            LEGACY_SCHEMA_VERSION
-            if version <= LEGACY_SCHEMA_VERSION
-            else SCHEMA_VERSION
+            LEGACY_SCHEMA_VERSION if version <= LEGACY_SCHEMA_VERSION else SCHEMA_VERSION
         )
         try:
             # v1〜v6 は共通設定を伴う専用手順で v7 へ移行するため、v6 までの経路だけを確認する。
@@ -180,7 +178,7 @@ def validate_meter_reading_database(path: Path) -> None:
             check_migration_prechecks(connection, version, target_version)
         except DomainError as error:
             raise ValueError(f"検針 DB の移行前検査に失敗しました: {error}") from error
-        if version == SCHEMA_VERSION:
+        if version > LEGACY_SCHEMA_VERSION:
             business_reasons = check_business_integrity(connection)
             if business_reasons:
                 raise ValueError("検針 DB の業務整合性が不正です: " + "、".join(business_reasons))
@@ -220,19 +218,24 @@ def _read_legacy_meter_schema_version(path: Path) -> int:
     return version_row[0]
 
 
-def migrate_meter_backup_candidate(path: Path) -> None:
+def _require_backup_candidate_version(path: Path) -> int:
     version = _read_meter_schema_version(path)
     if version not in (7, SCHEMA_VERSION):
         raise ValueError(
-            f"バックアップ候補の検針 DB は v7 または v{SCHEMA_VERSION} のみです: {version}"
+            "ZIP で収録・復元できる検針 DB はスキーマ版 7 または "
+            f"{SCHEMA_VERSION} のみです: {version}"
         )
-    if version == 7:
+    return version
+
+
+def migrate_meter_backup_candidate(path: Path) -> None:
+    if _require_backup_candidate_version(path) == 7:
         with closing(connect(path)) as connection:
             migrate_schema(connection, 7, SCHEMA_VERSION)
 
 
 def read_meter_application_schema_version(path: Path) -> int:
-    with closing(connect_readonly(path)) as connection:
+    with inspect_database_readonly(path.absolute()) as connection:
         version_row = connection.execute("PRAGMA user_version").fetchone()
     if version_row is None or type(version_row[0]) is not int:
         raise ValueError("検針 DB のスキーマ版を確認できません。")
@@ -240,7 +243,7 @@ def read_meter_application_schema_version(path: Path) -> int:
 
 
 def validate_meter_application_schema_version(path: Path, version: int) -> None:
-    with closing(connect_readonly(path)) as connection:
+    with inspect_database_readonly(path.absolute()) as connection:
         reasons = inspect_schema(connection, version)
     if reasons:
         raise ValueError("検針 DB のスキーマが不正です: " + "、".join(reasons))
@@ -262,7 +265,8 @@ def validate_meter_application_against_common(
 
 
 def validate_meter_backup_candidate(path: Path) -> None:
-    migrate_meter_backup_candidate(path)
+    # 候補は変更せず現在の版のまま検査する (v7 の移行は migrate_meter_backup_candidate)
+    _require_backup_candidate_version(path)
     validate_meter_reading_database(path)
 
 
@@ -272,7 +276,7 @@ def validate_meter_backup_against_common(meter_path: Path, common_path: Path) ->
             inspect_database_readonly(common_path.absolute()) as common,
             inspect_database_readonly(meter_path.absolute()) as meter,
         ):
-            if _inspect_meter_schema(meter) != SCHEMA_VERSION:
+            if _inspect_meter_schema(meter) <= LEGACY_SCHEMA_VERSION:
                 return
             require_correction_staff_in_common(meter, common)
             series_row = meter.execute(
