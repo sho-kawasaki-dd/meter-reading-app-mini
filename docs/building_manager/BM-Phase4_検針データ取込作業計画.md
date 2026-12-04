@@ -149,7 +149,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | 未着手 |
-| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A～C 完了・D 一部完了 (必須 CI 未確認) |
+| ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A～D 完了 |
 | ③ | `feature/bm-phase4-client-meter-settings` | クライアント別の提出許可・記載項目の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase4-meter-import` | 取込のプレビュー・確定・保存・版上げ・内容ハッシュ | 未着手 |
 | ⑤ | `feature/bm-phase4-diff-notes` | 差分注記・確認記録・アプリ切替／復元後の再比較、フェーズ完了確認 | 未着手 |
@@ -223,7 +223,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 - [x] 配布物を更新する: [spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・`scripts/build_windows.py` に業務日誌の `schema_v1.sql` を追加し、[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の業務日誌 DB の版の期待値を 2 にする。
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通・検針・業務日誌) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、一時保存先で業務日誌 v1 からの移行 (自動保全 ZIP の作成)・BM-Phase 3 の 3 DB ZIP の復元を確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ② D とは独立した後続作業: Windows exe 検証の担当者セル操作
 
