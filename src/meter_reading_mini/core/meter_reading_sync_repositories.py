@@ -688,6 +688,7 @@ class ReadingUpsertRequest:
     result_source: ResultSource
     last_reading: Decimal | None = None
     usage_delta: Decimal | None = None
+    linked_source_planned_reading_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

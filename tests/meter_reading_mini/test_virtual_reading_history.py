@@ -162,6 +162,56 @@ def _create_other_definition(
     )
 
 
+@pytest.mark.parametrize("case", ["insert", "duplicate", "stale", "tie"])
+def test_linked_upsert_forces_same_result_in_virtual_and_sqlite(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    case: str,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository)
+    create_plan(sqlite_repository, "source", _at(6))
+    create_plan(sqlite_repository, "target", _at(8))
+    existing = _request("target", "30", 8)
+    if case != "insert":
+        sqlite_repository.upsert_reading(existing)
+    incoming = replace(existing, linked_source_planned_reading_id="source")
+    if case == "stale":
+        incoming = replace(
+            incoming,
+            raw_reading=Decimal("31"),
+            client_updated_at=existing.client_updated_at - timedelta(seconds=1),
+        )
+    elif case == "tie":
+        incoming = replace(incoming, raw_reading=Decimal("31"))
+
+    history = VirtualReadingHistory(sqlite_repository)
+    virtual_outcome = history.apply(incoming)
+    with transaction(memory_conn):
+        sqlite_outcome = sqlite_repository.upsert_reading(
+            writer.calculate_reading(incoming).request
+        )
+
+    expected = UpsertDisposition.INSERTED if case == "insert" else UpsertDisposition.UPDATED
+    assert virtual_outcome.disposition is expected
+    assert sqlite_outcome.disposition is expected
+    assert memory_conn.execute(
+        "SELECT linked_source_planned_reading_id, arrival_sequence FROM reading_transactions "
+        "WHERE planned_reading_id = 'target'"
+    ).fetchone() == ("source", 1 if case == "insert" else 2)
+    assert history.get_result("target") == (
+        sqlite_repository.get_mobile_reading_import_targets(["target"])["target"].existing_result
+    )
+
+    manual = replace(
+        incoming, result_source=ResultSource.MANUAL, linked_source_planned_reading_id=None
+    )
+    sqlite_repository.upsert_reading(manual)
+    assert memory_conn.execute(
+        "SELECT linked_source_planned_reading_id FROM reading_transactions "
+        "WHERE planned_reading_id = 'target'"
+    ).fetchone() == (None,)
+
+
 def test_virtual_additions_recalculate_in_schedule_order_and_match_saved_results(
     memory_conn: sqlite3.Connection,
     sqlite_repository: SQLiteRepository,

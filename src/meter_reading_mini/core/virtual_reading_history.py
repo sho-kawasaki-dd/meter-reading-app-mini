@@ -319,7 +319,8 @@ class _VirtualState:
         else:
             existing_updated_at = utc_now_str(existing.client_updated_at)
             is_mobile = request.result_source is ResultSource.MOBILE_HTML
-            if is_mobile:
+            check_conflict = is_mobile and request.linked_source_planned_reading_id is None
+            if check_conflict:
                 existing_header = ComparableReadingHeader(
                     result_status=existing.result_status.value,
                     recorded_at=utc_now_str(existing.recorded_at),
@@ -352,7 +353,7 @@ class _VirtualState:
                     )
             disposition = (
                 UpsertDisposition.REPLACED_ON_TIE
-                if is_mobile and client_updated_at == existing_updated_at
+                if check_conflict and client_updated_at == existing_updated_at
                 else UpsertDisposition.UPDATED
             )
 

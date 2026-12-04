@@ -2888,8 +2888,9 @@ class SQLiteRepository:
                 "INSERT INTO reading_transactions (planned_reading_id, result_status, recorded_at, "
                 "client_updated_at, raw_reading, last_reading, usage_delta, "
                 "structured_payload_json, "
-                "device_id, updated_by, signature, note, result_source, arrival_sequence) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                "device_id, updated_by, signature, note, result_source, arrival_sequence, "
+                "linked_source_planned_reading_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                 (
                     request.planned_reading_id,
                     request.result_status.value,
@@ -2904,18 +2905,20 @@ class SQLiteRepository:
                     request.signature,
                     request.note,
                     request.result_source.value,
+                    request.linked_source_planned_reading_id,
                 ),
             )
             self._mark_planned_reading_completed(request.planned_reading_id, request.recorded_at)
             return UpsertOutcome(UpsertDisposition.INSERTED)
 
         is_mobile = request.result_source.value == "mobile_html"
-        if is_mobile and self._reading_content_matches(existing, request):
+        check_conflict = is_mobile and request.linked_source_planned_reading_id is None
+        if check_conflict and self._reading_content_matches(existing, request):
             return UpsertOutcome(
                 UpsertDisposition.IGNORED_DUPLICATE,
                 detail="同一内容の検針結果を再受信しました。",
             )
-        if is_mobile and client_updated_at < str(existing[2]):
+        if check_conflict and client_updated_at < str(existing[2]):
             return UpsertOutcome(
                 UpsertDisposition.IGNORED_STALE,
                 detail="古い client_updated_at の入力を無視しました。",
@@ -2923,7 +2926,7 @@ class SQLiteRepository:
         same_client_time = client_updated_at == str(existing[2])
         disposition = (
             UpsertDisposition.REPLACED_ON_TIE
-            if is_mobile and same_client_time
+            if check_conflict and same_client_time
             else UpsertDisposition.UPDATED
         )
         self._execute(
@@ -2931,7 +2934,8 @@ class SQLiteRepository:
             "client_updated_at = ?, "
             "raw_reading = ?, last_reading = ?, usage_delta = ?, structured_payload_json = ?, "
             "device_id = ?, updated_by = ?, signature = ?, note = ?, result_source = ?, "
-            "arrival_sequence = ? WHERE planned_reading_id = ?",
+            "arrival_sequence = ?, linked_source_planned_reading_id = ? "
+            "WHERE planned_reading_id = ?",
             (
                 request.result_status.value,
                 recorded_at,
@@ -2946,6 +2950,7 @@ class SQLiteRepository:
                 request.note,
                 request.result_source.value,
                 int(existing[6]) + 1,
+                request.linked_source_planned_reading_id,
                 request.planned_reading_id,
             ),
         )
