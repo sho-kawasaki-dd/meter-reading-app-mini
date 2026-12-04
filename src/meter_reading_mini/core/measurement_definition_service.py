@@ -12,6 +12,9 @@ from uuid import uuid4
 
 from meter_reading_mini.core.contract_models import CalculationMethod, Purpose, ValueSchema
 from meter_reading_mini.core.errors import FormulaReferencedDefinitionError, ValidationError
+from meter_reading_mini.core.measurement_definition_link_service import (
+    MeasurementDefinitionLinkService,
+)
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionCreateInput,
     MeasurementDefinitionCreateRequest,
@@ -53,6 +56,7 @@ class MeasurementDefinitionService:
         *,
         reading_route_repository: ReadingRouteRepository,
         transaction_factory: TransactionFactory,
+        measurement_definition_link_service: MeasurementDefinitionLinkService | None = None,
         id_provider: Callable[[], str] = lambda: uuid4().hex,
     ) -> None:
         self._repository = repository
@@ -60,6 +64,7 @@ class MeasurementDefinitionService:
         self._meter_repository = meter_repository
         self._reading_route_repository = reading_route_repository
         self._transaction_factory = transaction_factory
+        self._measurement_definition_link_service = measurement_definition_link_service
         self._id_provider = id_provider
 
     def get_measurement_definition(
@@ -125,6 +130,12 @@ class MeasurementDefinitionService:
             if current is None:
                 raise ValidationError(f"測定定義が見つかりません: {normalized_id}")
             self._reject_immutable_changes(current, normalized)
+            if self._measurement_definition_link_service is not None:
+                self._measurement_definition_link_service.validate_definition_update(
+                    normalized_id,
+                    category=normalized.category,
+                    decimal_places=normalized.decimal_places,
+                )
             if (
                 current.unit != normalized.unit or current.category != normalized.category
             ) and self._repository.is_measurement_definition_referenced_by_formula(normalized_id):
@@ -148,6 +159,10 @@ class MeasurementDefinitionService:
     ) -> None:
         normalized_id = _required(measurement_definition_id, "measurement_definition_id")
         with self._transaction_factory():
+            if self._measurement_definition_link_service is not None:
+                self._measurement_definition_link_service.validate_definition_active_change(
+                    normalized_id, is_active
+                )
             self._repository.set_measurement_definition_active(
                 normalized_id,
                 is_active,

@@ -15,6 +15,9 @@ from meter_reading_mini.core.assignment_calculation import (
 )
 from meter_reading_mini.core.contract_models import CalculationMethod, ResultStatus, ValueSchema
 from meter_reading_mini.core.errors import InactiveMasterError, ValidationError
+from meter_reading_mini.core.measurement_definition_link_service import (
+    MeasurementDefinitionLinkService,
+)
 from meter_reading_mini.core.meter_master_service import MeterMasterService
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     AssignmentCalculationLookupRepository,
@@ -154,6 +157,7 @@ class MeterReplacementService:
         now_provider: Callable[[], datetime] = utc_now,
         id_provider: Callable[[], str] = lambda: uuid4().hex,
         timezone_provider: Callable[[], tzinfo] = lambda: DEFAULT_APP_TIMEZONE,
+        measurement_definition_link_service: MeasurementDefinitionLinkService | None = None,
     ) -> None:
         self._repository = repository
         self._meters = meter_repository
@@ -169,6 +173,7 @@ class MeterReplacementService:
         self._now_provider = now_provider
         self._id_provider = id_provider
         self._timezone_provider = timezone_provider
+        self._measurement_definition_link_service = measurement_definition_link_service
         self._calculation = UsageDeltaCalculationService()
 
     def list_replacement_targets(
@@ -253,6 +258,10 @@ class MeterReplacementService:
             request.old_final_reading,
             request.new_initial_reading,
         )
+        if self._measurement_definition_link_service is not None:
+            self._measurement_definition_link_service.validate_replacement_readings(
+                tuple(requested_readings.values()), at
+            )
 
         definitions: list[ReplacementDefinitionPreview] = []
         errors: list[str] = []
@@ -450,6 +459,10 @@ class MeterReplacementService:
                 request.old_final_reading,
                 request.new_initial_reading,
             )
+            if self._measurement_definition_link_service is not None:
+                self._measurement_definition_link_service.validate_replacement_readings(
+                    tuple(requested_readings.values()), event.replaced_at
+                )
             for boundary in boundaries:
                 if (
                     boundary.old_meter_id != event.old_meter_id

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -18,14 +19,22 @@ from meter_reading_mini.core.contract_models import (
     Category,
     MeterReadingSyncRequest,
     MeterReplacementSubmission,
+    Purpose,
+    ReadingCycle,
     ResultStatus,
+    ValueSchema,
 )
 from meter_reading_mini.core.errors import InactiveMasterError, ValidationError
+from meter_reading_mini.core.measurement_definition_link_service import (
+    MeasurementDefinitionLinkService,
+)
 from meter_reading_mini.core.measurement_definition_service import MeasurementDefinitionService
 from meter_reading_mini.core.meter_reading_sync import MeterReadingSyncService
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     CalculatedUsageUpdate,
     ManualReadingInput,
+    MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
 )
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
@@ -52,7 +61,10 @@ def _at(hour: int) -> datetime:
 
 
 def _service(
-    conn: sqlite3.Connection, repository: SQLiteRepository
+    conn: sqlite3.Connection,
+    repository: SQLiteRepository,
+    *,
+    link_service: MeasurementDefinitionLinkService | None = None,
 ) -> AssignmentCalculationSettingsService:
     ids = iter(("correction-1", "correction-2", "correction-3"))
     return AssignmentCalculationSettingsService(
@@ -67,6 +79,7 @@ def _service(
         transaction_factory=partial(transaction, conn),
         now_provider=lambda: NOW,
         id_provider=lambda: next(ids),
+        measurement_definition_link_service=link_service,
     )
 
 
@@ -433,6 +446,76 @@ def test_correction_rejects_initial_reading_even_without_measurements(
     with pytest.raises(ValidationError):
         service.correct_assignment(request)
     assert _state(conn) == before
+
+
+def test_rollover_correction_applies_to_linked_assignment_group(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    writer, _ = build_services(conn, repository)
+    staff = build_test_staff_repository()
+    linked_id = "linked-correction-definition"
+    with transaction(conn):
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id=linked_id,
+                location_id=LOCATION_ID,
+                display_name="請求用",
+                category=Category.WATER,
+                unit="m3",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("3"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.MONTHLY,
+                purpose=Purpose.BILLING,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=None,
+                initial_meter_id=METER_ID,
+            )
+        )
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                linked_id,
+                date(2026, 2, 1),
+                DEFINITION_ID,
+                STAFF_ID,
+                "試験担当",
+                None,
+                NOW,
+            )
+        )
+    link_service = MeasurementDefinitionLinkService(
+        repository,
+        writer,
+        staff_repository=staff,
+        transaction_factory=partial(transaction, conn),
+        current_business_date_provider=lambda: date(2026, 2, 4),
+        timezone_provider=lambda: ZoneInfo("Asia/Tokyo"),
+        ensure_generated_through=lambda _date: None,
+        clock=lambda: NOW,
+    )
+    service = _service(conn, repository, link_service=link_service)
+    request = _request(repository, METER_ID, "2", "1000")
+
+    preview = service.preview_correction(request)
+    assert preview.can_apply
+    assert len(preview.group_updates) == 2
+    assert {
+        proposed.measurement_definition_id: proposed.rollover_value
+        for _, proposed in preview.group_updates
+    } == {DEFINITION_ID: Decimal("1000"), linked_id: Decimal("1000")}
+
+    service.correct_assignment(request, expected_preview=preview)
+    assert {
+        item.measurement_definition_id: item.rollover_value
+        for item in (
+            repository.list_meter_assignments(DEFINITION_ID)[0],
+            repository.list_meter_assignments(linked_id)[0],
+        )
+    } == {DEFINITION_ID: Decimal("1000"), linked_id: Decimal("1000")}
 
 
 def test_removing_rollover_is_rejected_if_a_difference_would_be_negative(

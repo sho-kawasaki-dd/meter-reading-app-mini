@@ -138,6 +138,7 @@ src/meter_reading_mini/core/decimal_arithmetic.py
 src/meter_reading_mini/core/errors.py
 src/meter_reading_mini/core/logging_config.py
 src/meter_reading_mini/core/manual_reading_validation.py
+src/meter_reading_mini/core/measurement_definition_link_service.py
 src/meter_reading_mini/core/measurement_definition_service.py
 src/meter_reading_mini/core/meter_master_service.py
 src/meter_reading_mini/core/meter_reading_sync.py
@@ -320,6 +321,7 @@ tests/meter_reading_mini/test_logging_config.py
 tests/meter_reading_mini/test_main_window.py
 tests/meter_reading_mini/test_manual_test_data.py
 tests/meter_reading_mini/test_master_dialog.py
+tests/meter_reading_mini/test_measurement_definition_link_service.py
 tests/meter_reading_mini/test_measurement_definition_schedule_service.py
 tests/meter_reading_mini/test_meter_master_service.py
 tests/meter_reading_mini/test_meter_reading_sync_service.py
