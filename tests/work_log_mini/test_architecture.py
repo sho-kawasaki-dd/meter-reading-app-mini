@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK_LOG = ROOT / "src" / "work_log_mini"
 COMMON = ROOT / "src" / "building_manager_mini"
+METER_READING = ROOT / "src" / "meter_reading_mini"
+METER_PUBLIC_API = METER_READING / "public_api"
+METER_PUBLIC_API_MODULE = "meter_reading_mini.public_api"
+METER_PUBLIC_API_CONTRACTS_MODULE = f"{METER_PUBLIC_API_MODULE}.contracts"
+METER_PUBLIC_API_FACTORY_NAMES = {"create_reader"}
 
 
 def _python_files(root: Path) -> tuple[Path, ...]:
@@ -20,6 +26,29 @@ def _imports(path: Path) -> set[str]:
             imports.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imports.add(node.module)
+    return imports
+
+
+def _meter_reading_imports(path: Path) -> list[tuple[str, ast.AST]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports: list[tuple[str, ast.AST]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend(
+                (alias.name, node)
+                for alias in node.names
+                if alias.name == "meter_reading_mini"
+                or alias.name.startswith("meter_reading_mini.")
+            )
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (
+                node.module == "meter_reading_mini" or node.module.startswith("meter_reading_mini.")
+            )
+        ):
+            imports.append((node.module, node))
     return imports
 
 
@@ -45,6 +74,42 @@ def test_common_base_does_not_import_work_log() -> None:
         assert not any(
             name == "work_log_mini" or name.startswith("work_log_mini.") for name in _imports(path)
         )
+
+
+def test_meter_public_api_contract_uses_only_standard_library_imports() -> None:
+    path = METER_PUBLIC_API / "contracts.py"
+    for module in _imports(path):
+        assert module.split(".", maxsplit=1)[0] in sys.stdlib_module_names, module
+
+
+def test_meter_public_api_does_not_import_qt() -> None:
+    for path in _python_files(METER_PUBLIC_API):
+        imports = _imports(path)
+        assert not any(name == "PySide6" or name.startswith("PySide6.") for name in imports)
+
+
+def test_work_log_meter_imports_use_only_contracts_or_runtime_factory() -> None:
+    for path in _python_files(WORK_LOG):
+        is_core = path.is_relative_to(WORK_LOG / "core")
+        is_runtime_assembly = path == WORK_LOG / "runtime.py"
+        for module, node in _meter_reading_imports(path):
+            if is_core:
+                assert module == METER_PUBLIC_API_CONTRACTS_MODULE, path
+            elif is_runtime_assembly:
+                assert isinstance(node, ast.ImportFrom), path
+                assert module == METER_PUBLIC_API_MODULE, path
+                assert {alias.name for alias in node.names} <= METER_PUBLIC_API_FACTORY_NAMES, path
+                assert len(node.names) > 0, path
+            else:
+                raise AssertionError(
+                    f"業務日誌の境界外モジュールから検針を import しています: {path}"
+                )
+
+
+def test_meter_reading_does_not_import_work_log() -> None:
+    for path in _python_files(METER_READING):
+        for module in _imports(path):
+            assert module != "work_log_mini" and not module.startswith("work_log_mini."), path
 
 
 def test_work_log_wall_clock_access_is_confined_to_time_helpers() -> None:

@@ -1,6 +1,6 @@
 # BM-Phase 4 検針データの取込 作業計画
 
-- 作成日: 2026-12-03 ／ 状態: 設計確定・実装未着手
+- 作成日: 2026-12-03 ／ 状態: 設計確定・PR ① A 実装済み
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D5・D14・D18・5.1・5.2 は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。検針の集計・数値・時刻の規則は[ローカル検針管理アプリ開発計画書](../meter_reading/ローカル検針管理アプリ開発計画書.md)に従う。
 - 着手条件: [BM-Phase 3](implemented/BM-Phase3_業務日誌基本作業計画.md) の完了 (クローズ PR のマージと必須 CI 成功)。業務日誌 DB v1・内容ハッシュ・版数・3 DB の一括バックアップ／復元・中断復旧・登録契約を前提とする。
 - 関連: [BM-Phase 6](業務日誌アプリ要件定義.md#8-フェーズ計画) (出力直前の再比較・提出許可の再検証)、[BM-Phase 5](業務日誌アプリ要件定義.md#8-フェーズ計画) (天気の差分注記は本フェーズの方式を再利用する)
@@ -149,7 +149,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
-| ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | 未着手 |
+| ① | `feature/bm-phase4-meter-public-api` | 検針の公開読取 API・未生成予定枠と検針日の判定・境界テスト | A 完了 |
 | ② | `feature/bm-phase4-app-db-migration` | 登録アプリ DB の版上げ移行 (共通基盤)・業務日誌 DB v2・候補検査・配布物 | A～D 完了 |
 | ③ | `feature/bm-phase4-client-meter-settings` | クライアント別の提出許可・記載項目の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase4-meter-import` | 取込のプレビュー・確定・保存・版上げ・内容ハッシュ | 未着手 |
@@ -161,8 +161,8 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 #### A. 契約と境界
 
-- [ ] `public_api/contracts.py` に要求・応答・状態・不足理由・エラー・API 版を定義する。標準ライブラリ以外に依存せず、検針の `core`・`db` と PySide6 を import しない。
-- [ ] 境界テストを追加する: `public_api/contracts.py` は検針内部を import しない。`public_api` は PySide6 を import しない。業務日誌の `core` は `meter_reading_mini.public_api.contracts` だけ、業務日誌の組立層は `meter_reading_mini.public_api` の生成関数だけを import でき、業務日誌の `db`・`ui` は検針を import しない ([test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新)。検針は業務日誌を import しない。
+- [x] `public_api/contracts.py` に要求・応答・状態・不足理由・エラー・API 版を定義する。標準ライブラリ以外に依存せず、検針の `core`・`db` と PySide6 を import しない。
+- [x] 境界テストを追加する: `public_api/contracts.py` は検針内部を import しない。`public_api` は PySide6 を import しない。業務日誌の `core` は `meter_reading_mini.public_api.contracts` だけ、業務日誌の組立層は `meter_reading_mini.public_api` の生成関数だけを import でき、業務日誌の `db`・`ui` は検針を import しない ([test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新)。検針は業務日誌を import しない。
 
 #### B. 読取専用の接続と読取トランザクション
 
