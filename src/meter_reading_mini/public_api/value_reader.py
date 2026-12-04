@@ -27,6 +27,7 @@ from meter_reading_mini.core.contract_models import (
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     MeasurementDefinitionRecord,
     PlannedReadingTaskState,
+    ScheduleSettings,
 )
 from meter_reading_mini.core.reading_history import ReadingHistoryService
 from meter_reading_mini.core.reading_history_contracts import (
@@ -90,7 +91,7 @@ class _ExpectedReading:
 
 def validate_request(request: MeterPublicReadRequest) -> None:
     if (
-        not isinstance(request, MeterPublicReadRequest)
+        type(request) is not MeterPublicReadRequest
         or type(request.business_date) is not date
         or type(request.items) is not tuple
     ):
@@ -99,7 +100,7 @@ def validate_request(request: MeterPublicReadRequest) -> None:
         )
     for item in request.items:
         if (
-            not isinstance(item, MeterPublicReadItem)
+            type(item) is not MeterPublicReadItem
             or type(item.target_id) is not str
             or not item.target_id.strip()
             or type(item.show_only_on_reading_days) is not bool
@@ -203,7 +204,7 @@ def _expected_missing_slots(
             for slot in existing
             if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
         }
-        schedules = {}
+        schedules: dict[date, ScheduleSettings] = {}
         current = first_date
         while current <= last_date:
             schedules[current] = repository.get_planned_reading_generation_schedule(
@@ -287,7 +288,7 @@ def read_catalog(connection: sqlite3.Connection) -> MeterPublicCatalog:
 
     formulas: list[MeterPublicFormula] = []
     for formula in repository.list_aggregation_formulas():
-        versions = []
+        versions: list[MeterPublicFormulaVersion] = []
         for version in repository.list_aggregation_formula_versions(formula.formula_id):
             versions.append(
                 MeterPublicFormulaVersion(

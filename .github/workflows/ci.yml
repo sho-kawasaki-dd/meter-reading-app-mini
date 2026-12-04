@@ -80,6 +80,9 @@ jobs:
       - name: Check db coverage threshold
         run: uv run coverage report --include="*/meter_reading_mini/db/*" --fail-under=90
 
+      - name: Check public API coverage threshold
+        run: uv run coverage report --include="*/meter_reading_mini/public_api/*" --fail-under=90
+
       - name: Check work-log core coverage threshold
         run: uv run coverage report --include="*/work_log_mini/core/*" --fail-under=90
 

@@ -1,6 +1,6 @@
 # BM-Phase 4 検針データの取込 作業計画
 
-- 作成日: 2026-12-03 ／ 状態: 設計確定・PR ① A～E 実装済み
+- 作成日: 2026-12-03 ／ 状態: 設計確定・PR ① A～F 実装済み (必須 CI 成功確認待ち)
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D5・D14・D18・5.1・5.2 は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。検針の集計・数値・時刻の規則は[ローカル検針管理アプリ開発計画書](../meter_reading/ローカル検針管理アプリ開発計画書.md)に従う。
 - 着手条件: [BM-Phase 3](implemented/BM-Phase3_業務日誌基本作業計画.md) の完了 (クローズ PR のマージと必須 CI 成功)。業務日誌 DB v1・内容ハッシュ・版数・3 DB の一括バックアップ／復元・中断復旧・登録契約を前提とする。
 - 関連: [BM-Phase 6](業務日誌アプリ要件定義.md#8-フェーズ計画) (出力直前の再比較・提出許可の再検証)、[BM-Phase 5](業務日誌アプリ要件定義.md#8-フェーズ計画) (天気の差分注記は本フェーズの方式を再利用する)
@@ -195,8 +195,8 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 #### F. 品質ゲート・PR
 
-- [ ] 新しいモジュールを [source-files.txt](../../packaging/source-files.txt) に追加し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。
-- [ ] Ruff の検査・整形確認、Pyright (`public_api` を strict 対象に含める)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) に `*/meter_reading_mini/public_api/*` の 90% カバレッジゲートを追加し、`uv run pytest --cov` と検針 `core`・`db`・`public_api` の 90% ゲートを確認する。
+- [x] 新しいモジュールを [source-files.txt](../../packaging/source-files.txt) に追加し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。
+- [x] Ruff の検査・整形確認、Pyright (`public_api` を strict 対象に含める)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) に `*/meter_reading_mini/public_api/*` の 90% カバレッジゲートを追加し、`uv run pytest --cov` と検針 `core`・`db`・`public_api` の 90% ゲートを確認する。
 - [ ] 必須 CI の成功を確認する。
 
 ### PR ② 登録アプリ DB の版上げ移行と業務日誌 DB v2
