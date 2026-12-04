@@ -197,7 +197,7 @@ PR ② で v2 スキーマを一括で定義し、以降の PR は同じ v2 を�
 
 - [x] 新しいモジュールを [source-files.txt](../../packaging/source-files.txt) に追加し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。
 - [x] Ruff の検査・整形確認、Pyright (`public_api` を strict 対象に含める)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) に `*/meter_reading_mini/public_api/*` の 90% カバレッジゲートを追加し、`uv run pytest --cov` と検針 `core`・`db`・`public_api` の 90% ゲートを確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ② 登録アプリ DB の版上げ移行と業務日誌 DB v2
 

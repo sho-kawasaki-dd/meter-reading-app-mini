@@ -202,6 +202,7 @@ src/meter_reading_mini/runtime.py
 src/meter_reading_mini/ui/__init__.py
 src/meter_reading_mini/ui/aggregation_display.py
 src/meter_reading_mini/ui/aggregation_export.py
+src/meter_reading_mini/ui/chart_ticks.py
 src/meter_reading_mini/ui/atomic_write.py
 src/meter_reading_mini/ui/csv_export.py
 src/meter_reading_mini/ui/definition_link_helpers.py
@@ -306,6 +307,7 @@ tests/meter_reading_mini/test_assignment_calculation_settings.py
 tests/meter_reading_mini/test_backup.py
 tests/meter_reading_mini/test_backup_registration.py
 tests/meter_reading_mini/test_business_integrity.py
+tests/meter_reading_mini/test_chart_ticks.py
 tests/meter_reading_mini/test_common_settings_integration.py
 tests/meter_reading_mini/test_connection.py
 tests/meter_reading_mini/test_contract_boundaries.py

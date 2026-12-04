@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -70,6 +71,19 @@ CSV_HEADERS = (
     "基準読値_無丸め",
     "集計状態",
 )
+
+_INVALID_FILENAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_REPEATED_WHITESPACE = re.compile(r"\s{2,}")
+
+
+def aggregation_filename_target(display_name: str, target_id: str) -> str:
+    name = _INVALID_FILENAME_CHARACTERS.sub("_", display_name)
+    name = _REPEATED_WHITESPACE.sub("_", name).rstrip(". ")[:40].rstrip(". ")
+    if name:
+        return name
+    fallback = _INVALID_FILENAME_CHARACTERS.sub("_", target_id)
+    fallback = _REPEATED_WHITESPACE.sub("_", fallback).rstrip(". ")[:40].rstrip(". ")
+    return fallback or "_"
 
 
 def _common(period: AggregationPeriod, result: AggregationResult) -> list[str]:

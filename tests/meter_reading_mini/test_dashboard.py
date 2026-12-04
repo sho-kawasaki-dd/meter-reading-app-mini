@@ -13,7 +13,15 @@ import pytest
 from PySide6.QtCharts import QCategoryAxis, QLineSeries, QValueAxis
 from PySide6.QtCore import QDate, QSaveFile, Qt
 from PySide6.QtGui import QFont, QImage, QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QTableWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGridLayout,
+    QMessageBox,
+    QTableWidget,
+)
 from pytestqt.qtbot import QtBot
 
 from meter_reading_mini.app_context import create_app_context
@@ -25,7 +33,7 @@ from meter_reading_mini.core.aggregation_export_contracts import (
 from meter_reading_mini.core.assignment_calculation_settings import (
     AssignmentCalculationCorrectionInput,
 )
-from meter_reading_mini.core.contract_models import Purpose
+from meter_reading_mini.core.contract_models import CalculationMethod, Purpose, ValueSchema
 from meter_reading_mini.core.errors import FileOutputError, ValidationError
 from meter_reading_mini.db.repositories import SQLiteRepository
 from meter_reading_mini.ui import aggregation_export, atomic_write
@@ -108,6 +116,141 @@ def _json_dialog(data: DashboardData, qtbot: QtBot) -> AggregationJsonExportDial
 
 def _json_unit(dialog: AggregationJsonExportDialog, unit: AggregationPeriodUnit) -> None:
     dialog.unit_combo.setCurrentIndex(dialog.unit_combo.findData(unit.value))
+
+
+def test_aggregation_filter_layout_aligns_three_label_input_pairs(
+    dashboard_data: DashboardData,
+) -> None:
+    filters = dashboard_data.window.findChild(QGridLayout, "aggregationFilters")
+
+    assert filters is not None
+    for row in (0, 1):
+        for label_column in (0, 3, 6):
+            assert filters.itemAtPosition(row, label_column) is not None
+            assert filters.itemAtPosition(row, label_column + 1) is not None
+    assert filters.columnStretch(1) == filters.columnStretch(4) == filters.columnStretch(7) == 1
+    assert filters.columnMinimumWidth(2) >= 20
+    assert filters.columnMinimumWidth(5) >= 20
+
+
+def test_target_combo_filters_without_changing_export_target(
+    dashboard_data: DashboardData,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    window = dashboard_data.window
+    report = window._report
+    assert report is not None
+    renamed_report = replace(
+        report,
+        periods=tuple(
+            replace(
+                period,
+                results=tuple(
+                    replace(result, display_name="表示名のみ")
+                    if result.target_id == dashboard_data.formula_id
+                    else result
+                    for result in period.results
+                ),
+            )
+            for period in report.periods
+        ),
+    )
+    monkeypatch.setattr(
+        dashboard_data.scenario.context.aggregation_reports,
+        "get_report",
+        lambda *_args, **_kwargs: renamed_report,
+    )
+    window.refresh()
+    combo = window.target_combo
+    _select_formula(dashboard_data)
+    original_target = window._selected_target()
+    line_edit = combo.lineEdit()
+    assert line_edit is not None and combo.isEditable()
+    assert combo.insertPolicy() == QComboBox.InsertPolicy.NoInsert
+    assert "絞り込み" in line_edit.placeholderText()
+    completer = combo.completer()
+    assert completer is not None
+    assert completer.filterMode() == Qt.MatchFlag.MatchContains
+    assert completer.caseSensitivity() == Qt.CaseSensitivity.CaseInsensitive
+
+    output = tmp_path / "filtered.csv"
+    defaults: list[str] = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (defaults.append(default) or str(output), ""),
+    )
+    line_edit.setText("not-a-target")
+    assert window._selected_target() == original_target
+    window.csv_button.click()
+    rows = list(csv.DictReader(io.StringIO(output.read_text(encoding="utf-8-sig"), newline="")))
+    assert rows[0]["対象ID"] == dashboard_data.formula_id
+    assert defaults[0].startswith("meter_aggregation_表示名のみ_")
+
+    window._finish_target_edit()
+    assert combo.currentData() == f"formula:{dashboard_data.formula_id}"
+    assert combo.currentText() == combo.itemText(combo.currentIndex())
+
+    line_edit.setText("表示")
+    window._finish_target_edit()
+    assert combo.currentData() == f"formula:{dashboard_data.formula_id}"
+
+    line_edit.setText("FORM")
+    assert completer.completionCount() == 1
+    qtbot.keyPress(line_edit, Qt.Key.Key_Return)
+    assert combo.currentData() == f"formula:{dashboard_data.formula_id}"
+
+
+def test_excluded_targets_are_hidden_and_empty_result_is_handled(
+    dashboard_data: DashboardData, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = dashboard_data.scenario
+    scenario.definition("raw", calculation=CalculationMethod.RAW_ONLY)
+    scenario.definition(
+        "power",
+        calculation=CalculationMethod.RAW_ONLY,
+        schema=ValueSchema.POWER_FACTOR_PERCENT_PHASE,
+    )
+    window = dashboard_data.window
+    window.refresh()
+    report = window._report
+    assert report is not None
+    assert all(
+        result.exclusion_reason
+        for period in report.periods
+        for result in period.results
+        if result.target_id in {"raw", "power"}
+    )
+    listed = [window.target_combo.itemData(index) for index in range(window.target_combo.count())]
+    assert "definition:raw" not in listed
+    assert "definition:power" not in listed
+    assert "definition:a" in listed
+    assert f"formula:{dashboard_data.formula_id}" in listed
+    assert "読値のみ・力率" in window.notice_label.text()
+
+    excluded_report = replace(
+        report,
+        periods=tuple(
+            replace(
+                period,
+                results=tuple(
+                    result for result in period.results if result.target_id in {"raw", "power"}
+                ),
+            )
+            for period in report.periods
+        ),
+    )
+    monkeypatch.setattr(
+        dashboard_data.scenario.context.aggregation_reports,
+        "get_report",
+        lambda *_args, **_kwargs: excluded_report,
+    )
+    window.refresh()
+    assert window.target_combo.count() == 0
+    assert not window.target_combo.isEnabled()
+    assert window.status_label.text() == "条件に該当する集計対象がありません。"
 
 
 def test_json_button_opens_independent_dialog_without_a_report(
@@ -597,11 +740,23 @@ def test_dashboard_csv_and_png_outputs_and_cancel(
     _select_formula(dashboard_data)
     csv_path = tmp_path / "集計.csv"
     png_path = tmp_path / "グラフ.png"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: ("", ""))
+    defaults: list[str] = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (defaults.append(default) or "", ""),
+    )
     window.csv_button.click()
     assert not dashboard_data.messages
 
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (str(csv_path), ""))
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (
+            defaults.append(default) or str(csv_path),
+            "",
+        ),
+    )
     window.csv_button.click()
     assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
     rows = list(csv.DictReader(io.StringIO(csv_path.read_text(encoding="utf-8-sig"), newline="")))
@@ -615,8 +770,19 @@ def test_dashboard_csv_and_png_outputs_and_cancel(
     }
     assert dashboard_data.messages[-1][0] == "information"
 
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (str(png_path), ""))
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (
+            defaults.append(default) or str(png_path),
+            "",
+        ),
+    )
     window.png_button.click()
+    assert defaults[1].startswith("meter_aggregation_formula_")
+    assert defaults[2].startswith("meter_aggregation_formula_")
+    assert defaults[1].endswith(".csv")
+    assert defaults[2].endswith(".png")
     image = QImage(str(png_path))
     assert not image.isNull()
     assert image.width() > 0 and image.height() > 0
@@ -786,7 +952,7 @@ def test_unrenderable_tick_spacing_disables_png(dashboard_data: DashboardData) -
     assert window.csv_button.isEnabled()
 
 
-def test_chart_uses_enough_precision_for_distinct_tick_labels(
+def test_chart_uses_nice_dynamic_ticks_for_distinct_values(
     dashboard_data: DashboardData,
 ) -> None:
     window = dashboard_data.window
@@ -803,9 +969,10 @@ def test_chart_uses_enough_precision_for_distinct_tick_labels(
     assert window.png_button.isEnabled()
     axis = window.chart.axes(Qt.Orientation.Vertical)[0]
     assert isinstance(axis, QValueAxis)
-    assert axis.labelFormat() == "%.10g"
-    ticks = [axis.min() + (axis.max() - axis.min()) * (index / 4) for index in range(5)]
-    assert len({format(tick, ".10g") for tick in ticks}) == 5
+    assert axis.labelFormat() == "%.1f"
+    assert axis.tickType() == QValueAxis.TickType.TicksDynamic
+    assert axis.tickInterval() == 0.2
+    assert axis.tickAnchor() == axis.min()
 
 
 def test_padded_range_overflow_disables_png(dashboard_data: DashboardData) -> None:
