@@ -156,6 +156,7 @@ src/meter_reading_mini/core/previous_reading.py
 src/meter_reading_mini/core/reading_comparison.py
 src/meter_reading_mini/core/reading_history.py
 src/meter_reading_mini/core/reading_history_contracts.py
+src/meter_reading_mini/core/reading_link.py
 src/meter_reading_mini/core/reading_overview.py
 src/meter_reading_mini/core/reading_preview.py
 src/meter_reading_mini/core/reading_route.py

@@ -16,6 +16,7 @@ from meter_reading_mini.core.assignment_calculation import (
 )
 from meter_reading_mini.core.contract_models import CalculationMethod, ResultStatus
 from meter_reading_mini.core.errors import (
+    DomainError,
     NegativeUsageDeltaError,
     SupersededPlannedReadingError,
     ValidationError,
@@ -31,6 +32,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingLookupRepository,
     PlannedReadingRecord,
     PlannedReadingTaskState,
+    ReadingLinkRepository,
     ReplacementBoundaryLookupRepository,
     ReplacementBoundaryMaintenanceRepository,
 )
@@ -38,6 +40,10 @@ from meter_reading_mini.core.previous_reading import (
     CalculationContext,
     PreviousReadingSource,
     describe_initial_previous_reading,
+)
+from meter_reading_mini.core.reading_link import (
+    list_linked_planned_readings,
+    resolve_source_planned_reading,
 )
 from meter_reading_mini.core.timeutil import utc_now
 from meter_reading_mini.core.usage_delta_calculation import UsageDeltaCalculationService
@@ -51,6 +57,7 @@ class ManualReadingPreview:
     rollover_applied: bool
     warning_threshold_exceeded: bool
     error: str | None
+    linked_previews: tuple[tuple[str, ManualReadingPreview], ...] = ()
 
     @property
     def can_save(self) -> bool:
@@ -69,6 +76,7 @@ class ReadingPreviewService:
         *,
         now_provider: Callable[[], datetime] = utc_now,
         calculation_service: UsageDeltaCalculationService | None = None,
+        link_repository: ReadingLinkRepository | None = None,
     ) -> None:
         self._planned_repository = planned_repository
         self._definition_repository = definition_repository
@@ -78,12 +86,46 @@ class ReadingPreviewService:
         self._boundary_maintenance_repository = boundary_maintenance_repository
         self._now_provider = now_provider
         self._calculation_service = calculation_service or UsageDeltaCalculationService()
+        self._link_repository = link_repository
 
     def preview_manual_reading(self, reading: ManualReadingInput) -> ManualReadingPreview:
         """保存せず検証する。入力変更・検証失敗時は旧プレビューと確定用入力を破棄する。
 
         確定には正常に確認した入力を渡し、保存側で現在の DB 状態を再検証する。
         """
+        if self._link_repository is None:
+            return self._preview_one(reading)
+        planned = self._planned_repository.get_planned_reading(reading.planned_reading_id)
+        if planned is None:
+            raise ValidationError(f"予定枠が見つかりません: {reading.planned_reading_id}")
+        if planned.task_state is PlannedReadingTaskState.SUPERSEDED:
+            raise SupersededPlannedReadingError(planned.planned_reading_id)
+        source = resolve_source_planned_reading(self._link_repository, planned)
+        preview = self._preview_one(replace(reading, planned_reading_id=source.planned_reading_id))
+        if not preview.can_save:
+            return preview
+        linked_previews: list[tuple[str, ManualReadingPreview]] = []
+        for target in list_linked_planned_readings(self._link_repository, source):
+            try:
+                linked_preview = self._preview_one(
+                    replace(reading, planned_reading_id=target.planned_reading_id)
+                )
+                linked_previews.append((target.planned_reading_id, linked_preview))
+                if linked_preview.error is not None:
+                    return replace(
+                        preview,
+                        error=f"{target.planned_reading_id}: {linked_preview.error}",
+                        linked_previews=tuple(linked_previews),
+                    )
+            except DomainError as exc:
+                return replace(
+                    preview,
+                    error=f"{target.planned_reading_id}: {exc}",
+                    linked_previews=tuple(linked_previews),
+                )
+        return replace(preview, linked_previews=tuple(linked_previews))
+
+    def _preview_one(self, reading: ManualReadingInput) -> ManualReadingPreview:
         planned = self._planned_repository.get_planned_reading(reading.planned_reading_id)
         if planned is None:
             raise ValidationError(f"予定枠が見つかりません: {reading.planned_reading_id}")

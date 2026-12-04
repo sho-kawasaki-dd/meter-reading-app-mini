@@ -47,6 +47,7 @@ def build_services(
     decimal_places: int | None = 2,
     rollover_value: Decimal | None = None,
     calculation_method: CalculationMethod = CalculationMethod.DELTA,
+    enable_links: bool = False,
 ) -> tuple[ReadingWriteOrchestrationService, MeterReadingSyncService]:
     resolved_staff_repository = staff_repository or TestStaffRepository()
     if not resolved_staff_repository.list_staff(include_inactive=True):
@@ -93,6 +94,7 @@ def build_services(
         staff_repository=resolved_staff_repository,
         transaction_factory=transaction_factory,
         now_provider=lambda: datetime(2026, 2, 5, 0, 0, tzinfo=UTC),
+        link_repository=repository if enable_links else None,
     )
     sync_service = MeterReadingSyncService(
         conn,
@@ -103,6 +105,7 @@ def build_services(
         resolved_staff_repository,
         replacement_reflection_repository=repository,
         assignment_repository=repository,
+        link_repository=repository if enable_links else None,
     )
     return writer, sync_service
 

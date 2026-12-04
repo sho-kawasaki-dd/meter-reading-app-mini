@@ -40,6 +40,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingCloseReason,
     PlannedReadingTaskState,
     ReadingConfirmationContext,
+    ReadingLinkRepository,
     ReplacementBoundaryCalculationRecord,
     ReplacementBoundaryCalculationUpdate,
     ResultSource,
@@ -63,6 +64,7 @@ from meter_reading_mini.core.previous_reading import (
     describe_initial_previous_reading,
 )
 from meter_reading_mini.core.reading_comparison import serialize_structured_payload
+from meter_reading_mini.core.reading_link import resolve_source_planned_reading
 from meter_reading_mini.core.reading_write_orchestration import (
     CalculatedReading,
     TransactionFactory,
@@ -210,6 +212,7 @@ class MobileReadingProjectedResult:
     last_reading: Decimal | None
     usage_delta: Decimal | None
     arrival_sequence: int
+    linked_source_planned_reading_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +237,7 @@ class MobileReadingPreviewRow:
     input_calculation: MobileReadingCalculation | None
     final: MobileReadingFinalEstimate | None
     warnings: tuple[MobileReadingWarning, ...]
+    write_target: MobileReadingImportTargetRecord | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +334,7 @@ class _EvaluatedRow:
     disposition: MobileReadingDisposition
     reason: MobileReadingRejectReason | None
     input_calculation: MobileReadingCalculation | None
+    write_target: MobileReadingImportTargetRecord | None
 
 
 class MobileReadingImportService:
@@ -340,26 +345,89 @@ class MobileReadingImportService:
         calculation_service: UsageDeltaCalculationService | None = None,
         sync_service: MeterReadingSyncService | None = None,
         transaction_factory: TransactionFactory | None = None,
+        link_repository: ReadingLinkRepository | None = None,
     ) -> None:
         self._repository = repository
         self._calculation_service = calculation_service
         self._sync_service = sync_service
         self._transaction_factory = transaction_factory
+        self._link_repository = link_repository
 
     def preview(self, result: MobileReadingResult) -> MobileReadingImportPreview:
         """入力と参照 DB 状態を固定し、全行評価後の見込値を返す。"""
 
         input_snapshot = _snapshot_input(result)
-        repository = PreviewRepositoryRecorder(self._repository)
-        history = VirtualReadingHistory(repository, calculation_service=self._calculation_service)
+        repository = PreviewRepositoryRecorder(
+            self._repository, link_repository=self._link_repository
+        )
+        history = VirtualReadingHistory(
+            repository,
+            calculation_service=self._calculation_service,
+            link_repository=repository if self._link_repository is not None else None,
+        )
         targets = repository.get_mobile_reading_import_targets(
             [entry.planned_reading_id for entry in input_snapshot.entries]
         )
+        conflicting_rows: set[int] = set()
+        duplicate_rows: set[int] = set()
+        link_errors: dict[int, DomainError] = {}
+        if self._link_repository is not None:
+            groups: dict[str, list[int]] = {}
+            for index, entry in enumerate(input_snapshot.entries):
+                planned = repository.get_planned_reading(entry.planned_reading_id)
+                if planned is None or planned.task_state is PlannedReadingTaskState.SUPERSEDED:
+                    continue
+                try:
+                    source = resolve_source_planned_reading(repository, planned)
+                except DomainError as exc:
+                    link_errors[index] = exc
+                    continue
+                groups.setdefault(source.planned_reading_id, []).append(index)
+            for source_id, indices in groups.items():
+                if len(indices) < 2:
+                    continue
+                contents = {
+                    (
+                        input_snapshot.entries[index].result_status,
+                        (
+                            Decimal(raw)
+                            if (raw := input_snapshot.entries[index].raw_reading) is not None
+                            else None
+                        ),
+                        input_snapshot.entries[index].structured_payload_json,
+                        validate_note(input_snapshot.entries[index].note),
+                    )
+                    for index in indices
+                }
+                if len(contents) != 1:
+                    conflicting_rows.update(indices)
+                    continue
+                representative = max(
+                    indices,
+                    key=lambda index: (
+                        input_snapshot.entries[index].planned_reading_id == source_id,
+                        datetime.fromisoformat(input_snapshot.entries[index].client_updated_at),
+                        -index,
+                    ),
+                )
+                duplicate_rows.update(index for index in indices if index != representative)
         evaluated: list[_EvaluatedRow] = []
-        for entry in input_snapshot.entries:
+        for index, entry in enumerate(input_snapshot.entries):
             target = targets.get(entry.planned_reading_id)
+            write_target = target
             calculated: MobileReadingCalculation | None = None
             try:
+                if index in link_errors:
+                    raise link_errors[index]
+                if index in conflicting_rows:
+                    raise ValidationError("主定義と連動定義で入力が異なります。")
+                if index in duplicate_rows:
+                    evaluated.append(
+                        _EvaluatedRow(
+                            entry, target, MobileReadingDisposition.DUPLICATE, None, None, target
+                        )
+                    )
+                    continue
                 request = build_reading_upsert_request(
                     entry.to_submission(),
                     planned_reading_repository=repository,
@@ -367,20 +435,29 @@ class MobileReadingImportService:
                     assignment_repository=repository,
                     device_id=input_snapshot.sheet_id,
                     updated_by="",
+                    link_repository=repository if self._link_repository is not None else None,
                 )
                 if target is None:
                     raise MissingPlannedReadingError(entry.planned_reading_id)
                 evaluation = history.evaluate(request)
                 if evaluation.calculated is not None:
                     calculated = _calculation(evaluation.calculated)
+                    write_id = evaluation.calculated.planned_reading.planned_reading_id
+                    write_target = repository.get_mobile_reading_import_targets([write_id]).get(
+                        write_id
+                    )
                 if isinstance(evaluation, VirtualReadingRejected):
                     raise evaluation.error
-                disposition = _disposition(evaluation.outcome.disposition, target)
+                if write_target is None:
+                    raise MissingPlannedReadingError(entry.planned_reading_id)
+                disposition = _disposition(evaluation.outcome.disposition, write_target)
                 reason = None
             except DomainError as exc:
                 disposition = MobileReadingDisposition.REJECTED
                 reason = _reject_reason(exc, entry.planned_reading_id, target)
-            evaluated.append(_EvaluatedRow(entry, target, disposition, reason, calculated))
+            evaluated.append(
+                _EvaluatedRow(entry, target, disposition, reason, calculated, write_target)
+            )
 
         history_snapshot = history.snapshot()
         accepted_ids = history_snapshot.accepted_reading_ids
@@ -407,6 +484,7 @@ class MobileReadingImportService:
                     input_calculation=item.input_calculation,
                     final=final,
                     warnings=_warnings(input_snapshot, item.target, final),
+                    write_target=item.write_target,
                 )
             )
         counts = {disposition: 0 for disposition in MobileReadingDisposition}
@@ -613,7 +691,8 @@ def _verify_sync_results(
             or item.disposition is None
         ):
             raise MobileReadingPreviewChangedError()
-        existing = row.target.existing_result
+        write_target = row.write_target or row.target
+        existing = write_target.existing_result
         if existing is None:
             expected_disposition = UpsertDisposition.INSERTED
         elif row.final.result.client_updated_at == existing.client_updated_at:
@@ -622,7 +701,7 @@ def _verify_sync_results(
             expected_disposition = UpsertDisposition.UPDATED
         if (
             item.disposition is not expected_disposition
-            or _disposition(item.disposition, row.target) is not row.disposition
+            or _disposition(item.disposition, write_target) is not row.disposition
         ):
             raise MobileReadingPreviewChangedError()
 
@@ -885,6 +964,7 @@ def _project_result(
         last_reading=result.last_reading,
         usage_delta=result.usage_delta,
         arrival_sequence=result.arrival_sequence,
+        linked_source_planned_reading_id=result.linked_source_planned_reading_id,
     )
 
 

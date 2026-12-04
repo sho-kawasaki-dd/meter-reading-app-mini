@@ -4,9 +4,13 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from meter_reading_mini.app_context import create_app_context
 from meter_reading_mini.core.contract_models import (
     CalculationMethod,
     Category,
@@ -17,18 +21,36 @@ from meter_reading_mini.core.contract_models import (
 )
 from meter_reading_mini.core.errors import NegativeUsageDeltaError, ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
+    CalculatedUsageUpdate,
     HistoricalMeasuredReadingRecord,
     ManualReadingInput,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeasurementDefinitionRecord,
     MeterMasterCreateRequest,
+    PlannedReadingRecord,
     ReadingUpsertRequest,
+    ReplacementBoundaryCalculationUpdate,
     ReplacementBoundaryRecord,
     ReplacementDefinitionReading,
     ReplacementUpsertRequest,
     ResultSource,
     UpsertDisposition,
+    UpsertOutcome,
 )
+from meter_reading_mini.core.mobile_reading import MobileReadingResult
+from meter_reading_mini.core.mobile_reading_import import (
+    MobileReadingImportService,
+    MobileReadingPreviewChangedError,
+)
+from meter_reading_mini.core.reading_link import (
+    LinkAwareRecomposition,
+    ReadingLinkReconciler,
+    list_linked_planned_readings,
+    resolve_source_planned_reading,
+)
+from meter_reading_mini.core.reading_preview import ReadingPreviewService
+from meter_reading_mini.core.reading_signature import verify_meter_reading_signature
 from meter_reading_mini.core.reading_write_orchestration import ReadingWriteOrchestrationService
 from meter_reading_mini.core.usage_delta_calculation import (
     UsageDeltaCalculationResult,
@@ -39,7 +61,9 @@ from meter_reading_mini.core.virtual_reading_history import (
     VirtualRecalculationError,
     VirtualRecalculationStage,
 )
+from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
 from meter_reading_mini.db.connection import transaction
+from meter_reading_mini.db.migrations import create_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
 
 from .reading_service_helpers import (
@@ -49,7 +73,10 @@ from .reading_service_helpers import (
     SHEET_ID,
     STAFF_ID,
     build_services,
+    confirmation_context,
     create_plan,
+    mobile_submission,
+    sync_request,
 )
 
 
@@ -160,6 +187,740 @@ def _create_other_definition(
             initial_meter_id=METER_ID,
         )
     )
+
+
+def test_link_resolution_uses_history_and_rejects_missing_or_mismatched_source(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    build_services(memory_conn, sqlite_repository)
+    _create_other_definition(sqlite_repository)
+    for day, source in ((4, DEFINITION_ID), (6, None)):
+        sqlite_repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                "other-definition", date(2026, 2, day), source, STAFF_ID, "担当", None, _at(4)
+            )
+        )
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    linked = sqlite_repository.get_planned_reading("linked")
+    assert linked is not None
+    with pytest.raises(ValidationError, match="連動元"):
+        resolve_source_planned_reading(sqlite_repository, linked)
+
+    create_plan(sqlite_repository, "source", _at(8))
+    source = sqlite_repository.get_planned_reading("source")
+    assert source is not None
+    assert resolve_source_planned_reading(sqlite_repository, linked) == source
+    assert list_linked_planned_readings(sqlite_repository, source) == [linked]
+    assert (
+        sqlite_repository.get_link_source_definition("other-definition", date(2026, 2, 3)) is None
+    )
+    assert (
+        sqlite_repository.get_link_source_definition("other-definition", date(2026, 2, 6)) is None
+    )
+    assert sqlite_repository.list_linked_definition_ids(DEFINITION_ID, date(2026, 2, 6)) == []
+
+    memory_conn.execute(
+        "UPDATE planned_readings SET scheduled_at = ? WHERE planned_reading_id = 'linked'",
+        ("2026-02-04 09:00:00",),
+    )
+    linked = sqlite_repository.get_planned_reading("linked")
+    assert linked is not None
+    with pytest.raises(ValidationError, match="予定日時"):
+        resolve_source_planned_reading(sqlite_repository, linked)
+    with pytest.raises(ValidationError, match="予定日時"):
+        list_linked_planned_readings(sqlite_repository, source)
+
+
+def test_linked_manual_and_sync_writes_are_atomic(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    writer, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    previous_at = datetime(2026, 2, 3, 8, tzinfo=UTC)
+    create_plan(
+        sqlite_repository,
+        "linked-previous",
+        previous_at,
+        measurement_definition_id="other-definition",
+    )
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "linked-previous", ResultStatus.MEASURED, previous_at, Decimal("100"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    preview_service = ReadingPreviewService(
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        now_provider=lambda: _at(14),
+        link_repository=sqlite_repository,
+    )
+    invalid = _manual("linked", "90", 8)
+    assert not preview_service.preview_manual_reading(invalid).can_save
+    with pytest.raises(NegativeUsageDeltaError):
+        writer.save_manual_reading(invalid, staff_id=STAFF_ID)
+    assert memory_conn.execute(
+        "SELECT COUNT(*) FROM reading_transactions WHERE planned_reading_id IN ('source', 'linked')"
+    ).fetchone() == (0,)
+
+    sync_response = sync.sync(
+        sync_request(mobile_submission("source", "90")), confirmation_context()
+    )
+    assert sync_response.accepted_reading_items == 0
+    assert len(sync_response.rejected_reading_items) == 1
+    assert memory_conn.execute(
+        "SELECT COUNT(*) FROM reading_transactions WHERE planned_reading_id IN ('source', 'linked')"
+    ).fetchone() == (0,)
+
+    valid = _manual("linked", "120", 8)
+    preview = preview_service.preview_manual_reading(valid)
+    assert preview.can_save
+    memory_conn.execute(
+        "UPDATE meter_assignments SET multiplier = '2' "
+        "WHERE measurement_definition_id = 'other-definition'"
+    )
+    with pytest.raises(ValidationError, match="再度プレビュー"):
+        writer.save_manual_reading(valid, staff_id=STAFF_ID, expected_preview=preview)
+    memory_conn.execute(
+        "UPDATE meter_assignments SET multiplier = '1' "
+        "WHERE measurement_definition_id = 'other-definition'"
+    )
+    writer.save_manual_reading(valid, staff_id=STAFF_ID, expected_preview=preview)
+    assert memory_conn.execute(
+        "SELECT planned_reading_id, raw_reading, last_reading, usage_delta, "
+        "linked_source_planned_reading_id FROM reading_transactions "
+        "WHERE planned_reading_id IN ('source', 'linked') ORDER BY planned_reading_id"
+    ).fetchall() == [
+        ("linked", "120", "100", "20", "source"),
+        ("source", "120", None, "0", None),
+    ]
+
+
+@pytest.mark.parametrize("failure_point", ["source", "linked", "recalculation"])
+def test_linked_write_rolls_back_after_each_write_stage(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    write = sqlite_repository.upsert_reading
+    recalculate = writer._recalculate_following_measured_readings
+
+    def fail_after_write(request: ReadingUpsertRequest) -> UpsertOutcome:
+        outcome = write(request)
+        if failure_point == request.planned_reading_id:
+            raise RuntimeError("保存中の障害")
+        return outcome
+
+    def fail_after_recalculation(
+        definition: MeasurementDefinitionRecord,
+        planned: PlannedReadingRecord,
+        *,
+        after_scheduled_at: datetime,
+    ) -> None:
+        recalculate(definition, planned, after_scheduled_at=after_scheduled_at)
+        if failure_point == "recalculation" and planned.planned_reading_id == "linked":
+            raise RuntimeError("再計算中の障害")
+
+    monkeypatch.setattr(sqlite_repository, "upsert_reading", fail_after_write)
+    if failure_point == "recalculation":
+        monkeypatch.setattr(
+            writer, "_recalculate_following_measured_readings", fail_after_recalculation
+        )
+    before = tuple(memory_conn.iterdump())
+    with pytest.raises(RuntimeError, match="障害"):
+        writer.save_manual_reading(_manual("source", "20", 8), staff_id=STAFF_ID)
+    assert tuple(memory_conn.iterdump()) == before
+    assert not memory_conn.in_transaction
+
+
+def test_linked_write_commit_failure_rolls_back(tmp_path: Path) -> None:
+    class CommitFailingConnection(sqlite3.Connection):
+        fail_commit = False
+
+        def execute(self, sql, parameters=()):
+            if self.fail_commit and sql.strip().upper() == "COMMIT":
+                raise sqlite3.OperationalError("simulated commit failure")
+            return super().execute(sql, parameters)
+
+    conn = sqlite3.connect(
+        tmp_path / "linked-commit.db", autocommit=True, factory=CommitFailingConnection
+    )
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        create_schema(conn)
+        bootstrap_default_settings(conn)
+        repository = SQLiteRepository(conn)
+        writer, _ = build_services(conn, repository, enable_links=True)
+        _create_other_definition(repository)
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+            )
+        )
+        create_plan(repository, "source", _at(8))
+        create_plan(repository, "linked", _at(8), measurement_definition_id="other-definition")
+        before = tuple(conn.iterdump())
+        conn.fail_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit failure"):
+            writer.save_manual_reading(_manual("source", "20", 8), staff_id=STAFF_ID)
+        assert tuple(conn.iterdump()) == before
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+
+def test_linked_copies_use_each_definitions_previous_and_multiplier(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    memory_conn.execute(
+        "UPDATE measurement_definitions SET reading_cycle = 'monthly', purpose = 'billing', "
+        "generation_start_date = '2026-01-01' "
+        "WHERE measurement_definition_id = 'other-definition'"
+    )
+    memory_conn.execute(
+        "UPDATE meter_assignments SET effective_from = '2025-12-31 15:00:00' "
+        "WHERE measurement_definition_id = 'other-definition'"
+    )
+    memory_conn.execute(
+        "UPDATE meter_assignments SET rollover_value = '100' WHERE measurement_definition_id IN "
+        "(?, 'other-definition')",
+        (DEFINITION_ID,),
+    )
+    memory_conn.execute(
+        "UPDATE meter_assignments SET multiplier = '2' "
+        "WHERE measurement_definition_id = 'other-definition'"
+    )
+    memory_conn.execute(
+        "INSERT INTO measurement_definitions "
+        "SELECT 'audit-definition', location_id, meter_id, display_name, category, unit, "
+        "value_schema, multiplier, decimal_places, warning_threshold, rollover_value, "
+        "calculation_method, reading_cycle, purpose, generation_start_date, is_active "
+        "FROM measurement_definitions WHERE measurement_definition_id = 'other-definition'"
+    )
+    memory_conn.execute(
+        "INSERT INTO meter_assignments "
+        "SELECT 'audit-definition', meter_id, effective_from, effective_to, '3', rollover_value, "
+        "'2' FROM meter_assignments WHERE measurement_definition_id = 'other-definition'"
+    )
+    previous_at = datetime(2026, 1, 20, 8, tzinfo=UTC)
+    create_plan(
+        sqlite_repository,
+        "linked-previous",
+        previous_at,
+        measurement_definition_id="other-definition",
+    )
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "linked-previous", ResultStatus.MEASURED, previous_at, Decimal("95"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+    for definition_id in ("other-definition", "audit-definition"):
+        sqlite_repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                definition_id, date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+            )
+        )
+        create_plan(
+            sqlite_repository,
+            f"{definition_id}-slot",
+            _at(8),
+            measurement_definition_id=definition_id,
+        )
+    create_plan(sqlite_repository, "source", _at(8))
+    writer.save_manual_reading(_manual("source", "4", 8), staff_id=STAFF_ID)
+    rows = memory_conn.execute(
+        "SELECT planned_reading_id, raw_reading, last_reading, usage_delta, signature, device_id "
+        "FROM reading_transactions WHERE planned_reading_id <> 'linked-previous' "
+        "ORDER BY planned_reading_id"
+    ).fetchall()
+    assert [row[:4] for row in rows] == [
+        ("audit-definition-slot", "4", "2", "6"),
+        ("other-definition-slot", "4", "95", "18"),
+        ("source", "4", None, "0"),
+    ]
+    for planned_id, raw, _, _, signature, device_id in rows:
+        verify_meter_reading_signature(
+            planned_reading_id=planned_id,
+            result_status=ResultStatus.MEASURED,
+            raw_reading=Decimal(raw),
+            structured_payload_json=None,
+            recorded_at=_at(8),
+            device_id=device_id,
+            signature=signature,
+        )
+
+
+def test_linked_preview_checks_downstream_recalculation(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    for day, slot, raw in ((3, "previous", "100"), (5, "following", "110")):
+        at = datetime(2026, 2, day, 8, tzinfo=UTC)
+        create_plan(sqlite_repository, slot, at, measurement_definition_id="other-definition")
+        writer.save_manual_reading(
+            ManualReadingInput(slot, ResultStatus.MEASURED, min(at, _at(14)), Decimal(raw), None),
+            staff_id=STAFF_ID,
+        )
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    preview = ReadingPreviewService(
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        now_provider=lambda: datetime(2026, 2, 6, tzinfo=UTC),
+        link_repository=sqlite_repository,
+    )
+    reading = _manual("source", "120", 8)
+    assert not preview.preview_manual_reading(reading).can_save
+    before = tuple(memory_conn.iterdump())
+    with pytest.raises(NegativeUsageDeltaError):
+        writer.save_manual_reading(reading, staff_id=STAFF_ID)
+    assert tuple(memory_conn.iterdump()) == before
+    save_usage = sqlite_repository.save_calculated_usage
+
+    def fail_after_downstream_update(update: CalculatedUsageUpdate) -> None:
+        save_usage(update)
+        if update.planned_reading_id == "following":
+            raise RuntimeError("連動先の後続再計算中の障害")
+
+    monkeypatch.setattr(sqlite_repository, "save_calculated_usage", fail_after_downstream_update)
+    with pytest.raises(RuntimeError, match="後続再計算中"):
+        writer.save_manual_reading(_manual("source", "105", 8), staff_id=STAFF_ID)
+    assert tuple(memory_conn.iterdump()) == before
+
+
+def test_linked_preview_checks_replacement_boundary(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    _create_meter(sqlite_repository, "new-meter")
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    request = ReplacementUpsertRequest(
+        replacement_event_id="replacement",
+        location_id=LOCATION_ID,
+        old_meter_id=METER_ID,
+        new_meter_id="new-meter",
+        replaced_at=_at(10),
+        client_updated_at=_at(10),
+        old_final_reading=None,
+        new_initial_reading=None,
+        updated_by="担当",
+        note=None,
+        definition_readings=(
+            ReplacementDefinitionReading(DEFINITION_ID, Decimal("200"), Decimal("0")),
+            ReplacementDefinitionReading("other-definition", Decimal("110"), Decimal("0")),
+        ),
+    )
+    with transaction(memory_conn):
+        sqlite_repository.upsert_replacement(request)
+        sqlite_repository.reflect_replacement(request)
+        writer.recalculate_after_replacement(request)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    preview = ReadingPreviewService(
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        sqlite_repository,
+        now_provider=lambda: _at(14),
+        link_repository=sqlite_repository,
+    )
+    reading = _manual("source", "120", 8)
+    assert not preview.preview_manual_reading(reading).can_save
+    before = tuple(memory_conn.iterdump())
+    with pytest.raises(NegativeUsageDeltaError):
+        writer.save_manual_reading(reading, staff_id=STAFF_ID)
+    assert tuple(memory_conn.iterdump()) == before
+    update = sqlite_repository.update_replacement_boundary_calculation
+
+    def fail_after_linked_boundary(change: ReplacementBoundaryCalculationUpdate) -> None:
+        update(change)
+        if change.measurement_definition_id == "other-definition":
+            raise RuntimeError("連動先の交換境界更新中の障害")
+
+    monkeypatch.setattr(
+        sqlite_repository, "update_replacement_boundary_calculation", fail_after_linked_boundary
+    )
+    with pytest.raises(RuntimeError, match="交換境界更新中"):
+        writer.save_manual_reading(_manual("source", "105", 8), staff_id=STAFF_ID)
+    assert tuple(memory_conn.iterdump()) == before
+
+
+def test_linked_sync_revives_and_does_not_copy_ignored_results(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    _, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    memory_conn.execute(
+        "UPDATE planned_readings SET task_state = 'auto_closed', "
+        "close_reason = 'cutoff_elapsed', closed_at = '2026-02-05 00:00:00' "
+        "WHERE planned_reading_id IN ('source', 'linked')"
+    )
+    submission = mobile_submission("source", "20")
+    assert sync.sync(sync_request(submission), confirmation_context()).accepted_reading_items == 1
+    assert memory_conn.execute(
+        "SELECT task_state FROM planned_readings WHERE planned_reading_id IN ('source', 'linked') "
+        "ORDER BY planned_reading_id"
+    ).fetchall() == [("completed",), ("completed",)]
+    assert (
+        len(sync.sync(sync_request(submission), confirmation_context()).ignored_reading_items) == 1
+    )
+    stale = submission.model_copy(
+        update={
+            "raw_reading": Decimal("21"),
+            "client_updated_at": submission.client_updated_at - timedelta(seconds=1),
+        }
+    )
+    assert len(sync.sync(sync_request(stale), confirmation_context()).ignored_reading_items) == 1
+    assert memory_conn.execute(
+        "SELECT raw_reading, arrival_sequence FROM reading_transactions "
+        "WHERE planned_reading_id = 'linked'"
+    ).fetchone() == ("20", 1)
+
+    skipped = submission.model_copy(
+        update={
+            "result_status": ResultStatus.SKIPPED,
+            "raw_reading": None,
+            "client_updated_at": submission.client_updated_at + timedelta(seconds=1),
+        }
+    )
+    assert sync.sync(sync_request(skipped), confirmation_context()).accepted_reading_items == 1
+    assert memory_conn.execute(
+        "SELECT result_status, raw_reading, usage_delta, linked_source_planned_reading_id "
+        "FROM reading_transactions WHERE planned_reading_id = 'linked'"
+    ).fetchone() == ("skipped", None, None, "source")
+
+
+def test_linked_write_respects_history_and_recalculates_after_release(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    for day, source_id in ((4, DEFINITION_ID), (6, None)):
+        sqlite_repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                "other-definition", date(2026, 2, day), source_id, STAFF_ID, "担当", None, _at(4)
+            )
+        )
+    for day in (3, 4, 6):
+        at = datetime(2026, 2, day, 8, tzinfo=UTC)
+        create_plan(sqlite_repository, f"source-{day}", at)
+        create_plan(
+            sqlite_repository, f"linked-{day}", at, measurement_definition_id="other-definition"
+        )
+        writer.save_manual_reading(
+            ManualReadingInput(
+                f"source-{day}", ResultStatus.MEASURED, _at(8), Decimal(day * 10), None
+            ),
+            staff_id=STAFF_ID,
+        )
+    writer.save_manual_reading(_manual("source-4", "41", 8), staff_id=STAFF_ID)
+    assert memory_conn.execute(
+        "SELECT planned_reading_id, raw_reading, linked_source_planned_reading_id "
+        "FROM reading_transactions WHERE planned_reading_id LIKE 'linked-%'"
+    ).fetchall() == [("linked-4", "41", "source-4")]
+
+
+@pytest.mark.parametrize("submitted_slot", ["source", "linked"])
+def test_linked_mobile_preview_and_commit_match(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    submitted_slot: str,
+) -> None:
+    _, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    importer = MobileReadingImportService(
+        sqlite_repository,
+        sync_service=sync,
+        transaction_factory=partial(transaction, memory_conn),
+        link_repository=sqlite_repository,
+    )
+    result = MobileReadingResult(
+        sheet_id=SHEET_ID, entries=(mobile_submission(submitted_slot, "20"),)
+    )
+    preview = importer.preview(result)
+    assert preview.can_commit
+    assert preview.effects.accepted_reading_ids == frozenset({"source", "linked"})
+    assert importer.commit(result, preview, staff_id=STAFF_ID).summary.confirmed == 1
+    assert memory_conn.execute(
+        "SELECT planned_reading_id, raw_reading, linked_source_planned_reading_id "
+        "FROM reading_transactions ORDER BY planned_reading_id"
+    ).fetchall() == [("linked", "20", "source"), ("source", "20", None)]
+
+
+@pytest.mark.parametrize("linked_value", ["20.0", "21"])
+def test_linked_mobile_multiple_entries_are_not_independently_applied(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    linked_value: str,
+) -> None:
+    _, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    create_plan(sqlite_repository, "source", _at(8))
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    importer = MobileReadingImportService(
+        sqlite_repository,
+        sync_service=sync,
+        transaction_factory=partial(transaction, memory_conn),
+        link_repository=sqlite_repository,
+    )
+    result = MobileReadingResult(
+        sheet_id=SHEET_ID,
+        entries=(mobile_submission("linked", linked_value), mobile_submission("source", "20")),
+    )
+    preview = importer.preview(result)
+    if linked_value == "21":
+        assert preview.summary.rejected == 2
+        assert not preview.can_commit
+        assert memory_conn.execute("SELECT COUNT(*) FROM reading_transactions").fetchone() == (0,)
+    else:
+        assert preview.summary.accepted == 1
+        assert preview.summary.duplicate == 1
+        assert importer.commit(result, preview, staff_id=STAFF_ID).summary.confirmed == 1
+        assert memory_conn.execute(
+            "SELECT raw_reading FROM reading_transactions ORDER BY planned_reading_id"
+        ).fetchall() == [("20",), ("20",)]
+
+
+def test_linked_mobile_forces_overwrite_of_newer_existing_result(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    writer, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    writer.save_manual_reading(_manual("linked", "50", 8), staff_id=STAFF_ID)
+    create_plan(sqlite_repository, "source", _at(8))
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    importer = MobileReadingImportService(
+        sqlite_repository,
+        sync_service=sync,
+        transaction_factory=partial(transaction, memory_conn),
+        link_repository=sqlite_repository,
+    )
+    result = MobileReadingResult(sheet_id=SHEET_ID, entries=(mobile_submission("source", "20"),))
+    preview = importer.preview(result)
+    assert preview.can_commit
+    importer.commit(result, preview, staff_id=STAFF_ID)
+    assert memory_conn.execute(
+        "SELECT raw_reading, arrival_sequence, linked_source_planned_reading_id "
+        "FROM reading_transactions WHERE planned_reading_id = 'linked'"
+    ).fetchone() == ("20", 2, "source")
+
+
+def test_linked_mobile_commit_rejects_changed_link_history(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    _, sync = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    create_plan(sqlite_repository, "source", _at(8))
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    importer = MobileReadingImportService(
+        sqlite_repository,
+        sync_service=sync,
+        transaction_factory=partial(transaction, memory_conn),
+        link_repository=sqlite_repository,
+    )
+    result = MobileReadingResult(sheet_id=SHEET_ID, entries=(mobile_submission("source", "20"),))
+    preview = importer.preview(result)
+    memory_conn.execute(
+        "UPDATE measurement_definition_links SET source_definition_id = NULL "
+        "WHERE linked_definition_id = 'other-definition'"
+    )
+    with pytest.raises(MobileReadingPreviewChangedError):
+        importer.commit(result, preview, staff_id=STAFF_ID)
+    assert memory_conn.execute("SELECT COUNT(*) FROM reading_transactions").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("linked_previous", [None, "100"])
+def test_backfill_copies_completed_source_or_rolls_back(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+    linked_previous: str | None,
+) -> None:
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    if linked_previous is not None:
+        previous_at = datetime(2026, 2, 3, 8, tzinfo=UTC)
+        create_plan(
+            sqlite_repository,
+            "linked-previous",
+            previous_at,
+            measurement_definition_id="other-definition",
+        )
+        writer.save_manual_reading(
+            ManualReadingInput(
+                "linked-previous",
+                ResultStatus.MEASURED,
+                previous_at,
+                Decimal(linked_previous),
+                None,
+            ),
+            staff_id=STAFF_ID,
+        )
+    create_plan(sqlite_repository, "source", _at(8))
+    writer.save_manual_reading(_manual("source", "90", 8), staff_id=STAFF_ID)
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    app = create_app_context(
+        memory_conn, clock=lambda: _at(14), timezone_provider=lambda: ZoneInfo("UTC")
+    )
+    before = tuple(memory_conn.iterdump())
+    if linked_previous is not None:
+        with pytest.raises(NegativeUsageDeltaError):
+            app.planned_reading_maintenance.refresh()
+        assert tuple(memory_conn.iterdump()) == before
+    else:
+        app.planned_reading_maintenance.refresh()
+        assert memory_conn.execute(
+            "SELECT r.raw_reading, r.linked_source_planned_reading_id "
+            "FROM planned_readings p JOIN reading_transactions r USING (planned_reading_id) "
+            "WHERE p.measurement_definition_id = 'other-definition' "
+            "AND p.business_date = '2026-02-04'"
+        ).fetchone() == ("90", "source")
+        before_repeat = tuple(memory_conn.iterdump())
+        app.planned_reading_maintenance.refresh()
+        assert tuple(memory_conn.iterdump()) == before_repeat
+
+
+def test_backfill_rejects_missing_source_and_rolls_back(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    memory_conn.execute(
+        "UPDATE measurement_definitions SET is_active = 0 WHERE measurement_definition_id = ?",
+        (DEFINITION_ID,),
+    )
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    app = create_app_context(
+        memory_conn, clock=lambda: _at(14), timezone_provider=lambda: ZoneInfo("UTC")
+    )
+    before = tuple(memory_conn.iterdump())
+    with pytest.raises(ValidationError, match="連動元の予定枠"):
+        app.planned_reading_maintenance.refresh()
+    assert tuple(memory_conn.iterdump()) == before
+
+
+def test_recomposition_reopened_linked_slot_copies_source(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    sqlite_repository = SQLiteRepository(
+        memory_conn, business_timezone_provider=lambda: ZoneInfo("UTC")
+    )
+    writer, _ = build_services(memory_conn, sqlite_repository, enable_links=True)
+    _create_other_definition(sqlite_repository)
+    create_plan(sqlite_repository, "source", _at(8))
+    writer.save_manual_reading(_manual("source", "90", 8), staff_id=STAFF_ID)
+    create_plan(sqlite_repository, "linked", _at(8), measurement_definition_id="other-definition")
+    memory_conn.execute(
+        "UPDATE planned_readings SET task_state = 'superseded', "
+        "close_reason = 'schedule_recomposed', closed_at = '2026-02-04 10:00:00' "
+        "WHERE planned_reading_id = 'linked'"
+    )
+    sqlite_repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "other-definition", date(2026, 2, 4), DEFINITION_ID, STAFF_ID, "担当", None, _at(4)
+        )
+    )
+    reconciler = ReadingLinkReconciler(sqlite_repository, write_reading=writer.upsert_reading)
+    recompose = LinkAwareRecomposition(sqlite_repository, sqlite_repository, reconciler)
+    with transaction(memory_conn):
+        recompose.recompose_future_planned_readings(
+            "other-definition", from_business_date=date(2026, 2, 4)
+        )
+    assert memory_conn.execute(
+        "SELECT p.task_state, r.raw_reading, r.linked_source_planned_reading_id "
+        "FROM planned_readings p JOIN reading_transactions r USING (planned_reading_id) "
+        "WHERE p.planned_reading_id = 'linked'"
+    ).fetchone() == ("completed", "90", "source")
 
 
 @pytest.mark.parametrize("case", ["insert", "duplicate", "stale", "tie"])

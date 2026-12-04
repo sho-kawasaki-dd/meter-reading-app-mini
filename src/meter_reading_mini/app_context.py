@@ -28,6 +28,7 @@ from meter_reading_mini.core.mobile_reading_sheet import MobileReadingSheetServi
 from meter_reading_mini.core.monthly_reading_dates import MonthlyReadingDateService
 from meter_reading_mini.core.planned_reading_maintenance import PlannedReadingMaintenanceService
 from meter_reading_mini.core.reading_history import ReadingHistoryService
+from meter_reading_mini.core.reading_link import LinkAwareRecomposition, ReadingLinkReconciler
 from meter_reading_mini.core.reading_overview import ReadingOverviewQueryService
 from meter_reading_mini.core.reading_preview import ReadingPreviewService
 from meter_reading_mini.core.reading_route_service import ReadingRouteService
@@ -150,6 +151,21 @@ def create_app_context(
     def business_date() -> date:
         return current_datetime().date()
 
+    reading_writer = ReadingWriteOrchestrationService(
+        repository,
+        repository,
+        repository,
+        planned_reading_repository=repository,
+        assignment_repository=repository,
+        boundary_repository=repository,
+        boundary_maintenance_repository=repository,
+        staff_repository=resolved_staff_repository,
+        transaction_factory=transaction_factory,
+        now_provider=clock,
+        link_repository=repository,
+    )
+    link_reconciler = ReadingLinkReconciler(repository, write_reading=reading_writer.upsert_reading)
+    link_recomposition = LinkAwareRecomposition(repository, repository, link_reconciler)
     cutoff_settings = CutoffSettingsService(repository, transaction_factory=transaction_factory)
     release_offsets = ReleaseOffsetSettingsService(
         repository,
@@ -161,7 +177,7 @@ def create_app_context(
     monthly_reading_dates = MonthlyReadingDateService(
         repository,
         resolved_staff_repository,
-        repository,
+        link_recomposition,
         transaction_factory=transaction_factory,
         current_business_date_provider=business_date,
         clock=clock,
@@ -170,6 +186,7 @@ def create_app_context(
         repository,
         release_date_calculator=release_offsets,
         scheduled_timezone_provider=resolved_timezone_provider,
+        link_reconciler=link_reconciler,
     )
     lifecycle = PlannedReadingLifecycleService(
         repository,
@@ -202,18 +219,6 @@ def create_app_context(
         now_provider=clock,
     )
     meter_master = MeterMasterService(repository, transaction_factory=transaction_factory)
-    reading_writer = ReadingWriteOrchestrationService(
-        repository,
-        repository,
-        repository,
-        planned_reading_repository=repository,
-        assignment_repository=repository,
-        boundary_repository=repository,
-        boundary_maintenance_repository=repository,
-        staff_repository=resolved_staff_repository,
-        transaction_factory=transaction_factory,
-        now_provider=clock,
-    )
     mobile_sync = MeterReadingSyncService(
         connection,
         repository,
@@ -223,6 +228,7 @@ def create_app_context(
         resolved_staff_repository,
         replacement_reflection_repository=repository,
         assignment_repository=repository,
+        link_repository=repository,
     )
     reading_preview = ReadingPreviewService(
         repository,
@@ -232,6 +238,7 @@ def create_app_context(
         repository,
         repository,
         now_provider=clock,
+        link_repository=repository,
     )
     meter_replacement = MeterReplacementService(
         repository,
@@ -305,10 +312,11 @@ def create_app_context(
             repository,
             sync_service=mobile_sync,
             transaction_factory=transaction_factory,
+            link_repository=repository,
         ),
         schedule_defaults=ScheduleSettingsService(
             repository,
-            recomposition_repository=repository,
+            recomposition_repository=link_recomposition,
             monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
@@ -317,7 +325,7 @@ def create_app_context(
         measurement_schedules=MeasurementDefinitionScheduleService(
             repository,
             schedule_defaults_repository=repository,
-            recomposition_repository=repository,
+            recomposition_repository=link_recomposition,
             monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
