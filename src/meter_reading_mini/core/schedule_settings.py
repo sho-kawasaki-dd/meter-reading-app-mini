@@ -465,6 +465,7 @@ class ScheduleSettingsService:
         monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
+        link_validation_callback: Callable[[], None] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._repository = repository
@@ -474,6 +475,7 @@ class ScheduleSettingsService:
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
         )
+        self._link_validation_callback = link_validation_callback
         self._clock = clock
 
     def get_schedule(
@@ -510,6 +512,8 @@ class ScheduleSettingsService:
                 serialize_schedule(schedule),
                 created_at=self._clock(),
             )
+            if self._link_validation_callback is not None:
+                self._link_validation_callback()
             _validate_every_two_month_overrides(
                 self._monthly_reading_date_repository,
                 self._current_business_date_provider(),
@@ -556,6 +560,7 @@ class MeasurementDefinitionScheduleService:
         monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
+        link_validation_callback: Callable[[], None] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._repository = repository
@@ -566,6 +571,7 @@ class MeasurementDefinitionScheduleService:
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
         )
+        self._link_validation_callback = link_validation_callback
         self._clock = clock
 
     def get_schedule(
@@ -623,6 +629,8 @@ class MeasurementDefinitionScheduleService:
                 effective_from_date=effective_date,
                 created_at=self._clock(),
             )
+            if self._link_validation_callback is not None:
+                self._link_validation_callback()
             _validate_every_two_month_overrides(
                 self._monthly_reading_date_repository,
                 self._current_business_date_provider(),
@@ -665,6 +673,8 @@ class MeasurementDefinitionScheduleService:
                 effective_from_date=effective_date,
                 created_at=self._clock(),
             )
+            if self._link_validation_callback is not None:
+                self._link_validation_callback()
             _validate_every_two_month_overrides(
                 self._monthly_reading_date_repository,
                 self._current_business_date_provider(),

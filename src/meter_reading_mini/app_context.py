@@ -15,6 +15,9 @@ from meter_reading_mini.core.assignment_calculation_settings import (
     AssignmentCalculationSettingsService,
 )
 from meter_reading_mini.core.errors import InvalidTimezoneError
+from meter_reading_mini.core.measurement_definition_link_service import (
+    MeasurementDefinitionLinkService,
+)
 from meter_reading_mini.core.measurement_definition_service import MeasurementDefinitionService
 from meter_reading_mini.core.meter_master_service import MeterMasterService
 from meter_reading_mini.core.meter_reading_sync import MeterReadingSyncService
@@ -110,6 +113,7 @@ class AppContext:
     assignment_calculation_settings: AssignmentCalculationSettingsService
     meter_master: MeterMasterService
     measurement_definitions: MeasurementDefinitionService
+    measurement_definition_links: MeasurementDefinitionLinkService
     aggregation_formulas: AggregationFormulaService
     aggregation_reports: AggregationReportService
     reading_history: ReadingHistoryService
@@ -188,6 +192,16 @@ def create_app_context(
         scheduled_timezone_provider=resolved_timezone_provider,
         link_reconciler=link_reconciler,
     )
+    measurement_definition_links = MeasurementDefinitionLinkService(
+        repository,
+        reading_writer,
+        staff_repository=resolved_staff_repository,
+        transaction_factory=transaction_factory,
+        current_business_date_provider=business_date,
+        timezone_provider=resolved_timezone_provider,
+        ensure_generated_through=generator.ensure_generated_through,
+        clock=clock,
+    )
     lifecycle = PlannedReadingLifecycleService(
         repository,
         current_datetime_provider=current_datetime,
@@ -217,6 +231,7 @@ def create_app_context(
         resolved_staff_repository,
         transaction_factory=transaction_factory,
         now_provider=clock,
+        measurement_definition_link_service=measurement_definition_links,
     )
     meter_master = MeterMasterService(repository, transaction_factory=transaction_factory)
     mobile_sync = MeterReadingSyncService(
@@ -254,6 +269,7 @@ def create_app_context(
         transaction_factory=transaction_factory,
         now_provider=clock,
         timezone_provider=resolved_timezone_provider,
+        measurement_definition_link_service=measurement_definition_links,
     )
     return AppContext(
         startup_preparation=startup,
@@ -269,7 +285,9 @@ def create_app_context(
             repository,
             reading_route_repository=repository,
             transaction_factory=transaction_factory,
+            measurement_definition_link_service=measurement_definition_links,
         ),
+        measurement_definition_links=measurement_definition_links,
         aggregation_formulas=AggregationFormulaService(
             repository,
             repository,
@@ -320,6 +338,7 @@ def create_app_context(
             monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
+            link_validation_callback=measurement_definition_links.validate_all_schedules,
             clock=clock,
         ),
         measurement_schedules=MeasurementDefinitionScheduleService(
@@ -329,6 +348,7 @@ def create_app_context(
             monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
+            link_validation_callback=measurement_definition_links.validate_all_schedules,
             clock=clock,
         ),
         monthly_reading_dates=monthly_reading_dates,

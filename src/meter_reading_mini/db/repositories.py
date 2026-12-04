@@ -3025,6 +3025,17 @@ class SQLiteRepository:
                 f"再計算対象の検針結果が見つかりません: {update.planned_reading_id}"
             )
 
+    def set_linked_source_planned_reading_id(
+        self, planned_reading_id: str, source_planned_reading_id: str
+    ) -> None:
+        cursor = self._execute(
+            "UPDATE reading_transactions SET linked_source_planned_reading_id = ? "
+            "WHERE planned_reading_id = ?",
+            (source_planned_reading_id, planned_reading_id),
+        )
+        if cursor.rowcount == 0:
+            raise ValidationError(f"連動元を記録する検針結果がありません: {planned_reading_id}")
+
     def get_reading_client_updated_at(self, planned_reading_id: str) -> datetime | None:
         row = self._conn.execute(
             "SELECT client_updated_at FROM reading_transactions WHERE planned_reading_id = ?",
