@@ -15,6 +15,7 @@ from meter_reading_mini.core.contract_models import (
     CalculationMethod,
     MeterReadingSubmission,
     MeterReadingSyncRequest,
+    ReadingCycle,
     ResultStatus,
 )
 from meter_reading_mini.core.errors import (
@@ -64,13 +65,17 @@ from meter_reading_mini.core.previous_reading import (
     describe_initial_previous_reading,
 )
 from meter_reading_mini.core.reading_comparison import serialize_structured_payload
-from meter_reading_mini.core.reading_link import resolve_source_planned_reading
+from meter_reading_mini.core.reading_link import (
+    list_linked_planned_readings,
+    resolve_source_planned_reading,
+)
 from meter_reading_mini.core.reading_write_orchestration import (
     CalculatedReading,
     TransactionFactory,
 )
 from meter_reading_mini.core.usage_delta_calculation import UsageDeltaCalculationService
 from meter_reading_mini.core.virtual_reading_history import (
+    VirtualLinkedReadingError,
     VirtualReadingHistory,
     VirtualReadingRejected,
     VirtualRecalculationError,
@@ -83,6 +88,7 @@ class MobileReadingDisposition(StrEnum):
     REVIVED = "revived"
     OVERWRITTEN = "overwritten"
     DUPLICATE = "duplicate"
+    LINKED_DUPLICATE = "linked_duplicate"
     STALE = "stale"
     REJECTED = "rejected"
 
@@ -98,6 +104,7 @@ class MobileReadingRejectCode(StrEnum):
     DOWNSTREAM_RECALCULATION = "downstream_recalculation"
     BOUNDARY_RECALCULATION = "boundary_recalculation"
     BUSINESS_RULE = "business_rule"
+    LINK_CONFLICT = "link_conflict"
 
 
 class MobileReadingWarningCode(StrEnum):
@@ -180,6 +187,8 @@ class MobileReadingRejectReason:
     raw_reading: Decimal | None = None
     last_reading: Decimal | None = None
     rollover_value: Decimal | None = None
+    linked_planned_reading_id: str | None = None
+    linked_measurement_definition_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +247,16 @@ class MobileReadingPreviewRow:
     final: MobileReadingFinalEstimate | None
     warnings: tuple[MobileReadingWarning, ...]
     write_target: MobileReadingImportTargetRecord | None = None
+    write_final: MobileReadingFinalEstimate | None = None
+    linked_rows: tuple[MobileReadingLinkedPreview, ...] = ()
+    display_linked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MobileReadingLinkedPreview:
+    target: MobileReadingImportTargetRecord
+    final: MobileReadingFinalEstimate
+    warnings: tuple[MobileReadingWarning, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +269,7 @@ class MobileReadingPreviewSummary:
     rejected: int
     recalculated_existing: int
     recalculated_boundaries: int
+    linked_copies: int = 0
 
     @property
     def accepted(self) -> int:
@@ -306,6 +326,7 @@ class MobileReadingCommitSummary:
     recalculated_existing: int
     recalculated_boundaries: int
     rejection_reasons: tuple[MobileReadingRejectionSummary, ...]
+    linked_copies: int = 0
 
     @property
     def message(self) -> str:
@@ -313,6 +334,8 @@ class MobileReadingCommitSummary:
             f"確定 {self.confirmed} 件、重複 {self.duplicate} 件、"
             f"古い入力 {self.stale} 件、拒否 {self.rejected} 件"
         )
+        if self.linked_copies:
+            summary += f"、連動の書き写し {self.linked_copies} 件"
         if self.rejection_reasons:
             reasons = "、".join(
                 f"{reason.message} {reason.count} 件" for reason in self.rejection_reasons
@@ -371,6 +394,7 @@ class MobileReadingImportService:
         conflicting_rows: set[int] = set()
         duplicate_rows: set[int] = set()
         link_errors: dict[int, DomainError] = {}
+        group_cycles: dict[int, tuple[ReadingCycle, ...]] = {}
         if self._link_repository is not None:
             groups: dict[str, list[int]] = {}
             for index, entry in enumerate(input_snapshot.entries):
@@ -379,6 +403,13 @@ class MobileReadingImportService:
                     continue
                 try:
                     source = resolve_source_planned_reading(repository, planned)
+                    related = [source, *list_linked_planned_readings(repository, source)]
+                    related_targets = repository.get_mobile_reading_import_targets(
+                        [item.planned_reading_id for item in related]
+                    )
+                    group_cycles[index] = tuple(
+                        target.reading_cycle for target in related_targets.values()
+                    )
                 except DomainError as exc:
                     link_errors[index] = exc
                     continue
@@ -420,11 +451,28 @@ class MobileReadingImportService:
                 if index in link_errors:
                     raise link_errors[index]
                 if index in conflicting_rows:
-                    raise ValidationError("主定義と連動定義で入力が異なります。")
+                    evaluated.append(
+                        _EvaluatedRow(
+                            entry,
+                            target,
+                            MobileReadingDisposition.REJECTED,
+                            MobileReadingRejectReason(
+                                MobileReadingRejectCode.LINK_CONFLICT, entry.planned_reading_id
+                            ),
+                            None,
+                            target,
+                        )
+                    )
+                    continue
                 if index in duplicate_rows:
                     evaluated.append(
                         _EvaluatedRow(
-                            entry, target, MobileReadingDisposition.DUPLICATE, None, None, target
+                            entry,
+                            target,
+                            MobileReadingDisposition.LINKED_DUPLICATE,
+                            None,
+                            None,
+                            target,
                         )
                     )
                     continue
@@ -474,6 +522,65 @@ class MobileReadingImportService:
         rows: list[MobileReadingPreviewRow] = []
         for row_number, item in enumerate(evaluated, start=1):
             final = _final_estimate(history, repository, item, accepted_ids)
+            write_final = None
+            if (
+                item.write_target is not None
+                and item.target is not None
+                and item.write_target.planned_reading_id != item.target.planned_reading_id
+            ):
+                write_item = replace(
+                    item,
+                    input=replace(
+                        item.input, planned_reading_id=item.write_target.planned_reading_id
+                    ),
+                    target=item.write_target,
+                )
+                write_final = _final_estimate(history, repository, write_item, accepted_ids)
+            linked_rows: list[MobileReadingLinkedPreview] = []
+            if (
+                self._link_repository is not None
+                and item.disposition
+                in {
+                    MobileReadingDisposition.NEW,
+                    MobileReadingDisposition.REVIVED,
+                    MobileReadingDisposition.OVERWRITTEN,
+                }
+                and item.write_target is not None
+            ):
+                source = repository.get_planned_reading(item.write_target.planned_reading_id)
+                if source is None:
+                    raise MissingPlannedReadingError(item.write_target.planned_reading_id)
+                for linked in list_linked_planned_readings(repository, source):
+                    linked_target = repository.get_mobile_reading_import_targets(
+                        [linked.planned_reading_id]
+                    ).get(linked.planned_reading_id)
+                    if linked_target is None:
+                        raise MissingPlannedReadingError(linked.planned_reading_id)
+                    linked_item = replace(
+                        item,
+                        input=replace(item.input, planned_reading_id=linked.planned_reading_id),
+                        target=linked_target,
+                    )
+                    linked_final = _final_estimate(history, repository, linked_item, accepted_ids)
+                    if linked_final is None:
+                        raise MissingPlannedReadingError(linked.planned_reading_id)
+                    linked_rows.append(
+                        MobileReadingLinkedPreview(
+                            linked_target,
+                            linked_final,
+                            tuple(
+                                warning
+                                for warning in _warnings(
+                                    input_snapshot, linked_target, linked_final
+                                )
+                                if warning.code
+                                in {
+                                    MobileReadingWarningCode.THRESHOLD_EXCEEDED,
+                                    MobileReadingWarningCode.ROLLOVER_APPLIED,
+                                }
+                            ),
+                        )
+                    )
             rows.append(
                 MobileReadingPreviewRow(
                     row_number=row_number,
@@ -483,8 +590,15 @@ class MobileReadingImportService:
                     reason=item.reason,
                     input_calculation=item.input_calculation,
                     final=final,
-                    warnings=_warnings(input_snapshot, item.target, final),
+                    warnings=_warnings(
+                        input_snapshot,
+                        item.target,
+                        final,
+                        linked_cycles=group_cycles.get(row_number - 1, ()),
+                    ),
                     write_target=item.write_target,
+                    write_final=write_final,
+                    linked_rows=tuple(linked_rows),
                 )
             )
         counts = {disposition: 0 for disposition in MobileReadingDisposition}
@@ -494,11 +608,15 @@ class MobileReadingImportService:
             new=counts[MobileReadingDisposition.NEW],
             revived=counts[MobileReadingDisposition.REVIVED],
             overwritten=counts[MobileReadingDisposition.OVERWRITTEN],
-            duplicate=counts[MobileReadingDisposition.DUPLICATE],
+            duplicate=(
+                counts[MobileReadingDisposition.DUPLICATE]
+                + counts[MobileReadingDisposition.LINKED_DUPLICATE]
+            ),
             stale=counts[MobileReadingDisposition.STALE],
             rejected=counts[MobileReadingDisposition.REJECTED],
             recalculated_existing=len(recalculated_ids),
             recalculated_boundaries=len(effects.boundary_updates),
+            linked_copies=sum(len(row.linked_rows) for row in rows),
         )
         return MobileReadingImportPreview(
             input=input_snapshot,
@@ -654,6 +772,7 @@ _REJECTION_MESSAGES = {
     MobileReadingRejectCode.DOWNSTREAM_RECALCULATION: "後続実測値の再計算に失敗しました",
     MobileReadingRejectCode.BOUNDARY_RECALCULATION: "交換境界の再計算に失敗しました",
     MobileReadingRejectCode.BUSINESS_RULE: "業務ルールにより確定できません",
+    MobileReadingRejectCode.LINK_CONFLICT: "主定義と連動定義で入力が異なります",
 }
 
 
@@ -661,6 +780,11 @@ def describe_mobile_reading_rejection(reason: MobileReadingRejectReason) -> str:
     message = _REJECTION_MESSAGES[reason.code]
     if reason.cause is not None:
         message += f"（原因: {_REJECTION_MESSAGES[reason.cause]}）"
+    if reason.linked_planned_reading_id is not None:
+        message += (
+            f"（連動定義: {reason.linked_measurement_definition_id} / "
+            f"予定枠: {reason.linked_planned_reading_id}）"
+        )
     return message
 
 
@@ -759,6 +883,7 @@ def _build_commit_result(
             rejected=summary.rejected,
             recalculated_existing=summary.recalculated_existing,
             recalculated_boundaries=summary.recalculated_boundaries,
+            linked_copies=summary.linked_copies,
             rejection_reasons=tuple(
                 MobileReadingRejectionSummary(code, _REJECTION_MESSAGES[code], count)
                 for code, count in reasons.items()
@@ -866,6 +991,9 @@ def _reject_code(error: DomainError) -> MobileReadingRejectCode:
 def _reject_reason(
     error: DomainError, planned_reading_id: str, target: MobileReadingImportTargetRecord | None
 ) -> MobileReadingRejectReason:
+    linked_error = error if isinstance(error, VirtualLinkedReadingError) else None
+    if linked_error is not None:
+        error = linked_error.original_error
     code = _reject_code(error)
     cause: MobileReadingRejectCode | None = None
     meter_id = target.meter_id if target is not None else None
@@ -904,6 +1032,12 @@ def _reject_reason(
             underlying_error.rollover_value
             if isinstance(underlying_error, NegativeUsageDeltaError)
             else None
+        ),
+        linked_planned_reading_id=(
+            linked_error.planned_reading_id if linked_error is not None else None
+        ),
+        linked_measurement_definition_id=(
+            linked_error.measurement_definition_id if linked_error is not None else None
         ),
     )
 
@@ -1039,6 +1173,8 @@ def _warnings(
     snapshot: MobileReadingInputSnapshot,
     target: MobileReadingImportTargetRecord | None,
     final: MobileReadingFinalEstimate | None,
+    *,
+    linked_cycles: tuple[ReadingCycle, ...] = (),
 ) -> tuple[MobileReadingWarning, ...]:
     if target is None:
         return ()
@@ -1064,7 +1200,9 @@ def _warnings(
             )
         cycles = sheet_filter.cycle_groups
         cycle = cycle_group_for(target.reading_cycle)
-        if cycles is not None and cycle not in cycles:
+        if cycles is not None and not any(
+            group in cycles for group in (cycle, *(cycle_group_for(item) for item in linked_cycles))
+        ):
             warnings.append(
                 MobileReadingWarning(MobileReadingWarningCode.CYCLE_GROUP_MISMATCH, cycles, cycle)
             )

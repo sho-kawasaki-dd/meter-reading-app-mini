@@ -15,6 +15,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import ResultSource
 from meter_reading_mini.core.mobile_reading_import import (
     MobileReadingDisposition,
     MobileReadingImportPreview,
+    MobileReadingLinkedPreview,
     MobileReadingPreviewRow,
     MobileReadingWarning,
     MobileReadingWarningCode,
@@ -50,6 +51,7 @@ _DISPOSITION_LABELS = {
     MobileReadingDisposition.REVIVED: "採用: 自動クローズからの復活",
     MobileReadingDisposition.OVERWRITTEN: "採用: 上書き",
     MobileReadingDisposition.DUPLICATE: "無視: 重複",
+    MobileReadingDisposition.LINKED_DUPLICATE: "無視: 重複（連動）",
     MobileReadingDisposition.STALE: "無視: 古い入力",
     MobileReadingDisposition.REJECTED: "拒否",
 }
@@ -145,7 +147,7 @@ def _warning_text(warning: MobileReadingWarning) -> str:
 def _row_values(
     row: MobileReadingPreviewRow, recalculated_existing_ids: frozenset[str], timezone: tzinfo
 ) -> tuple[str, ...]:
-    target = row.target
+    target = row.write_target if row.write_final is not None else row.target
     unit = target.unit if target is not None else ""
     existing = target.existing_result if target is not None else None
     if target is None:
@@ -173,7 +175,7 @@ def _row_values(
         unit,
         note=row.input.note,
     )
-    final = row.final
+    final = row.write_final if row.write_final is not None else row.final
     final_result = final.result if final is not None else None
     if final is None:
         final_text = "未算出"
@@ -182,6 +184,7 @@ def _row_values(
     else:
         if row.disposition in {
             MobileReadingDisposition.DUPLICATE,
+            MobileReadingDisposition.LINKED_DUPLICATE,
             MobileReadingDisposition.STALE,
             MobileReadingDisposition.REJECTED,
         }:
@@ -205,10 +208,14 @@ def _row_values(
             )
         )
     details: list[str] = []
+    if row.write_final is not None:
+        details.append(f"連動定義の入力 {row.input.planned_reading_id} を主定義へ置き換え")
     if row.reason is not None:
         details.append(describe_mobile_reading_rejection(row.reason))
     elif row.disposition is MobileReadingDisposition.DUPLICATE:
         details.append("保存済み結果と同一のため入力を適用しません")
+    elif row.disposition is MobileReadingDisposition.LINKED_DUPLICATE:
+        details.append("同じ主定義への入力と一致するため入力を適用しません")
     elif row.disposition is MobileReadingDisposition.STALE:
         details.append("保存済み結果より古いため入力を適用しません")
     details.extend(_warning_text(warning) for warning in row.warnings)
@@ -218,7 +225,9 @@ def _row_values(
             + describe_mobile_reading_rejection(final.calculation_error)
         )
     return (
-        row.input.planned_reading_id,
+        target.planned_reading_id
+        if (row.display_linked or row.write_final is not None) and target is not None
+        else row.input.planned_reading_id,
         target.location_name if target is not None else "不明",
         target.display_name if target is not None else "不明",
         target.business_date.isoformat() if target is not None else "不明",
@@ -226,7 +235,7 @@ def _row_values(
         if target is not None
         else "不明",
         TASK_STATE_LABELS[target.task_state] if target is not None else "不明",
-        _DISPOSITION_LABELS[row.disposition],
+        "連動" if row.display_linked else _DISPOSITION_LABELS[row.disposition],
         existing_text,
         input_text,
         _previous_text(calculation.previous if calculation is not None else None, timezone),
@@ -238,11 +247,15 @@ def _row_values(
 
 def preview_summary_text(preview: MobileReadingImportPreview) -> str:
     summary = preview.summary
-    warning_count = sum(bool(row.warnings) for row in preview.rows)
+    warning_count = sum(
+        bool(row.warnings) + sum(bool(linked.warnings) for linked in row.linked_rows)
+        for row in preview.rows
+    )
     return (
         f"採用 {summary.accepted} 件（新規 {summary.new}、復活 {summary.revived}、"
         f"上書き {summary.overwritten}） / "
         f"重複 {summary.duplicate}、古い入力 {summary.stale}、拒否 {summary.rejected} 件\n"
+        f"連動の書き写し {summary.linked_copies} 件 / "
         f"警告あり {warning_count} 行 / 間接再計算: 後続実測 {summary.recalculated_existing} 件、"
         f"交換境界 {summary.recalculated_boundaries} 件"
     )
@@ -278,7 +291,11 @@ class MobileReadingPreviewTableModel(QAbstractTableModel):
         else:
             if timezone is None:
                 raise ValueError("プレビューの表示には業務タイムゾーンが必要です。")
-            readings = preview.rows
+            readings = tuple(
+                item
+                for row in preview.rows
+                for item in (row, *(_linked_display_row(row, linked) for linked in row.linked_rows))
+            )
             recalculated = preview.effects.recalculated_existing_ids
             rows = tuple(_row_values(row, recalculated, timezone) for row in readings)
         self.beginResetModel()
@@ -321,6 +338,7 @@ class MobileReadingPreviewTableModel(QAbstractTableModel):
                 return QBrush(QColor("#ffe1e1"))
             if row.disposition in {
                 MobileReadingDisposition.DUPLICATE,
+                MobileReadingDisposition.LINKED_DUPLICATE,
                 MobileReadingDisposition.STALE,
             }:
                 return QBrush(QColor("#e4e4e4"))
@@ -328,3 +346,19 @@ class MobileReadingPreviewTableModel(QAbstractTableModel):
                 return QBrush(QColor("#fff1a8"))
             return QBrush(QColor("#e2f2e5"))
         return None
+
+
+def _linked_display_row(
+    source: MobileReadingPreviewRow, linked: MobileReadingLinkedPreview
+) -> MobileReadingPreviewRow:
+    return MobileReadingPreviewRow(
+        row_number=source.row_number,
+        input=source.input,
+        target=linked.target,
+        disposition=source.disposition,
+        reason=None,
+        input_calculation=None,
+        final=linked.final,
+        warnings=linked.warnings,
+        display_linked=True,
+    )

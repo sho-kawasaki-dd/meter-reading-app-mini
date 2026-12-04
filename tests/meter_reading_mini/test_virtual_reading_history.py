@@ -51,6 +51,7 @@ from meter_reading_mini.core.mobile_reading_import import (
     MobileReadingDisposition,
     MobileReadingImportService,
     MobileReadingPreviewChangedError,
+    MobileReadingRejectCode,
 )
 from meter_reading_mini.core.reading_link import (
     LinkAwareRecomposition,
@@ -439,6 +440,10 @@ def test_linked_first_reading_uses_linked_assignment_initial(
         )
         preview = importer.preview(result)
         assert preview.can_commit
+        assert preview.summary.linked_copies == 1
+        assert preview.rows[0].linked_rows[0].target.planned_reading_id == "linked"
+        assert preview.rows[0].linked_rows[0].final.result is not None
+        assert preview.rows[0].linked_rows[0].final.result.raw_reading == Decimal("20")
         importer.commit(result, preview, staff_id=STAFF_ID)
     assert memory_conn.execute(
         "SELECT last_reading, usage_delta FROM reading_transactions "
@@ -527,6 +532,31 @@ def test_linked_mobile_rejects_different_notes(
     before = tuple(memory_conn.iterdump())
     preview = _importer(memory_conn, sqlite_repository, sync).preview(result)
     assert preview.summary.rejected == 2 and not preview.can_commit
+    assert tuple(memory_conn.iterdump()) == before
+
+
+def test_linked_assignment_review_rejects_source_with_linked_cause(
+    memory_conn: sqlite3.Connection,
+    sqlite_repository: SQLiteRepository,
+) -> None:
+    _, sync = _linked_pair(memory_conn, sqlite_repository)
+    memory_conn.execute(
+        "INSERT INTO assignment_review_flags "
+        "(measurement_definition_id, meter_id, assignment_effective_from, reason, created_at) "
+        "SELECT measurement_definition_id, meter_id, effective_from, '要確認', ? "
+        "FROM meter_assignments WHERE measurement_definition_id = ?",
+        ("2026-02-04 00:00:00", "other-definition"),
+    )
+    before = tuple(memory_conn.iterdump())
+    preview = _importer(memory_conn, sqlite_repository, sync).preview(
+        MobileReadingResult(sheet_id=SHEET_ID, entries=(mobile_submission("source", "20"),))
+    )
+    reason = preview.rows[0].reason
+    assert reason is not None
+    assert reason.code is MobileReadingRejectCode.ASSIGNMENT_NEEDS_REVIEW
+    assert reason.linked_measurement_definition_id == "other-definition"
+    assert reason.linked_planned_reading_id == "linked"
+    assert not preview.can_commit
     assert tuple(memory_conn.iterdump()) == before
 
 
@@ -1077,6 +1107,15 @@ def test_linked_preview_checks_downstream_recalculation(
     with pytest.raises(NegativeUsageDeltaError):
         writer.save_manual_reading(reading, staff_id=STAFF_ID)
     assert tuple(memory_conn.iterdump()) == before
+    rejected = _importer(memory_conn, sqlite_repository, sync).preview(
+        MobileReadingResult(sheet_id=SHEET_ID, entries=(mobile_submission("source", "120"),))
+    )
+    reason = rejected.rows[0].reason
+    assert reason is not None
+    assert reason.linked_planned_reading_id == "linked"
+    assert reason.linked_measurement_definition_id == "other-definition"
+    assert reason.cause is MobileReadingRejectCode.NEGATIVE_USAGE
+    assert not rejected.can_commit
     save_usage = sqlite_repository.save_calculated_usage
 
     def fail_after_downstream_update(update: CalculatedUsageUpdate) -> None:
@@ -1331,12 +1370,16 @@ def test_linked_mobile_multiple_entries_are_not_independently_applied(
     preview = importer.preview(result)
     if linked_value == "21":
         assert preview.summary.rejected == 2
+        assert all(
+            row.reason is not None and row.reason.code is MobileReadingRejectCode.LINK_CONFLICT
+            for row in preview.rows
+        )
         assert not preview.can_commit
         assert memory_conn.execute("SELECT COUNT(*) FROM reading_transactions").fetchone() == (0,)
     else:
         assert preview.summary.accepted == 1
         assert preview.summary.duplicate == 1
-        assert preview.rows[0].disposition is MobileReadingDisposition.DUPLICATE
+        assert preview.rows[0].disposition is MobileReadingDisposition.LINKED_DUPLICATE
         assert preview.rows[1].disposition is MobileReadingDisposition.NEW
         assert importer.commit(result, preview, staff_id=STAFF_ID).summary.confirmed == 1
         assert memory_conn.execute(

@@ -10,6 +10,21 @@
   --ok: #047857;
 }
 
+.card-linked {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background: #eaf2ff;
+  color: #1d4ed8;
+}
+
+.linked-usage {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-left: 3px solid #93c5fd;
+  background: #f0f7ff;
+}
+
 * {
   box-sizing: border-box;
 }
