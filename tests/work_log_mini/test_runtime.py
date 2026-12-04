@@ -36,6 +36,8 @@ from building_manager_mini.startup import (
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
     MeterPublicCatalog,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
 )
 from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.service import WorkLogService
@@ -122,6 +124,9 @@ def test_runtime_injects_read_only_meter_reader_for_configured_database(
 
         def list_catalog(self) -> MeterPublicCatalog:
             return MeterPublicCatalog((), ())
+
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            raise NotImplementedError
 
     def create_meter_reader(
         path: Path, timezone: ZoneInfo, clock: Callable[[], datetime]

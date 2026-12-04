@@ -22,8 +22,10 @@ from work_log_mini.core.content_hash import (
     calculate_meter_comparison_hash,
     is_content_hash,
 )
+from work_log_mini.core.meter_values import validate_meter_value
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
+from work_log_mini.db.repositories import list_meter_content
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -229,6 +231,7 @@ def _validate_meter_tables(connection: sqlite3.Connection) -> None:
             raise ValueError(f"検針データの期間が不正です: {item_id}")
         _parse_utc(row[14], "検針データの取得日時")
         value = _parse_canonical_meter_value(row[15], item_id)
+        validate_meter_value(value, str(row[3]))
         if not isinstance(row[16], str) or _METER_HASH.fullmatch(row[16]) is None:
             raise ValueError(f"検針データの比較用ハッシュが不正です: {item_id}")
         items.add(item_id)
@@ -512,7 +515,10 @@ def _journal_content(
         incidents.append(
             build_incident_content(str(row[1]), str(row[2]), str(row[3]), staff, submitted_photos)
         )
-    return build_journal_content(business_date.isoformat(), fields, incidents)
+    meter_items = (
+        list_meter_content(connection, journal_id) if _read_schema_version(connection) >= 2 else ()
+    )
+    return build_journal_content(business_date.isoformat(), fields, incidents, meter_items)
 
 
 def validate_against_common(

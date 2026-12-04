@@ -7,6 +7,9 @@ from typing import Protocol
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
     MeterPublicCatalog,
+    MeterPublicReadRequest,
+    MeterPublicReadResponse,
+    MeterPublicValue,
 )
 
 
@@ -130,6 +133,45 @@ class MeterCatalogReader(Protocol):
     def describe(self) -> MeterPublicApiDescription: ...
 
     def list_catalog(self) -> MeterPublicCatalog: ...
+
+    def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MeterImportPreviewItem:
+    item: ClientMeterItemRecord
+    description: MeterPublicApiDescription | None
+    purpose: str | None
+    value: MeterPublicValue | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterSource:
+    measurement_definition_id: str
+    formula_effective_from_date: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterItemRecord:
+    journal_meter_item_id: str
+    client_meter_item_id: str
+    display_order: int
+    label: str
+    value_kind: str
+    target_type: str
+    target_id: str
+    purpose: str
+    show_on_reading_days_only: bool
+    source_series_id: str
+    source_schema_version: int
+    source_api_version: int
+    period_start_date: str
+    period_end_date: str
+    retrieved_at: str
+    value_json: str
+    comparison_hash: str
+    sources: tuple[JournalMeterSource, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +330,21 @@ class MeterSettingsService(Protocol):
 
 
 class WorkLogPageService(Protocol):
+    def preview_meter_import(self, journal_id: str) -> tuple[MeterImportPreviewItem, ...]: ...
+
+    def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
+
+    def merge_meter_import(
+        self,
+        journal_id: str,
+        current: list[JournalMeterItemRecord],
+        selected: tuple[MeterImportPreviewItem, ...],
+    ) -> list[JournalMeterItemRecord]: ...
+
+    def format_meter_item(self, value_json: str, value_kind: str) -> str: ...
+
+    def format_meter_preview(self, preview: MeterImportPreviewItem) -> str: ...
+
     def search_journals(self, query: JournalSearchQuery) -> list[JournalSearchHit]: ...
 
     def get_max_photo_count(self) -> int: ...
@@ -371,6 +428,7 @@ class WorkLogPageService(Protocol):
         journal_id: str,
         fields: list[JournalFieldInput],
         staff_id: str,
+        meter_items: list[JournalMeterItemRecord] | None = None,
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

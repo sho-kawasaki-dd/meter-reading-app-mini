@@ -28,10 +28,12 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterItemRecord,
     JournalRecord,
     JournalSearchHit,
     JournalSearchMatch,
     JournalSearchQuery,
+    MeterImportPreviewItem,
     ProcessedPhoto,
     StaffRecord,
     TemplateFieldRecord,
@@ -75,6 +77,32 @@ class Service:
             "担当",
             (JournalFieldRecord("field", "作業内容", "text", 0, "点検", None),),
         )
+        self.meter_items: list[JournalMeterItemRecord] = []
+
+    def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
+        del journal_id
+        return list(self.meter_items)
+
+    def preview_meter_import(self, journal_id: str) -> tuple[MeterImportPreviewItem, ...]:
+        del journal_id
+        return ()
+
+    def merge_meter_import(
+        self,
+        journal_id: str,
+        current: list[JournalMeterItemRecord],
+        selected: tuple[MeterImportPreviewItem, ...],
+    ) -> list[JournalMeterItemRecord]:
+        del journal_id, selected
+        return list(current)
+
+    def format_meter_item(self, value_json: str, value_kind: str) -> str:
+        del value_json, value_kind
+        return "検針値"
+
+    def format_meter_preview(self, preview: MeterImportPreviewItem) -> str:
+        del preview
+        return "検針値"
 
     def get_max_photo_count(self) -> int:
         return self.max_photo_count
@@ -351,10 +379,16 @@ class Service:
         )
 
     def save_journal(
-        self, journal_id: str, fields: list[JournalFieldInput], staff_id: str
+        self,
+        journal_id: str,
+        fields: list[JournalFieldInput],
+        staff_id: str,
+        meter_items: list[JournalMeterItemRecord] | None = None,
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
+        if meter_items is not None:
+            self.meter_items = list(meter_items)
         self.journal = JournalRecord(
             self.journal.journal_id,
             self.journal.client_id,

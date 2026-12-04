@@ -254,6 +254,7 @@ src/work_log_mini/core/content_hash.py
 src/work_log_mini/core/contracts.py
 src/work_log_mini/core/errors.py
 src/work_log_mini/core/journal_search.py
+src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
 src/work_log_mini/db/__init__.py

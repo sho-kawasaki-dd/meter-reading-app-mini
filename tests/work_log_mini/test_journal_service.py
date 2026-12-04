@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime
@@ -8,11 +10,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from PIL import Image
 
 from building_manager_mini.core.settings_contracts import Client, Staff
 from building_manager_mini.db.migrations import open_database as open_common_database
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
-from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.core.content_hash import calculate_content_hash, calculate_meter_comparison_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
     IncidentInput,
@@ -208,6 +211,137 @@ def test_journal_versions_change_only_when_content_hash_changes(tmp_path: Path) 
         ).fetchall() == [(1, "担当"), (2, "改名後")]
         assert no_change.updated_by_name == "改名後"
         validate_database(tmp_path / "work_log.db")
+    finally:
+        connection.close()
+
+
+def test_journal_and_incident_changes_preserve_meter_content_hash(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        common_path = tmp_path / "common.db"
+        with closing(open_common_database(common_path)) as common_connection:
+            repository = SQLiteSettingsRepository(common_connection)
+            with transaction(common_connection):
+                repository.insert_client(Client(CLIENT_ID, "建物", 0, True))
+                repository.insert_staff(Staff(STAFF_ID, "担当", True, "staff@example.com"))
+        service.replace_template_fields(CLIENT_ID, _template())
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        value = {
+            "status": "確定",
+            "value": "12",
+            "unit": "m3",
+            "decimal_places": 2,
+            "missing_reasons": [],
+            "warnings": [],
+            "occurrence_date": None,
+            "occurrence_at": None,
+            "excluded_day_count": 0,
+            "day_readings": [],
+        }
+        sources = [{"measurement_definition_id": "definition", "formula_effective_from_date": None}]
+        connection.execute(
+            "INSERT INTO journal_meter_items VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "meter-item",
+                journal.journal_id,
+                "setting",
+                0,
+                "水道",
+                "daily_usage",
+                "definition",
+                "definition",
+                "operational",
+                0,
+                "meter-reading",
+                "series",
+                8,
+                1,
+                "2026-04-01",
+                "2026-04-02",
+                "2026-04-01 01:00:00",
+                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                calculate_meter_comparison_hash(value, sources),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_meter_item_sources VALUES (?, ?, ?, ?)",
+            ("source", "meter-item", "definition", None),
+        )
+        content = _journal_content(
+            connection, journal.journal_id, journal.business_date, ZoneInfo("Asia/Tokyo")
+        )
+        digest = calculate_content_hash(content)
+        connection.execute("UPDATE journals SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
+        inputs = [JournalFieldInput(field.field_id, None, None) for field in journal.fields]
+        assert service.save_journal(journal.journal_id, inputs, STAFF_ID).revision == 1
+
+        inputs[1] = JournalFieldInput("text-field", "点検", None)
+        saved = service.save_journal(journal.journal_id, inputs, STAFF_ID)
+        assert saved.revision == 2
+        incident = service.create_incident(
+            CLIENT_ID,
+            _incident(datetime(2026, 4, 1, 10), datetime(2026, 4, 1, 11)),
+            STAFF_ID,
+        )
+
+        def verify(revision: int) -> None:
+            updated = service.get_journal(CLIENT_ID, journal.business_date)
+            assert updated is not None and updated.revision == revision
+            content = _journal_content(
+                connection, journal.journal_id, journal.business_date, ZoneInfo("Asia/Tokyo")
+            )
+            assert content["meter_items"]
+            assert updated.content_hash == calculate_content_hash(content)
+            validate_against_common(tmp_path / "work_log.db", common_path)
+
+        verify(3)
+        incident = service.update_incident(
+            incident.incident_id,
+            _incident(incident.starts_at, incident.ends_at, content="変更"),
+            STAFF_ID,
+        )
+        verify(4)
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (12, 8), "blue").save(image_bytes, format="JPEG")
+        photo_data = image_bytes.getvalue()
+        incident = service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                content="変更",
+                photos=(
+                    _photo_input(
+                        None, photo_data, 0, description="写真", include_in_submission=True
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        verify(5)
+        service.update_incident(
+            incident.incident_id,
+            _incident(
+                incident.starts_at,
+                incident.ends_at,
+                content="変更",
+                photos=(
+                    _photo_input(
+                        incident.photos[0].photo_id,
+                        photo_data,
+                        0,
+                        description="写真変更",
+                        include_in_submission=True,
+                    ),
+                ),
+            ),
+            STAFF_ID,
+        )
+        verify(6)
+        service.delete_incident(incident.incident_id, STAFF_ID)
+        verify(7)
     finally:
         connection.close()
 

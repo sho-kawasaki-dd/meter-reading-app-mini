@@ -289,6 +289,7 @@ class MeterPublicUsedFormulaVersion:
 
     formula_id: str
     effective_from_date: date
+    measurement_definition_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,3 +322,4 @@ class MeterPublicReadResponse:
 
     description: MeterPublicApiDescription
     values: tuple[MeterPublicValue, ...]
+    catalog: MeterPublicCatalog

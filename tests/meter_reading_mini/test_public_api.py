@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, date, datetime
@@ -39,7 +40,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
 from meter_reading_mini.db.connection import connect, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, migrate_schema
 from meter_reading_mini.db.repositories import SQLiteRepository
-from meter_reading_mini.public_api import create_reader
+from meter_reading_mini.public_api import create_reader, value_reader
 from meter_reading_mini.public_api.contracts import (
     METER_PUBLIC_API_VERSION,
     MeterPublicApiError,
@@ -53,11 +54,13 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicReplacementRole,
     MeterPublicTargetType,
     MeterPublicUsedFormulaVersion,
+    MeterPublicValue,
     MeterPublicValueKind,
     MeterPublicValueStatus,
     MeterPublicWarning,
     MeterPublicWarningCode,
 )
+from work_log_mini.core.meter_values import serialize_meter_value, validate_meter_value
 
 from .reading_service_helpers import (
     DEFINITION_ID,
@@ -68,6 +71,11 @@ from .reading_service_helpers import (
 
 _SOURCE_SERIES_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 _UPDATED_SOURCE_SERIES_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+
+def _validate_work_log_snapshot(value: MeterPublicValue) -> None:
+    value_json, _, _ = serialize_meter_value(value)
+    validate_meter_value(json.loads(value_json), value.value_kind.value)
 
 
 def _create_current_database(path: Path) -> sqlite3.Connection:
@@ -160,6 +168,31 @@ def test_describe_uses_current_database_without_modifying_it(tmp_path: Path) -> 
         assert path.read_bytes() == before
     finally:
         writer.close()
+
+
+def test_read_values_catalog_uses_the_same_wal_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "meter-reading.db"
+    with closing(_create_current_database(path)) as writer:
+        _create_weekly_definition(SQLiteRepository(writer), writer)
+        read_catalog = value_reader.read_catalog
+
+        def change_before_catalog(connection: sqlite3.Connection):
+            writer.execute(
+                "UPDATE measurement_definitions SET display_name = ? "
+                "WHERE measurement_definition_id = ?",
+                ("変更後", "weekly-definition"),
+            )
+            return read_catalog(connection)
+
+        monkeypatch.setattr(value_reader, "read_catalog", change_before_catalog)
+        response = _reader(path).read_values(MeterPublicReadRequest(date(2026, 2, 1), ()))
+        assert response.catalog.definitions[0].display_name == "週次測定"
+        assert writer.execute(
+            "SELECT display_name FROM measurement_definitions WHERE measurement_definition_id = ?",
+            ("weekly-definition",),
+        ).fetchone() == ("変更後",)
 
 
 def test_missing_database_is_reported_without_creating_a_file(tmp_path: Path) -> None:
@@ -372,6 +405,7 @@ def test_read_values_preserves_zero_usage(
     assert value.status is MeterPublicValueStatus.CONFIRMED
     assert value.value == Decimal("0")
     assert value.missing_reasons == ()
+    _validate_work_log_snapshot(value)
 
 
 def test_read_values_keeps_decimal_precision_across_rollover(
@@ -579,6 +613,7 @@ def test_period_total_includes_exchange_usage_with_or_without_new_initial_value(
 
     assert value.value == expected_total
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    _validate_work_log_snapshot(value)
 
 
 @pytest.mark.parametrize(
@@ -716,6 +751,7 @@ def test_daily_period_extreme_excludes_unmeasured_and_uncreated_days(
     assert value.occurrence_date == expected_date
     assert value.excluded_day_count == 2
     assert value.status is MeterPublicValueStatus.REFERENCE_WITH_MISSING
+    _validate_work_log_snapshot(value)
 
 
 def test_daily_period_extreme_counts_uncreated_days_after_generation_started(
@@ -1168,6 +1204,7 @@ def test_day_readings_preserves_power_factor_display_string(
 
     assert value.day_readings[0].value == "95.5%（遅れ）"
     assert value.status is MeterPublicValueStatus.CONFIRMED
+    _validate_work_log_snapshot(value)
 
     with pytest.raises(MeterPublicApiError) as error:
         _reader(tmp_path / "meter-reading.db").read_values(
@@ -1418,6 +1455,108 @@ def test_read_values_warns_for_open_slots_after_but_not_before_cutoff(
     assert configured_at_cutoff.warnings == (
         MeterPublicWarning(MeterPublicWarningCode.STARTUP_PROCESS_NOT_RUN, 1),
     )
+
+
+def test_weekly_values_are_imported_and_saved_through_public_api(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from work_log_mini.core.contracts import ClientMeterItemRecord, ClientRecord, StaffRecord
+    from work_log_mini.core.service import WorkLogService
+    from work_log_mini.db.connection import connect as connect_work_log
+    from work_log_mini.db.integrity import validate_database
+    from work_log_mini.db.migrations import create_database
+    from work_log_mini.db.repositories import SQLiteJournalRepository
+
+    class Common:
+        def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]:
+            return [ClientRecord("client", "建物", 0, True)]
+
+        def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+            return [StaffRecord("staff", "担当", True)]
+
+        def get_timezone(self) -> str:
+            return "Asia/Tokyo"
+
+    connection, repository = file_database_repository
+    _insert_series_id(connection)
+    _create_weekly_definition(repository, connection)
+    writer, _ = build_services(connection, repository)
+    scheduled_at = datetime(2026, 2, 1, 23, tzinfo=UTC)
+    repository.create_planned_reading_if_missing(
+        PlannedReadingCreateRequest(
+            planned_reading_id="weekly-reading",
+            measurement_definition_id="weekly-definition",
+            meter_id="weekly-meter",
+            location_id="weekly-location",
+            business_date=date(2026, 2, 2),
+            release_date=date(2026, 2, 2),
+            reading_session=ReadingSession.SESSION_0800,
+            scheduled_at=scheduled_at,
+        )
+    )
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "weekly-reading", ResultStatus.MEASURED, scheduled_at, Decimal("123.45"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+    before = tuple(connection.iterdump())
+
+    def clock() -> datetime:
+        return datetime(2026, 2, 4, tzinfo=UTC)
+
+    monkeypatch.setattr("work_log_mini.core.service.utc_now", clock)
+    path = tmp_path / "work-log.db"
+    create_database(path)
+    with closing(connect_work_log(path)) as work_connection:
+        work_repository = SQLiteJournalRepository(work_connection)
+        service = WorkLogService(
+            Common(),
+            work_repository,
+            meter_reader_factory=lambda timezone: create_reader(
+                tmp_path / "meter-reading.db", timezone, clock
+            ),
+            meter_settings_repository=work_repository,
+        )
+        item = ClientMeterItemRecord(
+            "item",
+            "client",
+            _SOURCE_SERIES_ID,
+            "definition",
+            "weekly-definition",
+            "day_readings",
+            True,
+            "週次検針",
+            0,
+        )
+        service.save_client_meter_settings(
+            "client", _SOURCE_SERIES_ID, ["weekly-definition"], [item]
+        )
+        hashes: list[str] = []
+        for business_date, expected_status in (
+            (date(2026, 2, 2), "確定"),
+            (date(2026, 2, 3), "検針日以外"),
+        ):
+            journal = service.create_journal("client", business_date, "staff")
+            changes = work_connection.total_changes
+            preview = service.preview_meter_import(journal.journal_id)
+            assert work_connection.total_changes == changes
+            assert preview[0].error is None and preview[0].value is not None
+            assert preview[0].value.status.value == expected_status
+            if expected_status == "確定":
+                assert preview[0].value.day_readings[0].value == Decimal("123.45")
+            staged = service.merge_meter_import(journal.journal_id, [], preview)
+            assert work_repository.list_journal_meter_items(journal.journal_id) == []
+            saved = service.save_journal(journal.journal_id, [], "staff", staged)
+            assert saved.revision == 2 and saved.content_hash != journal.content_hash
+            hashes.append(saved.content_hash)
+            stored = work_repository.list_journal_meter_items(journal.journal_id)
+            assert json.loads(stored[0].value_json)["status"] == expected_status
+        assert hashes[0] != hashes[1]
+    validate_database(path)
+    assert tuple(connection.iterdump()) == before
 
 
 def test_show_only_reading_day_filter_and_daily_compatibility(
@@ -1855,8 +1994,8 @@ def test_formula_value_exposes_each_version_applied_during_month(
     )
 
     assert value.used_formula_versions == (
-        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 1, 15)),
-        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 2, 4)),
+        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 1, 15), (DEFINITION_ID,)),
+        MeterPublicUsedFormulaVersion(formula.formula_id, date(2026, 2, 4), ("second-definition",)),
     )
     assert value.used_measurement_definition_ids == (
         "second-definition",

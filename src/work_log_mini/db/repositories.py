@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date
+from uuid import uuid4
 
 from work_log_mini.core.content_hash import build_incident_content
 from work_log_mini.core.contracts import (
@@ -15,6 +17,8 @@ from work_log_mini.core.contracts import (
     IncidentStaffRecord,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterItemRecord,
+    JournalMeterSource,
     JournalRecord,
     JournalSearchIncidentPhoto,
     JournalSearchIncidentRecord,
@@ -27,6 +31,28 @@ from work_log_mini.core.errors import WorkLogError
 from work_log_mini.db.connection import transaction
 
 
+def list_meter_content(connection: sqlite3.Connection, journal_id: str) -> list[dict[str, object]]:
+    return [
+        {
+            "display_order": int(row[0]),
+            "label": str(row[1]),
+            "value_kind": str(row[2]),
+            "target_type": str(row[3]),
+            "purpose": str(row[4]),
+            "period_start_date": str(row[5]),
+            "period_end_date": str(row[6]),
+            "show_on_reading_days_only": bool(row[7]),
+            "value": json.loads(str(row[8])),
+        }
+        for row in connection.execute(
+            "SELECT display_order, label, value_kind, target_type, purpose, "
+            "period_start_date, period_end_date, show_on_reading_days_only, value_json "
+            "FROM journal_meter_items WHERE journal_id = ? ORDER BY display_order",
+            (journal_id,),
+        )
+    ]
+
+
 class SQLiteJournalRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -35,6 +61,132 @@ class SQLiteJournalRepository:
     def transaction(self) -> Generator[None]:
         with transaction(self._connection):
             yield
+
+    def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
+        return list_meter_content(self._connection, journal_id)
+
+    def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
+        rows = self._connection.execute(
+            "SELECT journal_meter_item_id, client_meter_item_id, display_order, label, value_kind, "
+            "target_type, target_id, purpose, show_on_reading_days_only, source_series_id, "
+            "source_schema_version, source_api_version, period_start_date, period_end_date, "
+            "retrieved_at, value_json, comparison_hash FROM journal_meter_items "
+            "WHERE journal_id = ? ORDER BY display_order",
+            (journal_id,),
+        ).fetchall()
+        return [
+            JournalMeterItemRecord(
+                str(row[0]),
+                str(row[1]),
+                self._integer(row[2]),
+                str(row[3]),
+                str(row[4]),
+                str(row[5]),
+                str(row[6]),
+                str(row[7]),
+                bool(row[8]),
+                str(row[9]),
+                self._integer(row[10]),
+                self._integer(row[11]),
+                str(row[12]),
+                str(row[13]),
+                str(row[14]),
+                str(row[15]),
+                str(row[16]),
+                tuple(
+                    JournalMeterSource(
+                        str(source[0]), None if source[1] is None else str(source[1])
+                    )
+                    for source in self._connection.execute(
+                        "SELECT measurement_definition_id, formula_effective_from_date "
+                        "FROM journal_meter_item_sources WHERE journal_meter_item_id = ? "
+                        "ORDER BY measurement_definition_id, formula_effective_from_date",
+                        (row[0],),
+                    )
+                ),
+            )
+            for row in rows
+        ]
+
+    def replace_journal_meter_items(
+        self, journal_id: str, items: list[JournalMeterItemRecord]
+    ) -> None:
+        existing = self.list_journal_meter_items(journal_id)
+        retained = {item.journal_meter_item_id for item in items}
+        for item in existing:
+            if item.journal_meter_item_id not in retained:
+                self._execute_write(
+                    "DELETE FROM journal_meter_items "
+                    "WHERE journal_id = ? AND journal_meter_item_id = ?",
+                    (journal_id, item.journal_meter_item_id),
+                )
+        if existing:
+            offset = max(item.display_order for item in existing) + len(items) + 1
+            self._execute_write(
+                "UPDATE journal_meter_items SET display_order = display_order + ? "
+                "WHERE journal_id = ?",
+                (offset, journal_id),
+            )
+        for item in items:
+            cursor = self._execute_write(
+                "INSERT INTO journal_meter_items "
+                "(journal_meter_item_id, journal_id, client_meter_item_id, display_order, label, "
+                "value_kind, target_type, target_id, purpose, show_on_reading_days_only, "
+                "source_application, source_series_id, source_schema_version, source_api_version, "
+                "period_start_date, period_end_date, retrieved_at, value_json, comparison_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'meter-reading', ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(journal_meter_item_id) DO UPDATE SET "
+                "client_meter_item_id=excluded.client_meter_item_id, "
+                "display_order=excluded.display_order, label=excluded.label, "
+                "value_kind=excluded.value_kind, target_type=excluded.target_type, "
+                "target_id=excluded.target_id, purpose=excluded.purpose, "
+                "show_on_reading_days_only=excluded.show_on_reading_days_only, "
+                "source_series_id=excluded.source_series_id, "
+                "source_schema_version=excluded.source_schema_version, "
+                "source_api_version=excluded.source_api_version, "
+                "period_start_date=excluded.period_start_date, "
+                "period_end_date=excluded.period_end_date, retrieved_at=excluded.retrieved_at, "
+                "value_json=excluded.value_json, comparison_hash=excluded.comparison_hash "
+                "WHERE journal_meter_items.journal_id = excluded.journal_id",
+                (
+                    item.journal_meter_item_id,
+                    journal_id,
+                    item.client_meter_item_id,
+                    item.display_order,
+                    item.label,
+                    item.value_kind,
+                    item.target_type,
+                    item.target_id,
+                    item.purpose,
+                    int(item.show_on_reading_days_only),
+                    item.source_series_id,
+                    item.source_schema_version,
+                    item.source_api_version,
+                    item.period_start_date,
+                    item.period_end_date,
+                    item.retrieved_at,
+                    item.value_json,
+                    item.comparison_hash,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise WorkLogError("別の日誌の検針データを更新できません。")
+            self._execute_write(
+                "DELETE FROM journal_meter_item_sources WHERE journal_meter_item_id = ?",
+                (item.journal_meter_item_id,),
+            )
+            self._executemany_write(
+                "INSERT INTO journal_meter_item_sources VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        str(uuid4()),
+                        item.journal_meter_item_id,
+                        source.measurement_definition_id,
+                        source.formula_effective_from_date,
+                    )
+                    for source in item.sources
+                ],
+            )
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         rows = self._connection.execute(
@@ -108,6 +260,25 @@ class SQLiteJournalRepository:
                     )
                 )
         return list(journals_by_id.values()), sources
+
+    def list_journal_search_meter_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, int, str, str, str]]:
+        if (start_date is None) != (end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        start = None if start_date is None else start_date.isoformat()
+        end = None if end_date is None else end_date.isoformat()
+        return [
+            (str(row[0]), self._integer(row[1]), str(row[2]), str(row[3]), str(row[4]))
+            for row in self._connection.execute(
+                "SELECT m.journal_id, m.display_order, m.label, m.value_kind, m.value_json "
+                "FROM journal_meter_items AS m JOIN journals AS j ON j.journal_id = m.journal_id "
+                "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
+                "AND (? IS NULL OR j.business_date <= ?) "
+                "ORDER BY j.business_date DESC, m.display_order",
+                (client_id, start, start, end, end),
+            )
+        ]
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -910,6 +1081,7 @@ class SQLiteJournalRepository:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        reason: str = "journal_saved",
     ) -> None:
         current = self._connection.execute(
             "SELECT revision FROM journals WHERE journal_id = ?", (journal_id,)
@@ -945,8 +1117,8 @@ class SQLiteJournalRepository:
             "INSERT INTO journal_revisions "
             "(journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
             "content_hash, content_hash_version, reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, 'journal_saved')",
-            (journal_id, revision, saved_at, staff_id, staff_name, content_hash),
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+            (journal_id, revision, saved_at, staff_id, staff_name, content_hash, reason),
         )
 
     def _journal_from_row(self, row: tuple[object, ...]) -> JournalRecord:

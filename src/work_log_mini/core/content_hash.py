@@ -40,12 +40,16 @@ def build_journal_content(
     business_date: str,
     fields: Sequence[Mapping[str, object]],
     incidents: Sequence[Mapping[str, object]],
+    meter_items: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object]:
-    return {
+    content: dict[str, object] = {
         "business_date": business_date,
         "fields": [dict(field) for field in fields],
         "incidents": [dict(incident) for incident in incidents],
     }
+    if meter_items:
+        content["meter_items"] = [dict(item) for item in meter_items]
+    return content
 
 
 def build_incident_content(

@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from PIL import Image
@@ -20,6 +21,7 @@ from work_log_mini.core.content_hash import (
 )
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
+    _journal_content,
     _parse_utc,
     _validate_date,
     _validate_field_value,
@@ -533,10 +535,16 @@ def test_integrity_helpers_validate_canonical_values() -> None:
 
 def _insert_meter_item(connection: sqlite3.Connection) -> None:
     value = {
-        "date": JOURNAL_DATE,
-        "timestamp": "2026-04-01 01:00:00",
-        "value": "0",
-        "unknown_status": "将来の契約状態",
+        "status": "該当なし",
+        "value": None,
+        "unit": "kWh",
+        "decimal_places": 2,
+        "missing_reasons": [],
+        "warnings": [],
+        "occurrence_date": None,
+        "occurrence_at": None,
+        "excluded_day_count": 0,
+        "day_readings": [],
     }
     sources = [
         {
@@ -608,6 +616,88 @@ def test_meter_item_integrity_checks_normalization_hash_and_related_rows(
         _insert_meter_item(connection)
 
     validate_database(path)
+
+
+def test_meter_items_participate_in_content_hash_and_tampering_is_rejected(
+    tmp_path: Path,
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        assert (
+            _journal_content(
+                connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+            )
+            == EMPTY_CONTENT
+        )
+        _insert_meter_item(connection)
+        content = _journal_content(
+            connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+        )
+        assert content["meter_items"]
+        digest = calculate_content_hash(content)
+        connection.execute("UPDATE journals SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
+
+    validate_against_common(work_log_path, common_path)
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("UPDATE journal_meter_items SET label = '改ざん'")
+    with pytest.raises(ValueError, match="内容ハッシュ"):
+        validate_against_common(work_log_path, common_path)
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["status", "missing_code", "warning_code", "missing_field", "extra_field", "reading", "value"],
+)
+def test_meter_item_integrity_rejects_invalid_public_contract_values(
+    tmp_path: Path, corruption: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_meter_item(connection)
+        raw = connection.execute("SELECT value_json FROM journal_meter_items").fetchone()
+        assert raw is not None
+        value = json.loads(raw[0])
+        if corruption == "status":
+            value["status"] = "不明"
+        elif corruption == "missing_code":
+            value["missing_reasons"] = [{"code": "MISSING_UNKNOWN", "count": 1}]
+        elif corruption == "warning_code":
+            value["warnings"] = [{"code": "WARN_UNKNOWN", "count": 1}]
+        elif corruption == "missing_field":
+            del value["day_readings"]
+        elif corruption == "extra_field":
+            value["extra"] = "unexpected"
+        elif corruption == "reading":
+            value["status"] = "確定"
+            value["day_readings"] = [
+                {
+                    "reading_session": "08:00",
+                    "scheduled_at": "2026-04-01 01:00:00",
+                    "status": "measured",
+                    "decimal_value": None,
+                    "display_value": None,
+                    "replacement_role": None,
+                }
+            ]
+        elif corruption == "value":
+            value["value"] = "3"
+        sources = [
+            {"measurement_definition_id": "definition-1", "formula_effective_from_date": None}
+        ]
+        connection.execute(
+            "UPDATE journal_meter_items SET value_json = ?, comparison_hash = ?",
+            (
+                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                calculate_meter_comparison_hash(value, sources),
+            ),
+        )
+    with pytest.raises(ValueError, match="検針"):
+        validate_database(path)
 
 
 @pytest.mark.parametrize(
