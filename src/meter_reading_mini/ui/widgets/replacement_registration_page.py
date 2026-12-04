@@ -27,6 +27,7 @@ from meter_reading_mini.core.meter_replacement_service import (
     ReplacementPreview,
     ReplacementTarget,
 )
+from meter_reading_mini.ui.definition_link_helpers import link_group_source_map
 from meter_reading_mini.ui.error_handling import run_guarded
 from meter_reading_mini.ui.widgets.form_helpers import selected_value
 from meter_reading_mini.ui.widgets.master_common import category_combo, confirm
@@ -53,6 +54,7 @@ class ReplacementRegistrationPage(QWidget):
         self._staff_combo = staff_combo
         self._meters: dict[str, MeterMasterRecord] = {}
         self._targets: tuple[ReplacementTarget, ...] = ()
+        self._editor_sources: dict[str, str] = {}
         self._targets_valid = False
         self.definition_editors: dict[str, ReplacementDefinitionEditor] = {}
         self._previewed: tuple[MeterReplacementInput, ReplacementPreview] | None = None
@@ -197,8 +199,32 @@ class ReplacementRegistrationPage(QWidget):
         except DomainError as exc:
             self.target_status.setText(f"交換対象を確認できません: {exc.message}")
             return
-        if targets != self._targets:
+        target_ids = {item.definition.measurement_definition_id for item in targets}
+        source_map = link_group_source_map(
+            self._services,
+            target_ids,
+            at.astimezone(self._services.timezone_provider()).date(),
+        )
+        missing_sources = set(source_map.values()) - target_ids
+        if missing_sources:
+            while self.targets_layout.count():
+                item = self.targets_layout.takeAt(0)
+                widget = item.widget() if item is not None else None
+                if widget is not None:
+                    widget.deleteLater()
+            self.definition_editors.clear()
+            self._targets = targets
+            self._editor_sources = source_map
+            self.target_status.setText(
+                "連動グループの主定義が交換対象にありません: " + ", ".join(sorted(missing_sources))
+            )
+            return
+        if targets != self._targets or source_map != self._editor_sources:
             previous_editors = self.definition_editors.copy()
+            if source_map != self._editor_sources:
+                for editor in previous_editors.values():
+                    editor.deleteLater()
+                previous_editors = {}
             while self.targets_layout.count():
                 self.targets_layout.takeAt(0)
             self.definition_editors.clear()
@@ -223,14 +249,24 @@ class ReplacementRegistrationPage(QWidget):
                     )
                 self.targets_layout.addWidget(editor)
                 self.definition_editors[definition.measurement_definition_id] = editor
+            for linked_id, source_id in source_map.items():
+                linked_editor = self.definition_editors.get(linked_id)
+                source_editor = self.definition_editors.get(source_id)
+                if linked_editor is not None and source_editor is not None:
+                    linked_editor.set_linked_reading_source(
+                        source_editor,
+                        source_editor.title() or source_editor.definition.measurement_definition_id,
+                    )
             for editor in previous_editors.values():
                 editor.deleteLater()
             self._targets = targets
+            self._editor_sources = source_map
         self._targets_valid = True
         self.targets_container.setEnabled(True)
         self.preview_button.setEnabled(True)
         self.target_status.setText(
-            f"交換対象の測定定義: {len(targets)} 件。読値と新条件をそれぞれ確認してください。"
+            f"交換対象の測定定義: {len(targets)} 件。連動グループは主定義の読値を共用し、"
+            "計算条件は定義ごとに確認してください。"
         )
 
     def _request(self) -> MeterReplacementInput:

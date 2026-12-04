@@ -41,7 +41,7 @@ class MasterDialog(QDialog):
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
         self.meter_page = MeterMasterPage(services)
-        self.definition_page = DefinitionMasterPage(services)
+        self.definition_page = DefinitionMasterPage(services, staff_memory=staff_memory)
         self.formula_page = AggregationFormulaPage(services)
         self.correction_page = AssignmentCorrectionPage(services, staff_memory)
         self.staff_page = StaffMasterPage(services, open_common_settings=open_common_settings)

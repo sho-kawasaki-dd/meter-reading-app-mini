@@ -111,7 +111,9 @@ def _reading_text(reading: ReadingOverviewRecord) -> str:
     return _decimal_text(reading.raw_reading)
 
 
-def _row_values(reading: ReadingOverviewRecord, timezone: tzinfo) -> tuple[str, ...]:
+def _row_values(
+    reading: ReadingOverviewRecord, timezone: tzinfo, link_label: str | None = None
+) -> tuple[str, ...]:
     result = "—" if reading.result_status is None else RESULT_STATUS_LABELS[reading.result_status]
     if reading.task_state is PlannedReadingTaskState.SUPERSEDED and reading.result_status:
         result = f"旧結果: {result}"
@@ -119,7 +121,7 @@ def _row_values(reading: ReadingOverviewRecord, timezone: tzinfo) -> tuple[str, 
         reading.scheduled_at.astimezone(timezone).strftime("%Y/%m/%d %H:%M"),
         reading.location_name,
         reading.meter_name,
-        reading.display_name,
+        reading.display_name if link_label is None else f"{reading.display_name} ({link_label})",
         CYCLE_LABELS[reading.reading_cycle],
         TASK_STATE_LABELS[reading.task_state],
         result,
@@ -136,13 +138,25 @@ class ReadingOverviewTableModel(QAbstractTableModel):
         super().__init__()
         self._readings: tuple[ReadingOverviewRecord, ...] = ()
         self._rows: tuple[tuple[str, ...], ...] = ()
+        self._link_labels: dict[str, str] = {}
 
-    def set_readings(self, readings: Sequence[ReadingOverviewRecord], timezone: tzinfo) -> None:
+    def set_readings(
+        self,
+        readings: Sequence[ReadingOverviewRecord],
+        timezone: tzinfo,
+        *,
+        link_labels: dict[str, str] | None = None,
+    ) -> None:
         values = tuple(readings)
-        rows = tuple(_row_values(reading, timezone) for reading in values)
+        labels = {} if link_labels is None else dict(link_labels)
+        rows = tuple(
+            _row_values(reading, timezone, labels.get(reading.planned_reading_id))
+            for reading in values
+        )
         self.beginResetModel()
         self._readings = values
         self._rows = rows
+        self._link_labels = labels
         self.endResetModel()
 
     def reading_at(self, row: int) -> ReadingOverviewRecord | None:
@@ -201,6 +215,9 @@ class ReadingOverviewTableModel(QAbstractTableModel):
             details = [f"予定枠 ID: {reading.planned_reading_id}"]
             if reading.superseded_by_planned_reading_id:
                 details.append(f"後継枠 ID: {reading.superseded_by_planned_reading_id}")
+            link_label = self._link_labels.get(reading.planned_reading_id)
+            if link_label is not None:
+                details.append(link_label)
             if reading.note:
                 details.append(f"備考: {reading.note}")
             return "\n".join(details)

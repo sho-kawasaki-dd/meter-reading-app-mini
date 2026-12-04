@@ -132,3 +132,19 @@ def test_model_rejects_bad_power_factor_without_replacing_rows(qtbot: object) ->
 
     assert model.rowCount() == 1
     assert model.reading_at(0) == base
+
+
+def test_model_marks_linked_definition_in_row_and_tooltip(qtbot: object) -> None:
+    model = ReadingOverviewTableModel()
+    reading = _reading()
+
+    model.set_readings(
+        [reading],
+        UTC,
+        link_labels={"slot": "連動（主: 日次電力量）"},
+    )
+
+    assert model.data(model.index(0, 3)) == "使用水量 (連動（主: 日次電力量）)"
+    assert "連動（主: 日次電力量）" in str(
+        model.data(model.index(0, 3), Qt.ItemDataRole.ToolTipRole)
+    )

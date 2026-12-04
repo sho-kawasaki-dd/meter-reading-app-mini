@@ -22,6 +22,7 @@ from meter_reading_mini.core.meter_replacement_service import (
     MeterReplacementCorrectionInput,
     ReplacementHistoryEntry,
 )
+from meter_reading_mini.ui.definition_link_helpers import link_group_source_map
 from meter_reading_mini.ui.error_handling import run_guarded
 from meter_reading_mini.ui.widgets.form_helpers import selected_value
 from meter_reading_mini.ui.widgets.master_common import (
@@ -204,6 +205,21 @@ class ReplacementHistoryPage(QWidget):
             )
             self.definitions_layout.addWidget(editor)
             self.definition_editors[reading.measurement_definition_id] = editor
+        timezone = self._services.timezone_provider()
+        source_map = link_group_source_map(
+            self._services,
+            set(self.definition_editors),
+            event.replaced_at.astimezone(timezone).date(),
+        )
+        for linked_id, source_id in source_map.items():
+            linked_editor = self.definition_editors[linked_id]
+            source_editor = self.definition_editors.get(source_id)
+            if source_editor is None:
+                raise ValidationError(f"交換履歴の連動元が見つかりません: {source_id}")
+            linked_editor.set_linked_reading_source(
+                source_editor,
+                source_editor.title() or source_editor.definition.measurement_definition_id,
+            )
         self._loaded = entry
         self.correct_button.setEnabled(True)
 

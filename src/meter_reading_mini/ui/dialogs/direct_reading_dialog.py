@@ -33,6 +33,10 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ReadingOverviewRecord,
 )
 from meter_reading_mini.core.reading_preview import ManualReadingPreview
+from meter_reading_mini.ui.definition_link_helpers import (
+    linked_definitions_at,
+    source_definition_at,
+)
 from meter_reading_mini.ui.error_handling import run_guarded
 from meter_reading_mini.ui.models.reading_overview_model import (
     CYCLE_LABELS,
@@ -85,6 +89,7 @@ class DirectReadingDialog(QDialog):
         self._reading = reading
         self._value_schema = definition.value_schema
         self._previewed: tuple[ManualReadingInput, str, ManualReadingPreview] | None = None
+        self._source_reading, self._linked_readings = self._linked_reading_context()
         self.setWindowTitle("PC 直接入力・訂正")
         self.resize(760, 650)
 
@@ -101,6 +106,20 @@ class DirectReadingDialog(QDialog):
             f"周期: {CYCLE_LABELS[reading.reading_cycle]}\n"
             f"予定枠 ID: {reading.planned_reading_id}"
         )
+        information.setObjectName("directReadingInformation")
+        if self._source_reading.planned_reading_id != reading.planned_reading_id:
+            information.setText(
+                information.text()
+                + f"\n主定義 {self._source_reading.display_name} の枠への入力として保存し、"
+                "連動定義にも書き写します。"
+            )
+        elif self._linked_readings:
+            information.setText(
+                information.text()
+                + "\n主定義の結果を、次の連動定義へ書き写します: "
+                + "、".join(item.display_name for item in self._linked_readings)
+            )
+        self.information_label = information
         information.setWordWrap(True)
         form.addRow("予定枠", information)
         self.status_combo = QComboBox()
@@ -234,6 +253,44 @@ class DirectReadingDialog(QDialog):
             note=self.note_edit.toPlainText(),
         )
 
+    def _linked_reading_context(
+        self,
+    ) -> tuple[ReadingOverviewRecord, tuple[ReadingOverviewRecord, ...]]:
+        overview = self._services.reading_overview.get_overview(self._reading.business_date)
+        readings = overview.readings
+        source_id = source_definition_at(
+            self._services,
+            self._reading.measurement_definition_id,
+            self._reading.business_date,
+        )
+        source_definition_id = source_id or self._reading.measurement_definition_id
+        source_candidates = [
+            item
+            for item in readings
+            if item.measurement_definition_id == source_definition_id
+            and item.reading_session == self._reading.reading_session
+            and item.task_state is not PlannedReadingTaskState.SUPERSEDED
+        ]
+        if source_id is None and self._reading in source_candidates:
+            source = self._reading
+        elif len(source_candidates) == 1:
+            source = source_candidates[0]
+        else:
+            raise ValidationError(
+                f"連動元の予定枠を特定できません: {self._reading.planned_reading_id}"
+            )
+        linked_ids = linked_definitions_at(
+            self._services, source_definition_id, self._reading.business_date
+        )
+        linked = tuple(
+            item
+            for item in readings
+            if item.measurement_definition_id in linked_ids
+            and item.reading_session == source.reading_session
+            and item.task_state is not PlannedReadingTaskState.SUPERSEDED
+        )
+        return source, linked
+
     def _input_changed(self, *_args: object) -> None:
         self._invalidate_preview()
         run_guarded(self, self._refresh_preview)
@@ -248,16 +305,13 @@ class DirectReadingDialog(QDialog):
         try:
             request = self._request()
             preview = self._services.reading_preview.preview_manual_reading(request)
-            lines = [
-                f"前回値: {_decimal_text(preview.previous_reading)} "
-                f"（{PREVIOUS_SOURCE_LABELS[preview.previous_source]}）",
-                f"使用量: {_decimal_text(preview.usage_delta)} {self._reading.unit}",
-                f"ロールオーバー補正: {'あり' if preview.rollover_applied else 'なし'}",
-                f"警告閾値超過: {'あり' if preview.warning_threshold_exceeded else 'なし'}",
-            ]
-            if preview.error:
-                lines.append(f"検証エラー: {preview.error}")
-            else:
+            lines = self._preview_lines("主定義", self._source_reading, preview)
+            linked_previews = dict(preview.linked_previews)
+            for reading in self._linked_readings:
+                linked_preview = linked_previews.get(reading.planned_reading_id)
+                if linked_preview is not None:
+                    lines.extend(self._preview_lines("連動定義", reading, linked_preview))
+            if preview.can_save:
                 try:
                     staff_id = selected_value(self.staff_combo, "担当者")
                 except ValidationError as exc:
@@ -268,6 +322,21 @@ class DirectReadingDialog(QDialog):
             self.preview_text.setPlainText("\n".join(lines))
         except DomainError as exc:
             self.preview_text.setPlainText(f"入力・検証エラー: {exc.message}")
+
+    def _preview_lines(
+        self, role: str, reading: ReadingOverviewRecord, preview: ManualReadingPreview
+    ) -> list[str]:
+        lines = [
+            f"{role}: {reading.display_name} [{reading.measurement_definition_id}]",
+            f"  前回値: {_decimal_text(preview.previous_reading)} "
+            f"（{PREVIOUS_SOURCE_LABELS[preview.previous_source]}）",
+            f"  使用量: {_decimal_text(preview.usage_delta)} {reading.unit}",
+            f"  ロールオーバー補正: {'あり' if preview.rollover_applied else 'なし'}",
+            f"  警告閾値超過: {'あり' if preview.warning_threshold_exceeded else 'なし'}",
+        ]
+        if preview.error is not None:
+            lines.append(f"  検証エラー: {preview.error}")
+        return lines
 
     def _save(self) -> None:
         if self._previewed is None:

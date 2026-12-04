@@ -44,6 +44,7 @@ from meter_reading_mini.core.reading_overview import (
     filter_reading_overview,
     summarize_reading_overview,
 )
+from meter_reading_mini.ui.definition_link_helpers import source_definition_at
 from meter_reading_mini.ui.dialogs.direct_reading_dialog import DirectReadingDialog
 from meter_reading_mini.ui.dialogs.master_dialog import MasterDialog
 from meter_reading_mini.ui.dialogs.meter_replacement_dialog import MeterReplacementDialog
@@ -427,6 +428,23 @@ class MainWindow(QMainWindow):
         reviews = self._load_review_assignments()
         self._all_readings = overview.readings
         self._review_assignments = reviews
+        definitions = {
+            item.measurement_definition_id: item
+            for item in self._services.measurement_definitions.list_measurement_definitions(
+                show_inactive=True
+            )
+        }
+        self._link_labels = {}
+        for reading in self._all_readings:
+            source_id = source_definition_at(
+                self._services,
+                reading.measurement_definition_id,
+                reading.business_date,
+            )
+            if source_id is not None:
+                source = definitions.get(source_id)
+                source_name = source.display_name if source is not None else source_id
+                self._link_labels[reading.planned_reading_id] = f"連動（主: {source_name}）"
         self._populate_locations()
         self._show_review_assignments()
         self._view_loaded = True
@@ -503,7 +521,11 @@ class MainWindow(QMainWindow):
         selected = self._selected_reading()
         readings = filter_reading_overview(self._all_readings, self._criteria())
         counts = summarize_reading_overview(readings)
-        self.table_model.set_readings(readings, self._services.timezone_provider())
+        self.table_model.set_readings(
+            readings,
+            self._services.timezone_provider(),
+            link_labels=self._link_labels,
+        )
         if selected is not None:
             row = self.table_model.row_for_id(selected.planned_reading_id)
             if row is not None:
