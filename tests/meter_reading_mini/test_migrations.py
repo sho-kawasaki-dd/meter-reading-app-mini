@@ -1270,6 +1270,18 @@ def test_older_schema_specs_remain_frozen_after_v6() -> None:
         assert inspect_schema(conn, 7)
 
 
+def test_v8_schema_spec_rejects_v9_schema() -> None:
+    v8 = files("meter_reading_mini.db").joinpath("schema_v8.sql").read_text(encoding="utf-8")
+    with closing(connect_memory()) as conn:
+        conn.executescript(v8)
+        assert inspect_schema(conn, 8) == []
+        assert inspect_schema(conn, 9)
+    with closing(connect_memory()) as conn:
+        conn.executescript(_schema_sql())
+        assert inspect_schema(conn, 9) == []
+        assert inspect_schema(conn, 8)
+
+
 @pytest.mark.parametrize("version", [4, 5])
 def test_rejects_database_whose_assignment_schema_differs_from_version(
     tmp_path: Path, version: int

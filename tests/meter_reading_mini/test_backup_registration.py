@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import zipfile
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
@@ -14,12 +15,21 @@ from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
 from building_manager_mini.db.migrations import create_database
 from building_manager_mini.paths import AppPaths, ensure_dirs
-from building_manager_mini.startup import register_backup_databases
+from building_manager_mini.startup import (
+    StartupDatabaseError,
+    StartupDatabaseState,
+    migrate_registered_application_database,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_application_migration_rollback,
+    validate_registered_database_state,
+)
 from meter_reading_mini import initial_migration
 from meter_reading_mini.db.migrations import SCHEMA_SPECS, SCHEMA_VERSION, open_database
 from meter_reading_mini.runtime import (
     meter_backup_databases,
     migrate_meter_backup_candidate,
+    register_application,
     validate_meter_backup_against_common,
     validate_meter_backup_candidate,
 )
@@ -121,6 +131,76 @@ def test_zip_contains_only_common_database_before_meter_database_is_created(
     manifest = _create(paths, tmp_path / "backup.zip")
 
     assert [item.database_id for item in manifest.databases] == ["common"]
+
+
+@pytest.mark.parametrize("fail_after_migration", [False, True])
+def test_v8_registered_migration_preserves_backup_and_recovers_on_failure(
+    tmp_path: Path, fail_after_migration: bool
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    create_database(paths.common_db_path)
+    with closing(sqlite3.connect(paths.db_path, autocommit=True)) as connection:
+        connection.executescript(
+            files("meter_reading_mini.db").joinpath("schema_v8.sql").read_text(encoding="utf-8")
+        )
+        connection.execute("PRAGMA user_version = 8")
+
+    registration = register_application(initialize_ui=False)
+    original = registration.database_migrations["meter-reading"]
+    recovery = register_recovery_databases(
+        paths, registration.recovery_databases(paths.data_dir), registration.database_migrations
+    )
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+
+    def migrate(path: Path) -> None:
+        assert paths.recovery_pending_path.exists()
+        original.migrate(path)
+        if fail_after_migration:
+            raise RuntimeError("移行後の検査に失敗")
+
+    migration = replace(original, migrate=migrate)
+    migrations = {"meter-reading": migration}
+
+    def validate_set() -> StartupDatabaseState:
+        return validate_registered_database_state(
+            paths, (registration,), recovery, backups, migrations
+        )
+
+    def validate_completed_set() -> None:
+        assert validate_set() == StartupDatabaseState.READY
+
+    assert validate_set() == StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+
+    def run() -> bool:
+        return migrate_registered_application_database(
+            paths,
+            "meter-reading",
+            migration,
+            recovery,
+            backups,
+            app_version="0.3.0",
+            validate_set=validate_completed_set,
+            validate_rollback_set=lambda: validate_application_migration_rollback(
+                paths, recovery, backups, migrations
+            ),
+        )
+
+    if fail_after_migration:
+        with pytest.raises(StartupDatabaseError, match="移行前の DB 状態へ戻しました"):
+            run()
+        assert original.read_schema_version(paths.db_path) == 8
+        assert validate_set() == StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+    else:
+        assert run()
+        assert original.read_schema_version(paths.db_path) == SCHEMA_VERSION
+        assert validate_set() == StartupDatabaseState.READY
+
+    assert not paths.recovery_pending_path.exists()
+    archives = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(archives) == 1
+    meter = inspect_bundle_archive(archives[0]).database("meter-reading")
+    assert meter is not None and meter.schema_version == 8
 
 
 def test_v1_common_backup_keeps_v1_and_migrates_only_restore_candidate(tmp_path: Path) -> None:
