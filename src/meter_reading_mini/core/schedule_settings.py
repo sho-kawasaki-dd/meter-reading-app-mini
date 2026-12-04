@@ -21,6 +21,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
     MeasurementDefinitionScheduleRecord,
     MeasurementDefinitionScheduleRepository,
+    MonthlyReadingDateRepository,
     MonthlySchedule,
     MonthlyScheduleSelectorType,
     MonthParity,
@@ -463,6 +464,28 @@ def _deserialize_default_history(
             f"スケジュール履歴が不正です: {error}",
         ) from error
 
+def _validate_every_two_month_overrides(
+    repository: MonthlyReadingDateRepository | None,
+    schedule: ScheduleSettings,
+    as_of_month: str,
+) -> None:
+    if repository is None or not isinstance(schedule, EveryTwoMonthsSchedule):
+        return
+    conflicts: list[str] = []
+    for record in repository.list_future_monthly_reading_dates(as_of_month):
+        if record.reading_date is None:
+            continue
+        month_number = int(record.target_month[-2:])
+        actual_parity = MonthParity.ODD if month_number % 2 == 1 else MonthParity.EVEN
+        if actual_parity is not schedule.month_parity:
+            conflicts.append(
+                f"{record.measurement_definition_id}/{record.target_month}"
+            )
+    if conflicts:
+        raise ScheduleValidationError(
+            ["隔月の奇偶月と月別検針日の対象月が矛盾します: " + "、".join(conflicts)]
+        )
+
 
 class ScheduleSettingsService:
     """周期別既定スケジュールを履歴管理する service。"""
@@ -472,12 +495,14 @@ class ScheduleSettingsService:
         repository: ReadingCycleScheduleDefaultsRepository,
         *,
         recomposition_repository: PlannedReadingRecompositionRepository,
+        monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._repository = repository
         self._recomposition_repository = recomposition_repository
+        self._monthly_reading_date_repository = monthly_reading_date_repository
         self._transaction_factory = transaction_factory
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
@@ -510,6 +535,11 @@ class ScheduleSettingsService:
         validate_expected_daily_count(reading_cycle, schedule)
         effective_date = _resolve_effective_date(
             effective_from_date, self._current_business_date_provider
+        )
+        _validate_every_two_month_overrides(
+            self._monthly_reading_date_repository,
+            schedule,
+            effective_date.strftime("%Y-%m"),
         )
         with self._transaction_factory():
             self._repository.save_reading_cycle_schedule_default(
@@ -557,6 +587,7 @@ class MeasurementDefinitionScheduleService:
         *,
         schedule_defaults_repository: ReadingCycleScheduleDefaultsRepository,
         recomposition_repository: PlannedReadingRecompositionRepository,
+        monthly_reading_date_repository: MonthlyReadingDateRepository | None = None,
         transaction_factory: TransactionFactory,
         current_business_date_provider: Callable[[], date] | None = None,
         clock: Callable[[], datetime] = utc_now,
@@ -564,6 +595,7 @@ class MeasurementDefinitionScheduleService:
         self._repository = repository
         self._schedule_defaults_repository = schedule_defaults_repository
         self._recomposition_repository = recomposition_repository
+        self._monthly_reading_date_repository = monthly_reading_date_repository
         self._transaction_factory = transaction_factory
         self._current_business_date_provider = (
             current_business_date_provider or build_business_date_provider()
@@ -618,6 +650,11 @@ class MeasurementDefinitionScheduleService:
         effective_date = _resolve_effective_date(
             effective_from_date, self._current_business_date_provider
         )
+        _validate_every_two_month_overrides(
+            self._monthly_reading_date_repository,
+            schedule,
+            effective_date.strftime("%Y-%m"),
+        )
         with self._transaction_factory():
             self._repository.upsert_measurement_definition_schedule(
                 measurement_definition_id,
@@ -653,8 +690,13 @@ class MeasurementDefinitionScheduleService:
             effective_from_date, self._current_business_date_provider
         )
         with self._transaction_factory():
-            _deserialize_default_history(
+            default_schedule = _deserialize_default_history(
                 self._schedule_defaults_repository, reading_cycle, effective_date
+            )
+            _validate_every_two_month_overrides(
+                self._monthly_reading_date_repository,
+                default_schedule,
+                effective_date.strftime("%Y-%m"),
             )
             self._repository.upsert_measurement_definition_schedule(
                 measurement_definition_id,

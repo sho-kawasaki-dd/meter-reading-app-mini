@@ -505,8 +505,8 @@ def test_initial_migration_builds_unpublished_candidates_for_every_legacy_versio
     ):
         assert set(tmp_path.iterdir()) == {source, candidate.common_path.parent}
         assert common.execute("PRAGMA user_version").fetchone() == (2,)
-        assert meter.execute("PRAGMA user_version").fetchone() == (7,)
-        assert inspect_schema(meter, 7) == []
+        assert meter.execute("PRAGMA user_version").fetchone() == (8,)
+        assert inspect_schema(meter, 8) == []
         assert check_business_integrity(meter) == []
         assert source.read_bytes() == original
         series_id = candidate.source_series_id
@@ -726,8 +726,8 @@ def test_v6_to_v7_migration_preserves_business_data_and_uses_supplied_uuids(
 
     with closing(connect_memory()) as new_database:
         create_schema(new_database)
-        assert inspect_schema(new_database, 7) == []
-        assert migrations._read_schema_spec(new_database) == SCHEMA_SPECS[7]
+        assert inspect_schema(new_database, 8) == []
+        assert migrations._read_schema_spec(new_database) == SCHEMA_SPECS[8]
 
 
 @pytest.mark.parametrize(

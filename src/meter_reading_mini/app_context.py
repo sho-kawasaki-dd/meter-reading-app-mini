@@ -25,6 +25,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
 from meter_reading_mini.core.meter_replacement_service import MeterReplacementService
 from meter_reading_mini.core.mobile_reading_import import MobileReadingImportService
 from meter_reading_mini.core.mobile_reading_sheet import MobileReadingSheetService
+from meter_reading_mini.core.monthly_reading_dates import MonthlyReadingDateService
 from meter_reading_mini.core.planned_reading_maintenance import PlannedReadingMaintenanceService
 from meter_reading_mini.core.reading_history import ReadingHistoryService
 from meter_reading_mini.core.reading_overview import ReadingOverviewQueryService
@@ -120,6 +121,7 @@ class AppContext:
     mobile_reading_import: MobileReadingImportService
     schedule_defaults: ScheduleSettingsService
     measurement_schedules: MeasurementDefinitionScheduleService
+    monthly_reading_dates: MonthlyReadingDateService
     release_offsets: ReleaseOffsetSettingsService
     timezone_provider: Callable[[], ZoneInfo]
     cutoff_settings: CutoffSettingsService
@@ -152,6 +154,14 @@ def create_app_context(
     release_offsets = ReleaseOffsetSettingsService(
         repository,
         recomposition_repository=repository,
+        transaction_factory=transaction_factory,
+        current_business_date_provider=business_date,
+        clock=clock,
+    )
+    monthly_reading_dates = MonthlyReadingDateService(
+        repository,
+        resolved_staff_repository,
+        repository,
         transaction_factory=transaction_factory,
         current_business_date_provider=business_date,
         clock=clock,
@@ -299,6 +309,7 @@ def create_app_context(
         schedule_defaults=ScheduleSettingsService(
             repository,
             recomposition_repository=repository,
+            monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
             clock=clock,
@@ -307,10 +318,12 @@ def create_app_context(
             repository,
             schedule_defaults_repository=repository,
             recomposition_repository=repository,
+            monthly_reading_date_repository=repository,
             transaction_factory=transaction_factory,
             current_business_date_provider=business_date,
             clock=clock,
         ),
+        monthly_reading_dates=monthly_reading_dates,
         release_offsets=release_offsets,
         timezone_provider=resolved_timezone_provider,
         cutoff_settings=cutoff_settings,

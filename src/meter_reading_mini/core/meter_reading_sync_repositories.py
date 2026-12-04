@@ -215,6 +215,18 @@ class ReadingCycleScheduleDefaultRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class MonthlyReadingDateRecord:
+    measurement_definition_id: str
+    target_month: str
+    revision: int
+    reading_date: date | None
+    staff_id: str
+    staff_name: str
+    reason: str | None
+    recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class ReadingSessionReleaseOffsetRecord:
     reading_session: ReadingSession
     effective_from_date: date
@@ -889,6 +901,38 @@ class ReadingCycleScheduleDefaultsRepository(Protocol):
     ) -> list[str]: ...
 
 
+class MonthlyReadingDateRepository(Protocol):
+    """月別検針日の履歴読み書きを扱う repository。"""
+
+    def get_measurement_definition(
+        self, measurement_definition_id: str
+    ) -> MeasurementDefinitionRecord | None: ...
+
+    def get_current_monthly_reading_date(
+        self, measurement_definition_id: str, target_month: str
+    ) -> MonthlyReadingDateRecord | None: ...
+
+    def list_monthly_reading_dates(
+        self, target_month: str
+    ) -> list[MonthlyReadingDateRecord]: ...
+
+    def list_future_monthly_reading_dates(
+        self, through_month: str
+    ) -> list[MonthlyReadingDateRecord]: ...
+
+    def list_monthly_reading_date_history(
+        self, measurement_definition_id: str, target_month: str
+    ) -> list[MonthlyReadingDateRecord]: ...
+
+    def append_monthly_reading_date(
+        self, record: MonthlyReadingDateRecord
+    ) -> None: ...
+
+    def list_monthly_reading_date_planned_states(
+        self, measurement_definition_id: str, target_month: str
+    ) -> tuple[str, ...]: ...
+
+
 class ReadingSessionReleaseOffsetsRepository(Protocol):
     def get_reading_session_release_offset(
         self, reading_session: ReadingSession, business_date: date
@@ -1464,6 +1508,8 @@ __all__ = [
     "MeasurementDefinitionQueryRepository",
     "MeasurementDefinitionRecord",
     "MeasurementDefinitionScheduleRecord",
+    "MonthlyReadingDateRecord",
+    "MonthlyReadingDateRepository",
     "HistoricalMeasuredReadingLookupRepository",
     "HistoricalMeasuredReadingRecord",
     "MeasurementDefinitionScheduleRepository",

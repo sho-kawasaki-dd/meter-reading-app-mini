@@ -1,4 +1,4 @@
--- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 7)
+-- 検針管理アプリ 標準 sqlite3 スキーマ (SCHEMA_VERSION = 8)
 -- 将来の設備管理アプリ統合時にも備品在庫管理テーブルと衝突しない命名とする
 
 CREATE TABLE meter_app_metadata (
@@ -66,6 +66,38 @@ CREATE TABLE reading_cycle_schedule_defaults (
   schedule_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY (reading_cycle, effective_from_date)
+);
+
+CREATE TABLE monthly_reading_dates (
+  measurement_definition_id TEXT NOT NULL
+    REFERENCES measurement_definitions(measurement_definition_id),
+  target_month TEXT NOT NULL CHECK (
+    length(target_month) = 7
+    AND target_month GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]'
+    AND substr(target_month, 6, 2) BETWEEN '01' AND '12'
+  ),
+  revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 1),
+  reading_date TEXT CHECK (
+    reading_date IS NULL
+    OR (
+      length(reading_date) = 10
+      AND reading_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
+      AND substr(reading_date, 1, 7) = target_month
+    )
+  ),
+  staff_id TEXT NOT NULL CHECK (
+    length(staff_id) = 36
+    AND substr(staff_id, 9, 1) = '-'
+    AND substr(staff_id, 14, 1) = '-'
+    AND substr(staff_id, 19, 1) = '-'
+    AND substr(staff_id, 24, 1) = '-'
+    AND length(replace(staff_id, '-', '')) = 32
+    AND staff_id NOT GLOB '*[^0-9a-f-]*'
+  ),
+  staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0),
+  reason TEXT CHECK (reason IS NULL OR length(trim(reason)) > 0),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (measurement_definition_id, target_month, revision)
 );
 
 CREATE TABLE reading_session_release_offsets (
