@@ -7,6 +7,8 @@ from datetime import date
 
 from work_log_mini.core.content_hash import build_incident_content
 from work_log_mini.core.contracts import (
+    ClientMeterItemRecord,
+    ClientMeterPermissionRecord,
     HandoverHistoryRecord,
     HandoverNoteRecord,
     IncidentPhotoRecord,
@@ -175,6 +177,106 @@ class SQLiteJournalRepository:
                 (field.field_id, client_id, field.label, field.input_type, field.display_order)
                 for field in fields
             ],
+        )
+
+    def list_client_meter_permissions(self, client_id: str) -> list[ClientMeterPermissionRecord]:
+        rows = self._connection.execute(
+            "SELECT client_id, source_series_id, measurement_definition_id, created_at "
+            "FROM client_meter_permissions WHERE client_id = ? "
+            "ORDER BY source_series_id, measurement_definition_id",
+            (client_id,),
+        )
+        return [
+            ClientMeterPermissionRecord(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+            for row in rows
+        ]
+
+    def list_client_meter_items(self, client_id: str) -> list[ClientMeterItemRecord]:
+        rows = self._connection.execute(
+            "SELECT item_id, client_id, source_series_id, target_type, target_id, value_kind, "
+            "show_on_reading_days_only, label, display_order "
+            "FROM client_meter_items WHERE client_id = ? "
+            "ORDER BY display_order, item_id",
+            (client_id,),
+        )
+        return [
+            ClientMeterItemRecord(
+                item_id=str(row[0]),
+                client_id=str(row[1]),
+                source_series_id=str(row[2]),
+                target_type=str(row[3]),
+                target_id=str(row[4]),
+                value_kind=str(row[5]),
+                show_on_reading_days_only=bool(row[6]),
+                label=str(row[7]),
+                display_order=self._integer(row[8]),
+            )
+            for row in rows
+        ]
+
+    def replace_client_meter_permissions(
+        self,
+        client_id: str,
+        source_series_id: str,
+        permissions: list[ClientMeterPermissionRecord],
+    ) -> None:
+        self._execute_write(
+            "DELETE FROM client_meter_permissions WHERE client_id = ? AND source_series_id = ?",
+            (client_id, source_series_id),
+        )
+        self._executemany_write(
+            "INSERT INTO client_meter_permissions "
+            "(client_id, source_series_id, measurement_definition_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (
+                    item.client_id,
+                    item.source_series_id,
+                    item.measurement_definition_id,
+                    item.created_at,
+                )
+                for item in permissions
+            ],
+        )
+
+    def replace_client_meter_items(
+        self, client_id: str, items: list[ClientMeterItemRecord]
+    ) -> None:
+        self._execute_write("DELETE FROM client_meter_items WHERE client_id = ?", (client_id,))
+        self._executemany_write(
+            "INSERT INTO client_meter_items "
+            "(item_id, client_id, source_series_id, target_type, target_id, value_kind, "
+            "show_on_reading_days_only, label, display_order) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    item.item_id,
+                    item.client_id,
+                    item.source_series_id,
+                    item.target_type,
+                    item.target_id,
+                    item.value_kind,
+                    int(item.show_on_reading_days_only),
+                    item.label,
+                    item.display_order,
+                )
+                for item in items
+            ],
+        )
+
+    def delete_client_meter_permission(
+        self, client_id: str, source_series_id: str, measurement_definition_id: str
+    ) -> None:
+        self._execute_write(
+            "DELETE FROM client_meter_permissions "
+            "WHERE client_id = ? AND source_series_id = ? AND measurement_definition_id = ?",
+            (client_id, source_series_id, measurement_definition_id),
+        )
+
+    def delete_client_meter_item(self, client_id: str, item_id: str) -> None:
+        self._execute_write(
+            "DELETE FROM client_meter_items WHERE client_id = ? AND item_id = ?",
+            (client_id, item_id),
         )
 
     def get_journal(self, client_id: str, business_date: date) -> JournalRecord | None:

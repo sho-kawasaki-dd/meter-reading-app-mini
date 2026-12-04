@@ -38,12 +38,14 @@ from work_log_mini.core.contracts import (
     JournalSearchHit,
     JournalSearchMatch,
     JournalSearchQuery,
+    MeterSettingsService,
     WorkLogPageService,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
+from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 
@@ -240,9 +242,15 @@ def _highlighted_excerpt_html(match: JournalSearchMatch) -> str:
 
 
 class WorkLogPage(QWidget):
-    def __init__(self, service: WorkLogPageService) -> None:
+    def __init__(
+        self,
+        service: WorkLogPageService,
+        *,
+        meter_settings_service: MeterSettingsService | None = None,
+    ) -> None:
         super().__init__()
         self._service = service
+        self._meter_settings_service = meter_settings_service
         self._journal: JournalRecord | None = None
         self._baseline: dict[str, tuple[str | None, str | None]] = {}
         self._value_edits: dict[str, QLineEdit | QPlainTextEdit] = {}
@@ -674,6 +682,11 @@ class WorkLogPage(QWidget):
     def _edit_settings(self) -> None:
         try:
             dialog = WorkLogSettingsDialog(self._service.get_max_photo_count(), self)
+            client_id = self.client_combo.currentData()
+            dialog.meter_settings_button.setEnabled(
+                isinstance(client_id, str) and self._meter_settings_service is not None
+            )
+            dialog.meter_settings_button.clicked.connect(self._edit_meter_settings)
             if dialog.exec() != WorkLogSettingsDialog.DialogCode.Accepted:
                 return
             self._service.set_max_photo_count(dialog.photo_count_limit())
@@ -684,6 +697,29 @@ class WorkLogPage(QWidget):
         except Exception:
             logger.exception("業務日誌の設定を保存できませんでした")
             QMessageBox.critical(self, "設定を保存できません", "設定の保存に失敗しました。")
+
+    def _edit_meter_settings(self) -> None:
+        client_id = self.client_combo.currentData()
+        if not isinstance(client_id, str) or self._meter_settings_service is None:
+            return
+        try:
+            dialog = MeterSettingsDialog(
+                self._meter_settings_service,
+                client_id,
+                self.client_combo.currentText(),
+                self._selected_client_is_active(),
+                self,
+            )
+            dialog.exec()
+            self.status_label.setText("検針項目の設定を確認しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "検針項目を開けません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("検針項目の設定を開けませんでした")
+            QMessageBox.critical(
+                self, "検針項目を開けません", "検針項目の設定を読み込めませんでした。"
+            )
 
     def _save_clicked(self) -> None:
         try:

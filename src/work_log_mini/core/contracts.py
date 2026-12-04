@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol
 
+from meter_reading_mini.public_api.contracts import (
+    MeterPublicApiDescription,
+    MeterPublicCatalog,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ClientRecord:
@@ -87,6 +92,44 @@ class TemplateFieldRecord:
     label: str
     input_type: str
     display_order: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClientMeterPermissionRecord:
+    client_id: str
+    source_series_id: str
+    measurement_definition_id: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClientMeterItemRecord:
+    item_id: str
+    client_id: str
+    source_series_id: str
+    target_type: str
+    target_id: str
+    value_kind: str
+    show_on_reading_days_only: bool
+    label: str
+    display_order: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClientMeterSettings:
+    permissions: tuple[ClientMeterPermissionRecord, ...]
+    items: tuple[ClientMeterItemRecord, ...]
+    description: MeterPublicApiDescription | None
+    catalog: MeterPublicCatalog | None
+    source_error: str | None
+    item_warnings: tuple[tuple[str, str], ...] = ()
+    permission_warnings: tuple[tuple[str, str, str], ...] = ()
+
+
+class MeterCatalogReader(Protocol):
+    def describe(self) -> MeterPublicApiDescription: ...
+
+    def list_catalog(self) -> MeterPublicCatalog: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +267,24 @@ class JournalReader(Protocol):
     def list_template_fields(self, client_id: str) -> list[TemplateFieldRecord]: ...
 
     def get_journal(self, client_id: str, business_date: date) -> JournalRecord | None: ...
+
+
+class MeterSettingsService(Protocol):
+    def get_client_meter_settings(self, client_id: str) -> ClientMeterSettings: ...
+
+    def save_client_meter_settings(
+        self,
+        client_id: str,
+        source_series_id: str,
+        permission_ids: list[str],
+        items: list[ClientMeterItemRecord],
+    ) -> None: ...
+
+    def delete_client_meter_permission(
+        self, client_id: str, source_series_id: str, measurement_definition_id: str
+    ) -> None: ...
+
+    def delete_client_meter_item(self, client_id: str, item_id: str) -> None: ...
 
 
 class WorkLogPageService(Protocol):

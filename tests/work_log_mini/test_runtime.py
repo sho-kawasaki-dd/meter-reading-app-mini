@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
+from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -30,7 +33,12 @@ from building_manager_mini.startup import (
     register_recovery_databases,
     validate_registered_database_state,
 )
+from meter_reading_mini.public_api.contracts import (
+    MeterPublicApiDescription,
+    MeterPublicCatalog,
+)
 from work_log_mini.core.content_hash import calculate_content_hash
+from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.migrations import _statements as _work_log_statements
@@ -97,6 +105,46 @@ def test_runtime_factory_ignores_meter_legacy_path(tmp_path: Path) -> None:
         open_backup_restore=lambda: None,
     )
     assert isinstance(runtime, WorkLogRuntime)
+    runtime.shutdown()
+
+
+def test_runtime_injects_read_only_meter_reader_for_configured_database(
+    tmp_path: Path, qapp: QApplication
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    captured: list[tuple[Path, ZoneInfo, Callable[[], datetime]]] = []
+    services: list[WorkLogService] = []
+
+    class Reader:
+        def describe(self) -> MeterPublicApiDescription:
+            return MeterPublicApiDescription(CLIENT_ID, 9)
+
+        def list_catalog(self) -> MeterPublicCatalog:
+            return MeterPublicCatalog((), ())
+
+    def create_meter_reader(
+        path: Path, timezone: ZoneInfo, clock: Callable[[], datetime]
+    ) -> Reader:
+        captured.append((path, timezone, clock))
+        return Reader()
+
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(
+            meter_reader_factory=create_meter_reader,
+            page_factory=lambda service: services.append(service) or QWidget(),
+        ),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    runtime.open_screen()
+
+    settings = services[0].get_client_meter_settings(CLIENT_ID)
+    assert settings.description == MeterPublicApiDescription(CLIENT_ID, 9)
+    assert captured[0][0] == paths.db_path
+    assert captured[0][1].key == "Asia/Tokyo"
+    assert callable(captured[0][2])
     runtime.shutdown()
 
 

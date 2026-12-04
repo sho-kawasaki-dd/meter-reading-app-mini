@@ -14,8 +14,21 @@ from building_manager_mini.core.timeutil import (
     utc_now,
     wall_datetime_to_utc,
 )
+from meter_reading_mini.public_api.contracts import (
+    MeterPublicApiError,
+    MeterPublicCalculationMethod,
+    MeterPublicCatalog,
+    MeterPublicFormulaCycleGroup,
+    MeterPublicReadingCycle,
+    MeterPublicTargetType,
+    MeterPublicValueKind,
+    MeterPublicValueSchema,
+)
 from work_log_mini.core.content_hash import build_journal_content, calculate_content_hash
 from work_log_mini.core.contracts import (
+    ClientMeterItemRecord,
+    ClientMeterPermissionRecord,
+    ClientMeterSettings,
     ClientRecord,
     CommonSettingsReader,
     HandoverNoteRecord,
@@ -33,6 +46,7 @@ from work_log_mini.core.contracts import (
     JournalSearchMatch,
     JournalSearchQuery,
     JournalSearchSourceText,
+    MeterCatalogReader,
     StaffRecord,
     StoredIncidentRecord,
     TemplateFieldRecord,
@@ -212,6 +226,33 @@ class JournalRepository(Protocol):
     ) -> None: ...
 
 
+class MeterSettingsRepository(Protocol):
+    def transaction(self) -> AbstractContextManager[None]: ...
+
+    def list_client_meter_permissions(
+        self, client_id: str
+    ) -> list[ClientMeterPermissionRecord]: ...
+
+    def list_client_meter_items(self, client_id: str) -> list[ClientMeterItemRecord]: ...
+
+    def replace_client_meter_permissions(
+        self,
+        client_id: str,
+        source_series_id: str,
+        permissions: list[ClientMeterPermissionRecord],
+    ) -> None: ...
+
+    def replace_client_meter_items(
+        self, client_id: str, items: list[ClientMeterItemRecord]
+    ) -> None: ...
+
+    def delete_client_meter_permission(
+        self, client_id: str, source_series_id: str, measurement_definition_id: str
+    ) -> None: ...
+
+    def delete_client_meter_item(self, client_id: str, item_id: str) -> None: ...
+
+
 class WorkLogService:
     def __init__(
         self,
@@ -222,6 +263,8 @@ class WorkLogService:
         save_last_staff_id: Callable[[str | None], None] | None = None,
         last_viewed_staff_id: str | None = None,
         save_last_viewed_staff_id: Callable[[str | None], None] | None = None,
+        meter_reader_factory: Callable[[ZoneInfo], MeterCatalogReader] | None = None,
+        meter_settings_repository: MeterSettingsRepository | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._journals = journals
@@ -229,6 +272,8 @@ class WorkLogService:
         self._save_last_staff_id = save_last_staff_id or _ignore_staff_selection
         self._last_viewed_staff_id = last_viewed_staff_id
         self._save_last_viewed_staff_id = save_last_viewed_staff_id or _ignore_staff_selection
+        self._meter_reader_factory = meter_reader_factory
+        self._meter_settings_repository = meter_settings_repository
 
     def get_max_photo_count(self) -> int:
         count = self._journals.get_max_photo_count()
@@ -241,6 +286,360 @@ class WorkLogService:
             raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
         with self._journals.transaction():
             self._journals.set_max_photo_count(count)
+
+    def get_client_meter_settings(self, client_id: str) -> ClientMeterSettings:
+        self._require_existing_client(client_id)
+        repository = self._require_meter_settings_repository()
+        permissions = tuple(repository.list_client_meter_permissions(client_id))
+        items = tuple(repository.list_client_meter_items(client_id))
+        if self._meter_reader_factory is None:
+            return ClientMeterSettings(
+                permissions, items, None, None, "検針データの公開読取 API が設定されていません。"
+            )
+        try:
+            reader = self._meter_reader_factory(self._business_timezone())
+            description = reader.describe()
+            catalog = reader.list_catalog()
+        except MeterPublicApiError as error:
+            return ClientMeterSettings(permissions, items, None, None, str(error))
+        except WorkLogError as error:
+            return ClientMeterSettings(permissions, items, None, None, error.message)
+
+        permission_warnings = self._meter_permission_warnings(
+            permissions, description.source_series_id, catalog
+        )
+        item_warnings = self._meter_item_warnings(
+            items, permissions, description.source_series_id, catalog
+        )
+        return ClientMeterSettings(
+            permissions,
+            items,
+            description,
+            catalog,
+            None,
+            item_warnings,
+            permission_warnings,
+        )
+
+    def save_client_meter_settings(
+        self,
+        client_id: str,
+        source_series_id: str,
+        permission_ids: list[str],
+        items: list[ClientMeterItemRecord],
+    ) -> None:
+        self._require_active_client(client_id)
+        repository = self._require_meter_settings_repository()
+        if self._meter_reader_factory is None:
+            raise WorkLogError("検針 DB を読み取れないため、対象を追加・編集できません。")
+        try:
+            reader = self._meter_reader_factory(self._business_timezone())
+            description = reader.describe()
+            catalog = reader.list_catalog()
+        except MeterPublicApiError as error:
+            raise WorkLogError(f"検針 DB を読み取れないため保存できません: {error}") from error
+        if description.source_series_id != source_series_id:
+            raise WorkLogError("検針 DB の系統が変更されています。設定を再読み込みしてください。")
+        if any(not item.strip() for item in permission_ids):
+            raise WorkLogError("提出許可の測定定義が不正または重複しています。")
+        if len(set(permission_ids)) != len(permission_ids):
+            raise WorkLogError("提出許可の測定定義が不正または重複しています。")
+
+        existing_permissions = repository.list_client_meter_permissions(client_id)
+        current_permissions = {
+            permission.measurement_definition_id: permission
+            for permission in existing_permissions
+            if permission.source_series_id == source_series_id
+        }
+        catalog_definition_ids = {
+            definition.measurement_definition_id for definition in catalog.definitions
+        }
+        if any(
+            definition_id not in catalog_definition_ids and definition_id not in current_permissions
+            for definition_id in permission_ids
+        ):
+            raise WorkLogError("提出許可の測定定義が検針 DB の対象一覧にありません。")
+
+        existing_items = repository.list_client_meter_items(client_id)
+        normalized_items = self._normalize_client_meter_items(
+            client_id, items, source_series_id, catalog, existing_items
+        )
+        saved_at = utc_now().strftime(_UTC_FORMAT)
+        permissions = [
+            ClientMeterPermissionRecord(
+                client_id,
+                source_series_id,
+                measurement_definition_id,
+                current_permissions.get(
+                    measurement_definition_id,
+                    ClientMeterPermissionRecord(
+                        client_id, source_series_id, measurement_definition_id, saved_at
+                    ),
+                ).created_at,
+            )
+            for measurement_definition_id in permission_ids
+        ]
+        with repository.transaction():
+            repository.replace_client_meter_permissions(client_id, source_series_id, permissions)
+            repository.replace_client_meter_items(client_id, normalized_items)
+
+    def delete_client_meter_permission(
+        self, client_id: str, source_series_id: str, measurement_definition_id: str
+    ) -> None:
+        self._require_active_client(client_id)
+        repository = self._require_meter_settings_repository()
+        if not source_series_id or not measurement_definition_id:
+            raise WorkLogError("削除する提出許可が不正です。")
+        with repository.transaction():
+            repository.delete_client_meter_permission(
+                client_id, source_series_id, measurement_definition_id
+            )
+
+    def delete_client_meter_item(self, client_id: str, item_id: str) -> None:
+        self._require_active_client(client_id)
+        repository = self._require_meter_settings_repository()
+        if not item_id:
+            raise WorkLogError("削除する記載項目が不正です。")
+        with repository.transaction():
+            repository.delete_client_meter_item(client_id, item_id)
+
+    def _require_meter_settings_repository(self) -> MeterSettingsRepository:
+        if self._meter_settings_repository is None:
+            raise WorkLogError("検針項目の設定を保存する Repository がありません。")
+        return self._meter_settings_repository
+
+    @staticmethod
+    def _meter_permission_warnings(
+        permissions: tuple[ClientMeterPermissionRecord, ...],
+        current_series_id: str,
+        catalog: MeterPublicCatalog,
+    ) -> tuple[tuple[str, str, str], ...]:
+        definitions = {item.measurement_definition_id: item for item in catalog.definitions}
+        warnings: list[tuple[str, str, str]] = []
+        for permission in permissions:
+            if permission.source_series_id != current_series_id:
+                message = "別系統"
+            else:
+                definition = definitions.get(permission.measurement_definition_id)
+                message = (
+                    "取得元で削除・無効化"
+                    if definition is None
+                    else "測定定義が無効"
+                    if not definition.is_active
+                    else ""
+                )
+            if message:
+                warnings.append(
+                    (
+                        permission.source_series_id,
+                        permission.measurement_definition_id,
+                        message,
+                    )
+                )
+        return tuple(warnings)
+
+    @staticmethod
+    def _meter_item_warnings(
+        items: tuple[ClientMeterItemRecord, ...],
+        permissions: tuple[ClientMeterPermissionRecord, ...],
+        current_series_id: str,
+        catalog: MeterPublicCatalog,
+    ) -> tuple[tuple[str, str], ...]:
+        definitions = {item.measurement_definition_id: item for item in catalog.definitions}
+        formulas = {item.formula_id: item for item in catalog.formulas}
+        permission_ids = {
+            (permission.source_series_id, permission.measurement_definition_id)
+            for permission in permissions
+        }
+        warnings: list[tuple[str, str]] = []
+        for item in items:
+            messages: list[str] = []
+            if item.source_series_id != current_series_id:
+                messages.append("別系統")
+            elif item.target_type == MeterPublicTargetType.DEFINITION.value:
+                definition = definitions.get(item.target_id)
+                if definition is None:
+                    messages.append("取得元で削除・無効化")
+                elif not definition.is_active:
+                    messages.append("測定定義が無効")
+            else:
+                formula = formulas.get(item.target_id)
+                if formula is None:
+                    messages.append("取得元で削除・無効化")
+                else:
+                    active_versions = [version for version in formula.versions if version.is_active]
+                    latest_version = max(
+                        formula.versions,
+                        key=lambda version: version.effective_from_date,
+                        default=None,
+                    )
+                    if latest_version is None or not latest_version.is_active:
+                        messages.append("集計式が無効")
+                    components = {
+                        term.measurement_definition_id
+                        for version in active_versions
+                        for term in version.terms
+                    }
+                    unpermitted = sorted(
+                        definition_id
+                        for definition_id in components
+                        if (item.source_series_id, definition_id) not in permission_ids
+                    )
+                    if unpermitted:
+                        messages.append("未許可の構成項目: " + "、".join(unpermitted))
+                    disabled = sorted(
+                        definition_id
+                        for definition_id in components
+                        if definition_id not in definitions
+                        or not definitions[definition_id].is_active
+                    )
+                    if disabled:
+                        messages.append("削除・無効化された構成項目: " + "、".join(disabled))
+            if messages:
+                warnings.append((item.item_id, "、".join(messages)))
+        return tuple(warnings)
+
+    def _normalize_client_meter_items(
+        self,
+        client_id: str,
+        items: list[ClientMeterItemRecord],
+        source_series_id: str,
+        catalog: MeterPublicCatalog,
+        existing_items: list[ClientMeterItemRecord],
+    ) -> list[ClientMeterItemRecord]:
+        definitions = {item.measurement_definition_id: item for item in catalog.definitions}
+        formulas = {item.formula_id: item for item in catalog.formulas}
+        existing = {item.item_id: item for item in existing_items}
+        item_ids: set[str] = set()
+        targets: set[tuple[str, str, str, str]] = set()
+        normalized: list[ClientMeterItemRecord] = []
+        for order, item in enumerate(items):
+            item_id = item.item_id.strip()
+            label = item.label.strip()
+            if (
+                not item_id
+                or item_id in item_ids
+                or item.client_id != client_id
+                or not item.source_series_id
+                or not item.target_id.strip()
+                or not label
+                or type(item.show_on_reading_days_only) is not bool
+            ):
+                raise WorkLogError("検針の記載項目が不正または重複しています。")
+            try:
+                value_kind = MeterPublicValueKind(item.value_kind)
+                target_type = MeterPublicTargetType(item.target_type)
+            except ValueError as error:
+                raise WorkLogError("検針の対象種別または値の種類が不正です。") from error
+            key = (
+                item.source_series_id,
+                target_type.value,
+                item.target_id.strip(),
+                value_kind.value,
+            )
+            if key in targets:
+                raise WorkLogError("同じ検針対象と値の種類を重複して設定できません。")
+            targets.add(key)
+
+            if item.source_series_id != source_series_id:
+                previous = existing.get(item_id)
+                if previous is None or previous.client_id != client_id:
+                    raise WorkLogError("別系統の記載項目を新規追加できません。")
+                if (
+                    item.source_series_id,
+                    item.target_type,
+                    item.target_id,
+                    item.value_kind,
+                    item.show_on_reading_days_only,
+                    item.label,
+                ) != (
+                    previous.source_series_id,
+                    previous.target_type,
+                    previous.target_id,
+                    previous.value_kind,
+                    previous.show_on_reading_days_only,
+                    previous.label,
+                ):
+                    raise WorkLogError("別系統の記載項目は編集できません。")
+            else:
+                if target_type is MeterPublicTargetType.FORMULA:
+                    formula = formulas.get(item.target_id)
+                    if formula is None and item_id not in existing:
+                        raise WorkLogError("集計式が検針 DB の対象一覧にありません。")
+                    if value_kind not in {
+                        MeterPublicValueKind.PERIOD_TOTAL,
+                        MeterPublicValueKind.DAILY_USAGE,
+                    }:
+                        raise WorkLogError("集計式には期間使用量合計・当日使用量だけ設定できます。")
+                    if formula is not None:
+                        is_non_daily = formula.cycle_group is not MeterPublicFormulaCycleGroup.DAILY
+                    else:
+                        previous = existing.get(item_id)
+                        is_non_daily = previous is not None and previous.show_on_reading_days_only
+                else:
+                    definition = definitions.get(item.target_id)
+                    if definition is None and item_id not in existing:
+                        raise WorkLogError("測定定義が検針 DB の対象一覧にありません。")
+                    if definition is not None:
+                        if (
+                            value_kind
+                            in {
+                                MeterPublicValueKind.PERIOD_TOTAL,
+                                MeterPublicValueKind.DAILY_USAGE,
+                            }
+                            and definition.calculation_method
+                            is not MeterPublicCalculationMethod.DELTA
+                        ):
+                            raise WorkLogError(
+                                "期間使用量合計・当日使用量には差分計算の測定定義だけ設定できます。"
+                            )
+                        if value_kind in {
+                            MeterPublicValueKind.PERIOD_MAX,
+                            MeterPublicValueKind.PERIOD_MIN,
+                        } and not (
+                            (
+                                definition.calculation_method
+                                is MeterPublicCalculationMethod.RAW_ONLY
+                                and definition.value_schema is MeterPublicValueSchema.DECIMAL_STRING
+                            )
+                            or (
+                                definition.calculation_method is MeterPublicCalculationMethod.DELTA
+                                and definition.reading_cycle
+                                in {
+                                    MeterPublicReadingCycle.DAILY_1X,
+                                    MeterPublicReadingCycle.DAILY_2X,
+                                    MeterPublicReadingCycle.DAILY_3X,
+                                }
+                            )
+                        ):
+                            raise WorkLogError(
+                                "期間最大値・最小値には実測値または日次使用量だけ設定できます。"
+                            )
+                        is_non_daily = definition.reading_cycle not in {
+                            MeterPublicReadingCycle.DAILY_1X,
+                            MeterPublicReadingCycle.DAILY_2X,
+                            MeterPublicReadingCycle.DAILY_3X,
+                        }
+                    else:
+                        previous = existing.get(item_id)
+                        is_non_daily = previous is not None and previous.show_on_reading_days_only
+                if item.show_on_reading_days_only and not is_non_daily:
+                    raise WorkLogError("検針日のみ表示は週次・月次・隔月の対象にだけ設定できます。")
+            item_ids.add(item_id)
+            normalized.append(
+                ClientMeterItemRecord(
+                    item_id,
+                    client_id,
+                    item.source_series_id,
+                    target_type.value,
+                    item.target_id.strip(),
+                    value_kind.value,
+                    item.show_on_reading_days_only,
+                    label,
+                    order,
+                )
+            )
+        return normalized
 
     def list_clients(self) -> list[ClientRecord]:
         return sorted(
