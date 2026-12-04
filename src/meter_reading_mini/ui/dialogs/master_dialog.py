@@ -16,6 +16,7 @@ from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentC
 from meter_reading_mini.ui.widgets.definition_master_page import DefinitionMasterPage
 from meter_reading_mini.ui.widgets.master_common import scroll_area
 from meter_reading_mini.ui.widgets.meter_master_page import MeterMasterPage
+from meter_reading_mini.ui.widgets.monthly_reading_date_page import MonthlyReadingDatePage
 from meter_reading_mini.ui.widgets.reading_route_page import ReadingRoutePage
 from meter_reading_mini.ui.widgets.staff_master_page import StaffMasterPage
 
@@ -33,6 +34,7 @@ class MasterDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.services = services
+        self._staff_memory = staff_memory
         self.setWindowTitle("マスタ管理")
         self.resize(1000, 700)
         layout = QVBoxLayout(self)
@@ -44,8 +46,11 @@ class MasterDialog(QDialog):
         self.correction_page = AssignmentCorrectionPage(services, staff_memory)
         self.staff_page = StaffMasterPage(services, open_common_settings=open_common_settings)
         self.reading_route_page = ReadingRoutePage(services)
+        self.monthly_reading_date_page = MonthlyReadingDatePage(services, staff_memory)
         self.tabs.addTab(scroll_area(self.meter_page), "物理メーター")
         self.tabs.addTab(self.definition_page, "測定定義・スケジュール")
+        self.monthly_reading_date_tab = scroll_area(self.monthly_reading_date_page)
+        self.tabs.addTab(self.monthly_reading_date_tab, "月別検針日")
         self.tabs.addTab(scroll_area(self.formula_page), "集計式")
         self.correction_tab = scroll_area(self.correction_page)
         self.tabs.addTab(self.correction_tab, "計算条件の訂正")
@@ -61,6 +66,9 @@ class MasterDialog(QDialog):
         self.formula_page.saved.connect(lambda: self._saved(self.formula_page.refresh_definitions))
         self.correction_page.saved.connect(lambda: self._saved(self._after_correction))
         self.staff_page.saved.connect(lambda: self._saved(self._after_staff))
+        self.monthly_reading_date_page.saved.connect(
+            lambda: self._saved(self.monthly_reading_date_page.reload)
+        )
 
     def _saved(self, refresh: Callable[[], None]) -> None:
         self.saved.emit()
@@ -71,16 +79,19 @@ class MasterDialog(QDialog):
         self.definition_page.reload()
         self.formula_page.refresh_definitions()
         self.correction_page.refresh_meters()
+        self.monthly_reading_date_page.reload()
 
     def _after_definition(self) -> None:
         self.correction_page.refresh_definitions()
         self.formula_page.refresh_definitions()
+        self.monthly_reading_date_page.reload()
 
     def _after_correction(self) -> None:
         self.definition_page.refresh_calculation_conditions()
 
     def _after_staff(self) -> None:
         self.correction_page.refresh_staff()
+        self.monthly_reading_date_page.reload()
 
     def accept(self) -> None:
         succeeded, discard = run_guarded(
@@ -130,3 +141,5 @@ class MasterDialog(QDialog):
                 with QSignalBlocker(self.tabs):
                     self.tabs.setCurrentWidget(previous)
                 self._current_tab = previous
+        elif current is self.monthly_reading_date_tab:
+            run_guarded(self, self.monthly_reading_date_page.reload)

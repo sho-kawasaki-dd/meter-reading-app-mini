@@ -128,7 +128,7 @@ def _definition_id(dialog: MasterDialog, display_name: str) -> str:
 
 def test_route_tab_shows_defaults_as_unconfigured(route_dialog: MasterDialog) -> None:
     page = route_dialog.reading_route_page
-    assert page is route_dialog.tabs.widget(5)
+    assert page is route_dialog.tabs.widget(6)
     assert _location_ids(page.tree) == ["location-a", "location-b"]
 
     location_b = _top_item(page.tree, "location-b")

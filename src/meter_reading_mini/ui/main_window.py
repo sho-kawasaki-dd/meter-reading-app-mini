@@ -60,6 +60,7 @@ from meter_reading_mini.ui.sheet_save_directory_memory import SheetSaveDirectory
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentCorrectionPage
 from meter_reading_mini.ui.widgets.dashboard import DashboardWindow
+from meter_reading_mini.ui.widgets.monthly_reading_date_page import MonthlyReadingDatePage
 from meter_reading_mini.ui.widgets.staff_combo import StaffComboBox
 from meter_reading_mini.ui.widgets.staff_master_page import StaffMasterPage
 
@@ -371,6 +372,8 @@ class MainWindow(QMainWindow):
         for page in self.findChildren(AssignmentCorrectionPage):
             page.refresh_staff()
         for page in self.findChildren(StaffMasterPage):
+            page.reload()
+        for page in self.findChildren(MonthlyReadingDatePage):
             page.reload()
         for dialog in self.findChildren(SettingsDialog):
             dialog.reload_common_settings()
