@@ -33,6 +33,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ScheduleSettings,
     WeeklySchedule,
 )
+from meter_reading_mini.core.reading_link import ReadingLinkReconciler
 from meter_reading_mini.core.timezone_settings import (
     DEFAULT_APP_TIMEZONE,
     build_business_date_provider,
@@ -82,9 +83,11 @@ class PlannedReadingGeneratorService:
         *,
         release_date_calculator: ReleaseDateCalculator,
         scheduled_timezone_provider: Callable[[], tzinfo] | None = None,
+        link_reconciler: ReadingLinkReconciler | None = None,
     ) -> None:
         self._repository = repository
         self._release_date_calculator = release_date_calculator
+        self._link_reconciler = link_reconciler
         self._scheduled_timezone_provider = scheduled_timezone_provider or (
             lambda: DEFAULT_APP_TIMEZONE
         )
@@ -109,6 +112,7 @@ class PlannedReadingGeneratorService:
                 target_business_date,
             )
             planned_reading_requests: list[PlannedReadingCreateRequest] = []
+            existing_ids: list[str] = []
             for definition in definitions:
                 definition_start = max(chunk_start, definition.generation_start_date)
                 if definition_start > chunk_end:
@@ -123,6 +127,11 @@ class PlannedReadingGeneratorService:
                     for slot in existing_slots
                     if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
                 }
+                existing_ids.extend(
+                    slot.planned_reading_id
+                    for slot in existing_slots
+                    if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
+                )
                 current_business_date = definition_start
                 while current_business_date <= chunk_end:
                     schedule = self._repository.get_planned_reading_generation_schedule(
@@ -177,6 +186,9 @@ class PlannedReadingGeneratorService:
                         f"要求 {len(planned_reading_requests)} 件、生成 {generated} 件"
                     )
                 total_generated += generated
+            if self._link_reconciler is not None:
+                new_ids = [request.planned_reading_id for request in planned_reading_requests]
+                self._link_reconciler.reconcile(existing_ids + new_ids, new_ids=new_ids)
             chunk_start = chunk_end + timedelta(days=1)
 
         logger.info(

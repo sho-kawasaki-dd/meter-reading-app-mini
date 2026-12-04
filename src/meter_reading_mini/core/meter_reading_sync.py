@@ -45,6 +45,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingRecord,
     PlannedReadingTaskState,
     ReadingConfirmationContext,
+    ReadingLinkRepository,
     ReadingUpsertRequest,
     ReadingWriteService,
     ReplacementDefinitionReading,
@@ -57,6 +58,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     UpsertOutcome,
 )
 from meter_reading_mini.core.mobile_reading import validate_note, validate_sheet_id
+from meter_reading_mini.core.reading_link import resolve_source_planned_reading
 from meter_reading_mini.core.reading_signature import (
     SignatureCanonicalizationError,
     calculate_meter_reading_signature,
@@ -156,6 +158,7 @@ def build_reading_upsert_request(
     device_id: str,
     updated_by: str,
     resolve_submission: ReadingSubmissionResolver = _default_reading_submission_resolver,
+    link_repository: ReadingLinkRepository | None = None,
 ) -> ReadingUpsertRequest:
     """スマホ入力を予定枠・割当条件で検証し、監査署名付きの保存要求にする。"""
 
@@ -164,6 +167,11 @@ def build_reading_upsert_request(
         raise MissingPlannedReadingError(submission.planned_reading_id)
     if planned_reading.task_state is PlannedReadingTaskState.SUPERSEDED:
         raise SupersededPlannedReadingError(planned_reading.planned_reading_id)
+    if link_repository is not None:
+        planned_reading = resolve_source_planned_reading(link_repository, planned_reading)
+        submission = submission.model_copy(
+            update={"planned_reading_id": planned_reading.planned_reading_id}
+        )
     measurement_definition = measurement_definition_repository.get_measurement_definition(
         planned_reading.measurement_definition_id
     )
@@ -233,6 +241,7 @@ class MeterReadingSyncService:
         *,
         assignment_repository: AssignmentCalculationLookupRepository,
         resolve_submission: ReadingSubmissionResolver = _default_reading_submission_resolver,
+        link_repository: ReadingLinkRepository | None = None,
     ) -> None:
         self._conn = conn
         self._planned_reading_repository = planned_reading_repository
@@ -243,6 +252,7 @@ class MeterReadingSyncService:
         self._replacement_reflection_repository = replacement_reflection_repository
         self._assignment_repository = assignment_repository
         self._resolve_submission = resolve_submission
+        self._link_repository = link_repository
 
     def sync(
         self,
@@ -467,6 +477,7 @@ class MeterReadingSyncService:
             device_id=device_id,
             updated_by=updated_by,
             resolve_submission=self._resolve_submission,
+            link_repository=self._link_repository,
         )
 
     def _build_replacement_upsert_request(

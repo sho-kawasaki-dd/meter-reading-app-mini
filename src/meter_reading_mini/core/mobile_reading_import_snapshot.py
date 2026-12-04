@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
-from meter_reading_mini.core.contract_models import CalculationMethod, ValueSchema
+from meter_reading_mini.core.contract_models import CalculationMethod, ReadingSession, ValueSchema
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     HistoricalMeasuredReadingRecord,
     MeasurementDefinitionRecord,
@@ -16,6 +16,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MobileReadingImportRepository,
     MobileReadingImportTargetRecord,
     PlannedReadingRecord,
+    ReadingLinkRepository,
     ReplacementBoundaryCalculationRecord,
     ReplacementBoundaryRecord,
 )
@@ -35,6 +36,9 @@ class DatabaseReadKind(StrEnum):
     OLD_METER_BOUNDARIES = "old_meter_boundaries"
     EVENT_BOUNDARIES = "event_boundaries"
     NEW_METER_BOUNDARIES = "new_meter_boundaries"
+    LINK_SOURCE = "link_source"
+    LINK_TARGETS = "link_targets"
+    LINK_PLANNED = "link_planned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +61,8 @@ class NewMeterBoundarySnapshot:
 
 type DatabaseReadKey = tuple[str | datetime | None, ...]
 type DatabaseReadValue = (
-    PlannedReadingRecord
+    str
+    | PlannedReadingRecord
     | DefinitionCalculationSnapshot
     | MeterAssignmentRecord
     | HistoricalMeasuredReadingRecord
@@ -67,6 +72,7 @@ type DatabaseReadValue = (
     | tuple[ReplacementBoundaryCalculationRecord, ...]
     | tuple[NewMeterBoundarySnapshot, ...]
     | tuple[tuple[str, MobileReadingImportTargetRecord | None], ...]
+    | tuple[str, ...]
     | None
 )
 
@@ -86,8 +92,14 @@ class MobileReadingDatabaseSnapshot:
 class PreviewRepositoryRecorder:
     """仮想計算に使われた問い合わせの条件・結果・対象行集合を記録する。"""
 
-    def __init__(self, repository: MobileReadingImportRepository) -> None:
+    def __init__(
+        self,
+        repository: MobileReadingImportRepository,
+        *,
+        link_repository: ReadingLinkRepository | None = None,
+    ) -> None:
         self._repository = repository
+        self._link_repository = link_repository
         self._reads: set[DatabaseRead] = set()
         self._historical_ids: set[str] = set()
         self._old_boundary_keys: set[tuple[str, str]] = set()
@@ -126,6 +138,49 @@ class PreviewRepositoryRecorder:
     def get_planned_reading(self, planned_reading_id: str) -> PlannedReadingRecord | None:
         planned = self._repository.get_planned_reading(planned_reading_id)
         self._record(DatabaseReadKind.PLANNED_READING, (planned_reading_id,), planned)
+        return planned
+
+    def get_link_source_definition(
+        self, linked_definition_id: str, business_date: date
+    ) -> str | None:
+        if self._link_repository is None:
+            raise RuntimeError("連動の取得には Repository が必要です。")
+        source = self._link_repository.get_link_source_definition(
+            linked_definition_id, business_date
+        )
+        self._record(
+            DatabaseReadKind.LINK_SOURCE, (linked_definition_id, business_date.isoformat()), source
+        )
+        return source
+
+    def list_linked_definition_ids(
+        self, source_definition_id: str, business_date: date
+    ) -> list[str]:
+        if self._link_repository is None:
+            raise RuntimeError("連動の取得には Repository が必要です。")
+        targets = self._link_repository.list_linked_definition_ids(
+            source_definition_id, business_date
+        )
+        self._record(
+            DatabaseReadKind.LINK_TARGETS,
+            (source_definition_id, business_date.isoformat()),
+            tuple(targets),
+        )
+        return targets
+
+    def get_active_planned_reading(
+        self, measurement_definition_id: str, business_date: date, reading_session: ReadingSession
+    ) -> PlannedReadingRecord | None:
+        if self._link_repository is None:
+            raise RuntimeError("連動の取得には Repository が必要です。")
+        planned = self._link_repository.get_active_planned_reading(
+            measurement_definition_id, business_date, reading_session
+        )
+        self._record(
+            DatabaseReadKind.LINK_PLANNED,
+            (measurement_definition_id, business_date.isoformat(), reading_session.value),
+            planned,
+        )
         return planned
 
     def get_measurement_definition(

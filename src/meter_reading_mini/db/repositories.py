@@ -442,6 +442,55 @@ class SQLiteRepository:
             superseded_by_planned_reading_id=str(row[8]) if row[8] else None,
         )
 
+    def has_measurement_definition_links(self) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM measurement_definition_links)"
+            ).fetchone()[0]
+            == 1
+        )
+
+    def get_link_source_definition(
+        self, linked_definition_id: str, business_date: date
+    ) -> str | None:
+        row = self._conn.execute(
+            "SELECT source_definition_id FROM measurement_definition_links "
+            "WHERE linked_definition_id = ? AND effective_from_date <= ? "
+            "ORDER BY effective_from_date DESC LIMIT 1",
+            (linked_definition_id, business_date.isoformat()),
+        ).fetchone()
+        return str(row[0]) if row is not None and row[0] is not None else None
+
+    def list_linked_definition_ids(
+        self, source_definition_id: str, business_date: date
+    ) -> list[str]:
+        day = business_date.isoformat()
+        rows = self._conn.execute(
+            "SELECT l.linked_definition_id FROM measurement_definition_links AS l "
+            "WHERE l.source_definition_id = ? AND l.effective_from_date = "
+            "(SELECT MAX(h.effective_from_date) FROM measurement_definition_links AS h "
+            "WHERE h.linked_definition_id = l.linked_definition_id "
+            "AND h.effective_from_date <= ?) ORDER BY l.linked_definition_id",
+            (source_definition_id, day),
+        )
+        return [str(row[0]) for row in rows]
+
+    def get_active_planned_reading(
+        self, measurement_definition_id: str, business_date: date, reading_session: ReadingSession
+    ) -> PlannedReadingRecord | None:
+        rows = self._conn.execute(
+            "SELECT planned_reading_id FROM planned_readings "
+            "WHERE measurement_definition_id = ? AND business_date = ? "
+            "AND reading_session = ? AND task_state <> 'superseded' "
+            "ORDER BY planned_reading_id",
+            (measurement_definition_id, business_date.isoformat(), reading_session.value),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ValidationError(
+                f"同じ業務日・検針時間の予定枠が複数あります: {measurement_definition_id}"
+            )
+        return self.get_planned_reading(str(rows[0][0])) if rows else None
+
     def get_mobile_reading_import_targets(
         self, planned_reading_ids: Collection[str]
     ) -> dict[str, MobileReadingImportTargetRecord]:
@@ -457,7 +506,8 @@ class SQLiteRepository:
                 "d.decimal_places, d.warning_threshold, d.reading_cycle, d.purpose, d.is_active, "
                 "r.result_status, r.raw_reading, r.structured_payload_json, r.note, "
                 "r.recorded_at, r.client_updated_at, r.result_source, r.device_id, r.updated_by, "
-                "r.signature, r.last_reading, r.usage_delta, r.arrival_sequence "
+                "r.signature, r.last_reading, r.usage_delta, r.arrival_sequence, "
+                "r.linked_source_planned_reading_id "
                 "FROM planned_readings AS p "
                 "LEFT JOIN physical_meters AS m ON m.meter_id = p.meter_id "
                 "LEFT JOIN measurement_definitions AS d "
@@ -488,6 +538,9 @@ class SQLiteRepository:
                         last_reading=_read_decimal(str(row[34]) if row[34] is not None else None),
                         usage_delta=_read_decimal(str(row[35]) if row[35] is not None else None),
                         arrival_sequence=int(row[36]),
+                        linked_source_planned_reading_id=(
+                            str(row[37]) if row[37] is not None else None
+                        ),
                     )
                 target = MobileReadingImportTargetRecord(
                     planned_reading_id=str(row[0]),
@@ -2888,8 +2941,9 @@ class SQLiteRepository:
                 "INSERT INTO reading_transactions (planned_reading_id, result_status, recorded_at, "
                 "client_updated_at, raw_reading, last_reading, usage_delta, "
                 "structured_payload_json, "
-                "device_id, updated_by, signature, note, result_source, arrival_sequence) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                "device_id, updated_by, signature, note, result_source, arrival_sequence, "
+                "linked_source_planned_reading_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                 (
                     request.planned_reading_id,
                     request.result_status.value,
@@ -2904,18 +2958,20 @@ class SQLiteRepository:
                     request.signature,
                     request.note,
                     request.result_source.value,
+                    request.linked_source_planned_reading_id,
                 ),
             )
             self._mark_planned_reading_completed(request.planned_reading_id, request.recorded_at)
             return UpsertOutcome(UpsertDisposition.INSERTED)
 
         is_mobile = request.result_source.value == "mobile_html"
-        if is_mobile and self._reading_content_matches(existing, request):
+        check_conflict = is_mobile and request.linked_source_planned_reading_id is None
+        if check_conflict and self._reading_content_matches(existing, request):
             return UpsertOutcome(
                 UpsertDisposition.IGNORED_DUPLICATE,
                 detail="同一内容の検針結果を再受信しました。",
             )
-        if is_mobile and client_updated_at < str(existing[2]):
+        if check_conflict and client_updated_at < str(existing[2]):
             return UpsertOutcome(
                 UpsertDisposition.IGNORED_STALE,
                 detail="古い client_updated_at の入力を無視しました。",
@@ -2923,7 +2979,7 @@ class SQLiteRepository:
         same_client_time = client_updated_at == str(existing[2])
         disposition = (
             UpsertDisposition.REPLACED_ON_TIE
-            if is_mobile and same_client_time
+            if check_conflict and same_client_time
             else UpsertDisposition.UPDATED
         )
         self._execute(
@@ -2931,7 +2987,8 @@ class SQLiteRepository:
             "client_updated_at = ?, "
             "raw_reading = ?, last_reading = ?, usage_delta = ?, structured_payload_json = ?, "
             "device_id = ?, updated_by = ?, signature = ?, note = ?, result_source = ?, "
-            "arrival_sequence = ? WHERE planned_reading_id = ?",
+            "arrival_sequence = ?, linked_source_planned_reading_id = ? "
+            "WHERE planned_reading_id = ?",
             (
                 request.result_status.value,
                 recorded_at,
@@ -2946,6 +3003,7 @@ class SQLiteRepository:
                 request.note,
                 request.result_source.value,
                 int(existing[6]) + 1,
+                request.linked_source_planned_reading_id,
                 request.planned_reading_id,
             ),
         )

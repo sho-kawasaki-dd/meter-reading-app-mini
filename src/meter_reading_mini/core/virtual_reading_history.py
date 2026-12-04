@@ -16,6 +16,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     MobileReadingImportRepository,
     MobileReadingImportResultRecord,
     PlannedReadingRecord,
+    ReadingLinkRepository,
     ReadingUpsertRequest,
     ReplacementBoundaryCalculationRecord,
     ReplacementBoundaryCalculationUpdate,
@@ -93,15 +94,18 @@ class VirtualReadingHistory:
         repository: MobileReadingImportRepository,
         *,
         calculation_service: UsageDeltaCalculationService | None = None,
+        link_repository: ReadingLinkRepository | None = None,
     ) -> None:
         self._repository = repository
         self._calculation_service = calculation_service or UsageDeltaCalculationService()
+        self._link_repository = link_repository
         self._state = _VirtualState(repository)
 
     def calculate_reading(self, request: ReadingUpsertRequest) -> CalculatedReading:
         """現在の仮想履歴を使い、競合判定・後続再計算前の対象値を求める。"""
 
-        return self._writer(self._state).calculate_reading(request)
+        writer = self._writer(self._state)
+        return writer.calculate_reading(writer.normalize_reading_request(request))
 
     def apply(self, request: ReadingUpsertRequest) -> UpsertOutcome:
         """検証済み要求を評価し、採用時のみ後続値を含む仮想変更を反映する。"""
@@ -120,7 +124,7 @@ class VirtualReadingHistory:
         writer = self._writer(trial)
         calculated: CalculatedReading | None = None
         try:
-            calculated = writer.calculate_reading(request)
+            calculated = writer.calculate_reading(writer.normalize_reading_request(request))
             outcome = writer.upsert_calculated_reading(calculated)
         except DomainError as exc:
             return VirtualReadingRejected(calculated, exc)
@@ -164,12 +168,13 @@ class VirtualReadingHistory:
             boundary_repository=state,
             boundary_maintenance_repository=state,
             calculation_service=self._calculation_service,
+            link_repository=self._link_repository,
         )
 
 
 class _VirtualReadingWriter(ReadingWriteOrchestrationService):
     def upsert_calculated_reading(self, calculated: CalculatedReading) -> UpsertOutcome:
-        return self._upsert_calculated_reading(calculated)
+        return self.upsert_calculated_reading_with_links(calculated)
 
     def _refresh_old_meter_boundaries(
         self,
@@ -319,7 +324,8 @@ class _VirtualState:
         else:
             existing_updated_at = utc_now_str(existing.client_updated_at)
             is_mobile = request.result_source is ResultSource.MOBILE_HTML
-            if is_mobile:
+            check_conflict = is_mobile and request.linked_source_planned_reading_id is None
+            if check_conflict:
                 existing_header = ComparableReadingHeader(
                     result_status=existing.result_status.value,
                     recorded_at=utc_now_str(existing.recorded_at),
@@ -352,7 +358,7 @@ class _VirtualState:
                     )
             disposition = (
                 UpsertDisposition.REPLACED_ON_TIE
-                if is_mobile and client_updated_at == existing_updated_at
+                if check_conflict and client_updated_at == existing_updated_at
                 else UpsertDisposition.UPDATED
             )
 
@@ -370,6 +376,7 @@ class _VirtualState:
             last_reading=request.last_reading,
             usage_delta=request.usage_delta,
             arrival_sequence=1 if existing is None else existing.arrival_sequence + 1,
+            linked_source_planned_reading_id=request.linked_source_planned_reading_id,
         )
         self._entries[request.planned_reading_id] = _VirtualEntry(planned, result)
         self._usage_updates[request.planned_reading_id] = CalculatedUsageUpdate(

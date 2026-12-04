@@ -10,18 +10,22 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from building_manager_mini.db.migrations import create_database as create_common_database
+from meter_reading_mini.app_context import create_app_context
 from meter_reading_mini.core.contract_models import (
     CalculationMethod,
     Category,
     Purpose,
     ReadingCycle,
     ReadingSession,
+    ResultStatus,
     ValueSchema,
 )
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
+    ManualReadingInput,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
     MonthlyReadingDateRecord,
     MonthlyScheduleSelectorType,
@@ -188,6 +192,76 @@ def _monthly_date_service(
         current_business_date_provider=lambda: today,
         clock=lambda: RECORDED_AT,
     )
+
+
+@pytest.mark.parametrize("linked_initial", [None, "100"])
+def test_monthly_registration_copies_source_or_rolls_back(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    linked_initial: str | None,
+) -> None:
+    conn, repository = file_database_repository
+    meter_id = _create_monthly_definition(conn, repository)
+    with transaction(conn):
+        repository.create_measurement_definition(
+            MeasurementDefinitionCreateRequest(
+                measurement_definition_id="daily-source",
+                location_id="monthly-location",
+                display_name="日次",
+                category=Category.ELECTRICITY,
+                unit="kWh",
+                value_schema=ValueSchema.DECIMAL_STRING,
+                multiplier=Decimal("1"),
+                decimal_places=2,
+                warning_threshold=None,
+                rollover_value=None,
+                calculation_method=CalculationMethod.DELTA,
+                reading_cycle=ReadingCycle.DAILY_1X,
+                purpose=Purpose.OPERATIONAL,
+                generation_start_date=date(2026, 2, 1),
+                initial_schedule_json=None,
+                initial_meter_id=meter_id,
+            )
+        )
+    if linked_initial is not None:
+        conn.execute(
+            "UPDATE meter_assignments SET initial_reading = ? "
+            "WHERE measurement_definition_id = 'monthly-definition'",
+            (linked_initial,),
+        )
+    _generate_through(conn, repository, date(2026, 2, 10))
+    source_id = conn.execute(
+        "SELECT planned_reading_id FROM planned_readings WHERE "
+        "measurement_definition_id = 'daily-source' AND business_date = '2026-02-04'"
+    ).fetchone()[0]
+    app = create_app_context(
+        conn,
+        clock=lambda: RECORDED_AT,
+        staff_repository=build_test_staff_repository(),
+        timezone_provider=lambda: JST,
+    )
+    app.reading_writer.save_manual_reading(
+        ManualReadingInput(source_id, ResultStatus.MEASURED, RECORDED_AT, Decimal("90"), None),
+        staff_id=STAFF_ID,
+    )
+    repository.append_measurement_definition_link(
+        MeasurementDefinitionLinkRecord(
+            "monthly-definition", BUSINESS_DATE, "daily-source", STAFF_ID, "担当", None, RECORDED_AT
+        )
+    )
+    request = MonthlyReadingDateRequest(("monthly-definition",), "2026-02", BUSINESS_DATE, STAFF_ID)
+    before = tuple(conn.iterdump())
+    if linked_initial is not None:
+        with pytest.raises(ValidationError):
+            app.monthly_reading_dates.apply(request)
+        assert tuple(conn.iterdump()) == before
+    else:
+        app.monthly_reading_dates.apply(request)
+        assert conn.execute(
+            "SELECT r.raw_reading, r.linked_source_planned_reading_id "
+            "FROM planned_readings p JOIN reading_transactions r USING (planned_reading_id) "
+            "WHERE p.measurement_definition_id = 'monthly-definition' "
+            "AND p.business_date = '2026-02-04'"
+        ).fetchone() == ("90", source_id)
 
 
 def _planned_rows(

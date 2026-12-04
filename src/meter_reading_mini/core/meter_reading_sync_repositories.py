@@ -637,6 +637,7 @@ class MobileReadingImportResultRecord:
     last_reading: Decimal | None
     usage_delta: Decimal | None
     arrival_sequence: int
+    linked_source_planned_reading_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -688,6 +689,7 @@ class ReadingUpsertRequest:
     result_source: ResultSource
     last_reading: Decimal | None = None
     usage_delta: Decimal | None = None
+    linked_source_planned_reading_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,6 +833,36 @@ class PlannedReadingLookupRepository(Protocol):
     def get_planned_reading(self, planned_reading_id: str) -> PlannedReadingRecord | None:
         """Return planned reading metadata for the provided natural key."""
         ...
+
+
+class ReadingLinkRepository(Protocol):
+    def get_link_source_definition(
+        self, linked_definition_id: str, business_date: date
+    ) -> str | None: ...
+
+    def list_linked_definition_ids(
+        self, source_definition_id: str, business_date: date
+    ) -> list[str]: ...
+
+    def get_active_planned_reading(
+        self, measurement_definition_id: str, business_date: date, reading_session: ReadingSession
+    ) -> PlannedReadingRecord | None: ...
+
+
+class ReadingLinkReconciliationRepository(
+    ReadingLinkRepository, PlannedReadingLookupRepository, Protocol
+):
+    def has_measurement_definition_links(self) -> bool: ...
+
+    def get_mobile_reading_import_targets(
+        self, planned_reading_ids: Collection[str]
+    ) -> dict[str, MobileReadingImportTargetRecord]: ...
+
+
+class RecompositionCandidatesRepository(Protocol):
+    def list_planned_reading_recomposition_candidates(
+        self, measurement_definition_id: str, from_business_date: date
+    ) -> list[PlannedReadingRecompositionRecord]: ...
 
 
 class MeasurementDefinitionLookupRepository(Protocol):
@@ -1618,6 +1650,8 @@ __all__ = [
     "ManualReadingInput",
     "ReadingCycleScheduleDefaultRecord",
     "ReadingCycleScheduleDefaultsRepository",
+    "ReadingLinkReconciliationRepository",
+    "ReadingLinkRepository",
     "ReleaseDateCalculator",
     "ReadingPersistenceRepository",
     "ReadingOverviewRecord",
@@ -1627,6 +1661,7 @@ __all__ = [
     "ReadingUpsertRepository",
     "ReadingWriteService",
     "ReadingUpsertRequest",
+    "RecompositionCandidatesRepository",
     "ReplacementBoundaryLookupRepository",
     "ReplacementBoundaryCalculationRecord",
     "ReplacementBoundaryCalculationUpdate",

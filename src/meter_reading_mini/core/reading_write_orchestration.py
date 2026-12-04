@@ -36,6 +36,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     PlannedReadingLookupRepository,
     PlannedReadingRecord,
     PlannedReadingTaskState,
+    ReadingLinkRepository,
     ReadingPersistenceRepository,
     ReadingUpsertRequest,
     ReplacementBoundaryCalculationRecord,
@@ -47,6 +48,11 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     UpsertOutcome,
 )
 from meter_reading_mini.core.previous_reading import CalculationContext
+from meter_reading_mini.core.reading_link import (
+    list_linked_planned_readings,
+    resolve_source_planned_reading,
+    retarget_reading,
+)
 from meter_reading_mini.core.reading_preview import ManualReadingPreview, ReadingPreviewService
 from meter_reading_mini.core.reading_signature import calculate_meter_reading_signature
 from meter_reading_mini.core.timeutil import parse_utc, utc_now, utc_now_str
@@ -89,6 +95,7 @@ class ReadingWriteOrchestrationService:
         transaction_factory: TransactionFactory | None = None,
         now_provider: Callable[[], datetime] = utc_now,
         calculation_service: UsageDeltaCalculationService | None = None,
+        link_repository: ReadingLinkRepository | None = None,
     ) -> None:
         self._measurement_definition_repository = measurement_definition_repository
         self._historical_reading_repository = historical_reading_repository
@@ -101,11 +108,44 @@ class ReadingWriteOrchestrationService:
         self._transaction_factory = transaction_factory
         self._now_provider = now_provider
         self._calculation_service = calculation_service or UsageDeltaCalculationService()
+        self._link_repository = link_repository
 
     def upsert_reading(self, request: ReadingUpsertRequest) -> UpsertOutcome:
         """署名済み要求を計算・保存し、交換境界と後続実測値を再計算する。"""
 
-        return self._upsert_calculated_reading(self.calculate_reading(request))
+        normalized = self.normalize_reading_request(request)
+        return self.upsert_calculated_reading_with_links(self.calculate_reading(normalized))
+
+    def normalize_reading_request(self, request: ReadingUpsertRequest) -> ReadingUpsertRequest:
+        if self._link_repository is None or request.linked_source_planned_reading_id is not None:
+            return request
+        planned = self._get_planned_reading(request.planned_reading_id)
+        if planned.measurement_definition_id != request.measurement_definition_id:
+            raise ReadingWriteOrchestrationError("予定枠と検針結果の測定定義が一致しません。")
+        if planned.task_state is PlannedReadingTaskState.SUPERSEDED:
+            raise SupersededPlannedReadingError(planned.planned_reading_id)
+        source = resolve_source_planned_reading(self._link_repository, planned)
+        if source.planned_reading_id == planned.planned_reading_id:
+            return request
+        return retarget_reading(request, source, source_planned_reading_id=None)
+
+    def upsert_calculated_reading_with_links(self, calculated: CalculatedReading) -> UpsertOutcome:
+        outcome = self._upsert_calculated_reading(calculated)
+        if (
+            outcome.accepted
+            and self._link_repository is not None
+            and calculated.request.linked_source_planned_reading_id is None
+        ):
+            for target in list_linked_planned_readings(
+                self._link_repository, calculated.planned_reading
+            ):
+                linked = retarget_reading(
+                    calculated.request,
+                    target,
+                    source_planned_reading_id=calculated.planned_reading.planned_reading_id,
+                )
+                self._upsert_calculated_reading(self.calculate_reading(linked))
+        return outcome
 
     def _upsert_calculated_reading(self, calculated: CalculatedReading) -> UpsertOutcome:
         planned_reading = calculated.planned_reading
@@ -203,6 +243,7 @@ class ReadingWriteOrchestrationService:
                     self._boundary_maintenance_repository,
                     now_provider=self._now_provider,
                     calculation_service=self._calculation_service,
+                    link_repository=self._link_repository,
                 ).preview_manual_reading(reading)
                 if current_preview != expected_preview or not current_preview.can_save:
                     raise ValidationError("検針の状況が変わりました。再度プレビューしてください。")
@@ -210,6 +251,11 @@ class ReadingWriteOrchestrationService:
             planned_reading = self._get_planned_reading(reading.planned_reading_id)
             if planned_reading.task_state is PlannedReadingTaskState.SUPERSEDED:
                 raise SupersededPlannedReadingError(planned_reading.planned_reading_id)
+            if self._link_repository is not None:
+                planned_reading = resolve_source_planned_reading(
+                    self._link_repository, planned_reading
+                )
+                reading = replace(reading, planned_reading_id=planned_reading.planned_reading_id)
             measurement_definition = self._get_measurement_definition(
                 planned_reading.measurement_definition_id
             )
