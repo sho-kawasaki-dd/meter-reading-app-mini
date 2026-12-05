@@ -18,6 +18,7 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalMeterItemRecord,
+    JournalMeterItemReviewRecord,
     JournalMeterSource,
     JournalRecord,
     JournalSearchIncidentPhoto,
@@ -187,6 +188,62 @@ class SQLiteJournalRepository:
                     for source in item.sources
                 ],
             )
+
+    def get_latest_journal_meter_item_review(
+        self, journal_meter_item_id: str
+    ) -> JournalMeterItemReviewRecord | None:
+        row = self._connection.execute(
+            "SELECT review_number, selection, comparison_state, reviewed_latest_hash, staff_id, "
+            "staff_name, reviewed_at FROM journal_meter_item_reviews "
+            "WHERE journal_meter_item_id = ? ORDER BY review_number DESC LIMIT 1",
+            (journal_meter_item_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return JournalMeterItemReviewRecord(
+            self._integer(row[0]),
+            str(row[1]),
+            str(row[2]),
+            None if row[3] is None else str(row[3]),
+            str(row[4]),
+            str(row[5]),
+            str(row[6]),
+        )
+
+    def create_journal_meter_item_review(
+        self,
+        journal_meter_item_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_latest_hash: str | None,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(review_number), 0) + 1 "
+            "FROM journal_meter_item_reviews WHERE journal_meter_item_id = ?",
+            (journal_meter_item_id,),
+        ).fetchone()
+        if row is None or type(row[0]) is not int:
+            raise WorkLogError("検針データの確認履歴番号を取得できません。")
+        self._execute_write(
+            "INSERT INTO journal_meter_item_reviews "
+            "(journal_meter_item_id, review_number, selection, comparison_state, "
+            "reviewed_latest_hash, staff_id, staff_name, reviewed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                journal_meter_item_id,
+                row[0],
+                selection,
+                comparison_state,
+                reviewed_latest_hash,
+                staff_id,
+                staff_name,
+                reviewed_at,
+            ),
+        )
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         rows = self._connection.execute(

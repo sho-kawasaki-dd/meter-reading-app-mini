@@ -28,7 +28,9 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterItemComparison,
     JournalMeterItemRecord,
+    JournalMeterItemReviewInput,
     JournalRecord,
     JournalSearchHit,
     JournalSearchMatch,
@@ -82,6 +84,24 @@ class Service:
     def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id
         return list(self.meter_items)
+
+    def recompare_journal_meter_items(
+        self, journal_id: str
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        del journal_id
+        return ()
+
+    def stage_latest_meter_item(
+        self, journal_id: str, comparison: JournalMeterItemComparison
+    ) -> tuple[JournalMeterItemRecord, JournalMeterItemReviewInput]:
+        del journal_id, comparison
+        raise WorkLogError("テスト用サービスでは最新値を更新できません。")
+
+    def keep_journal_meter_item(
+        self, journal_id: str, comparison: JournalMeterItemComparison, staff_id: str
+    ) -> None:
+        del journal_id, comparison, staff_id
+        raise WorkLogError("テスト用サービスでは確認を記録できません。")
 
     def preview_meter_import(self, journal_id: str) -> tuple[MeterImportPreviewItem, ...]:
         del journal_id
@@ -384,9 +404,12 @@ class Service:
         fields: list[JournalFieldInput],
         staff_id: str,
         meter_items: list[JournalMeterItemRecord] | None = None,
+        meter_reviews: tuple[JournalMeterItemReviewInput, ...]
+        | list[JournalMeterItemReviewInput] = (),
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
+        del meter_reviews
         if meter_items is not None:
             self.meter_items = list(meter_items)
         self.journal = JournalRecord(

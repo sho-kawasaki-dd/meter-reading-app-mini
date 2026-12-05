@@ -17,6 +17,7 @@ from building_manager_mini.core.timeutil import (
     wall_datetime_to_utc,
 )
 from meter_reading_mini.public_api.contracts import (
+    MeterPublicApiDescription,
     MeterPublicApiError,
     MeterPublicCalculationMethod,
     MeterPublicCatalog,
@@ -27,6 +28,7 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicReadItem,
     MeterPublicReadRequest,
     MeterPublicTargetType,
+    MeterPublicValue,
     MeterPublicValueKind,
     MeterPublicValueSchema,
 )
@@ -50,7 +52,11 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterComparisonState,
+    JournalMeterItemComparison,
     JournalMeterItemRecord,
+    JournalMeterItemReviewInput,
+    JournalMeterItemReviewRecord,
     JournalRecord,
     JournalSearchHit,
     JournalSearchIncidentRecord,
@@ -96,6 +102,22 @@ class JournalRepository(Protocol):
 
     def replace_journal_meter_items(
         self, journal_id: str, items: list[JournalMeterItemRecord]
+    ) -> None: ...
+
+    def get_latest_journal_meter_item_review(
+        self, journal_meter_item_id: str
+    ) -> JournalMeterItemReviewRecord | None: ...
+
+    def create_journal_meter_item_review(
+        self,
+        journal_meter_item_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_latest_hash: str | None,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
     ) -> None: ...
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
@@ -502,6 +524,350 @@ class WorkLogService:
             raise WorkLogError("日誌が見つかりません。")
         self._require_existing_client(journal.client_id)
         return self._journals.list_journal_meter_items(journal_id)
+
+    def recompare_journal_meter_items(
+        self, journal_id: str
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_existing_client(journal.client_id)
+        items = self._journals.list_journal_meter_items(journal_id)
+        if not items:
+            return ()
+
+        repository = self._require_meter_settings_repository()
+        permissions = {
+            (permission.source_series_id, permission.measurement_definition_id)
+            for permission in repository.list_client_meter_permissions(journal.client_id)
+        }
+        if self._meter_reader_factory is None:
+            return tuple(
+                self._failed_meter_comparison(item, "検針読取 API が未設定です。") for item in items
+            )
+
+        timezone = self._business_timezone()
+        preliminary: dict[str, JournalMeterItemComparison] = {}
+        try:
+            reader = self._meter_reader_factory(timezone)
+            description = reader.describe()
+            catalog = reader.list_catalog()
+            definitions = {
+                definition.measurement_definition_id: definition
+                for definition in catalog.definitions
+            }
+            formulas = {formula.formula_id: formula for formula in catalog.formulas}
+            requested: list[JournalMeterItemRecord] = []
+            for item in items:
+                if item.source_series_id != description.source_series_id:
+                    preliminary[item.journal_meter_item_id] = self._missing_meter_comparison(
+                        item, "別系統"
+                    )
+                elif (item.target_type == "definition" and item.target_id not in definitions) or (
+                    item.target_type == "formula" and item.target_id not in formulas
+                ):
+                    preliminary[item.journal_meter_item_id] = self._missing_meter_comparison(item)
+                else:
+                    requested.append(item)
+
+            response = (
+                reader.read_values(
+                    MeterPublicReadRequest(
+                        journal.business_date,
+                        tuple(
+                            MeterPublicReadItem(
+                                MeterPublicTargetType(item.target_type),
+                                item.target_id,
+                                MeterPublicValueKind(item.value_kind),
+                                item.show_on_reading_days_only,
+                            )
+                            for item in requested
+                        ),
+                    )
+                )
+                if requested
+                else None
+            )
+        except MeterPublicApiError as error:
+            return tuple(self._failed_meter_comparison(item, str(error)) for item in items)
+
+        latest_by_id: dict[str, JournalMeterItemComparison] = dict(preliminary)
+        if response is not None:
+            if response.description.source_series_id != description.source_series_id:
+                return tuple(
+                    self._failed_meter_comparison(
+                        item, "再比較中に検針 DB の系統が変更されました。"
+                    )
+                    for item in items
+                )
+            description = response.description
+            if len(response.values) != len(requested):
+                raise WorkLogError("検針値の応答件数が要求と一致しません。")
+            definitions = {
+                definition.measurement_definition_id: definition
+                for definition in response.catalog.definitions
+            }
+            formulas = {formula.formula_id: formula for formula in response.catalog.formulas}
+            values = dict(
+                zip(
+                    (item.journal_meter_item_id for item in requested),
+                    response.values,
+                    strict=True,
+                )
+            )
+            for item in requested:
+                value = values[item.journal_meter_item_id]
+                if (item.target_type == "definition" and item.target_id not in definitions) or (
+                    item.target_type == "formula" and item.target_id not in formulas
+                ):
+                    latest_by_id[item.journal_meter_item_id] = self._missing_meter_comparison(item)
+                    continue
+                if (
+                    value.target_type.value != item.target_type
+                    or value.target_id != item.target_id
+                    or value.value_kind.value != item.value_kind
+                ):
+                    latest_by_id[item.journal_meter_item_id] = self._failed_meter_comparison(
+                        item, "検針値の応答対象が要求と一致しません。"
+                    )
+                    continue
+                latest_by_id[item.journal_meter_item_id] = self._build_meter_comparison(
+                    item,
+                    value,
+                    description,
+                    definitions.get(item.target_id),
+                    formulas.get(item.target_id),
+                    permissions,
+                )
+
+        for item in items:
+            latest_by_id.setdefault(
+                item.journal_meter_item_id,
+                self._failed_meter_comparison(item, "最新値を取得できませんでした。"),
+            )
+        return tuple(
+            self._apply_latest_meter_review(latest_by_id[item.journal_meter_item_id])
+            for item in items
+        )
+
+    @staticmethod
+    def _failed_meter_comparison(
+        item: JournalMeterItemRecord, error: str
+    ) -> JournalMeterItemComparison:
+        return JournalMeterItemComparison(
+            item,
+            JournalMeterComparisonState.RETRIEVAL_FAILED,
+            None,
+            None,
+            None,
+            None,
+            error,
+            False,
+            False,
+        )
+
+    @staticmethod
+    def _missing_meter_comparison(
+        item: JournalMeterItemRecord, detail: str | None = None
+    ) -> JournalMeterItemComparison:
+        return JournalMeterItemComparison(
+            item,
+            JournalMeterComparisonState.SOURCE_MISSING,
+            None,
+            None,
+            None,
+            detail or "取得元で削除・無効化されています。",
+            None,
+            False,
+            False,
+        )
+
+    def _build_meter_comparison(
+        self,
+        item: JournalMeterItemRecord,
+        value: MeterPublicValue,
+        description: MeterPublicApiDescription,
+        definition: MeterPublicDefinition | None,
+        formula: MeterPublicFormula | None,
+        permissions: set[tuple[str, str]],
+    ) -> JournalMeterItemComparison:
+        if item.target_type == "definition" and definition is None:
+            return self._missing_meter_comparison(item)
+        if item.target_type == "formula" and formula is None:
+            return self._missing_meter_comparison(item)
+
+        try:
+            value_json, comparison_hash, sources = serialize_meter_value(value)
+            validate_meter_value(json.loads(value_json), item.value_kind)
+        except ValueError as error:
+            return self._failed_meter_comparison(item, f"検針値を比較できません: {error}")
+        if (
+            value.period_start_date.isoformat() != item.period_start_date
+            or value.period_end_date.isoformat() != item.period_end_date
+        ):
+            return self._failed_meter_comparison(item, "再比較の対象期間が写しと一致しません。")
+        source_ids = {source.measurement_definition_id for source in sources}
+        formula_has_active_version = True
+        if item.target_type == "definition":
+            assert definition is not None
+            if value.used_measurement_definition_ids != (item.target_id,):
+                return self._failed_meter_comparison(item, "測定定義の使用元が不正です。")
+            source_missing = not definition.is_active
+        else:
+            assert formula is not None
+            source_missing = not value.used_formula_versions
+            formula_has_active_version = bool(value.used_formula_versions)
+            if any(version.formula_id != item.target_id for version in value.used_formula_versions):
+                return self._failed_meter_comparison(item, "集計式の使用版が不正です。")
+            if source_ids != set(value.used_measurement_definition_ids):
+                return self._failed_meter_comparison(item, "集計式の使用元が不正です。")
+
+        permission_revoked = any(
+            (item.source_series_id, source_id) not in permissions
+            for source_id in source_ids
+            | {source.measurement_definition_id for source in item.sources}
+        )
+        latest_item: JournalMeterItemRecord | None = None
+        latest_hash: str | None = comparison_hash
+        if source_missing:
+            state = JournalMeterComparisonState.SOURCE_MISSING
+            detail = "取得元で無効化されています。"
+            if item.target_type == "formula" and not formula_has_active_version:
+                latest_hash = None
+        else:
+            state = (
+                JournalMeterComparisonState.MATCH
+                if comparison_hash == item.comparison_hash
+                else JournalMeterComparisonState.CHANGED
+            )
+            detail = None
+        information = format_meter_information(value.information)
+        if information:
+            detail = f"{detail} / {information}" if detail else information
+
+        if sources and formula_has_active_version:
+            latest_item = replace(
+                item,
+                source_schema_version=description.schema_version,
+                source_api_version=description.api_version,
+                period_start_date=value.period_start_date.isoformat(),
+                period_end_date=value.period_end_date.isoformat(),
+                retrieved_at=utc_now().strftime(_UTC_FORMAT),
+                value_json=value_json,
+                comparison_hash=comparison_hash,
+                sources=sources,
+            )
+        can_update = (
+            latest_item is not None
+            and state
+            in {
+                JournalMeterComparisonState.CHANGED,
+                JournalMeterComparisonState.SOURCE_MISSING,
+            }
+            and not permission_revoked
+            and formula_has_active_version
+        )
+        return JournalMeterItemComparison(
+            item,
+            state,
+            latest_item,
+            value_json,
+            latest_hash,
+            detail,
+            None,
+            permission_revoked,
+            can_update,
+        )
+
+    def _apply_latest_meter_review(
+        self, comparison: JournalMeterItemComparison
+    ) -> JournalMeterItemComparison:
+        if comparison.state is JournalMeterComparisonState.RETRIEVAL_FAILED:
+            return comparison
+        review = self._journals.get_latest_journal_meter_item_review(
+            comparison.item.journal_meter_item_id
+        )
+        confirmed = (
+            review is not None
+            and review.selection == "kept"
+            and review.reviewed_latest_hash == comparison.latest_comparison_hash
+            and comparison.state
+            in {
+                JournalMeterComparisonState.CHANGED,
+                JournalMeterComparisonState.SOURCE_MISSING,
+            }
+        )
+        return replace(comparison, confirmed=confirmed)
+
+    def stage_latest_meter_item(
+        self, journal_id: str, comparison: JournalMeterItemComparison
+    ) -> tuple[JournalMeterItemRecord, JournalMeterItemReviewInput]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        if not comparison.can_update or comparison.latest_item is None:
+            raise WorkLogError("最新値へ更新できない検針項目です。")
+        current = next(
+            (
+                item
+                for item in self._journals.list_journal_meter_items(journal_id)
+                if item.journal_meter_item_id == comparison.item.journal_meter_item_id
+            ),
+            None,
+        )
+        if current is None or current != comparison.item:
+            raise WorkLogError("検針データが変更されています。再確認してください。")
+        self._validate_journal_meter_items(journal, [current], [comparison.latest_item])
+        if comparison.latest_comparison_hash is None:
+            raise WorkLogError("最新値の比較用ハッシュがありません。")
+        return (
+            comparison.latest_item,
+            JournalMeterItemReviewInput(
+                current.journal_meter_item_id,
+                "updated",
+                comparison.state.value,
+                comparison.latest_comparison_hash,
+            ),
+        )
+
+    def keep_journal_meter_item(
+        self,
+        journal_id: str,
+        comparison: JournalMeterItemComparison,
+        staff_id: str,
+    ) -> None:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        staff = self._require_active_staff(staff_id)
+        if comparison.state not in {
+            JournalMeterComparisonState.CHANGED,
+            JournalMeterComparisonState.SOURCE_MISSING,
+        }:
+            raise WorkLogError("差分または取得元の無効化がある項目だけ確認できます。")
+        current = next(
+            (
+                item
+                for item in self._journals.list_journal_meter_items(journal_id)
+                if item.journal_meter_item_id == comparison.item.journal_meter_item_id
+            ),
+            None,
+        )
+        if current is None or current != comparison.item:
+            raise WorkLogError("検針データが変更されています。再確認してください。")
+        reviewed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            self._journals.create_journal_meter_item_review(
+                current.journal_meter_item_id,
+                selection="kept",
+                comparison_state=comparison.state.value,
+                reviewed_latest_hash=comparison.latest_comparison_hash,
+                staff_id=staff.staff_id,
+                staff_name=staff.display_name,
+                reviewed_at=reviewed_at,
+            )
 
     def format_meter_item(self, value_json: str, value_kind: str) -> str:
         return format_meter_value(value_json, value_kind, self._business_timezone())
@@ -1273,6 +1639,7 @@ class WorkLogService:
         fields: list[JournalFieldInput],
         staff_id: str,
         meter_items: list[JournalMeterItemRecord] | None = None,
+        meter_reviews: Sequence[JournalMeterItemReviewInput] = (),
     ) -> JournalRecord:
         staff = self._require_active_staff(staff_id)
         timezone = self._business_timezone()
@@ -1315,6 +1682,11 @@ class WorkLogService:
                 meter_changed = normalized_items != previous_items
                 if meter_changed:
                     self._journals.replace_journal_meter_items(journal_id, normalized_items)
+            else:
+                normalized_items = previous_items
+            if meter_reviews and meter_items is None:
+                raise WorkLogError("最新値の更新確認には検針項目の保存が必要です。")
+            self._save_updated_meter_reviews(normalized_items, meter_reviews, staff)
             content_hash = self._content_hash(
                 current.client_id, current.business_date, normalized, timezone, current.journal_id
             )
@@ -1333,6 +1705,44 @@ class WorkLogService:
         if updated is None:
             raise WorkLogError("保存した日誌を読み込めません。")
         return updated
+
+    def _save_updated_meter_reviews(
+        self,
+        items: list[JournalMeterItemRecord],
+        reviews: Sequence[JournalMeterItemReviewInput],
+        staff: StaffRecord,
+    ) -> None:
+        if not reviews:
+            return
+        items_by_id = {item.journal_meter_item_id: item for item in items}
+        seen: set[str] = set()
+        reviewed_at = utc_now().strftime(_UTC_FORMAT)
+        for review in reviews:
+            item = items_by_id.get(review.journal_meter_item_id)
+            if (
+                review.selection != "updated"
+                or review.journal_meter_item_id in seen
+                or review.comparison_state
+                not in {
+                    JournalMeterComparisonState.CHANGED.value,
+                    JournalMeterComparisonState.SOURCE_MISSING.value,
+                }
+                or item is None
+                or item.comparison_hash != review.reviewed_latest_hash
+                or review.reviewed_latest_hash is None
+                or re.fullmatch(r"[0-9a-f]{64}", review.reviewed_latest_hash) is None
+            ):
+                raise WorkLogError("検針データの更新確認が不正です。")
+            seen.add(review.journal_meter_item_id)
+            self._journals.create_journal_meter_item_review(
+                review.journal_meter_item_id,
+                selection=review.selection,
+                comparison_state=review.comparison_state,
+                reviewed_latest_hash=review.reviewed_latest_hash,
+                staff_id=staff.staff_id,
+                staff_name=staff.display_name,
+                reviewed_at=reviewed_at,
+            )
 
     def _validate_journal_meter_items(
         self,
