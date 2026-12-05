@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -35,6 +37,7 @@ from meter_reading_mini.db.migrations import (
     open_database,
 )
 from meter_reading_mini.initial_migration import prepare_initial_migration_candidates
+from meter_reading_mini.public_api import create_reader
 
 
 def _schema_sql() -> str:
@@ -100,12 +103,34 @@ def test_new_database_is_created_and_persists_schema(tmp_path: Path) -> None:
             ).fetchone()
             is None
         )
-        assert conn.execute("SELECT COUNT(*) FROM meter_app_metadata").fetchone() == (0,)
+        series_id = conn.execute("SELECT source_series_id FROM meter_app_metadata").fetchone()[0]
+        assert str(UUID(series_id)) == series_id
+        reader = create_reader(
+            path, ZoneInfo("Asia/Tokyo"), lambda: datetime(2026, 12, 5, tzinfo=UTC)
+        )
+        assert reader.describe().source_series_id == series_id
     finally:
         conn.close()
 
     reopened = open_database(path, tmp_path / "backups", backup_timestamp=lambda: "unused")
-    reopened.close()
+    try:
+        assert reopened.execute("SELECT source_series_id FROM meter_app_metadata").fetchone() == (
+            series_id,
+        )
+    finally:
+        reopened.close()
+
+
+def test_new_database_series_failure_removes_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "meter_reading.db"
+    monkeypatch.setattr(migrations, "uuid4", lambda: "invalid")
+
+    with pytest.raises(MigrationError, match="系統 UUID"):
+        open_database(path, tmp_path / "backups", backup_timestamp=lambda: "unused")
+
+    assert not path.exists()
 
 
 def test_reading_route_schema_rejects_null_primary_keys() -> None:
@@ -150,9 +175,14 @@ def test_new_database_failure_removes_database_and_sidecars(
         *,
         version: int,
         specs: dict[int, migrations.SchemaSpec],
+        source_series_id: str | None,
     ) -> None:
         create_schema(
-            conn, "CREATE TABLE partial (id INTEGER); INVALID DDL;", version=version, specs=specs
+            conn,
+            "CREATE TABLE partial (id INTEGER); INVALID DDL;",
+            version=version,
+            specs=specs,
+            source_series_id=source_series_id,
         )
 
     monkeypatch.setattr(migrations, "create_schema", fail_create)

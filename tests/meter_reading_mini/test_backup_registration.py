@@ -398,7 +398,7 @@ def test_rejects_meter_and_common_databases_from_different_series(tmp_path: Path
         )
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
         meter.execute(
-            "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+            "UPDATE meter_app_metadata SET source_series_id = ? WHERE singleton = 1",
             (METER_SERIES_ID,),
         )
 
@@ -429,7 +429,7 @@ def test_accepts_matching_series_with_other_historical_series_mappings(
             )
     with closing(sqlite3.connect(paths.db_path, autocommit=True)) as meter:
         meter.execute(
-            "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+            "UPDATE meter_app_metadata SET source_series_id = ? WHERE singleton = 1",
             (METER_SERIES_ID,),
         )
 

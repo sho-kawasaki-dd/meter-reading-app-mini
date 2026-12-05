@@ -128,7 +128,7 @@ def test_legacy_restore_registration_reads_v6_version_before_schema_validation(
     assert meter_legacy_restore_database().read_schema_version(source) == 6
 
 
-def test_new_v7_database_has_no_current_series_for_legacy_restore(tmp_path: Path) -> None:
+def test_new_database_has_current_series_for_legacy_restore(tmp_path: Path) -> None:
     database_path = tmp_path / "new-meter.db"
     with closing(
         open_meter_database(
@@ -139,7 +139,7 @@ def test_new_v7_database_has_no_current_series_for_legacy_restore(tmp_path: Path
     ):
         pass
 
-    assert read_meter_series_id(database_path) is None
+    assert read_meter_series_id(database_path) is not None
 
 
 def _create_legacy_version(path: Path, version: int) -> None:
