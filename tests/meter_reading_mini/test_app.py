@@ -40,7 +40,7 @@ from meter_reading_mini.db import migrations
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, open_database
-from meter_reading_mini.runtime import MeterRuntimeDependencies
+from meter_reading_mini.runtime import MeterRuntimeDependencies, read_meter_series_id
 from meter_reading_mini.ui.display_settings import DisplaySettings
 from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
@@ -874,6 +874,7 @@ def test_run_app_migrates_v8_with_automatic_bundle(
     assert result == app_module.STARTUP_SUCCESS, errors
     with closing(sqlite3.connect(paths.db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    assert read_meter_series_id(paths.db_path) is not None
     assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
     assert not paths.recovery_pending_path.exists()
 

@@ -58,6 +58,7 @@ class RecoveryRecord(BaseModel):
         "initial_migration",
         "common_migration",
         "application_migration",
+        "metadata_repair",
         "restore_bundle",
         "restore_legacy",
     ]
@@ -296,6 +297,7 @@ def prepare_operation(
         "initial_migration",
         "common_migration",
         "application_migration",
+        "metadata_repair",
         "restore_bundle",
         "restore_legacy",
     ],

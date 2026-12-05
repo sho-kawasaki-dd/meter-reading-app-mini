@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Literal
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from building_manager_mini.core.backup_bundle import (
     BackupBundleError,
+    BundleLineageChoiceRequired,
     classify_restore_source,
 )
 from building_manager_mini.core.backup_restore_service import (
@@ -213,7 +215,20 @@ class BackupRestoreDialog(QDialog):
             return
         self._set_busy(True)
         try:
-            session = self._service.prepare_restore(source)
+            try:
+                session = self._service.prepare_restore(source)
+            except BundleLineageChoiceRequired as error:
+                lineage_choice = self._choose_bundle_lineage(error)
+                if lineage_choice is None:
+                    return
+                session = self._service.prepare_restore(
+                    source,
+                    lineage_choice=(
+                        error.database_id,
+                        lineage_choice,
+                        error.archive_sha256,
+                    ),
+                )
         finally:
             self._set_busy(False)
         if self._restore_only and (
@@ -235,6 +250,12 @@ class BackupRestoreDialog(QDialog):
             f"ZIP SHA-256: {preview.archive_sha256}",
             "",
         ]
+        rows.extend(
+            f"系統 UUID を付与: {database_id} → {series_id}"
+            for database_id, series_id in preview.lineage_assignments
+        )
+        if preview.lineage_assignments:
+            rows.append("")
         for database in preview.databases:
             action = "置換" if database.will_replace else "保持"
             rows.extend(
@@ -258,6 +279,33 @@ class BackupRestoreDialog(QDialog):
         self.preview_text.setPlainText("\n".join(rows))
         self.restore_button.setEnabled(True)
 
+    def _choose_bundle_lineage(
+        self, error: BundleLineageChoiceRequired
+    ) -> Literal["same", "separate"] | None:
+        message = (
+            f"{error.database_id} のバックアップには系統 UUID がありません。\n"
+            "同一系統か別系統かを自動判定できません。"
+        )
+        if error.current_lineage_id is not None:
+            message += f"\n現行系統 UUID: {error.current_lineage_id}"
+        box = QMessageBox(self)
+        box.setWindowTitle("復元する系統の確認")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(message)
+        same_button = None
+        if error.current_lineage_id is not None:
+            same_button = box.addButton("同じ系統として復元", QMessageBox.ButtonRole.AcceptRole)
+        separate_button = box.addButton("別系統として復元", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is same_button and same_button is not None:
+            return "same"
+        if clicked is separate_button:
+            return "separate"
+        return None
+
     def _confirm_restore(self) -> None:
         session = self._session
         if session is None:
@@ -266,11 +314,19 @@ class BackupRestoreDialog(QDialog):
         destination = self._service.automatic_backup_destination(session)
         replacements = "、".join(preview.replacement_database_ids)
         preserved = "、".join(preview.preserved_database_ids) or "なし"
+        lineage_assignments = (
+            "\n".join(
+                f"{database_id}: {series_id}"
+                for database_id, series_id in preview.lineage_assignments
+            )
+            or "なし"
+        )
         answer = QMessageBox.question(
             self,
             "復元の最終確認",
             f"置換する DB: {replacements}\n"
             f"置換しない DB: {preserved}\n"
+            f"系統 UUID を付与する DB: {lineage_assignments}\n"
             f"自動保全先: {destination if destination is not None else '作成しません'}\n\n"
             "復元を確定するとアプリを終了し、共通入口から再起動します。\n"
             "復元を実行しますか？",

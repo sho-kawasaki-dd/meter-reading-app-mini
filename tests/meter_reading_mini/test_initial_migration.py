@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 import pytest
 
+import meter_reading_mini.runtime as meter_runtime
 from building_manager_mini.core.application_contracts import LegacyRestoreDatabase
 from building_manager_mini.core.backup_bundle import BackupBundleError
 from building_manager_mini.core.backup_restore_service import (
@@ -81,6 +82,7 @@ from meter_reading_mini.runtime import (
     meter_recovery_databases,
     prepare_meter_common_database,
     read_meter_series_id,
+    repair_missing_meter_series_id,
     should_skip_automatic_bundle_backup,
     validate_meter_reading_database,
 )
@@ -1479,6 +1481,140 @@ def test_prepare_confirms_then_copies_legacy_database_without_changing_it(
     assert notices.confirmed == [legacy]
     assert notices.completed == [(legacy, None)]
     assert _snapshot(legacy.parent) == legacy_before
+
+
+def test_prepare_repairs_uuidless_existing_database_and_keeps_backup_and_data(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
+    with closing(
+        open_meter_database(paths.db_path, paths.backup_dir, backup_timestamp=lambda: "test")
+    ) as connection:
+        connection.execute(
+            "INSERT INTO physical_meters "
+            "(meter_id, location_id, location_name, meter_name, category) "
+            "VALUES ('meter-1', 'location-1', '場所', '計器', 'water')"
+        )
+    with closing(connect(paths.db_path)) as connection:
+        connection.execute("DELETE FROM meter_app_metadata")
+    with closing(connect_readonly(paths.db_path)) as connection:
+        meters_before = connection.execute(
+            "SELECT meter_id, location_name, meter_name FROM physical_meters"
+        ).fetchall()
+    notices = _Notices()
+
+    prepare_meter_common_database(paths, None, notices.dependencies())
+
+    assigned_id = read_meter_series_id(paths.db_path)
+    assert assigned_id is not None
+    with closing(connect_readonly(paths.db_path)) as connection:
+        assert (
+            connection.execute(
+                "SELECT meter_id, location_name, meter_name FROM physical_meters"
+            ).fetchall()
+            == meters_before
+        )
+    assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
+    assert not paths.recovery_pending_path.exists()
+    assert not list(paths.safety_backup_root.glob("*"))
+
+    meter_before = paths.db_path.read_bytes()
+    prepare_meter_common_database(paths, None, notices.dependencies())
+    assert read_meter_series_id(paths.db_path) == assigned_id
+    assert paths.db_path.read_bytes() == meter_before
+
+
+def test_uuid_assignment_failure_restores_uuidless_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
+    with closing(
+        open_meter_database(paths.db_path, paths.backup_dir, backup_timestamp=lambda: "test")
+    ) as connection:
+        connection.execute(
+            "INSERT INTO physical_meters "
+            "(meter_id, location_id, location_name, meter_name, category) "
+            "VALUES ('meter-1', 'location-1', '場所', '計器', 'water')"
+        )
+    with closing(connect(paths.db_path)) as connection:
+        connection.execute("DELETE FROM meter_app_metadata")
+    with closing(connect_readonly(paths.db_path)) as connection:
+        meters_before = connection.execute(
+            "SELECT meter_id, location_name, meter_name FROM physical_meters"
+        ).fetchall()
+    original_complete = meter_runtime.complete_operation
+
+    def fail_completion(*_args: object, **_kwargs: object) -> bool:
+        raise sqlite3.OperationalError("完了検査の故障")
+
+    monkeypatch.setattr(meter_runtime, "complete_operation", fail_completion)
+
+    with pytest.raises(RuntimeError, match="元の DB 状態へ戻しました"):
+        repair_missing_meter_series_id(paths)
+
+    monkeypatch.setattr(meter_runtime, "complete_operation", original_complete)
+    assert read_meter_series_id(paths.db_path) is None
+    with closing(connect_readonly(paths.db_path)) as connection:
+        assert (
+            connection.execute(
+                "SELECT meter_id, location_name, meter_name FROM physical_meters"
+            ).fetchall()
+            == meters_before
+        )
+    assert not paths.recovery_pending_path.exists()
+    assert not list(paths.safety_backup_root.glob("*"))
+
+
+def test_uuid_assignment_interruption_is_recovered_on_next_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    paths.common_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_common_database(paths.common_db_path)):
+        pass
+    with closing(
+        open_meter_database(paths.db_path, paths.backup_dir, backup_timestamp=lambda: "test")
+    ) as connection:
+        connection.execute(
+            "INSERT INTO physical_meters "
+            "(meter_id, location_id, location_name, meter_name, category) "
+            "VALUES ('meter-1', 'location-1', '場所', '計器', 'water')"
+        )
+    with closing(connect(paths.db_path)) as connection:
+        connection.execute("DELETE FROM meter_app_metadata")
+
+    original_assign = meter_runtime.assign_meter_series_id
+
+    def assign_then_interrupt(path: Path, series_id: str) -> None:
+        original_assign(path, series_id)
+        raise OSError("模擬した処理中断")
+
+    def leave_pending(*_args: object, **_kwargs: object) -> bool:
+        raise OSError("模擬したプロセス終了")
+
+    monkeypatch.setattr(meter_runtime, "assign_meter_series_id", assign_then_interrupt)
+    monkeypatch.setattr(meter_runtime, "recover_pending", leave_pending)
+    with pytest.raises(RuntimeError, match="復旧できませんでした"):
+        repair_missing_meter_series_id(paths)
+    assert paths.recovery_pending_path.is_file()
+    assert read_meter_series_id(paths.db_path) is not None
+
+    monkeypatch.undo()
+    databases = _databases(paths)
+    assert recover_pending(
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        databases,
+        validate_set=lambda: validate_recovery_databases(databases),
+    )
+    assert read_meter_series_id(paths.db_path) is None
+    assert not paths.recovery_pending_path.exists()
 
 
 def test_prepare_stops_without_creating_databases_when_legacy_copy_is_declined(

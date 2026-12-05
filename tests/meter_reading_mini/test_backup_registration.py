@@ -10,7 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from building_manager_mini.core.backup_bundle import BackupBundleError, inspect_bundle_archive
+from building_manager_mini.core.backup_bundle import (
+    BackupBundleError,
+    BundleLineageChoiceRequired,
+    inspect_bundle_archive,
+)
 from building_manager_mini.db.backup_bundle import create_backup_bundle
 from building_manager_mini.db.backup_bundle_recovery import apply_prepared_bundle_restore
 from building_manager_mini.db.backup_bundle_restore import prepare_restore_bundle
@@ -482,6 +486,15 @@ def test_zip_with_old_meter_database_is_migrated_only_in_the_restore_candidate(
     meter = manifest.database("meter-reading")
     assert meter is not None and meter.schema_version == version
     assert paths.db_path.read_bytes() == before
+    with pytest.raises(BundleLineageChoiceRequired):
+        prepare_restore_bundle(
+            destination,
+            databases,
+            paths.data_dir,
+            business_date_dependencies={"meter-reading": lambda: False},
+            safety_margin_bytes=0,
+            safety_margin_ratio=0,
+        )
     with prepare_restore_bundle(
         destination,
         databases,
@@ -489,6 +502,7 @@ def test_zip_with_old_meter_database_is_migrated_only_in_the_restore_candidate(
         business_date_dependencies={"meter-reading": lambda: False},
         safety_margin_bytes=0,
         safety_margin_ratio=0,
+        lineage_choices={"meter-reading": "separate"},
     ) as prepared:
         candidate = next(
             item for item in prepared.preview.databases if item.database_id == "meter-reading"
@@ -499,6 +513,9 @@ def test_zip_with_old_meter_database_is_migrated_only_in_the_restore_candidate(
         )
         with closing(sqlite3.connect(prepared.candidate_paths["meter-reading"])) as connection:
             assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+            assert connection.execute(
+                "SELECT source_series_id FROM meter_app_metadata"
+            ).fetchone() == (dict(prepared.preview.lineage_assignments)["meter-reading"],)
             assert connection.execute("SELECT COUNT(*) FROM monthly_reading_dates").fetchone() == (
                 0,
             )

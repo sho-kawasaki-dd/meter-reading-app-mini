@@ -8,7 +8,11 @@ import pytest
 from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QLineEdit, QMessageBox
 
 from building_manager_mini.core.application_contracts import RegisteredDatabase
-from building_manager_mini.core.backup_bundle import BundleDatabasePreview, BundleRestorePreview
+from building_manager_mini.core.backup_bundle import (
+    BundleDatabasePreview,
+    BundleLineageChoiceRequired,
+    BundleRestorePreview,
+)
 from building_manager_mini.core.backup_restore_service import (
     BackupRestoreService,
     BackupRestoreSession,
@@ -233,6 +237,42 @@ def test_dialog_rejects_v7_single_database_restore_as_zip_only(
 
     assert warnings == ["単体復元の対象外です。v7 以降は ZIP を使用してください。"]
 
+    dialog.close()
+
+
+def test_uuidless_zip_restore_cancellation_discards_without_retry(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir()
+    source = tmp_path / "uuidless.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("payload", "placeholder")
+    attempts: list[tuple[object, ...]] = []
+
+    def require_lineage(*args: object) -> BackupRestoreSession:
+        attempts.append(args)
+        raise BundleLineageChoiceRequired("meter-reading", "current-series", "a" * 64)
+
+    service = BackupRestoreService(
+        paths,
+        {},
+        skip_automatic_backup=lambda _items: False,
+        create_backup=lambda *_args: None,
+        prepare_restore=require_lineage,
+        app_version="0.3.0",
+    )
+    monkeypatch.setattr(QMessageBox, "exec", lambda _box: 0)
+    dialog = BackupRestoreDialog(service, request_restore=lambda _session: None)
+    dialog.source_edit.setText(str(source))
+
+    dialog._run_guarded(dialog._inspect_source)
+
+    assert len(attempts) == 1
+    assert dialog._session is None
+    assert not dialog.restore_button.isEnabled()
     dialog.close()
 
 

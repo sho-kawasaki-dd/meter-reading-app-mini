@@ -427,13 +427,40 @@ function Restore-Bundle(
 ) {
     $previousId = $Dialog.Current.ProcessId
     Start-RestoreInspection $Dialog $Path
-    $button = Find-Name $Dialog '内容を確認して復元' ([System.Windows.Automation.ControlType]::Button)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '内容を確認して復元'
+    )
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (-not $button.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $button.Current.IsEnabled) {
-        throw "復元候補の検査が完了しませんでした: $Path"
+    $button = $null
+    $lineageHandled = $false
+    while ($null -eq $button -or -not $button.Current.IsEnabled) {
+        $lineageHandle = [MeterSmokeNative]::FindWindow(
+            $previousId, '復元する系統の確認', [IntPtr]::Zero
+        )
+        if ($lineageHandle -ne [IntPtr]::Zero) {
+            if (-not $lineageHandled) {
+                $lineage = [System.Windows.Automation.AutomationElement]::FromHandle($lineageHandle)
+                $separate = Find-Name $lineage '別系統として復元' ([System.Windows.Automation.ControlType]::Button)
+                Send-Click $lineageHandle $separate
+                $lineageHandled = $true
+            }
+        } else {
+            $matches = $Dialog.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants, $condition
+            )
+            foreach ($match in $matches) {
+                if ($match.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+                    $button = $match
+                    break
+                }
+            }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "復元候補の検査が完了しませんでした: $Path"
+        }
+        if ($null -eq $button -or -not $button.Current.IsEnabled) {
+            Start-Sleep -Milliseconds 200
+        }
     }
     Assert-RestorePreview $Dialog 'bundleRestorePreview' $ExpectedPreview
     Send-Click ([IntPtr]$Dialog.Current.NativeWindowHandle) $button
@@ -1259,7 +1286,7 @@ else:
     Invoke-ProjectPython @('-c', $checkRestore, $backupPath, 'user', '0', 'common', 'meter-reading')
     Invoke-ProjectPython @('-c', $changeRestoreData, $dataDirectory)
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '1', 'common', 'meter-reading')
-    $expectedPreview = @('common: 置換', 'スキーマ: v2 → v2', 'meter-reading: 置換', 'スキーマ: v8 → v8')
+    $expectedPreview = @('common: 置換', 'スキーマ: v2 → v2', 'meter-reading: 置換', 'スキーマ: v9 → v9')
     $restartedId = Restore-Bundle $backup $backupPath $dataDirectory $expectedPreview
     Invoke-ProjectPython @('-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading')
     $preserved = @(Get-ChildItem -LiteralPath (Join-Path $dataDirectory 'backups') -Filter 'automatic-*.zip' -File)
@@ -1359,14 +1386,14 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
         'common: 置換',
         'スキーマ: v1 → v2',
         'meter-reading: 置換',
-        'スキーマ: v7 → v8'
+        'スキーマ: v7 → v9'
     )
     $phase2Id = Restore-Bundle $backup $phase2Bundle $dataDirectory $phase2Preview
     Invoke-ProjectPython @(
         '-c', $checkRestore, $dataDirectory, 'live', '0', 'common', 'meter-reading'
     )
     Close-Host $phase2Id
-    Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v8 への移行を確認しました。'
+    Write-Output 'Phase 2 の 2 DB ZIP (共通 v1・検針 v7) を exe から復元し、v2・v9 への移行を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV1Directory
     $workLogV1Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -1498,7 +1525,7 @@ with ZipFile(archives[0]) as archive:
     $backup = Open-SelectionBackup $workLogV1RestoreId
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
-        'meter-reading: 置換', 'スキーマ: v8 → v8',
+        'meter-reading: 置換', 'スキーマ: v9 → v9',
         'work-log: 置換', 'スキーマ: v1 → v2'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
@@ -1568,7 +1595,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '1', 'common', 'meter-reading', 'work-log')
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
-        'meter-reading: 置換', 'スキーマ: v8 → v8',
+        'meter-reading: 置換', 'スキーマ: v9 → v9',
         'work-log: 置換', 'スキーマ: v2 → v2'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview

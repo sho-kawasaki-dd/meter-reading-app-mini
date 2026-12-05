@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PySide6.QtGui import QIcon
@@ -24,12 +25,20 @@ from building_manager_mini.core.application_contracts import (
     shutdown_registered_application,
 )
 from building_manager_mini.core.settings_contracts import CommonSettingsError
+from building_manager_mini.core.timeutil import utc_now
+from building_manager_mini.db.backup_bundle_recovery import (
+    copy_database,
+    create_verified_automatic_backup,
+)
 from building_manager_mini.db.migrations import inspect_database_readonly
 from building_manager_mini.db.migrations import (
     open_database_readonly as open_common_database_readonly,
 )
 from building_manager_mini.db.recovery import (
     RegisteredDatabase,
+    complete_operation,
+    mark_operation_applying,
+    prepare_operation,
     recover_pending,
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
@@ -294,6 +303,8 @@ def migrate_meter_application_database(path: Path) -> None:
         raise ValueError(f"登録アプリ DB の汎用移行対象は v7・v8 のみです: v{version}")
     with closing(connect(path)) as connection:
         migrate_schema(connection, version, SCHEMA_VERSION)
+    if read_meter_series_id(path) is None:
+        assign_meter_series_id(path, str(uuid4()))
 
 
 def validate_meter_application_against_common(
@@ -394,7 +405,33 @@ def read_meter_series_id(path: Path) -> str | None:
         ).fetchone()
     if row is None:
         return None
-    return str(row[0])
+    value = row[0]
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError("検針 DB の系統 UUID が不正です。")
+    return value
+
+
+def assign_meter_series_id(path: Path, series_id: str) -> None:
+    if str(UUID(series_id)) != series_id:
+        raise ValueError("検針 DB の系統 UUID が不正です。")
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                "SELECT source_series_id FROM meter_app_metadata WHERE singleton = 1"
+            ).fetchone()
+            if row is not None:
+                raise ValueError("検針 DB に系統 UUID が既にあります。")
+            connection.execute(
+                "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+                (series_id,),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
 
 
 def meter_legacy_restore_database() -> LegacyRestoreDatabase:
@@ -416,8 +453,95 @@ def meter_backup_databases(data_root: Path) -> Mapping[str, BackupDatabase]:
             migrate_candidate=migrate_meter_backup_candidate,
             validate_candidate=validate_meter_backup_candidate,
             validate_against_common=validate_meter_backup_against_common,
+            read_lineage_id=read_meter_series_id,
+            assign_lineage_id=assign_meter_series_id,
         )
     }
+
+
+def repair_missing_meter_series_id(paths: AppPaths) -> str | None:
+    """既存検針 DB を保全し、中断復旧付きで不足する系統 UUID を付与する。"""
+    if not paths.db_path.is_file():
+        return None
+    existing_id = read_meter_series_id(paths.db_path)
+    if existing_id is not None:
+        return existing_id
+
+    recovery_databases = register_recovery_databases(
+        paths, meter_recovery_databases(paths.data_dir)
+    )
+    backup_databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+    operation_id = uuid4().hex
+    series_id = str(uuid4())
+    operation_prepared = False
+
+    def create_backup(snapshots: Mapping[str, Path]) -> Path | None:
+        return create_verified_automatic_backup(
+            snapshots,
+            backup_databases,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id=operation_id,
+            app_version=version("building-manager-mini"),
+            now=utc_now,
+            skip=lambda _snapshots: False,
+        )
+
+    def validate_set() -> None:
+        validate_recovery_databases(recovery_databases)
+        if read_meter_series_id(paths.db_path) != series_id:
+            raise ValueError("検針 DB の系統 UUID が付与結果と一致しません。")
+        backup_databases[_APPLICATION_ID].validate_against_common(
+            paths.db_path, paths.common_db_path
+        )
+
+    try:
+        prepare_operation(
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            recovery_databases,
+            [_APPLICATION_ID],
+            operation_id=operation_id,
+            operation_kind="metadata_repair",
+            copy_database=copy_database,
+            create_and_verify_backup=create_backup,
+        )
+        operation_prepared = True
+        mark_operation_applying(
+            paths.recovery_pending_path, paths.safety_backup_root, recovery_databases
+        )
+        assign_meter_series_id(paths.db_path, series_id)
+        if not complete_operation(
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            recovery_databases,
+            validate_set=validate_set,
+        ):
+            raise RuntimeError("検針 DB の系統 UUID 付与の中断記録が完了前に失われました。")
+        return series_id
+    except Exception as error:
+        try:
+            if (
+                operation_prepared
+                and paths.recovery_pending_path.exists()
+                and not recover_pending(
+                    paths.recovery_pending_path,
+                    paths.safety_backup_root,
+                    recovery_databases,
+                    validate_set=lambda: validate_recovery_databases(recovery_databases),
+                )
+            ):
+                raise RuntimeError("中断した系統 UUID 付与の復旧が完了しませんでした。")
+        except Exception as recovery_error:
+            raise RuntimeError(
+                "検針 DB の系統 UUID を付与できず、元の DB に復旧できませんでした。"
+                f"\n中断記録: {paths.recovery_pending_path}\n"
+                f"安全保全先: {paths.safety_backup_root / operation_id}\n{recovery_error}"
+            ) from error
+        raise RuntimeError(
+            "検針 DB の系統 UUID を付与できませんでした。元の DB 状態へ戻しました。"
+            f"\n自動保全 ZIP: {paths.backup_root}\n{error}"
+        ) from error
 
 
 def should_skip_automatic_bundle_backup(
@@ -478,6 +602,7 @@ def prepare_meter_common_database(
         initial_migration=migrate,
         common_migration=migrate_common,
     )
+    repair_missing_meter_series_id(paths)
 
 
 def register_application(

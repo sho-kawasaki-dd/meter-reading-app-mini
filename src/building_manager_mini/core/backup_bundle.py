@@ -63,10 +63,21 @@ class BundleRestorePreview:
     preserved_database_ids: tuple[str, ...]
     will_create_automatic_backup: bool
     archive_sha256: str
+    lineage_assignments: tuple[tuple[str, str], ...] = ()
 
 
 class BackupBundleError(CommonSettingsError):
     pass
+
+
+class BundleLineageChoiceRequired(BackupBundleError):
+    def __init__(
+        self, database_id: str, current_lineage_id: str | None, archive_sha256: str
+    ) -> None:
+        super().__init__("バックアップ DB に系統 UUID がありません。系統の扱いを選択してください。")
+        self.database_id = database_id
+        self.current_lineage_id = current_lineage_id
+        self.archive_sha256 = archive_sha256
 
 
 def classify_restore_source(path: Path) -> RestoreSourceKind:

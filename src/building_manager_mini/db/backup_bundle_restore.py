@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Protocol
+from uuid import UUID, uuid4
 
 from building_manager_mini.core.application_contracts import (
     BackupDatabase,
@@ -24,6 +25,7 @@ from building_manager_mini.core.backup_bundle import (
     BackupBundleError,
     BundleDatabase,
     BundleDatabasePreview,
+    BundleLineageChoiceRequired,
     BundleManifest,
     BundleRestorePreview,
     inspect_bundle_archive,
@@ -64,6 +66,8 @@ class PreparedBundleRestore:
     preview: BundleRestorePreview
     candidate_paths: Mapping[str, Path]
     preserved_database_digests: Mapping[str, tuple[int, str]]
+    lineage_choices: Mapping[str, str]
+    lineage_assignments: Mapping[str, str]
     archive_identity: _ArchiveIdentity
     _temporary_directory: TemporaryDirectory[str]
 
@@ -322,6 +326,10 @@ def prepare_restore_bundle(
     safety_margin_bytes: int = _DEFAULT_MARGIN_BYTES,
     safety_margin_ratio: float = _DEFAULT_MARGIN_RATIO,
     expected_archive_identity: _ArchiveIdentity | None = None,
+    expected_archive_sha256: str | None = None,
+    lineage_choices: Mapping[str, str] | None = None,
+    lineage_assignments: Mapping[str, str] | None = None,
+    allow_missing_lineage: bool = False,
 ) -> PreparedBundleRestore:
     """ZIP を検査し、現行 DB を変更せずに移行・業務検査済み候補とプレビューを作る。"""
     temporary_directory: TemporaryDirectory[str] | None = None
@@ -330,14 +338,30 @@ def prepare_restore_bundle(
         if COMMON_DATABASE_ID not in databases:
             raise BackupBundleError("復元には共通 DB の登録が必要です。")
         _validate_dependencies(business_date_dependencies, set(databases) - {COMMON_DATABASE_ID})
+        choices = dict(lineage_choices or {})
+        expected_lineage_ids = dict(lineage_assignments or {})
+        if set(choices) - set(databases) or set(expected_lineage_ids) - set(databases):
+            raise BackupBundleError("系統 ID の復元指定が登録 DB と一致しません。")
+        if any(choice not in {"same", "separate"} for choice in choices.values()):
+            raise BackupBundleError("系統の扱いの選択が不正です。")
 
         source = source_path.absolute()
         archive_identity = _archive_identity(source)
+        if (
+            expected_archive_sha256 is not None
+            and archive_identity.sha256 != expected_archive_sha256
+        ):
+            raise BackupBundleError(
+                "系統の確認後に復元元 ZIP が変更されました。再選択してください。"
+            )
         if expected_archive_identity is not None and archive_identity != expected_archive_identity:
             raise BackupBundleError(
                 "プレビュー後に復元元 ZIP が変更されました。再選択してください。"
             )
         manifest = inspect_bundle_archive(source, verify_content=False)
+        archive_database_ids = {item.database_id for item in manifest.databases}
+        if set(choices) - archive_database_ids or set(expected_lineage_ids) - archive_database_ids:
+            raise BackupBundleError("系統 ID の復元指定が ZIP の収録 DB と一致しません。")
         unknown = sorted({item.database_id for item in manifest.databases} - set(databases))
         if unknown:
             raise BackupBundleError(f"未登録の DB が ZIP に含まれています: {unknown[0]}")
@@ -360,6 +384,7 @@ def prepare_restore_bundle(
         workspace = Path(temporary_directory.name)
         candidate_paths: dict[str, Path] = {}
         preview_databases: list[BundleDatabasePreview] = []
+        assigned_lineage_ids: dict[str, str] = {}
         with zipfile.ZipFile(source) as archive:
             for item in manifest.databases:
                 candidate = workspace / f"{item.database_id}.db"
@@ -372,6 +397,10 @@ def prepare_restore_bundle(
         for item in manifest.databases:
             database = databases[item.database_id]
             candidate = candidate_paths[item.database_id]
+            if item.database_id in choices and database.read_lineage_id is None:
+                raise BackupBundleError(
+                    f"系統 ID を扱えない DB に系統の選択が指定されています: {item.database_id}"
+                )
             source_version = _schema_version(database, candidate)
             if source_version != item.schema_version:
                 raise BackupBundleError(
@@ -379,6 +408,34 @@ def prepare_restore_bundle(
                 )
             database.migrate_candidate(candidate)
             _normalize_candidate(candidate)
+            if database.read_lineage_id is not None and database.assign_lineage_id is not None:
+                candidate_lineage_id = database.read_lineage_id(candidate)
+                if candidate_lineage_id is None and not allow_missing_lineage:
+                    choice = choices.get(item.database_id)
+                    current_lineage_id = (
+                        database.read_lineage_id(database.path)
+                        if _file_exists(database.path)
+                        else None
+                    )
+                    if choice is None:
+                        raise BundleLineageChoiceRequired(
+                            item.database_id, current_lineage_id, archive_identity.sha256
+                        )
+                    if choice == "same":
+                        if current_lineage_id is None:
+                            raise BackupBundleError(
+                                "現行 DB に系統 UUID がないため、同じ系統は選択できません。"
+                            )
+                        assigned_id = current_lineage_id
+                    else:
+                        assigned_id = expected_lineage_ids.get(item.database_id, str(uuid4()))
+                    try:
+                        if str(UUID(assigned_id)) != assigned_id:
+                            raise ValueError
+                    except ValueError as error:
+                        raise BackupBundleError("系統 UUID の形式が不正です。") from error
+                    database.assign_lineage_id(candidate, assigned_id)
+                    assigned_lineage_ids[item.database_id] = assigned_id
             candidate_version = _schema_version(database, candidate)
             database.validate_candidate(candidate)
             preview_databases.append(
@@ -491,6 +548,7 @@ def prepare_restore_bundle(
             preserved_database_ids=tuple(preserved_ids),
             will_create_automatic_backup=current_exists,
             archive_sha256=archive_identity.sha256,
+            lineage_assignments=tuple(sorted(assigned_lineage_ids.items())),
         )
         return PreparedBundleRestore(
             source_path=source,
@@ -498,6 +556,8 @@ def prepare_restore_bundle(
             preview=preview,
             candidate_paths=MappingProxyType(candidate_paths),
             preserved_database_digests=MappingProxyType(preserved_database_digests),
+            lineage_choices=MappingProxyType(choices),
+            lineage_assignments=MappingProxyType(assigned_lineage_ids),
             archive_identity=archive_identity,
             _temporary_directory=temporary_directory,
         )
@@ -536,6 +596,8 @@ def revalidate_restore_bundle(
             business_date_dependencies=business_date_dependencies,
             disk_usage=disk_usage,
             expected_archive_identity=prepared.archive_identity,
+            lineage_choices=prepared.lineage_choices,
+            lineage_assignments=prepared.lineage_assignments,
         )
         if refreshed.preview != prepared.preview:
             refreshed.close()
