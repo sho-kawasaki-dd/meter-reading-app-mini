@@ -202,8 +202,8 @@ class MeterItemEditorDialog(QDialog):
             "period_total": "期間使用量合計",
             "daily_usage": "当日使用量",
             "day_readings": "当日の実測値",
-            "period_max": "期間最大値",
-            "period_min": "期間最小値",
+            "period_max": "月初〜対象業務日の最大値",
+            "period_min": "月初〜対象業務日の最小値",
         }
         for kind in kinds:
             self.value_kind_combo.addItem(labels[kind], kind)

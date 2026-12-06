@@ -1691,6 +1691,15 @@ def test_meter_item_editor_defaults_non_daily_reading_day_only_filter(qtbot) -> 
     assert not dialog.reading_days_checkbox.isEnabled()
     assert dialog.value_kind_combo.currentData() == "period_total"
 
+    raw_index = dialog.target_combo.findData(RAW_ID)
+    dialog.target_combo.setCurrentIndex(raw_index)
+    labels = {
+        dialog.value_kind_combo.itemData(index): dialog.value_kind_combo.itemText(index)
+        for index in range(dialog.value_kind_combo.count())
+    }
+    assert labels["period_max"] == "月初〜対象業務日の最大値"
+    assert labels["period_min"] == "月初〜対象業務日の最小値"
+
 
 def test_formula_schema_check_rejects_definition_only_value_kind(meter_service) -> None:
     connection, _repository, _service = meter_service
