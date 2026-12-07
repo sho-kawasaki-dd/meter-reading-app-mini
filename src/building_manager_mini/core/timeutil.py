@@ -27,6 +27,27 @@ def wall_datetime_to_utc(value: datetime, timezone: tzinfo) -> datetime:
     return candidates.pop()
 
 
+def wall_datetime_to_utc_or_next_valid(value: datetime, timezone: tzinfo) -> datetime:
+    """存在しない壁時計時刻を最初の実在時刻へ進め、重複時刻は遅い方を返す。"""
+    if value.tzinfo is not None:
+        raise ValueError("壁時計日時はタイムゾーンを付けずに指定してください。")
+
+    candidate_time = value
+    for _ in range(24 * 60 + 1):
+        candidates = {
+            candidate
+            for fold in (0, 1)
+            if (candidate := candidate_time.replace(tzinfo=timezone, fold=fold).astimezone(UTC))
+            .astimezone(timezone)
+            .replace(tzinfo=None)
+            == candidate_time
+        }
+        if candidates:
+            return max(candidates)
+        candidate_time += timedelta(minutes=1)
+    raise ValueError("タイムゾーンの遷移後に実在する時刻を特定できません。")
+
+
 def local_date_utc_range(value: date, timezone: tzinfo) -> tuple[datetime, datetime]:
     """ローカル暦日の半開区間 [開始, 翌日開始) を UTC へ変換する。"""
     start = wall_datetime_to_utc(datetime.combine(value, time.min), timezone)

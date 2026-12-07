@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QUrl
+from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTime, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -1797,9 +1797,12 @@ def test_incident_dialog_stays_open_when_required_fields_are_missing(qtbot, monk
 
 
 def test_work_log_settings_dialog_and_page_save_photo_limit(qtbot, monkeypatch) -> None:
-    settings = WorkLogSettingsDialog(10)
+    settings = WorkLogSettingsDialog(10, weather_available_time="07:15")
     qtbot.addWidget(settings)
     assert settings.photo_count_limit() == 10
+    assert settings.weather_available_time() == "07:15"
+    settings.weather_available_time_edit.setTime(QTime(8, 30))
+    assert settings.weather_available_time() == "08:30"
     settings.max_photo_count_spin.setValue(0)
     assert settings.photo_count_limit() == 1
     settings.max_photo_count_spin.setValue(51)

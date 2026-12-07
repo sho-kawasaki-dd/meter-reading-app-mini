@@ -143,6 +143,22 @@ def test_fetches_jma_daily_page_with_fixed_request_metadata_and_only_station_mon
     assert response.closed
 
 
+def test_cancelled_fetch_does_not_start_a_request() -> None:
+    cancel_event = threading.Event()
+    cancel_event.set()
+    attempts = 0
+
+    def opener(_request: Request, _timeout: float) -> FakeResponse:
+        nonlocal attempts
+        attempts += 1
+        return FakeResponse()
+
+    with pytest.raises(JmaFetchError, match="取り消しました"):
+        _client(opener).fetch_daily_page(KYOTO, 2026, 11, cancel_event=cancel_event)
+
+    assert attempts == 0
+
+
 @pytest.mark.parametrize(
     ("url", "status"),
     [

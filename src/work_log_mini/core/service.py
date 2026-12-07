@@ -6,7 +6,8 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from threading import Event
 from typing import Protocol, TypeGuard
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,6 +16,7 @@ from building_manager_mini.core.timeutil import (
     local_date_utc_range,
     utc_now,
     wall_datetime_to_utc,
+    wall_datetime_to_utc_or_next_valid,
 )
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
@@ -69,13 +71,27 @@ from work_log_mini.core.contracts import (
     StoredIncidentRecord,
     TemplateFieldRecord,
 )
-from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.core.errors import IncidentConfirmationRequired, WeatherFetchError, WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.jma_station_url import (
+    JmaStationKind,
+    JmaStationUrlError,
+    parse_jma_station_url,
+)
 from work_log_mini.core.journal_search import match_search_texts, parse_search_terms
 from work_log_mini.core.meter_values import (
     format_meter_information,
     format_meter_value,
     serialize_meter_value,
     validate_meter_value,
+)
+from work_log_mini.core.weather_contracts import (
+    ClientWeatherStationAssignment,
+    WeatherPageFetcher,
+    WeatherStationConfirmation,
+    WeatherStationFetchRequest,
+    WeatherStationRecord,
+    WeatherStationRepository,
 )
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
@@ -322,6 +338,9 @@ class WorkLogService:
         save_last_viewed_staff_id: Callable[[str | None], None] | None = None,
         meter_reader_factory: Callable[[ZoneInfo], MeterCatalogReader] | None = None,
         meter_settings_repository: MeterSettingsRepository | None = None,
+        weather_repository: WeatherStationRepository | None = None,
+        weather_fetcher: WeatherPageFetcher | None = None,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._common_settings = common_settings
         self._journals = journals
@@ -331,6 +350,9 @@ class WorkLogService:
         self._save_last_viewed_staff_id = save_last_viewed_staff_id or _ignore_staff_selection
         self._meter_reader_factory = meter_reader_factory
         self._meter_settings_repository = meter_settings_repository
+        self._weather_repository = weather_repository
+        self._weather_fetcher = weather_fetcher
+        self._clock = clock
 
     def get_max_photo_count(self) -> int:
         count = self._journals.get_max_photo_count()
@@ -343,6 +365,237 @@ class WorkLogService:
             raise WorkLogError("写真の上限枚数は 1〜50 枚で設定してください。")
         with self._journals.transaction():
             self._journals.set_max_photo_count(count)
+
+    def get_weather_available_time(self) -> str:
+        value = self._require_weather_repository().get_weather_available_time()
+        if _TIME.fullmatch(value) is None:
+            raise WorkLogError("天気の取得可能時刻設定が不正です。")
+        return value
+
+    def set_weather_available_time(self, value: str) -> None:
+        if type(value) is not str or _TIME.fullmatch(value) is None:
+            raise WorkLogError("取得可能時刻は 00:00〜23:59 の形式で指定してください。")
+        repository = self._require_weather_repository()
+        with repository.transaction():
+            repository.set_weather_available_time(value)
+
+    def weather_available_at(self, business_date: date) -> datetime:
+        available_time = time.fromisoformat(self.get_weather_available_time())
+        timezone = self._business_timezone()
+        local_datetime = datetime.combine(business_date + timedelta(days=1), available_time)
+        try:
+            return wall_datetime_to_utc_or_next_valid(local_datetime, timezone)
+        except ValueError as error:
+            raise WorkLogError(f"取得可能時刻を算出できません: {error}") from error
+
+    def list_weather_stations(self, *, include_inactive: bool = True) -> list[WeatherStationRecord]:
+        return self._require_weather_repository().list_weather_stations(
+            include_inactive=include_inactive
+        )
+
+    def get_client_weather_stations(self, client_id: str) -> ClientWeatherStationAssignment:
+        self._require_existing_client(client_id)
+        return self._require_weather_repository().get_client_weather_stations(client_id)
+
+    def save_client_weather_stations(
+        self,
+        client_id: str,
+        summary_station_id: str | None,
+        measurement_station_id: str | None,
+    ) -> None:
+        self._require_active_client(client_id)
+        repository = self._require_weather_repository()
+        stations = {
+            station.station_id: station
+            for station in repository.list_weather_stations(include_inactive=True)
+        }
+        summary = self._active_weather_station(stations, summary_station_id)
+        self._active_weather_station(stations, measurement_station_id)
+        if summary is not None and summary.reference.station_kind is not JmaStationKind.OBSERVATORY:
+            raise WorkLogError("天気概況には官署 (s1) の観測地点を指定してください。")
+        with repository.transaction():
+            repository.save_client_weather_stations(
+                client_id,
+                summary_station_id,
+                measurement_station_id,
+                self._clock().strftime(_UTC_FORMAT),
+            )
+
+    def preview_weather_station(
+        self, url: str, *, cancel_event: Event | None = None
+    ) -> WeatherStationConfirmation:
+        request = self.prepare_weather_station_preview(url)
+        return self.fetch_weather_station_confirmation(request, cancel_event=cancel_event)
+
+    def prepare_weather_station_preview(self, url: str) -> WeatherStationFetchRequest:
+        try:
+            reference = parse_jma_station_url(url)
+        except JmaStationUrlError as error:
+            raise WorkLogError(error.args[0]) from error
+        timezone = self._business_timezone()
+        current_date = self._clock().astimezone(timezone).date()
+        year, month = self._previous_month(current_date)
+        return WeatherStationFetchRequest(reference, year, month)
+
+    def prepare_weather_station_reconfirmation(
+        self, station: WeatherStationRecord
+    ) -> WeatherStationFetchRequest:
+        if not station.is_active:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+        current_date = self._clock().astimezone(self._business_timezone()).date()
+        year, month = self._previous_month(current_date)
+        return WeatherStationFetchRequest(
+            station.reference,
+            year,
+            month,
+            station.jma_station_name,
+            tuple(station.observed_fields),
+        )
+
+    def fetch_weather_station_confirmation(
+        self,
+        request: WeatherStationFetchRequest,
+        *,
+        cancel_event: Event | None = None,
+    ) -> WeatherStationConfirmation:
+        if self._weather_fetcher is None:
+            raise WorkLogError("気象庁の日別値取得機能が設定されていません。")
+        if cancel_event is not None and cancel_event.is_set():
+            raise WorkLogError("観測地点の確認を取り消しました。")
+        try:
+            page = self._weather_fetcher.fetch_daily_page(
+                request.reference,
+                request.year,
+                request.month,
+                expected_station_name=request.expected_station_name,
+                expected_observed_fields=request.expected_observed_fields,
+                cancel_event=cancel_event,
+            )
+        except WeatherFetchError as error:
+            raise WorkLogError(f"観測地点を確認できませんでした: {error}") from error
+        if cancel_event is not None and cancel_event.is_set():
+            raise WorkLogError("観測地点の確認を取り消しました。")
+        return WeatherStationConfirmation(
+            request.reference,
+            page.station_name,
+            page.year,
+            page.month,
+            page.observed_fields,
+            page.all_blank_fields,
+        )
+
+    def register_weather_station(
+        self,
+        confirmation: WeatherStationConfirmation,
+        display_name: str,
+        excluded_fields: frozenset[WeatherField] = frozenset(),
+    ) -> WeatherStationRecord:
+        name = self._validate_weather_station_name(display_name)
+        repository = self._require_weather_repository()
+        duplicates = any(
+            item.reference == confirmation.reference
+            for item in repository.list_weather_stations(include_inactive=True)
+        )
+        if duplicates:
+            raise WorkLogError("この観測地点はすでに登録されています。")
+        observed_fields = self._confirmed_weather_fields(confirmation, excluded_fields)
+        confirmed_at = self._clock().strftime(_UTC_FORMAT)
+        station = WeatherStationRecord(
+            str(uuid4()),
+            confirmation.reference,
+            confirmation.station_name,
+            name,
+            observed_fields,
+            confirmed_at,
+            True,
+        )
+        with repository.transaction():
+            repository.insert_weather_station(station)
+        return station
+
+    def update_weather_station_name(self, station_id: str, display_name: str) -> None:
+        name = self._validate_weather_station_name(display_name)
+        repository = self._require_weather_repository()
+        with repository.transaction():
+            repository.update_weather_station_name(station_id, name)
+
+    def reconfirm_weather_station(
+        self, station_id: str, *, cancel_event: Event | None = None
+    ) -> WeatherStationConfirmation:
+        station = self._require_weather_repository().get_weather_station(station_id)
+        if station is None or not station.is_active:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+        request = self.prepare_weather_station_reconfirmation(station)
+        return self.fetch_weather_station_confirmation(request, cancel_event=cancel_event)
+
+    def update_weather_station_observations(
+        self,
+        station_id: str,
+        confirmation: WeatherStationConfirmation,
+        excluded_fields: frozenset[WeatherField] = frozenset(),
+    ) -> None:
+        repository = self._require_weather_repository()
+        station = repository.get_weather_station(station_id)
+        if station is None or not station.is_active:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+        if station.reference != confirmation.reference:
+            raise WorkLogError("確認結果が観測地点と一致しません。")
+        observed_fields = self._confirmed_weather_fields(confirmation, excluded_fields)
+        with repository.transaction():
+            repository.update_weather_station_observations(
+                station_id,
+                confirmation.station_name,
+                observed_fields,
+                self._clock().strftime(_UTC_FORMAT),
+            )
+
+    def disable_weather_station(self, station_id: str) -> None:
+        repository = self._require_weather_repository()
+        with repository.transaction():
+            repository.disable_weather_station(station_id)
+
+    @staticmethod
+    def _previous_month(current_date: date) -> tuple[int, int]:
+        if current_date.month == 1:
+            return current_date.year - 1, 12
+        return current_date.year, current_date.month - 1
+
+    @staticmethod
+    def _validate_weather_station_name(value: str) -> str:
+        if type(value) is not str or not value.strip() or len(value.strip()) > 100:
+            raise WorkLogError("観測地点名は 1〜100 文字で指定してください。")
+        return value.strip()
+
+    @staticmethod
+    def _confirmed_weather_fields(
+        confirmation: WeatherStationConfirmation,
+        excluded_fields: frozenset[WeatherField],
+    ) -> frozenset[WeatherField]:
+        observed_fields = confirmation.observed_fields
+        if not observed_fields or not excluded_fields <= confirmation.all_blank_fields:
+            raise WorkLogError("観測項目の確認内容が不正です。")
+        if not confirmation.all_blank_fields <= observed_fields:
+            raise WorkLogError("観測項目の空欄警告が確認内容と一致しません。")
+        result = observed_fields - excluded_fields
+        if confirmation.reference.station_kind is JmaStationKind.AMEDAS:
+            result -= {WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGHT}
+        return frozenset(result)
+
+    @staticmethod
+    def _active_weather_station(
+        stations: dict[str, WeatherStationRecord], station_id: str | None
+    ) -> WeatherStationRecord | None:
+        if station_id is None:
+            return None
+        station = stations.get(station_id)
+        if station is None or not station.is_active:
+            raise WorkLogError("割当先に有効な観測地点を指定してください。")
+        return station
+
+    def _require_weather_repository(self) -> WeatherStationRepository:
+        if self._weather_repository is None:
+            raise WorkLogError("観測地点の設定機能がありません。")
+        return self._weather_repository
 
     def get_client_meter_settings(self, client_id: str) -> ClientMeterSettings:
         self._require_existing_client(client_id)

@@ -36,11 +36,13 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
+from work_log_mini.core.weather_contracts import WeatherStationSettingsService
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
+from work_log_mini.ui.weather_settings_dialog import WeatherStationSettingsDialog
 
 logger = logging.getLogger(__name__)
 _CLIENT_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -239,10 +241,12 @@ class WorkLogPage(QWidget):
         service: WorkLogPageService,
         *,
         meter_settings_service: MeterSettingsService | None = None,
+        weather_settings_service: WeatherStationSettingsService | None = None,
     ) -> None:
         super().__init__()
         self._service = service
         self._meter_settings_service = meter_settings_service
+        self._weather_settings_service = weather_settings_service
         self._previous_client_id: str | None = None
 
         self.setWindowTitle("業務日誌")
@@ -589,15 +593,32 @@ class WorkLogPage(QWidget):
 
     def _edit_settings(self) -> None:
         try:
-            dialog = WorkLogSettingsDialog(self._service.get_max_photo_count(), self)
+            available_time = (
+                self._weather_settings_service.get_weather_available_time()
+                if self._weather_settings_service is not None
+                else "06:00"
+            )
+            dialog = WorkLogSettingsDialog(
+                self._service.get_max_photo_count(),
+                self,
+                weather_available_time=available_time,
+            )
             client_id = self.client_combo.currentData()
             dialog.meter_settings_button.setEnabled(
                 isinstance(client_id, str) and self._meter_settings_service is not None
             )
+            dialog.weather_settings_button.setEnabled(
+                isinstance(client_id, str) and self._weather_settings_service is not None
+            )
             dialog.meter_settings_button.clicked.connect(self._edit_meter_settings)
+            dialog.weather_settings_button.clicked.connect(self._edit_weather_settings)
             if dialog.exec() != WorkLogSettingsDialog.DialogCode.Accepted:
                 return
             self._service.set_max_photo_count(dialog.photo_count_limit())
+            if self._weather_settings_service is not None:
+                self._weather_settings_service.set_weather_available_time(
+                    dialog.weather_available_time()
+                )
             self.status_label.setText("業務日誌の設定を保存しました。")
         except WorkLogError as error:
             QMessageBox.warning(self, "設定を保存できません", error.message)
@@ -605,6 +626,29 @@ class WorkLogPage(QWidget):
         except Exception:
             logger.exception("業務日誌の設定を保存できませんでした")
             QMessageBox.critical(self, "設定を保存できません", "設定の保存に失敗しました。")
+
+    def _edit_weather_settings(self) -> None:
+        client_id = self.client_combo.currentData()
+        if not isinstance(client_id, str) or self._weather_settings_service is None:
+            return
+        try:
+            dialog = WeatherStationSettingsDialog(
+                self._weather_settings_service,
+                client_id,
+                self.client_combo.currentText(),
+                self._selected_client_is_active(),
+                self,
+            )
+            if dialog.exec() == WeatherStationSettingsDialog.DialogCode.Accepted:
+                self.status_label.setText("観測地点の設定を保存しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "観測地点を開けません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("観測地点の設定を開けませんでした")
+            QMessageBox.critical(
+                self, "観測地点を開けません", "観測地点の設定を読み込めませんでした。"
+            )
 
     def _edit_meter_settings(self) -> None:
         client_id = self.client_combo.currentData()
