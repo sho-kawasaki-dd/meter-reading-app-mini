@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QLabel,
     QMessageBox,
     QPlainTextEdit,
     QTableWidgetItem,
@@ -806,6 +807,33 @@ def test_journal_search_defaults_to_one_month_before_business_today(qtbot) -> No
     assert page.journal_list.count() == 3
 
 
+def test_journal_list_distinguishes_open_date_and_search_period(qtbot) -> None:
+    page = WorkLogPage(Service())
+    qtbot.addWidget(page)
+    labels = {label.text(): label for label in page.findChildren(QLabel)}
+
+    assert labels["表示・作成する業務日"].buddy() is page.business_date_edit
+    assert labels["一覧・検索の期間"].buddy() is page.list_start_date_edit
+
+    page.resize(1200, 700)
+    page.show()
+    qtbot.waitExposed(page)
+    original_list_height = page.journal_list.height()
+    page.resize(1200, 900)
+    qtbot.waitUntil(lambda: page.journal_list.height() > original_list_height)
+    assert page.journal_list.height() >= original_list_height + 190
+
+    open_date = page.business_date_edit.date()
+    page.all_period_checkbox.setChecked(True)
+    assert not page.list_start_date_edit.isEnabled()
+    assert not page.list_end_date_edit.isEnabled()
+    assert page.business_date_edit.isEnabled()
+    assert page.business_date_edit.date() == open_date
+    page.all_period_checkbox.setChecked(False)
+    assert page.list_start_date_edit.isEnabled()
+    assert page.list_end_date_edit.isEnabled()
+
+
 def test_journal_search_filters_selected_clients_by_business_date(qtbot) -> None:
     service = Service()
     service.journals.append(
@@ -1023,6 +1051,9 @@ def test_journal_search_controls_are_disabled_without_clients(qtbot) -> None:
     assert not page.list_start_date_edit.isEnabled()
     assert not page.list_end_date_edit.isEnabled()
     assert not page.search_journals_button.isEnabled()
+    assert not page.open_button.isEnabled()
+    assert not page.template_button.isEnabled()
+    assert "クライアントが登録されていません" in page.status_label.text()
 
 
 def test_search_tooltip_limits_matches_and_escapes_all_content(qtbot) -> None:
