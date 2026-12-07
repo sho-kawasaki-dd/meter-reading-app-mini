@@ -10,6 +10,15 @@ from work_log_mini.core.jma_station_url import JmaStationReference
 
 
 @dataclass(frozen=True, slots=True)
+class JournalWeatherItemRecord:
+    item_id: WeatherField
+    source: str
+    value_json: str
+    station_id: str | None
+    jma_station_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class WeatherStationRecord:
     station_id: str
     reference: JmaStationReference

@@ -25,7 +25,9 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import validate_database
 from work_log_mini.db.migrations import create_database
@@ -71,6 +73,15 @@ class Journals:
     def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
         del journal_id
         return []
+
+    def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
+        del journal_id
+        return []
+
+    def set_manual_weather_item(
+        self, journal_id: str, item_id: WeatherField, value_json: str | None
+    ) -> None:
+        del journal_id, item_id, value_json
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id

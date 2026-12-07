@@ -262,6 +262,7 @@ src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
 src/work_log_mini/core/weather_contracts.py
+src/work_log_mini/core/weather_values.py
 src/work_log_mini/db/__init__.py
 src/work_log_mini/db/connection.py
 src/work_log_mini/db/integrity.py

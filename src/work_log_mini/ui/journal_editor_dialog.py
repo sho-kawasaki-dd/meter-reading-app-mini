@@ -42,12 +42,36 @@ from work_log_mini.core.contracts import (
     WorkLogPageService,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 
 logger = logging.getLogger(__name__)
 _METER_ITEM_ROLE = Qt.ItemDataRole.UserRole + 5
 _INCIDENT_ID_ROLE = Qt.ItemDataRole.UserRole + 6
 _METER_PURPOSE = {"operational": "業務", "billing": "請求", "audit": "監査"}
+_WEATHER_LABELS = {
+    WeatherField.WEATHER_DAY: "天気概況 (昼)",
+    WeatherField.WEATHER_NIGHT: "天気概況 (夜)",
+    WeatherField.TEMPERATURE_MAX: "最高気温 (℃)",
+    WeatherField.TEMPERATURE_MIN: "最低気温 (℃)",
+    WeatherField.HUMIDITY_AVERAGE: "平均湿度 (%)",
+    WeatherField.HUMIDITY_MINIMUM: "最低湿度 (%)",
+}
+_WEATHER_STATUS = {
+    "blank": "空欄",
+    "not_observed": "観測項目外",
+    "symbol_only": "品質記号のみ",
+    "unrecognized": "未対応の表記",
+}
+_WEATHER_QUALITY = {
+    "quasi_normal": "準正常値",
+    "insufficient": "資料不足値",
+    "missing": "欠測",
+    "missing_or_not_observed": "欠測または観測なし",
+    "questionable": "疑問値",
+    "no_phenomenon": "該当現象なし",
+}
 _ERROR_STYLE = (
     "QLabel { background: #fde7e9; color: #8a1f11; border: 1px solid #c50f1f; "
     "padding: 6px; font-weight: bold; }"
@@ -136,6 +160,12 @@ class JournalEditorDialog(QDialog):
         self._note_edits: dict[str, QPlainTextEdit] = {}
         self._comparison_started = False
         self._close_confirmed = False
+        self._weather_items: dict[WeatherField, JournalWeatherItemRecord] = {}
+        self._weather_inputs: dict[WeatherField, str | None] = {}
+        self._weather_baseline: dict[WeatherField, str] = {}
+        self.weather_edits: dict[WeatherField, QLineEdit] = {}
+        self.weather_status_labels: dict[WeatherField, QLabel] = {}
+        self.weather_clear_buttons: dict[WeatherField, QPushButton] = {}
 
         self.setWindowTitle("業務日誌編集")
         self.header_label = QLabel(self)
@@ -228,6 +258,52 @@ class JournalEditorDialog(QDialog):
             "「!」は要確認、「●」は未保存の変更があることを示します。",
         )
 
+        weather_widget = QWidget(self)
+        weather_layout = QVBoxLayout(weather_widget)
+        weather_layout.addWidget(
+            QLabel("天気の自動取得は準備中です。手入力は保存できます。", weather_widget)
+        )
+        timezone = service.business_timezone_name()
+        if timezone != "Asia/Tokyo":
+            timezone_label = QLabel(
+                f"業務タイムゾーンは {timezone} です。気象庁の日付は業務日を使用します。",
+                weather_widget,
+            )
+            timezone_label.setWordWrap(True)
+            weather_layout.addWidget(timezone_label)
+        weather_form = QFormLayout()
+        for field, label in _WEATHER_LABELS.items():
+            row_widget = QWidget(weather_widget)
+            row = QVBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            status = QLabel(row_widget)
+            status.setWordWrap(True)
+            edit = QLineEdit(row_widget)
+            edit.setPlaceholderText("手入力")
+            edit.setAccessibleName(label)
+            clear_button = QPushButton("手入力値を消去", row_widget)
+            actions = QHBoxLayout()
+            actions.addWidget(edit, 1)
+            actions.addWidget(clear_button)
+            row.addWidget(status)
+            row.addLayout(actions)
+            weather_form.addRow(label, row_widget)
+            self.weather_edits[field] = edit
+            self.weather_status_labels[field] = status
+            self.weather_clear_buttons[field] = clear_button
+            edit.textChanged.connect(
+                lambda text, item_id=field: self._weather_text_changed(item_id, text)
+            )
+            clear_button.clicked.connect(
+                lambda _checked=False, item_id=field: self._clear_weather(item_id)
+            )
+        weather_layout.addLayout(weather_form)
+        weather_layout.addStretch(1)
+        weather_scroll = QScrollArea(self)
+        weather_scroll.setWidgetResizable(True)
+        weather_scroll.setWidget(weather_widget)
+        self._weather_tab_index = self.tabs.addTab(weather_scroll, "天気")
+
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
         self.save_button = QPushButton("保存", self)
@@ -302,6 +378,7 @@ class JournalEditorDialog(QDialog):
             )
             or self._meter_items != self._meter_baseline
             or bool(self._pending_meter_reviews)
+            or bool(self._weather_inputs)
         )
 
     def save_changes(self) -> bool:
@@ -334,6 +411,7 @@ class JournalEditorDialog(QDialog):
                 staff_id,
                 self._meter_items,
                 self._pending_meter_reviews,
+                self._weather_inputs,
             )
         except WorkLogError as error:
             self._show_work_log_error("保存できません", error)
@@ -375,6 +453,7 @@ class JournalEditorDialog(QDialog):
 
     def _load_journal(self, journal: JournalRecord, *, compare: bool) -> bool:
         meter_items = self._service.get_journal_meter_items(journal.journal_id)
+        weather_items = self._service.get_journal_weather_items(journal.journal_id)
         self._journal = journal
         self._update_journal_header()
         self.read_only_label.setVisible(not self._client_is_active)
@@ -387,6 +466,9 @@ class JournalEditorDialog(QDialog):
         self._meter_baseline = list(self._meter_items)
         self._pending_meter_reviews.clear()
         self._meter_comparisons.clear()
+        self._weather_items = {item.item_id: item for item in weather_items}
+        self._weather_inputs.clear()
+        self._load_weather_items()
         self._render_meter_items()
         self._refresh_incident_list()
         compared = True
@@ -402,6 +484,72 @@ class JournalEditorDialog(QDialog):
             f"クライアント: {self._header_client_name}　最終変更: {journal.updated_by_name} "
             f"({journal.updated_at} UTC)"
         )
+
+    def _load_weather_items(self) -> None:
+        self._weather_baseline.clear()
+        for field in WeatherField:
+            item = self._weather_items.get(field)
+            baseline = ""
+            status_text = "未取得"
+            if item is not None:
+                try:
+                    value: object = json.loads(item.value_json)
+                except ValueError as error:
+                    raise WorkLogError("日誌の天気データが不正です。") from error
+                if not isinstance(value, dict):
+                    raise WorkLogError("日誌の天気データが不正です。")
+                raw_value: object = value.get("value")
+                status: object = value.get("status")
+                quality: object = value.get("quality")
+                if not isinstance(status, str) or (
+                    raw_value is not None and not isinstance(raw_value, str)
+                ):
+                    raise WorkLogError("日誌の天気データが不正です。")
+                if quality is not None and (
+                    not isinstance(quality, str) or quality not in _WEATHER_QUALITY
+                ):
+                    raise WorkLogError("日誌の天気の品質記号が不正です。")
+                if status == "value" and isinstance(raw_value, str):
+                    display_value = raw_value
+                elif status in _WEATHER_STATUS and raw_value is None:
+                    display_value = _WEATHER_STATUS[status]
+                else:
+                    raise WorkLogError("日誌の天気の状態が不正です。")
+                if item.source == "manual" and status == "value":
+                    baseline = display_value
+                    status_text = "手入力"
+                elif item.source == "fetched":
+                    status_text = f"取得済み: {display_value} / 地点: {item.jma_station_name}"
+                    if quality is not None:
+                        status_text += f" / {_WEATHER_QUALITY[quality]}"
+                else:
+                    raise WorkLogError("日誌の天気の出所が不正です。")
+            self._weather_baseline[field] = baseline
+            edit = self.weather_edits[field]
+            edit.blockSignals(True)
+            edit.setText(baseline)
+            edit.blockSignals(False)
+            self.weather_status_labels[field].setText(status_text)
+
+    def _weather_text_changed(self, field: WeatherField, text: str) -> None:
+        baseline = self._weather_baseline[field]
+        if text == baseline:
+            self._weather_inputs.pop(field, None)
+        elif not text:
+            self._weather_inputs[field] = None
+        else:
+            self._weather_inputs[field] = text
+        self._refresh_state()
+
+    def _clear_weather(self, field: WeatherField) -> None:
+        self.weather_edits[field].clear()
+
+    def _refresh_weather_actions(self) -> None:
+        for field, edit in self.weather_edits.items():
+            edit.setEnabled(self._client_is_active)
+            self.weather_clear_buttons[field].setEnabled(
+                self._client_is_active and bool(edit.text())
+            )
 
     def _refresh_incident_list(self) -> bool:
         try:
@@ -696,6 +844,7 @@ class JournalEditorDialog(QDialog):
         self._update_tab_labels()
         self._refresh_meter_actions()
         self._refresh_incident_actions()
+        self._refresh_weather_actions()
         self._close_confirmed = False
         has_unsaved_changes = self.has_unsaved_changes()
         if has_unsaved_changes:
@@ -720,6 +869,7 @@ class JournalEditorDialog(QDialog):
         self.tabs.setTabText(
             self._meter_tab_index, f"検針データ ({len(self._meter_items)}){marker}"
         )
+        self.tabs.setTabText(self._weather_tab_index, "天気 ●" if self._weather_inputs else "天気")
         self.meter_attention_label.setText(
             f"検針データに要確認の項目が {attention_count} 件あります。内容を確認してください。"
         )

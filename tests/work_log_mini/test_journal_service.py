@@ -28,6 +28,7 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
@@ -97,6 +98,202 @@ def test_photo_count_setting_validates_and_persists(tmp_path: Path) -> None:
             with pytest.raises(WorkLogError, match="1〜50"):
                 service.set_max_photo_count(invalid)
         assert service.get_max_photo_count() == 50
+    finally:
+        connection.close()
+
+
+def test_manual_weather_save_revision_and_review_history(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        saved = service.save_journal(
+            journal.journal_id,
+            [],
+            STAFF_ID,
+            weather_inputs={WeatherField.WEATHER_DAY: "晴", WeatherField.TEMPERATURE_MIN: "-0.0"},
+        )
+        assert saved.revision == 2
+        items = {
+            item.item_id: item for item in service.get_journal_weather_items(journal.journal_id)
+        }
+        assert json.loads(items[WeatherField.TEMPERATURE_MIN].value_json)["value"] == "0.0"
+        assert connection.execute(
+            "SELECT reason FROM journal_revisions WHERE journal_id = ? AND revision = 2",
+            (journal.journal_id,),
+        ).fetchone() == ("weather_updated",)
+        connection.execute(
+            "INSERT INTO journal_weather_item_reviews VALUES (?, 'weather_day', 1, 'kept', "
+            "'changed', ?, ?, ?, '担当', '2026-04-02 00:00:00')",
+            (journal.journal_id, "a" * 64, "b" * 64, STAFF_ID),
+        )
+        same = service.save_journal(
+            journal.journal_id, [], STAFF_ID, weather_inputs={WeatherField.WEATHER_DAY: "晴"}
+        )
+        assert same.revision == 2 and same.updated_at == saved.updated_at
+        changed = service.save_journal(
+            journal.journal_id, [], STAFF_ID, weather_inputs={WeatherField.WEATHER_DAY: "雨"}
+        )
+        assert changed.revision == 3
+        assert connection.execute(
+            "SELECT COUNT(*) FROM journal_weather_item_reviews"
+        ).fetchone() == (1,)
+        cleared = service.save_journal(
+            journal.journal_id, [], STAFF_ID, weather_inputs={WeatherField.WEATHER_DAY: None}
+        )
+        assert cleared.revision == 4
+        assert connection.execute(
+            "SELECT COUNT(*) FROM journal_weather_item_reviews"
+        ).fetchone() == (0,)
+        validate_database(tmp_path / "work_log.db")
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "text"),
+    [
+        (WeatherField.WEATHER_DAY, "晴\n雨"),
+        (WeatherField.WEATHER_DAY, "晴" * 101),
+        (WeatherField.TEMPERATURE_MAX, "100"),
+        (WeatherField.TEMPERATURE_MIN, "-100"),
+        (WeatherField.HUMIDITY_AVERAGE, "-0.1"),
+        (WeatherField.HUMIDITY_MINIMUM, "100.1"),
+        (WeatherField.HUMIDITY_MINIMUM, "1e2"),
+        (WeatherField.HUMIDITY_MINIMUM, "NaN"),
+    ],
+)
+def test_invalid_manual_weather_rolls_back_all_changes(
+    tmp_path: Path, field: WeatherField, text: str
+) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        with pytest.raises(WorkLogError):
+            service.save_journal(
+                journal.journal_id,
+                [],
+                STAFF_ID,
+                weather_inputs={WeatherField.WEATHER_DAY: "晴", field: text},
+            )
+        assert service.get_journal_weather_items(journal.journal_id) == []
+        assert service.get_journal(CLIENT_ID, journal.business_date) == journal
+    finally:
+        connection.close()
+
+
+def test_manual_weather_commit_failure_rolls_back(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+        def deny_commit(action: int, arg1: str | None, *_args: object) -> int:
+            if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(deny_commit)
+        with pytest.raises(sqlite3.DatabaseError):
+            service.save_journal(
+                journal.journal_id,
+                [],
+                STAFF_ID,
+                weather_inputs={WeatherField.WEATHER_DAY: "晴"},
+            )
+        connection.set_authorizer(None)
+        assert service.get_journal_weather_items(journal.journal_id) == []
+        assert service.get_journal(CLIENT_ID, journal.business_date) == journal
+        assert connection.execute("SELECT COUNT(*) FROM journal_revisions").fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_manual_weather_revision_failure_rolls_back_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+        def fail_update(*_args: object, **_kwargs: object) -> None:
+            raise WorkLogError("版上げ失敗")
+
+        monkeypatch.setattr(SQLiteJournalRepository, "update_journal", fail_update)
+        with pytest.raises(WorkLogError, match="版上げ失敗"):
+            service.save_journal(
+                journal.journal_id,
+                [],
+                STAFF_ID,
+                weather_inputs={WeatherField.WEATHER_DAY: "晴"},
+            )
+        assert service.get_journal_weather_items(journal.journal_id) == []
+        assert service.get_journal(CLIENT_ID, journal.business_date) == journal
+        assert connection.execute("SELECT COUNT(*) FROM journal_revisions").fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_manual_weather_accepts_numeric_boundaries(tmp_path: Path) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        service.save_journal(
+            journal.journal_id,
+            [],
+            STAFF_ID,
+            weather_inputs={
+                WeatherField.TEMPERATURE_MIN: "-99.9",
+                WeatherField.TEMPERATURE_MAX: "99.9",
+                WeatherField.HUMIDITY_MINIMUM: "0",
+                WeatherField.HUMIDITY_AVERAGE: "100",
+            },
+        )
+        assert len(service.get_journal_weather_items(journal.journal_id)) == 4
+        validate_database(tmp_path / "work_log.db")
+    finally:
+        connection.close()
+
+
+def test_fetched_weather_requires_manual_replacement_and_keeps_review_history(
+    tmp_path: Path,
+) -> None:
+    service, connection, _ = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        station_id = "00000000-0000-4000-8000-000000000003"
+        connection.execute(
+            "INSERT INTO weather_stations VALUES (?, 's1', '61', '47772', '京都', '京都', "
+            "1, 1, 1, 1, 1, 1, '2026-04-02 00:00:00', 1, '2026-04-02 00:00:00')",
+            (station_id,),
+        )
+        value = {"status": "value", "value": "晴", "quality": None, "raw": "晴"}
+        connection.execute(
+            "INSERT INTO journal_weather_items VALUES (?, 'weather_day', 'fetched', ?, ?, "
+            "'s1', '61', '47772', '京都', '2026-04-01', '2026-04-02 00:00:00', ?)",
+            (
+                journal.journal_id,
+                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                station_id,
+                "a" * 64,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_weather_item_reviews VALUES (?, 'weather_day', 1, 'kept', "
+            "'changed', ?, ?, ?, '担当', '2026-04-02 00:00:00')",
+            (journal.journal_id, "a" * 64, "b" * 64, STAFF_ID),
+        )
+        with pytest.raises(WorkLogError, match="消去できません"):
+            service.save_journal(
+                journal.journal_id, [], STAFF_ID, weather_inputs={WeatherField.WEATHER_DAY: None}
+            )
+        saved = service.save_journal(
+            journal.journal_id, [], STAFF_ID, weather_inputs={WeatherField.WEATHER_DAY: "雨"}
+        )
+        assert saved.revision == 2
+        assert service.get_journal_weather_items(journal.journal_id)[0].source == "manual"
+        assert connection.execute(
+            "SELECT COUNT(*) FROM journal_weather_item_reviews"
+        ).fetchone() == (1,)
+        validate_database(tmp_path / "work_log.db")
     finally:
         connection.close()
 

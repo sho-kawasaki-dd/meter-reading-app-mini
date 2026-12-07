@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -12,6 +13,8 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicReadResponse,
     MeterPublicValue,
 )
+from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +374,10 @@ class MeterSettingsService(Protocol):
 
 
 class WorkLogPageService(Protocol):
+    def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]: ...
+
+    def business_timezone_name(self) -> str: ...
+
     def preview_meter_import(self, journal_id: str) -> tuple[MeterImportPreviewItem, ...]: ...
 
     def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
@@ -484,6 +491,7 @@ class WorkLogPageService(Protocol):
         meter_items: list[JournalMeterItemRecord] | None = None,
         meter_reviews: tuple[JournalMeterItemReviewInput, ...]
         | list[JournalMeterItemReviewInput] = (),
+        weather_inputs: Mapping[WeatherField, str | None] | None = None,
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

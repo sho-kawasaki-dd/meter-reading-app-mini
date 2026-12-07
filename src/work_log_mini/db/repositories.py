@@ -33,6 +33,7 @@ from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
+    JournalWeatherItemRecord,
     WeatherStationRecord,
 )
 from work_log_mini.db.connection import transaction
@@ -110,6 +111,45 @@ class SQLiteJournalRepository:
 
     def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
         return list_weather_content(self._connection, journal_id)
+
+    def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
+        rows = self._weather_read(
+            "SELECT item_id, source, value_json, station_id, jma_station_name "
+            "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
+            (journal_id,),
+        )
+        try:
+            return [
+                JournalWeatherItemRecord(
+                    WeatherField(self._weather_text(row[0])),
+                    self._weather_text(row[1]),
+                    self._weather_text(row[2]),
+                    None if row[3] is None else self._weather_text(row[3]),
+                    None if row[4] is None else self._weather_text(row[4]),
+                )
+                for row in rows
+            ]
+        except ValueError as error:
+            raise WorkLogError("日誌の天気項目が不正です。") from error
+
+    def set_manual_weather_item(
+        self, journal_id: str, item_id: WeatherField, value_json: str | None
+    ) -> None:
+        if value_json is None:
+            self._execute_write(
+                "DELETE FROM journal_weather_items "
+                "WHERE journal_id = ? AND item_id = ? AND source = 'manual'",
+                (journal_id, item_id.value),
+            )
+        else:
+            self._execute_write(
+                "INSERT INTO journal_weather_items (journal_id, item_id, source, value_json) "
+                "VALUES (?, ?, 'manual', ?) ON CONFLICT(journal_id, item_id) DO UPDATE SET "
+                "source = 'manual', value_json = excluded.value_json, station_id = NULL, "
+                "station_kind = NULL, prec_no = NULL, block_no = NULL, jma_station_name = NULL, "
+                "observed_date = NULL, retrieved_at = NULL, comparison_hash = NULL",
+                (journal_id, item_id.value, value_json),
+            )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         rows = self._connection.execute(

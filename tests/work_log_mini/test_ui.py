@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date, datetime
 from io import BytesIO
@@ -45,7 +46,10 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.photos import process_photo
+from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
+from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
@@ -86,6 +90,14 @@ class Service:
             (JournalFieldRecord("field", "作業内容", "text", 0, "点検", None),),
         )
         self.meter_items: list[JournalMeterItemRecord] = []
+        self.weather_items: dict[WeatherField, JournalWeatherItemRecord] = {}
+
+    def business_timezone_name(self) -> str:
+        return "Asia/Tokyo"
+
+    def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
+        del journal_id
+        return list(self.weather_items.values())
 
     def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id
@@ -425,12 +437,21 @@ class Service:
         meter_items: list[JournalMeterItemRecord] | None = None,
         meter_reviews: tuple[JournalMeterItemReviewInput, ...]
         | list[JournalMeterItemReviewInput] = (),
+        weather_inputs: Mapping[WeatherField, str | None] | None = None,
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
         del meter_reviews
         if meter_items is not None:
             self.meter_items = list(meter_items)
+        if weather_inputs is not None:
+            for field, value in weather_inputs.items():
+                if value is None:
+                    self.weather_items.pop(field, None)
+                else:
+                    self.weather_items[field] = JournalWeatherItemRecord(
+                        field, "manual", serialize_manual_weather_value(field, value), None, None
+                    )
         self.journal = JournalRecord(
             self.journal.journal_id,
             self.journal.client_id,
@@ -1434,6 +1455,58 @@ def test_date_change_does_not_require_resolution_of_journal_edits(qtbot, monkeyp
     page.business_date_edit.setDate(QDate(2026, 4, 2))
 
     assert page.business_date_edit.date() == QDate(2026, 4, 2)
+
+
+def test_weather_manual_edit_save_discard_and_read_only(qtbot, monkeypatch) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    edit = dialog.weather_edits[WeatherField.WEATHER_DAY]
+    edit.setText("晴")
+    assert dialog.has_unsaved_changes()
+    assert dialog.tabs.tabText(dialog._weather_tab_index) == "天気 ●"
+    assert service.weather_items == {}
+    assert dialog.save_changes()
+    assert not dialog.has_unsaved_changes()
+    assert service.weather_items[WeatherField.WEATHER_DAY].source == "manual"
+
+    edit.setText("雨")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Discard)
+    dialog.reject()
+    assert "晴" in service.weather_items[WeatherField.WEATHER_DAY].value_json
+
+    read_only = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(read_only)
+    assert not read_only.weather_edits[WeatherField.WEATHER_DAY].isEnabled()
+    assert not read_only.weather_clear_buttons[WeatherField.WEATHER_DAY].isEnabled()
+
+    editable = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(editable)
+    editable.weather_clear_buttons[WeatherField.WEATHER_DAY].click()
+    assert editable.has_unsaved_changes()
+    assert editable.save_changes()
+    assert WeatherField.WEATHER_DAY not in service.weather_items
 
 
 def test_incident_tab_displays_cross_day_labels_and_saved_staff(qtbot) -> None:
