@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QDate
+from PySide6.QtWidgets import QDialog
 
 from building_manager_mini.core.legacy_restore import (
     AddNewStaff,
@@ -58,6 +59,7 @@ from work_log_mini.runtime import (
     work_log_backup_databases,
     work_log_recovery_databases,
 )
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.work_log_page import WorkLogPage
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
@@ -229,7 +231,12 @@ def _restore_service(environment: _Environment):
 @pytest.mark.parametrize("restore_kind", ["bundle", "legacy"])
 @pytest.mark.parametrize("separate", [False, True])
 def test_restored_meter_database_is_recompared_without_changing_journal(
-    integrated_environment: _Environment, tmp_path: Path, restore_kind: str, separate: bool, qapp
+    integrated_environment: _Environment,
+    tmp_path: Path,
+    restore_kind: str,
+    separate: bool,
+    qapp,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     environment = integrated_environment
     paths = environment.paths
@@ -317,12 +324,22 @@ def test_restored_meter_database_is_recompared_without_changing_journal(
             assert json.loads(comparison.latest_value_json) != json.loads(before[0].value_json)
             assert '"12"' in comparison.latest_value_json
         page = WorkLogPage(service)
+        dialogs: list[JournalEditorDialog] = []
+
+        def execute(dialog: JournalEditorDialog) -> int:
+            dialogs.append(dialog)
+            dialog.show()
+            qapp.processEvents()
+            dialog.hide()
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(JournalEditorDialog, "exec", execute)
         try:
             page.staff_combo.setCurrentIndex(0)
             page.business_date_edit.setDate(QDate(2026, 2, 4))
             page._open_selected_date()
             qapp.processEvents()
-            note = page.meter_list.item(0).text()
+            note = dialogs[-1].meter_list.item(0).text()
             if separate:
                 assert "取得元で削除・無効化" in note and "別系統" in note
             else:
@@ -363,6 +380,16 @@ def test_switching_back_to_work_log_displays_corrected_meter_value(
         on_selected=lambda _app: None,
         on_error=lambda error: pytest.fail(str(error)),
     )
+    dialogs: list[JournalEditorDialog] = []
+
+    def execute(dialog: JournalEditorDialog) -> int:
+        dialogs.append(dialog)
+        dialog.show()
+        qapp.processEvents()
+        dialog.hide()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(JournalEditorDialog, "exec", execute)
     try:
         host.show()
         assert host.open_application("work-log")
@@ -372,7 +399,7 @@ def test_switching_back_to_work_log_displays_corrected_meter_value(
         page.business_date_edit.setDate(QDate(2026, 2, 4))
         page._open_selected_date()
         qapp.processEvents()
-        assert "一致" in page.meter_list.item(0).text()
+        assert "一致" in dialogs[-1].meter_list.item(0).text()
         assert host.open_application("meter-reading")
         meter_page = host.current_page
         assert isinstance(meter_page, MainWindow)
@@ -385,7 +412,8 @@ def test_switching_back_to_work_log_displays_corrected_meter_value(
         assert host.open_application("work-log")
         qapp.processEvents()
         assert host.current_page is page
-        text = page.meter_list.item(0).text()
+        page._open_selected_date()
+        text = dialogs[-1].meter_list.item(0).text()
         assert "差分あり" in text and "12" in text and "25" in text
         with _work_service(environment) as service:
             assert '"12"' in service.get_journal_meter_items(journal_id)[0].value_json

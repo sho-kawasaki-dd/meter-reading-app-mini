@@ -11,7 +11,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from meter_reading_mini.public_api.contracts import (
@@ -70,11 +70,12 @@ from work_log_mini.db.connection import connect, transaction
 from work_log_mini.db.integrity import validate_database
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog, _MeterImportDialog
 from work_log_mini.ui.meter_settings_dialog import (
     MeterItemEditorDialog,
     MeterSettingsDialog,
 )
-from work_log_mini.ui.work_log_page import WorkLogPage, _MeterImportDialog
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 SERIES_ID = "00000000-0000-4000-8000-000000000002"
@@ -1195,40 +1196,56 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
     ]
     service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID], items)
     page = WorkLogPage(service)
-    assert not page.meter_import_button.isEnabled()
-    page.staff_combo.setCurrentIndex(0)
-    page.business_date_edit.setDate(QDate(2026, 4, 1))
-    page._open_selected_date()
-    assert page.meter_import_button.isEnabled()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    dialog.show()
+    qapp.processEvents()
+    assert dialog.meter_import_button.isEnabled()
 
     monkeypatch.setattr(
-        "work_log_mini.ui.work_log_page._MeterImportDialog.exec",
+        "work_log_mini.ui.journal_editor_dialog._MeterImportDialog.exec",
         lambda _self: QDialog.DialogCode.Rejected,
     )
-    page._import_meter()
-    assert not page.has_unsaved_changes()
+    dialog._import_meter()
+    assert not dialog.has_unsaved_changes()
 
     def accept(dialog):
         assert dialog.items.count() == 2
         assert "検針日以外" in dialog.items.item(1).text()
         return QDialog.DialogCode.Accepted
 
-    monkeypatch.setattr("work_log_mini.ui.work_log_page._MeterImportDialog.exec", accept)
-    page._import_meter()
-    assert page.has_unsaved_changes()
+    monkeypatch.setattr("work_log_mini.ui.journal_editor_dialog._MeterImportDialog.exec", accept)
+    dialog._import_meter()
+    assert dialog.has_unsaved_changes()
     assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
-    assert page.meter_list.count() == 1
-    assert "1 件" in page.meter_summary.text()
-    page.meter_show_hidden.setChecked(True)
-    assert page.meter_list.count() == 2
+    assert dialog.meter_list.count() == 1
+    assert "1 件" in dialog.meter_summary.text()
+    dialog.meter_show_hidden.setChecked(True)
+    assert dialog.meter_list.count() == 2
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Discard)
-    page._open_selected_date()
-    assert not page.has_unsaved_changes()
-    assert page.meter_list.count() == 0
+    dialog.reject()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    assert not dialog.has_unsaved_changes()
+    assert dialog.meter_list.count() == 0
     assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
-    page._import_meter()
-    page.save_changes()
-    assert not page.has_unsaved_changes()
+    dialog._import_meter()
+    assert dialog.save_changes()
+    assert not dialog.has_unsaved_changes()
     assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (2,)
     saved = service.get_journal(CLIENT_ID, journal.business_date)
     assert saved is not None and saved.revision == 2
@@ -1254,10 +1271,13 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
         dialog.items.item(0).setCheckState(Qt.CheckState.Unchecked)
         return QDialog.DialogCode.Accepted
 
-    monkeypatch.setattr("work_log_mini.ui.work_log_page._MeterImportDialog.exec", accept_one)
-    page._import_meter()
-    assert page.has_unsaved_changes()
-    page.save_changes()
+    monkeypatch.setattr(
+        "work_log_mini.ui.journal_editor_dialog._MeterImportDialog.exec",
+        accept_one,
+    )
+    dialog._import_meter()
+    assert dialog.has_unsaved_changes()
+    assert dialog.save_changes()
     after = service.get_journal_meter_items(journal.journal_id)
     assert [item.journal_meter_item_id for item in after] == [
         item.journal_meter_item_id for item in before
@@ -1266,13 +1286,14 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
     saved = service.get_journal(CLIENT_ID, journal.business_date)
     assert saved is not None and saved.revision == 3
 
-    page.meter_list.setCurrentRow(0)
-    page._remove_meter_item()
-    assert page.has_unsaved_changes()
-    page.save_changes()
+    dialog.meter_list.setCurrentRow(0)
+    dialog._remove_meter_item()
+    assert dialog.has_unsaved_changes()
+    assert dialog.save_changes()
     assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (1,)
     saved = service.get_journal(CLIENT_ID, journal.business_date)
     assert saved is not None and saved.revision == 4
+    dialog.close()
     page.close()
 
 
@@ -1333,31 +1354,69 @@ def test_meter_diff_note_can_stage_latest_value_from_journal_page(
     service.save_journal(journal.journal_id, [], "staff", initial)
 
     latest_value = Decimal("3.5")
+    recompare = service.recompare_journal_meter_items
+    recompare_calls: list[str] = []
+
+    def counted_recompare(journal_id: str):
+        recompare_calls.append(journal_id)
+        return recompare(journal_id)
+
+    monkeypatch.setattr(service, "recompare_journal_meter_items", counted_recompare)
     page = WorkLogPage(service)
-    page.staff_combo.setCurrentIndex(0)
-    page.business_date_edit.setDate(QDate(2026, 4, 1))
-    page._open_selected_date()
-    assert page.meter_list.count() == 1
-    assert "差分あり" in page.meter_list.item(0).text()
-    assert '"value":"3.5"' not in page.meter_list.item(0).text()
-    assert "3.5 kWh" in page.meter_list.item(0).text()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    dialog.show()
+    qapp.processEvents()
+    assert recompare_calls == [journal.journal_id]
+    assert dialog.tabs.tabText(2) == "検針データ (1) !"
+    assert not dialog.meter_attention_label.isHidden()
+    dialog.tabs.setCurrentIndex(0)
+    dialog.open_meter_tab_button.click()
+    assert dialog.tabs.currentIndex() == 2
+    dialog.hide()
+    dialog.show()
+    qapp.processEvents()
+    assert recompare_calls == [journal.journal_id]
+    assert dialog.meter_list.count() == 1
+    assert "差分あり" in dialog.meter_list.item(0).text()
+    assert '"value":"3.5"' not in dialog.meter_list.item(0).text()
+    assert "3.5 kWh" in dialog.meter_list.item(0).text()
 
-    page.show()
-    page.hide()
+    dialog.close()
     latest_value = Decimal("4.25")
-    page.show()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    dialog.show()
     qapp.processEvents()
-    assert "4.25 kWh" in page.meter_list.item(0).text()
+    assert recompare_calls == [journal.journal_id, journal.journal_id]
+    assert "4.25 kWh" in dialog.meter_list.item(0).text()
     latest_value = Decimal("3.5")
-    page.meter_recompare_button.click()
+    dialog.meter_recompare_button.click()
     qapp.processEvents()
-    assert "3.5 kWh" in page.meter_list.item(0).text()
+    assert recompare_calls == [journal.journal_id] * 3
+    assert "3.5 kWh" in dialog.meter_list.item(0).text()
 
-    page.meter_list.setCurrentRow(0)
-    assert page.meter_update_button.isEnabled()
-    page.meter_update_button.click()
-    assert page.has_unsaved_changes()
-    page.save_changes()
+    dialog.meter_list.setCurrentRow(0)
+    assert dialog.meter_update_button.isEnabled()
+    dialog.meter_update_button.click()
+    assert dialog.has_unsaved_changes()
+    assert dialog.tabs.tabText(2).startswith("検針データ (1)")
+    assert "●" in dialog.tabs.tabText(2)
+    assert dialog.save_changes()
     updated_item = service.get_journal_meter_items(journal.journal_id)[0]
     assert '"value":"3.5"' in updated_item.value_json
     assert (
@@ -1366,6 +1425,24 @@ def test_meter_diff_note_can_stage_latest_value_from_journal_page(
         ).selection
         == "updated"
     )
+    latest_value = Decimal("4")
+    dialog.meter_recompare_button.click()
+    qapp.processEvents()
+    dialog.meter_list.setCurrentRow(0)
+    assert dialog.meter_keep_button.isEnabled()
+    dialog.staff_combo.setCurrentIndex(-1)
+    assert not dialog.staff_reason_label.isHidden()
+    assert not dialog.meter_keep_button.isEnabled()
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData("staff"))
+    assert dialog.meter_keep_button.isEnabled()
+    dialog.meter_keep_button.click()
+    kept_item = service.get_journal_meter_items(journal.journal_id)[0]
+    assert (
+        repository.get_latest_journal_meter_item_review(kept_item.journal_meter_item_id).selection
+        == "kept"
+    )
+    assert "!" not in dialog.tabs.tabText(2)
+    dialog.close()
     page.close()
 
 
@@ -1395,25 +1472,48 @@ def test_meter_import_ui_is_read_only_for_inactive_client(
     monkeypatch.setattr(
         "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 1, tzinfo=UTC)
     )
+    service.replace_template_fields(
+        CLIENT_ID,
+        [TemplateFieldRecord("field", "作業内容", "text", 0)],
+    )
     journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
     item = _item(DAILY_ID, "definition", "daily_usage", 0)
     service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
     staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "1")])
-    service.save_journal(journal.journal_id, [], "staff", staged)
+    service.save_journal(
+        journal.journal_id,
+        [JournalFieldInput("field", None, None)],
+        "staff",
+        staged,
+    )
     inactive_service = WorkLogService(
         _Common(active=False), repository, meter_settings_repository=repository
     )
     page = WorkLogPage(inactive_service)
-    page.business_date_edit.setDate(QDate(2026, 4, 1))
-    page._open_selected_date()
-    assert page.meter_list.count() == 1
-    assert not page.meter_import_button.isEnabled()
-    assert not page.meter_remove_button.isEnabled()
-    page._import_meter()
-    page.meter_list.setCurrentRow(0)
-    page._remove_meter_item()
-    assert not page.has_unsaved_changes()
+    inactive_journal = inactive_service.get_journal(CLIENT_ID, date(2026, 4, 1))
+    assert inactive_journal is not None
+    dialog = JournalEditorDialog(
+        inactive_service,
+        inactive_journal,
+        client_name="建物 (無効)",
+        client_is_active=False,
+        staff=inactive_service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    dialog.show()
+    qapp.processEvents()
+    assert dialog.meter_list.count() == 1
+    assert not dialog.meter_import_button.isEnabled()
+    assert not dialog.meter_remove_button.isEnabled()
+    assert not dialog.save_button.isEnabled()
+    assert dialog._value_edits["field"].isReadOnly()
+    dialog._import_meter()
+    dialog.meter_list.setCurrentRow(0)
+    dialog._remove_meter_item()
+    assert not dialog.has_unsaved_changes()
     assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (1,)
+    dialog.close()
     page.close()
 
 

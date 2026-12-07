@@ -268,6 +268,7 @@ src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
 src/work_log_mini/ui/incident_dialog.py
+src/work_log_mini/ui/journal_editor_dialog.py
 src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py

@@ -6,12 +6,15 @@ from datetime import date, datetime
 from io import BytesIO
 from threading import Event
 
+import pytest
 from PIL import Image
-from PySide6.QtCore import QDate, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFileDialog,
+    QLabel,
     QMessageBox,
     QPlainTextEdit,
     QTableWidgetItem,
@@ -28,6 +31,7 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterComparisonState,
     JournalMeterItemComparison,
     JournalMeterItemRecord,
     JournalMeterItemReviewInput,
@@ -40,10 +44,11 @@ from work_log_mini.core.contracts import (
     StaffRecord,
     TemplateFieldRecord,
 )
-from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.photos import process_photo
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 from work_log_mini.ui.work_log_page import WorkLogPage, _search_hit_display_line
@@ -69,6 +74,7 @@ class Service:
         self.handover_reads: dict[tuple[str, str], str] = {}
         self.last_saved_staff_id: str | None = "staff"
         self.last_viewed_staff_id: str | None = "staff"
+        self.journal_reads = 0
         self.journal = JournalRecord(
             "journal",
             "client",
@@ -306,6 +312,7 @@ class Service:
             ),
         )
         self.incidents.append(record)
+        self._advance_journal_revision()
         return record
 
     def update_incident(
@@ -337,12 +344,23 @@ class Service:
             ),
         )
         self.incidents = [record]
+        self._advance_journal_revision()
         return record
 
     def delete_incident(self, incident_id: str, staff_id: str) -> None:
         assert incident_id == "incident"
         assert staff_id == "staff"
         self.incidents.clear()
+        self._advance_journal_revision()
+
+    def _advance_journal_revision(self) -> None:
+        revision = self.journal.revision + 1
+        self.journal = replace(
+            self.journal,
+            revision=revision,
+            content_hash=hashlib.sha256(str(revision).encode()).hexdigest(),
+            updated_at=f"2026-04-0{revision} 00:00:00",
+        )
 
     def get_last_saved_staff_id(self) -> str | None:
         return self.last_saved_staff_id
@@ -374,6 +392,7 @@ class Service:
         return []
 
     def get_journal(self, client_id: str, business_date: date) -> JournalRecord | None:
+        self.journal_reads += 1
         return (
             self.journal
             if client_id == "client" and business_date == self.journal.business_date
@@ -446,7 +465,7 @@ def test_work_log_page_shows_clients_and_journal_dates(qtbot) -> None:
     assert item.text() == "2026-04-01　版 1　最終変更: 担当"
     assert item.data(Qt.ItemDataRole.UserRole) == "journal"
     assert page.template_button.isEnabled()
-    assert page.save_button.isEnabled()
+    assert not hasattr(page, "save_button")
 
 
 def test_work_log_page_explains_when_no_active_clients(qtbot) -> None:
@@ -597,24 +616,216 @@ def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
     assert dialog.handover_list.count() == 0
 
 
-def test_work_log_page_saves_journal_field_and_clears_dirty_state(qtbot) -> None:
+def test_journal_editor_dialog_saves_journal_field_and_clears_dirty_state(qtbot) -> None:
     service = Service()
     page = WorkLogPage(service)
     qtbot.addWidget(page)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    assert not dialog.save_button.isEnabled()
+    assert "版 1" in dialog.header_label.text()
+    assert "最終変更: 担当" in dialog.header_label.text()
+    dialog.show()
 
-    value_editor = page._value_edits["field"]
+    value_editor = dialog._value_edits["field"]
     assert isinstance(value_editor, QPlainTextEdit)
     value_editor.setPlainText("巡回・点検")
-    page._note_edits["field"].setPlainText("備考")
-    page.staff_combo.setCurrentIndex(0)
-    assert page.has_unsaved_changes()
+    dialog._note_edits["field"].setPlainText("備考")
+    assert dialog.has_unsaved_changes()
+    assert dialog.save_button.isEnabled()
+    assert dialog.status_label.text() == "未保存の変更があります。"
+    assert "●" in dialog.tabs.tabText(0)
 
-    page.save_button.click()
+    dialog.save_button.click()
 
     assert service.journal.revision == 2
     assert service.journal.fields[0].value == "巡回・点検"
     assert service.journal.fields[0].note == "備考"
-    assert not page.has_unsaved_changes()
+    assert not dialog.has_unsaved_changes()
+    assert not dialog.save_button.isEnabled()
+    assert dialog.isVisible()
+    assert "版 2" in dialog.header_label.text()
+    assert "2026-04-01 01:00:00 UTC" in dialog.header_label.text()
+    assert dialog.status_label.text() == "版 2 を保存しました。"
+    assert "●" not in dialog.tabs.tabText(0)
+
+
+def test_journal_editor_dialog_requires_staff_and_closes_with_save_discard_or_cancel(
+    qtbot, monkeypatch
+) -> None:
+    service = Service()
+    service.last_saved_staff_id = None
+    page = WorkLogPage(service)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=None,
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.selected_staff_id() is None
+    assert not dialog.staff_reason_label.isHidden()
+    assert not dialog.save_button.isEnabled()
+    editor = dialog._value_edits["field"]
+    assert isinstance(editor, QPlainTextEdit)
+    editor.setPlainText("変更")
+    assert dialog.has_unsaved_changes()
+    assert not dialog.save_button.isEnabled()
+    assert "保存担当者を選択してください" in dialog.staff_reason_label.text()
+
+    answer = [QMessageBox.StandardButton.Cancel]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: answer[0],
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args, **_kwargs: None)
+    dialog.show()
+    answer[0] = QMessageBox.StandardButton.Save
+    dialog.reject()
+    assert dialog.isVisible()
+    assert dialog.has_unsaved_changes()
+    assert editor.toPlainText() == "変更"
+    assert service.journal.revision == 1
+
+    answer[0] = QMessageBox.StandardButton.Cancel
+    dialog.reject()
+    assert dialog.isVisible()
+    assert dialog.has_unsaved_changes()
+
+    answer[0] = QMessageBox.StandardButton.Discard
+    dialog.close()
+    assert not dialog.isVisible()
+
+    service = Service()
+    page = WorkLogPage(service)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    editor = dialog._value_edits["field"]
+    assert isinstance(editor, QPlainTextEdit)
+    editor.setPlainText("保存して閉じる")
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Save,
+    )
+    dialog.show()
+    dialog.close()
+    assert not dialog.isVisible()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert service.journal.revision == 2
+    assert service.journal.fields[0].value == "保存して閉じる"
+
+
+@pytest.mark.parametrize(
+    ("close_method", "answer", "should_close", "should_save"),
+    [
+        ("reject", QMessageBox.StandardButton.Save, True, True),
+        ("reject", QMessageBox.StandardButton.Discard, True, False),
+        ("reject", QMessageBox.StandardButton.Cancel, False, False),
+        ("close", QMessageBox.StandardButton.Save, True, True),
+        ("close", QMessageBox.StandardButton.Discard, True, False),
+        ("close", QMessageBox.StandardButton.Cancel, False, False),
+    ],
+)
+def test_journal_editor_close_choices_work_for_reject_and_window_close(
+    qtbot, monkeypatch, close_method, answer, should_close, should_save
+) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    editor = dialog._value_edits["field"]
+    assert isinstance(editor, QPlainTextEdit)
+    editor.setPlainText("閉じる選択")
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: answer,
+    )
+    dialog.show()
+
+    getattr(dialog, close_method)()
+
+    assert dialog.isVisible() == (not should_close)
+    assert service.journal.revision == (2 if should_save else 1)
+    if should_save:
+        assert service.journal.fields[0].value == "閉じる選択"
+    elif not should_close:
+        assert dialog.has_unsaved_changes()
+        assert editor.toPlainText() == "閉じる選択"
+
+
+def test_journal_editor_dialog_keeps_open_and_inputs_when_close_save_fails(
+    qtbot, monkeypatch
+) -> None:
+    service = Service()
+    page = WorkLogPage(service)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    editor = dialog._value_edits["field"]
+    assert isinstance(editor, QPlainTextEdit)
+    editor.setPlainText("保存失敗")
+
+    def fail_save(*_args, **_kwargs):
+        raise WorkLogError("保存テスト失敗")
+
+    monkeypatch.setattr(service, "save_journal", fail_save)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Save,
+    )
+    dialog.show()
+    dialog.close()
+    assert dialog.isVisible()
+    assert dialog.has_unsaved_changes()
+    assert editor.toPlainText() == "保存失敗"
+
+    def fail_unexpectedly(*_args, **_kwargs):
+        raise RuntimeError("予期しないテスト失敗")
+
+    monkeypatch.setattr(service, "save_journal", fail_unexpectedly)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+    dialog.reject()
+    assert dialog.isVisible()
+    assert dialog.has_unsaved_changes()
+    assert editor.toPlainText() == "保存失敗"
+    dialog.hide()
 
 
 def test_inactive_client_is_read_only(qtbot) -> None:
@@ -626,7 +837,27 @@ def test_inactive_client_is_read_only(qtbot) -> None:
 
     assert page.client_combo.currentText() == "旧建物 (無効)"
     assert not page.template_button.isEnabled()
-    assert not page.save_button.isEnabled()
+    assert page.open_button.isEnabled()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="旧建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+
+    assert not dialog.read_only_label.isHidden()
+    assert dialog._value_edits["field"].isReadOnly()
+    assert dialog._note_edits["field"].isReadOnly()
+    assert not dialog.save_button.isEnabled()
+    assert not dialog.add_incident_button.isEnabled()
+    assert not dialog.meter_import_button.isEnabled()
+    assert not dialog.meter_update_button.isEnabled()
+    assert not dialog.meter_keep_button.isEnabled()
+    assert not dialog.meter_remove_button.isEnabled()
 
 
 def test_journal_search_defaults_to_one_month_before_business_today(qtbot) -> None:
@@ -654,6 +885,33 @@ def test_journal_search_defaults_to_one_month_before_business_today(qtbot) -> No
     page.search_journals_button.click()
 
     assert page.journal_list.count() == 3
+
+
+def test_journal_list_distinguishes_open_date_and_search_period(qtbot) -> None:
+    page = WorkLogPage(Service())
+    qtbot.addWidget(page)
+    labels = {label.text(): label for label in page.findChildren(QLabel)}
+
+    assert labels["表示・作成する業務日"].buddy() is page.business_date_edit
+    assert labels["一覧・検索の期間"].buddy() is page.list_start_date_edit
+
+    page.resize(1200, 700)
+    page.show()
+    qtbot.waitExposed(page)
+    original_list_height = page.journal_list.height()
+    page.resize(1200, 900)
+    qtbot.waitUntil(lambda: page.journal_list.height() > original_list_height)
+    assert page.journal_list.height() >= original_list_height + 190
+
+    open_date = page.business_date_edit.date()
+    page.all_period_checkbox.setChecked(True)
+    assert not page.list_start_date_edit.isEnabled()
+    assert not page.list_end_date_edit.isEnabled()
+    assert page.business_date_edit.isEnabled()
+    assert page.business_date_edit.date() == open_date
+    page.all_period_checkbox.setChecked(False)
+    assert page.list_start_date_edit.isEnabled()
+    assert page.list_end_date_edit.isEnabled()
 
 
 def test_journal_search_filters_selected_clients_by_business_date(qtbot) -> None:
@@ -776,7 +1034,7 @@ def test_all_period_empty_search_ignores_reversed_dates_and_lists_every_journal(
     assert service.search_journal_queries == []
 
 
-def test_search_condition_is_applied_only_on_submit_and_existing_open_keeps_results(
+def test_search_condition_is_applied_only_on_submit_and_existing_open_refreshes_results(
     qtbot, monkeypatch
 ) -> None:
     service = Service()
@@ -790,6 +1048,14 @@ def test_search_condition_is_applied_only_on_submit_and_existing_open_keeps_resu
             (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
         )
     ]
+    monkeypatch.setattr(
+        service,
+        "list_staff",
+        lambda: [
+            StaffRecord("staff", "担当", True),
+            StaffRecord("other", "別担当", True),
+        ],
+    )
     page = WorkLogPage(service)
     qtbot.addWidget(page)
     page.journal_search_edit.setText("確定語")
@@ -798,29 +1064,34 @@ def test_search_condition_is_applied_only_on_submit_and_existing_open_keeps_resu
     page.journal_search_edit.setText("未確定語")
     page.journal_list.setCurrentRow(0)
     selected_item = page.journal_list.currentItem()
-    value_editor = page._value_edits["field"]
-    assert isinstance(value_editor, QPlainTextEdit)
-    value_editor.setPlainText("未保存の変更")
-    answer = [QMessageBox.StandardButton.Cancel]
+    assert selected_item is not None
+    opened: list[JournalEditorDialog] = []
     monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: answer[0],
+        service,
+        "create_journal",
+        lambda *_args, **_kwargs: pytest.fail("一覧の起動で日誌を作成してはいけません。"),
     )
 
+    def reject_after_staff_change(dialog: JournalEditorDialog) -> int:
+        opened.append(dialog)
+        dialog.staff_combo.setCurrentIndex(1)
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(JournalEditorDialog, "exec", reject_after_staff_change)
+
     page._open_listed_journal(selected_item)
 
-    assert page.has_unsaved_changes()
-    answer[0] = QMessageBox.StandardButton.Discard
-    page._open_listed_journal(selected_item)
-
-    assert len(service.search_journal_queries) == applied_call_count
-    assert page.journal_list.currentItem() is selected_item
+    assert len(service.search_journal_queries) == applied_call_count + 1
     assert service.search_journal_queries[-1].search_text == "確定語"
-    assert not page.has_unsaved_changes()
+    assert len(opened) == 1
+    assert opened[0]._journal == service.journal
+    assert page.journal_list.currentItem() is not None
+    assert page.journal_list.currentItem().data(Qt.ItemDataRole.UserRole) == "journal"
+    assert page.journal_list.currentItem().data(Qt.ItemDataRole.UserRole + 2) == date(2026, 4, 1)
+    assert page.staff_combo.currentData() == "other"
 
 
-def test_saving_journal_reuses_applied_query_not_unsubmitted_text(qtbot) -> None:
+def test_saving_journal_reuses_applied_query_not_unsubmitted_text(qtbot, monkeypatch) -> None:
     service = Service()
     service.search_hits = [
         JournalSearchHit(
@@ -837,10 +1108,19 @@ def test_saving_journal_reuses_applied_query_not_unsubmitted_text(qtbot) -> None
     page.journal_search_edit.setText("適用済み")
     page.search_journals_button.click()
     page.journal_search_edit.setText("未確定")
-    editor = page._value_edits["field"]
-    assert isinstance(editor, QPlainTextEdit)
-    editor.setPlainText("保存する内容")
-    page.save_button.click()
+
+    def save_in_dialog(dialog: JournalEditorDialog) -> int:
+        editor = dialog._value_edits["field"]
+        assert isinstance(editor, QPlainTextEdit)
+        editor.setPlainText("保存する内容")
+        assert dialog.save_changes()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(JournalEditorDialog, "exec", save_in_dialog)
+    page.journal_list.setCurrentRow(0)
+    selected_item = page.journal_list.currentItem()
+    assert selected_item is not None
+    page._open_listed_journal(selected_item)
 
     assert service.search_journal_queries[-1].search_text == "適用済み"
     assert page.journal_list.count() == 1
@@ -857,6 +1137,9 @@ def test_journal_search_controls_are_disabled_without_clients(qtbot) -> None:
     assert not page.list_start_date_edit.isEnabled()
     assert not page.list_end_date_edit.isEnabled()
     assert not page.search_journals_button.isEnabled()
+    assert not page.open_button.isEnabled()
+    assert not page.template_button.isEnabled()
+    assert "クライアントが登録されていません" in page.status_label.text()
 
 
 def test_search_tooltip_limits_matches_and_escapes_all_content(qtbot) -> None:
@@ -910,37 +1193,63 @@ def test_journal_search_shows_empty_and_invalid_query_results(qtbot) -> None:
     assert "5 語以内" in page.search_result_label.text()
 
 
-def test_incident_changes_refresh_using_applied_search(qtbot, monkeypatch) -> None:
+def test_incident_changes_keep_journal_drafts_and_refresh_metadata(qtbot, monkeypatch) -> None:
     service = Service()
-    service.search_hits = [
-        JournalSearchHit(
-            "journal",
-            date(2026, 4, 1),
-            1,
-            "2026-04-01 00:00:00",
-            "担当",
-            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
-        )
-    ]
     page = WorkLogPage(service)
     qtbot.addWidget(page)
-    page.journal_search_edit.setText("適用済み")
-    page.search_journals_button.click()
-    page.journal_search_edit.setText("未確定")
-    previous_count = len(service.search_journal_queries)
-
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    field_editor = dialog._value_edits["field"]
+    assert isinstance(field_editor, QPlainTextEdit)
+    field_editor.setPlainText("編集中の記入欄")
+    meter_item = JournalMeterItemRecord(
+        "meter-item",
+        "client-item",
+        0,
+        "使用量",
+        "decimal_string",
+        "location",
+        "location",
+        "operational",
+        True,
+        "series",
+        1,
+        1,
+        "2026-04-01",
+        "2026-04-02",
+        "2026-04-02 00:00:00",
+        "{}",
+        "a" * 64,
+        (),
+    )
+    dialog._meter_items.append(meter_item)
+    review = JournalMeterItemReviewInput("meter-item", "keep", "changed", "b" * 64)
+    dialog._pending_meter_reviews.append(review)
+    dialog._render_meter_items()
+    initial_baseline = dict(dialog._baseline)
+    initial_reads = service.journal_reads
     incident = IncidentInput(
         datetime(2026, 4, 1, 9),
         datetime(2026, 4, 1, 10),
         "巡回",
         ("staff",),
     )
-    page._save_incident(incident)
 
-    assert len(service.search_journal_queries) == previous_count + 1
-    assert service.search_journal_queries[-1].search_text == "適用済み"
+    dialog._save_incident(incident)
+    assert service.journal_reads == initial_reads + 1
+    assert dialog._journal.revision == 2
+    assert "版 2" in dialog.header_label.text()
+    assert dialog.incident_list.count() == 1
 
-    page._save_incident(
+    dialog._save_incident(
         IncidentInput(
             incident.starts_at,
             incident.ends_at,
@@ -949,20 +1258,28 @@ def test_incident_changes_refresh_using_applied_search(qtbot, monkeypatch) -> No
         ),
         incident_id="incident",
     )
-    page.incident_list.setCurrentRow(0)
+    dialog.incident_list.setCurrentRow(0)
     monkeypatch.setattr(
         QMessageBox,
         "question",
         lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
     )
-    page._delete_incident()
+    dialog._delete_incident()
 
-    assert len(service.search_journal_queries) == previous_count + 3
-    assert all(query.search_text == "適用済み" for query in service.search_journal_queries)
+    assert service.journal_reads == initial_reads + 3
     assert service.incidents == []
+    assert dialog._journal.revision == 4
+    assert "版 4" in dialog.header_label.text()
+    assert dialog.incident_list.count() == 0
+    assert field_editor.toPlainText() == "編集中の記入欄"
+    assert dialog._baseline == initial_baseline
+    assert meter_item in dialog._meter_items
+    assert review in dialog._pending_meter_reviews
+    assert "●" in dialog.tabs.tabText(0)
+    assert "●" in dialog.tabs.tabText(2)
 
 
-def test_new_journal_and_client_switch_refresh_applied_search(qtbot) -> None:
+def test_new_journal_and_client_switch_refresh_applied_search(qtbot, monkeypatch) -> None:
     service = Service()
     service.search_hits = [
         JournalSearchHit(
@@ -980,9 +1297,18 @@ def test_new_journal_and_client_switch_refresh_applied_search(qtbot) -> None:
     page.search_journals_button.click()
     page.journal_search_edit.setText("未確定")
     previous_count = len(service.search_journal_queries)
+    opened_journals: list[JournalRecord] = []
+
+    def reject_editor(dialog: JournalEditorDialog) -> int:
+        opened_journals.append(dialog._journal)
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(JournalEditorDialog, "exec", reject_editor)
 
     page.business_date_edit.setDate(QDate(2026, 4, 2))
     page.open_button.click()
+    assert [journal.revision for journal in opened_journals] == [1]
+    assert page.journal_list.currentItem() is None
     assert len(service.search_journal_queries) == previous_count + 1
     assert service.search_journal_queries[-1].search_text == "適用済み"
 
@@ -990,6 +1316,47 @@ def test_new_journal_and_client_switch_refresh_applied_search(qtbot) -> None:
     assert len(service.search_journal_queries) == previous_count + 2
     assert service.search_journal_queries[-1].client_id == "inactive"
     assert service.search_journal_queries[-1].search_text == "適用済み"
+
+
+def test_new_journal_refreshes_applied_search_if_editor_raises(qtbot, monkeypatch) -> None:
+    service = Service()
+    service.search_hits = [
+        JournalSearchHit(
+            "journal",
+            date(2026, 4, 1),
+            1,
+            "2026-04-01 00:00:00",
+            "担当",
+            (JournalSearchMatch("field", "欄", "点検", ((0, 2),)),),
+        )
+    ]
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.journal_search_edit.setText("適用済み")
+    page.search_journals_button.click()
+    page.journal_search_edit.setText("未確定")
+    page.business_date_edit.setDate(QDate(2026, 4, 2))
+    previous_count = len(service.search_journal_queries)
+    created: list[date] = []
+    create_journal = service.create_journal
+
+    def create_and_track(client_id: str, business_date: date, staff_id: str) -> JournalRecord:
+        created.append(business_date)
+        return create_journal(client_id, business_date, staff_id)
+
+    def fail_editor(_dialog: JournalEditorDialog) -> int:
+        raise RuntimeError("テスト用ダイアログ失敗")
+
+    monkeypatch.setattr(service, "create_journal", create_and_track)
+    monkeypatch.setattr(JournalEditorDialog, "exec", fail_editor)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+
+    page._open_selected_date()
+
+    assert created == [date(2026, 4, 2)]
+    assert len(service.search_journal_queries) == previous_count + 1
+    assert service.search_journal_queries[-1].search_text == "適用済み"
+    assert page.journal_list.currentItem() is None
 
 
 def test_template_save_does_not_refresh_search_or_change_selection(qtbot, monkeypatch) -> None:
@@ -1053,26 +1420,23 @@ def test_template_dialog_adds_and_reorders_fields(qtbot) -> None:
     ]
 
 
-def test_date_change_requires_resolution_of_unsaved_journal(qtbot, monkeypatch) -> None:
-    service = Service()
-    page = WorkLogPage(service)
+def test_date_change_does_not_require_resolution_of_journal_edits(qtbot, monkeypatch) -> None:
+    page = WorkLogPage(Service())
     qtbot.addWidget(page)
-    value_editor = page._value_edits["field"]
-    assert isinstance(value_editor, QPlainTextEdit)
-    value_editor.setPlainText("未保存")
     monkeypatch.setattr(
         QMessageBox,
         "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Cancel,
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("一覧画面で未保存確認をしてはいけません。")
+        ),
     )
 
     page.business_date_edit.setDate(QDate(2026, 4, 2))
 
-    assert page.business_date_edit.date() == QDate(2026, 4, 1)
-    assert page.has_unsaved_changes()
+    assert page.business_date_edit.date() == QDate(2026, 4, 2)
 
 
-def test_incident_list_displays_cross_day_labels_and_saved_staff(qtbot) -> None:
+def test_incident_tab_displays_cross_day_labels_and_saved_staff(qtbot) -> None:
     service = Service()
     service.incidents = [
         IncidentRecord(
@@ -1085,15 +1449,26 @@ def test_incident_list_displays_cross_day_labels_and_saved_staff(qtbot) -> None:
     ]
     page = WorkLogPage(service)
     qtbot.addWidget(page)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
 
-    assert page.incident_list.count() == 1
-    assert page.incident_list.item(0).text() == (
+    assert dialog.incident_list.count() == 1
+    assert dialog.incident_list.item(0).text() == (
         "2026-03-31 23:00 ～ 2026-04-01 01:00 (前日から継続)　夜間作業　担当: 担当"
     )
-    assert page.add_incident_button.isEnabled()
+    assert dialog.tabs.tabText(1) == "個別対応事項 (1)"
+    assert dialog.add_incident_button.isEnabled()
 
 
-def test_incident_list_marks_only_periods_that_continue_past_next_midnight(qtbot) -> None:
+def test_incident_tab_marks_only_periods_that_continue_past_next_midnight(qtbot) -> None:
     service = Service()
     service.incidents = [
         IncidentRecord(
@@ -1106,7 +1481,17 @@ def test_incident_list_marks_only_periods_that_continue_past_next_midnight(qtbot
     ]
     page = WorkLogPage(service)
     qtbot.addWidget(page)
-    assert "翌日へ継続" not in page.incident_list.item(0).text()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    assert "翌日へ継続" not in dialog.incident_list.item(0).text()
 
     service.incidents[0] = IncidentRecord(
         "incident",
@@ -1115,8 +1500,242 @@ def test_incident_list_marks_only_periods_that_continue_past_next_midnight(qtbot
         "翌日も継続",
         (IncidentStaffRecord("staff", "担当", True),),
     )
-    page._refresh_incident_list()
-    assert "翌日へ継続" in page.incident_list.item(0).text()
+    dialog._refresh_incident_list()
+    assert "翌日へ継続" in dialog.incident_list.item(0).text()
+
+
+def test_incident_controls_require_staff_and_active_client(qtbot) -> None:
+    service = Service()
+    service.last_saved_staff_id = None
+    service.incidents = [
+        IncidentRecord(
+            "incident",
+            datetime(2026, 4, 1, 9),
+            datetime(2026, 4, 1, 10),
+            "作業",
+            (IncidentStaffRecord("staff", "担当", True),),
+        )
+    ]
+    missing_staff = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=None,
+    )
+    qtbot.addWidget(missing_staff)
+    missing_staff.incident_list.setCurrentRow(0)
+
+    assert not missing_staff.staff_reason_label.isHidden()
+    assert "個別対応事項" in missing_staff.staff_reason_label.text()
+    assert not missing_staff.add_incident_button.isEnabled()
+    assert not missing_staff.edit_incident_button.isEnabled()
+    assert not missing_staff.delete_incident_button.isEnabled()
+
+    inactive_client = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="旧建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(inactive_client)
+    inactive_client.incident_list.setCurrentRow(0)
+
+    assert not inactive_client.add_incident_button.isEnabled()
+    assert not inactive_client.edit_incident_button.isEnabled()
+    assert not inactive_client.delete_incident_button.isEnabled()
+
+
+def test_incident_tab_actions_use_modal_editor(qtbot, monkeypatch) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    incident_input = IncidentInput(
+        datetime(2026, 4, 1, 9),
+        datetime(2026, 4, 1, 10),
+        "巡回",
+        ("staff",),
+    )
+    parents: list[object] = []
+
+    class AcceptedIncidentDialog:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, _staff, **kwargs) -> None:
+            parents.append(kwargs["parent"])
+
+        def exec(self) -> int:
+            return int(self.DialogCode.Accepted)
+
+        def incident_input(self) -> IncidentInput:
+            return incident_input
+
+    monkeypatch.setattr(
+        "work_log_mini.ui.journal_editor_dialog.IncidentEditorDialog",
+        AcceptedIncidentDialog,
+    )
+    dialog.add_incident_button.click()
+    assert parents[-1] is dialog
+    assert service.incidents[0].content == "巡回"
+
+    dialog.incident_list.setCurrentRow(0)
+    dialog.edit_incident_button.click()
+    assert parents[-1] is dialog
+    assert service.incidents[0].content == "巡回"
+
+    dialog.incident_list.itemDoubleClicked.emit(dialog.incident_list.item(0))
+    assert parents[-1] is dialog
+    assert service.incidents[0].content == "巡回"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    dialog.incident_list.setCurrentRow(0)
+    dialog.delete_incident_button.click()
+    assert service.incidents == []
+
+
+def test_meter_items_needing_review_have_a_warning_badge(qtbot, monkeypatch) -> None:
+    service = Service()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: pytest.fail("保存済み項目の表示で未保存確認が出ています。"),
+    )
+    item = JournalMeterItemRecord(
+        "meter-item",
+        "client-item",
+        0,
+        "使用量",
+        "decimal_string",
+        "location",
+        "location",
+        "operational",
+        True,
+        "series",
+        1,
+        1,
+        "2026-04-01",
+        "2026-04-02",
+        "2026-04-02 00:00:00",
+        "{}",
+        "a" * 64,
+        (),
+    )
+    confirmed_item = replace(item, journal_meter_item_id="confirmed-item", label="確認済み")
+    service.meter_items = [item, confirmed_item]
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    dialog._meter_comparisons = {
+        item.journal_meter_item_id: JournalMeterItemComparison(
+            item=item,
+            state=JournalMeterComparisonState.CHANGED,
+            latest_item=None,
+            latest_value_json=None,
+            latest_comparison_hash=None,
+            detail="最新値が変更されています。",
+            error=None,
+            permission_revoked=False,
+            can_update=True,
+        ),
+        confirmed_item.journal_meter_item_id: JournalMeterItemComparison(
+            item=confirmed_item,
+            state=JournalMeterComparisonState.MATCH,
+            latest_item=None,
+            latest_value_json=None,
+            latest_comparison_hash=None,
+            detail=None,
+            error=None,
+            permission_revoked=False,
+            can_update=False,
+            confirmed=True,
+        ),
+    }
+
+    dialog._render_meter_items()
+
+    attention_row = dialog.meter_list.item(0)
+    confirmed_row = dialog.meter_list.item(1)
+    assert attention_row.text().startswith("⚠ 要確認　使用量")
+    assert attention_row.background().color() == QColor("#fff4ce")
+    assert attention_row.foreground().color() == QColor("#5c3c00")
+    assert attention_row.font().bold()
+    assert not confirmed_row.text().startswith("⚠ 要確認")
+    assert not dialog.has_unsaved_changes()
+    assert dialog.close()
+
+
+def test_long_incident_save_keeps_confirmation_prompt_in_editor(qtbot, monkeypatch) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    incident = IncidentInput(
+        datetime(2026, 4, 1, 9),
+        datetime(2026, 4, 2, 10),
+        "長期間作業",
+        ("staff",),
+    )
+    create_incident = service.create_incident
+    confirmation_values: list[bool] = []
+
+    def require_confirmation(
+        client_id: str,
+        value: IncidentInput,
+        staff_id: str,
+        *,
+        confirm_long_duration: bool = False,
+    ) -> IncidentRecord:
+        confirmation_values.append(confirm_long_duration)
+        if not confirm_long_duration:
+            raise IncidentConfirmationRequired("長期間の作業です。")
+        return create_incident(
+            client_id,
+            value,
+            staff_id,
+            confirm_long_duration=confirm_long_duration,
+        )
+
+    monkeypatch.setattr(service, "create_incident", require_confirmation)
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, title, *_args, **_kwargs: (
+            prompts.append(title) or QMessageBox.StandardButton.Yes
+        ),
+    )
+
+    dialog._save_incident(incident)
+
+    assert confirmation_values == [False, True]
+    assert prompts == ["期間の確認"]
+    assert service.incidents[0].content == "長期間作業"
 
 
 def test_incident_dialog_keeps_existing_inactive_staff_selected(qtbot) -> None:
@@ -1309,7 +1928,7 @@ def test_incident_dialog_imports_dropped_photos_within_limit(qtbot, tmp_path) ->
 
     directory_only = _file_mime_data(tmp_path)
     enter = QDragEnterEvent(
-        QPoint(10, 10),
+        QPointF(10, 10),
         Qt.DropAction.CopyAction,
         directory_only,
         Qt.MouseButton.LeftButton,
@@ -1320,7 +1939,7 @@ def test_incident_dialog_imports_dropped_photos_within_limit(qtbot, tmp_path) ->
 
     mime_data = _file_mime_data(first, second)
     enter = QDragEnterEvent(
-        QPoint(10, 10),
+        QPointF(10, 10),
         Qt.DropAction.CopyAction,
         mime_data,
         Qt.MouseButton.LeftButton,
@@ -1495,8 +2114,17 @@ def test_incident_delete_requires_confirmation(qtbot, monkeypatch) -> None:
     ]
     page = WorkLogPage(service)
     qtbot.addWidget(page)
-    page.staff_combo.setCurrentIndex(0)
-    page.incident_list.setCurrentRow(0)
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        parent=page,
+    )
+    qtbot.addWidget(dialog)
+    dialog.incident_list.setCurrentRow(0)
     prompt_messages: list[str] = []
     monkeypatch.setattr(
         QMessageBox,
@@ -1506,7 +2134,7 @@ def test_incident_delete_requires_confirmation(qtbot, monkeypatch) -> None:
         ),
     )
 
-    page._delete_incident()
+    dialog._delete_incident()
 
     assert len(service.incidents) == 1
     assert any("関連写真 1 枚" in message for message in prompt_messages)
@@ -1515,5 +2143,5 @@ def test_incident_delete_requires_confirmation(qtbot, monkeypatch) -> None:
         "question",
         lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
     )
-    page._delete_incident()
+    dialog._delete_incident()
     assert service.incidents == []
