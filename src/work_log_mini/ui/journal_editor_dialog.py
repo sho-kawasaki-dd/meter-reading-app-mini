@@ -1342,11 +1342,12 @@ class JournalEditorDialog(QDialog):
         row = self.meter_list.currentItem()
         item_id = row.data(_METER_ITEM_ROLE) if row is not None else None
         comparison = self._meter_comparisons.get(item_id) if isinstance(item_id, str) else None
-        editable = self._client_is_active
+        busy = self._weather_cancel_event is not None
+        editable = self._client_is_active and not busy
         has_staff = self.selected_staff_id() is not None
         self.meter_import_button.setEnabled(editable)
         self.meter_remove_button.setEnabled(editable and row is not None)
-        self.meter_recompare_button.setEnabled(bool(self._meter_items))
+        self.meter_recompare_button.setEnabled(not busy and bool(self._meter_items))
         self.meter_update_button.setEnabled(
             editable and comparison is not None and comparison.can_update
         )

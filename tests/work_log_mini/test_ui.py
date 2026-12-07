@@ -9,9 +9,10 @@ from threading import Event
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTime, QUrl
+from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTime, QTimer, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -851,6 +852,34 @@ def test_journal_editor_close_choices_work_for_reject_and_window_close(
         dialog.close()
 
 
+def test_weather_unsaved_changes_are_saved_on_application_close_during_modal_dialog(
+    qtbot, monkeypatch
+) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    dialog.weather_edits[WeatherField.WEATHER_DAY].setText("晴")
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Save,
+    )
+    QTimer.singleShot(0, QApplication.closeAllWindows)
+
+    dialog.exec()
+
+    assert not dialog.isVisible()
+    assert service.journal.revision == 2
+    assert service.weather_items[WeatherField.WEATHER_DAY].source == "manual"
+
+
 def test_journal_editor_dialog_keeps_open_and_inputs_when_close_save_fails(
     qtbot, monkeypatch
 ) -> None:
@@ -1556,6 +1585,106 @@ def test_weather_manual_edit_save_discard_and_read_only(qtbot, monkeypatch) -> N
     assert editable.has_unsaved_changes()
     assert editable.save_changes()
     assert WeatherField.WEATHER_DAY not in service.weather_items
+
+
+def test_weather_tab_shows_available_time_in_business_timezone(qtbot) -> None:
+    class NonTokyoService(Service):
+        def business_timezone_name(self) -> str:
+            return "America/New_York"
+
+    service = NonTokyoService()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+
+    labels = [label.text() for label in dialog.findChildren(QLabel)]
+    assert any("業務タイムゾーンは America/New_York" in text for text in labels)
+    assert (
+        "04/01 20:00 以降に取得できます"
+        in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
+    )
+    dialog.close()
+
+
+def test_weather_fetch_disables_conflicting_editor_actions(qtbot) -> None:
+    service = Service()
+    item = JournalMeterItemRecord(
+        "meter-item",
+        "client-item",
+        0,
+        "使用量",
+        "decimal_string",
+        "location",
+        "location",
+        "operational",
+        True,
+        "series",
+        1,
+        1,
+        "2026-04-01",
+        "2026-04-02",
+        "2026-04-02 00:00:00",
+        "{}",
+        "a" * 64,
+        (),
+    )
+    service.meter_items = [item]
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    assert dialog._weather_context is not None
+    dialog._weather_context = replace(dialog._weather_context, available=True)
+    dialog.weather_edits[WeatherField.WEATHER_DAY].setText("晴")
+    dialog.meter_list.setCurrentRow(0)
+    dialog._meter_comparisons[item.journal_meter_item_id] = JournalMeterItemComparison(
+        item=item,
+        state=JournalMeterComparisonState.CHANGED,
+        latest_item=None,
+        latest_value_json=None,
+        latest_comparison_hash=None,
+        detail="差分あり",
+        error=None,
+        permission_revoked=False,
+        can_update=True,
+    )
+    dialog._refresh_state()
+
+    assert dialog.save_button.isEnabled()
+    assert dialog.weather_fetch_button.isEnabled()
+    assert dialog.meter_recompare_button.isEnabled()
+    assert dialog.meter_update_button.isEnabled()
+    assert dialog.meter_keep_button.isEnabled()
+
+    dialog._weather_cancel_event = Event()
+    dialog._refresh_state()
+
+    assert not dialog.save_button.isEnabled()
+    assert not dialog.weather_fetch_button.isEnabled()
+    assert dialog.weather_cancel_button.isEnabled()
+    assert not dialog.meter_recompare_button.isEnabled()
+    assert not dialog.meter_update_button.isEnabled()
+    assert not dialog.meter_keep_button.isEnabled()
+
+    dialog._weather_cancel_event = None
+    dialog._refresh_state()
+    assert dialog.meter_recompare_button.isEnabled()
+    assert dialog.meter_update_button.isEnabled()
+    assert dialog.meter_keep_button.isEnabled()
+    dialog.weather_edits[WeatherField.WEATHER_DAY].clear()
+    dialog._refresh_state()
+    dialog.close()
 
 
 def test_incident_tab_displays_cross_day_labels_and_saved_staff(qtbot) -> None:

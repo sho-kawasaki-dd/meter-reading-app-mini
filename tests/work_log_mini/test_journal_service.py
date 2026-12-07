@@ -487,6 +487,7 @@ def test_weather_fetch_distinguishes_stations_and_observation_exclusions(
         status = dialog.weather_status_labels[WeatherField.TEMPERATURE_MAX].text()
         assert "京田辺" in status and "京都" in status
         assert dialog.weather_replace_buttons[WeatherField.TEMPERATURE_MAX].isEnabled()
+        assert "観測項目外" in dialog.weather_status_labels[WeatherField.WEATHER_NIGHT].text()
         dialog.close()
         plan = service.prepare_journal_weather_fetch(
             journal.journal_id, (WeatherField.TEMPERATURE_MAX,)
@@ -568,6 +569,8 @@ def test_weather_editor_auto_fetch_cancel_and_save(tmp_path: Path, qtbot, monkey
             dialog.show()
             qtbot.waitUntil(entered.is_set)
             assert not dialog.save_button.isEnabled()
+            assert not dialog.weather_fetch_button.isEnabled()
+            assert dialog.weather_cancel_button.isEnabled()
             assert not dialog.weather_edits[WeatherField.WEATHER_DAY].isEnabled()
             dialog.weather_cancel_button.click()
             release.set()
@@ -713,6 +716,11 @@ def test_weather_editor_shows_failed_and_unpublished_attempts(tmp_path: Path, qt
         assert "取得失敗" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
         assert "通信失敗" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
         assert (
+            "2026-04-02 01:00:00 UTC"
+            in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
+        )
+        assert "時間をおいて再取得" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
+        assert (
             "割り当てられていません"
             in dialog.weather_status_labels[WeatherField.TEMPERATURE_MAX].text()
         )
@@ -722,6 +730,7 @@ def test_weather_editor_shows_failed_and_unpublished_attempts(tmp_path: Path, qt
         dialog.weather_fetch_button.click()
         qtbot.waitUntil(lambda: fetcher.calls == 2 and dialog._weather_cancel_event is None)
         assert "取得待ち" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
+        assert "手入力してください" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
         assert service.get_journal(CLIENT_ID, journal.business_date) == journal
         dialog.close()
 
