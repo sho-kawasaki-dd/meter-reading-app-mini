@@ -30,6 +30,7 @@ packaging/THIRD_PARTY_NOTICES.txt
 packaging/bundle-files.txt
 packaging/dependency-sources/manifest.json
 packaging/licenses/Apache-2.0.txt
+packaging/licenses/beautifulsoup4-LICENSE.txt
 packaging/licenses/GPL-3.0.txt
 packaging/licenses/InnoSetup-LICENSE.txt
 packaging/licenses/PyInstaller-COPYING.txt
@@ -66,6 +67,7 @@ packaging/licenses/setuptools-vendor-platformdirs-4.4.0.dist-info-licenses-LICEN
 packaging/licenses/setuptools-vendor-tomli-2.4.0.dist-info-licenses-LICENSE
 packaging/licenses/setuptools-vendor-wheel-0.46.3.dist-info-licenses-LICENSE.txt
 packaging/licenses/setuptools-vendor-zipp-3.23.0.dist-info-licenses-LICENSE
+packaging/licenses/soupsieve-LICENSE.md
 packaging/licenses/typing-extensions-LICENSE.txt
 packaging/licenses/typing-inspection-LICENSE.txt
 packaging/licenses/tzdata-LICENSE.txt
@@ -253,6 +255,8 @@ src/work_log_mini/core/__init__.py
 src/work_log_mini/core/content_hash.py
 src/work_log_mini/core/contracts.py
 src/work_log_mini/core/errors.py
+src/work_log_mini/core/jma_daily_parser.py
+src/work_log_mini/core/jma_station_url.py
 src/work_log_mini/core/journal_search.py
 src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/photos.py
@@ -273,6 +277,8 @@ src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
+src/work_log_mini/weather_fetch/__init__.py
+src/work_log_mini/weather_fetch/jma_client.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
@@ -387,6 +393,16 @@ tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
+tests/work_log_mini/fixtures/jma/README.md
+tests/work_log_mini/fixtures/jma/kyoto_2026-10.html
+tests/work_log_mini/fixtures/jma/kyoto_2026-11.html
+tests/work_log_mini/fixtures/jma/kyotanabe_2026-10.html
+tests/work_log_mini/fixtures/jma/kyotanabe_2026-11.html
+tests/work_log_mini/fixtures/jma/processed/kyoto_2026-11_missing-day-28.html
+tests/work_log_mini/fixtures/jma/processed/kyotanabe_2026-11_missing-day-28.html
+tests/work_log_mini/test_jma_client.py
+tests/work_log_mini/test_jma_daily_parser.py
+tests/work_log_mini/test_jma_station_url.py
 tests/work_log_mini/test_meter_settings.py
 tests/work_log_mini/test_meter_restore_switch.py
 tests/work_log_mini/test_journal_search.py

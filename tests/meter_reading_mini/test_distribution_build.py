@@ -149,6 +149,11 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     )
     assert "_internal/building_manager_mini-0.3.0.dist-info/entry_points.txt" in bundle_files
     assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
+    assert {
+        "packaging/licenses/beautifulsoup4-LICENSE.txt",
+        "packaging/licenses/soupsieve-LICENSE.md",
+    } <= set(snapshot)
+    assert {"bs4", "soupsieve"} <= builder.AUDITED_MODULES
     extension_suffix = builder.build_windows.PIL_EXTENSION_SUFFIX
     for extension in ("_avif", "_imaging", "_imagingcms", "_imagingtk", "_webp"):
         assert f"_internal/PIL/{extension}.cp313-win_amd64.pyd" in bundle_files

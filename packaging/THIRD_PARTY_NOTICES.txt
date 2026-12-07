@@ -71,6 +71,9 @@ platformdirs 4.13.5、pydantic 2.14.1、pydantic-core 2.50.1、
 annotated-types 0.8.0、typing-inspection 0.4.4、setuptools 84.2.1 は MIT。
 typing-extensions 4.16.0 は PSF-2.0、tzdata 2026.5 は Apache-2.0、
 packaging 26.3 は Apache-2.0 または BSD-2-Clause です。
+Beautiful Soup 4.15.0 と SoupSieve 4.1.4 は MIT License です。
+原文は licenses/beautifulsoup4-LICENSE.txt と licenses/soupsieve-LICENSE.md に
+収録します。Beautiful Soup の原文には html5lib 由来コードの MIT 表示も含まれます。
 setuptools に内包される依存の通知も licenses/ に収録します。
 pydantic-core の Cargo.lock に記載された crate の通知候補は
 licenses/Rust-third-party-notices.txt に収録します。r-efi の通知は同梱 AUTHORS、

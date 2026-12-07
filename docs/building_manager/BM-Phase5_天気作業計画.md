@@ -1,6 +1,6 @@
 # BM-Phase 5 天気 作業計画
 
-- 作成日: 2026-12-07 ／ 状態: 計画 (未着手)。
+- 作成日: 2026-12-07 ／ 状態: 作業中。
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D16・D19・D25・4.1 (観測地点)・4.2 (版数)・5.2 (差分注記)・5.3 (天気) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 3](implemented/BM-Phase3_業務日誌基本作業計画.md) の完了 (済)、[業務日誌 編集ダイアログ化](../work_log/implemented/業務日誌編集ダイアログ化計画.md) の完了 (`main` へのマージと必須 CI 成功)。BM-Phase 4 との並行は可能だが、BM-Phase 4 は完了済みのため、その差分注記・確認記録・内容ハッシュ・登録アプリ DB 版上げ移行の方式を前提とする。
 - 関連: [BM-Phase 0](implemented/BM-Phase0_文書整理・技術検証計画.md) 4.5・5.2 (気象庁ページの取得・解析の試作)、[BM-Phase 4](implemented/BM-Phase4_検針データ取込作業計画.md) (差分注記の方式)、[BM-Phase 6](業務日誌アプリ要件定義.md#8-フェーズ計画) (出典・品質記号の出力、出力直前の再比較)
@@ -132,7 +132,7 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
-| ① | `feature/bm-phase5-jma-parser` | 依存追加・URL 読取・日別値ページの解析・HTTP 取得部・外部通信の境界テスト | 未着手 |
+| ① | `feature/bm-phase5-jma-parser` | 依存追加・URL 読取・日別値ページの解析・HTTP 取得部・外部通信の境界テスト | 作業中 |
 | ② | `feature/bm-phase5-weather-db-v3` | 業務日誌 DB v3 (スキーマ・移行・版別検査・候補検査)・配布物 | 未着手 |
 | ③ | `feature/bm-phase5-weather-stations` | 観測地点マスタ・クライアント割当・取得可能時刻の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase5-weather-fetch-save` | 天気タブ・自動取得・手入力・保存・版上げ・内容ハッシュ・試行結果・検索 | 未着手 |
@@ -144,25 +144,25 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 #### A. 依存と仕様の再確認
 
-- [ ] `uv add beautifulsoup4` で依存を追加し、`uv lock` の差分を確認する。`beautifulsoup4` と推移依存を [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブ・[bundle-files.txt](../../packaging/bundle-files.txt) に加え、配布物検査を更新する。
-- [ ] 気象庁の値欄の記号・天気概況・アメダスの観測要素の説明を再確認し、1.2 節の品質記号の対応と差異があれば利用者に確認して更新する (2026-12-07 に値欄の記号を確認済み)。
+- [x] `uv add beautifulsoup4` で依存を追加し、`uv lock` の差分を確認する。`beautifulsoup4` と推移依存を [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象に加え、配布物検査を更新する。Pure Python モジュールは PyInstaller の PYZ に収録されるため、`bundle-files.txt` の実ファイル項目は増やさず、監査対象モジュール検査に追加する。
+- [x] 気象庁の [値欄の記号](https://www.data.jma.go.jp/stats/mdrr/man/remark.html)・[天気概況](https://www.data.jma.go.jp/stats/mdrr/man/gaikyo.html)・[アメダスの観測要素](https://www.jma.go.jp/jma/kishou/know/amedas/kaisetsu.html) の説明を 2026-12-07 に再確認した。1.2 節の品質記号との仕様差はなかった。
 
 #### B. URL 読取と解析
 
-- [ ] `jma_station_url.py`: 受理する URL (日別・時別等の `*_s1.php`・`*_a1.php`) と拒否する URL (他ホスト・`http:`・番号の形式違反・種別不明・余分な認証情報やポートを含むもの) をテストする。正規の日別値 URL の組立をテストする。
-- [ ] `jma_daily_parser.py`: 試料で、京都 (官署) の 6 項目・京田辺 (アメダス) の 4 項目を見出し階層から特定し、列番号に依存しないことをテストする。地点名・年月・ページ種別・単位を検証する。`prec_no`・`block_no` は先頭ゼロを保持する文字列として扱う。日付・最高／最低気温を必須列、湿度と官署の天気概況を存在すれば観測項目とする列として検証し、登録済み観測項目列の欠落を構成異常とする。見出し・単位の全角／半角正規化と天気概況中の括弧を品質記号と誤認しない解析も確認する。
-- [ ] 品質記号ごとの `status`・`quality`・`value`・`raw`、数値末尾の品質記号の厳密な解析、天気概況中の対応した括弧を保持すること、負の気温、`blank` と `not_observed` の区別、`unrecognized` の項目だけを除外し他の項目を保持することをテストする。
-- [ ] 対象日の行がない加工試料で `pending_unpublished`、行があり空欄・`///` の場合は掲載済みとなることをテストする。
-- [ ] 別地点・別年月・メンテナンス画面・観測項目の列の欠落・日付の重複／逆順の加工試料で、値を返さず構成異常となることをテストする。観測項目以外の列の増減は許容することをテストする。
-- [ ] 登録時の確認用に、見出しから観測項目を判定し、全日空欄の項目を警告対象として返すことをテストする。アメダスの湿度列なしは観測項目外として扱い、構成異常にしないことを確認する。
+- [x] `jma_station_url.py`: 受理する URL (日別・時別等の `*_s1.php`・`*_a1.php`) と拒否する URL (他ホスト・`http:`・番号の形式違反・種別不明・余分な認証情報やポートを含むもの) をテストする。正規の日別値 URL の組立をテストする。
+- [x] `jma_daily_parser.py`: 試料で、京都 (官署) の 6 項目・京田辺 (アメダス) の 4 項目を見出し階層から特定し、列番号に依存しないことをテストする。地点名・年月・ページ種別・単位を検証する。`prec_no`・`block_no` は先頭ゼロを保持する文字列として扱う。日付・最高／最低気温を必須列、湿度と官署の天気概況を存在すれば観測項目とする列として検証し、登録済み観測項目列の欠落を構成異常とする。見出し・単位の全角／半角正規化と天気概況中の括弧を品質記号と誤認しない解析も確認する。
+- [x] 品質記号ごとの `status`・`quality`・`value`・`raw`、数値末尾の品質記号の厳密な解析、天気概況中の対応した括弧を保持すること、負の気温、`blank` と `not_observed` の区別、`unrecognized` の項目だけを除外し他の項目を保持することをテストする。
+- [x] 対象日の行がない加工試料で `pending_unpublished`、行があり空欄・`///` の場合は掲載済みとなることをテストする。
+- [x] 別地点・別年月・メンテナンス画面・観測項目の列の欠落・日付の重複／逆順の加工試料で、値を返さず構成異常となることをテストする。観測項目以外の列の増減は許容することをテストする。
+- [x] 登録時の確認用に、見出しから観測項目を判定し、全日空欄の項目を警告対象として返すことをテストする。アメダスの湿度列なしは観測項目外として扱い、構成異常にしないことを確認する。
 
 #### C. HTTP 取得部と境界
 
-- [ ] `weather_fetch/jma_client.py`: 注入した opener で、User-Agent・タイムアウト・HTTPS・ホスト固定・別ホストへのリダイレクト拒否・応答サイズ上限・文字コード判定・直列化と開始間隔 3 秒・再試行 (5xx・タイムアウトは最大 2 回、4xx・構成異常は再試行なし) をテストする。テストでは時計と待機を注入し、実際には待たない。
-- [ ] 要求 URL に地点・年月以外 (クライアント名・ID 等) が含まれないことをテストする。
-- [ ] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新し、通信モジュール (`urllib.request`・`urllib.error`・`http.client`・`http.cookiejar`・`socket`・`ssl`・`ftplib`・`smtplib`・`PySide6.QtNetwork` 等) の import が `work_log_mini/weather_fetch/` 以外 (検針・共通基盤・業務日誌の他モジュール) にないことを検査する。純粋な URL 解析用の `urllib.parse` は許可する。`core`・`db` が `weather_fetch` を import しないこと、`weather_fetch` を import するのは組立層だけであることも検査する。
-- [ ] 自動テストが気象庁へ接続しないことを保証する (テストで opener 未注入の実取得を呼ばない構成にし、ソケット接続を禁止するフィクスチャで確認する)。
-- [ ] `weather_fetch/` を Pyright strict と CI の独立 90% カバレッジゲートへ追加する。ローカル品質ゲート (Ruff・Pyright・業務日誌テスト・core/db/weather_fetch 90% 以上・配布物検査) と必須 CI の成功を確認する。
+- [x] `weather_fetch/jma_client.py`: 注入した opener で、User-Agent・タイムアウト・HTTPS・ホスト固定・別ホストへのリダイレクト拒否・応答サイズ上限・文字コード判定・直列化と開始間隔 3 秒・再試行 (5xx・タイムアウトは最大 2 回、4xx・構成異常は再試行なし) をテストする。テストでは時計と待機を注入し、実際には待たない。
+- [x] 要求 URL に地点・年月以外 (クライアント名・ID 等) が含まれないことをテストする。
+- [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新し、通信モジュール (`urllib.request`・`urllib.error`・`http.client`・`http.cookiejar`・`socket`・`ssl`・`ftplib`・`smtplib`・`PySide6.QtNetwork` 等) の import が `work_log_mini/weather_fetch/` 以外 (検針・共通基盤・業務日誌の他モジュール) にないことを検査する。純粋な URL 解析用の `urllib.parse` は許可する。`core`・`db` が `weather_fetch` を import しないこと、`weather_fetch` を import するのは組立層だけであることも検査する。
+- [x] 自動テストが気象庁へ接続しないことを保証する (テストで opener 未注入の実取得を呼ばない構成にし、ソケット接続を禁止するフィクスチャで確認する)。
+- [ ] `weather_fetch/` を Pyright strict と CI の独立 90% カバレッジゲートへ追加する。ローカル品質ゲート (Ruff・Pyright・業務日誌テスト・core/db/weather_fetch 90% 以上・配布物検査) と必須 CI の成功を確認する (ローカル検査は成功、必須 CI 成功待ち)。
 
 ### PR ② 業務日誌 DB v3
 

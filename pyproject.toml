@@ -11,6 +11,7 @@ requires-python = ">=3.13"
 dependencies = [
     "Pillow>=11.0.0",
     "PySide6>=6.8.0",
+    "beautifulsoup4>=4.15.0",
     "platformdirs>=4.3.0",
     "pydantic>=2.12.5",
     "tzdata>=2025.2",
@@ -55,6 +56,7 @@ strict = [
     "src/meter_reading_mini/public_api",
     "src/work_log_mini/core",
     "src/work_log_mini/db",
+    "src/work_log_mini/weather_fetch",
 ]
 
 [tool.pytest.ini_options]

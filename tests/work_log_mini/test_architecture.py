@@ -14,6 +14,17 @@ METER_PUBLIC_API = METER_READING / "public_api"
 METER_PUBLIC_API_MODULE = "meter_reading_mini.public_api"
 METER_PUBLIC_API_CONTRACTS_MODULE = f"{METER_PUBLIC_API_MODULE}.contracts"
 METER_PUBLIC_API_FACTORY_NAMES = {"create_reader"}
+COMMUNICATION_MODULES = {
+    "urllib.request",
+    "urllib.error",
+    "http.client",
+    "http.cookiejar",
+    "socket",
+    "ssl",
+    "ftplib",
+    "smtplib",
+    "PySide6.QtNetwork",
+}
 
 
 def _python_files(root: Path) -> tuple[Path, ...]:
@@ -28,6 +39,19 @@ def _imports(path: Path) -> set[str]:
             imports.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imports.add(node.module)
+    return imports
+
+
+def _expanded_imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imports.add(node.module)
+            if node.module in {"urllib", "http", "PySide6"}:
+                imports.update(f"{node.module}.{alias.name}" for alias in node.names)
     return imports
 
 
@@ -135,6 +159,39 @@ def test_work_log_meter_imports_use_only_contracts_or_runtime_factory() -> None:
                 raise AssertionError(
                     f"業務日誌の境界外モジュールから検針を import しています: {path}"
                 )
+
+
+def test_external_communication_imports_are_confined_to_weather_fetch() -> None:
+    source = ROOT / "src"
+    fetch_root = WORK_LOG / "weather_fetch"
+    for path in _python_files(source):
+        if path.is_relative_to(fetch_root):
+            continue
+        imports = _expanded_imports(path)
+        forbidden = {
+            module
+            for module in imports
+            if any(
+                module == restricted or module.startswith(f"{restricted}.")
+                for restricted in COMMUNICATION_MODULES
+            )
+        }
+        assert not forbidden, f"通信モジュールを境界外で import しています: {path}: {forbidden}"
+
+
+def test_weather_fetch_is_only_imported_by_the_work_log_runtime_assembly() -> None:
+    runtime = WORK_LOG / "runtime.py"
+    for path in _python_files(ROOT / "src"):
+        imports = _expanded_imports(path)
+        fetch_imports = {
+            module
+            for module in imports
+            if module == "work_log_mini.weather_fetch"
+            or module.startswith("work_log_mini.weather_fetch.")
+        }
+        if not fetch_imports:
+            continue
+        assert path == runtime, f"組立層以外から weather_fetch を import しています: {path}"
 
 
 def test_meter_reading_does_not_import_work_log() -> None:
