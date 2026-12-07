@@ -31,6 +31,7 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterComparisonState,
     JournalMeterItemComparison,
     JournalMeterItemRecord,
     JournalMeterItemReviewInput,
@@ -1592,6 +1593,10 @@ def test_incident_tab_actions_use_modal_editor(qtbot, monkeypatch) -> None:
     assert parents[-1] is dialog
     assert service.incidents[0].content == "巡回"
 
+    dialog.incident_list.itemDoubleClicked.emit(dialog.incident_list.item(0))
+    assert parents[-1] is dialog
+    assert service.incidents[0].content == "巡回"
+
     monkeypatch.setattr(
         QMessageBox,
         "question",
@@ -1600,6 +1605,76 @@ def test_incident_tab_actions_use_modal_editor(qtbot, monkeypatch) -> None:
     dialog.incident_list.setCurrentRow(0)
     dialog.delete_incident_button.click()
     assert service.incidents == []
+
+
+def test_meter_items_needing_review_have_a_warning_badge(qtbot) -> None:
+    service = Service()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    item = JournalMeterItemRecord(
+        "meter-item",
+        "client-item",
+        0,
+        "使用量",
+        "decimal_string",
+        "location",
+        "location",
+        "operational",
+        True,
+        "series",
+        1,
+        1,
+        "2026-04-01",
+        "2026-04-02",
+        "2026-04-02 00:00:00",
+        "{}",
+        "a" * 64,
+        (),
+    )
+    confirmed_item = replace(item, journal_meter_item_id="confirmed-item", label="確認済み")
+    dialog._meter_items = [item, confirmed_item]
+    dialog._meter_comparisons = {
+        item.journal_meter_item_id: JournalMeterItemComparison(
+            item=item,
+            state=JournalMeterComparisonState.CHANGED,
+            latest_item=None,
+            latest_value_json=None,
+            latest_comparison_hash=None,
+            detail="最新値が変更されています。",
+            error=None,
+            permission_revoked=False,
+            can_update=True,
+        ),
+        confirmed_item.journal_meter_item_id: JournalMeterItemComparison(
+            item=confirmed_item,
+            state=JournalMeterComparisonState.MATCH,
+            latest_item=None,
+            latest_value_json=None,
+            latest_comparison_hash=None,
+            detail=None,
+            error=None,
+            permission_revoked=False,
+            can_update=False,
+            confirmed=True,
+        ),
+    }
+
+    dialog._render_meter_items()
+
+    attention_row = dialog.meter_list.item(0)
+    confirmed_row = dialog.meter_list.item(1)
+    assert attention_row.text().startswith("⚠ 要確認　使用量")
+    assert attention_row.background().color() == QColor("#fff4ce")
+    assert attention_row.foreground().color() == QColor("#5c3c00")
+    assert attention_row.font().bold()
+    assert not confirmed_row.text().startswith("⚠ 要確認")
 
 
 def test_long_incident_save_keeps_confirmation_prompt_in_editor(qtbot, monkeypatch) -> None:

@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import time, timedelta
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QShowEvent
+from PySide6.QtGui import QBrush, QCloseEvent, QColor, QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -260,6 +260,7 @@ class JournalEditorDialog(QDialog):
         self.edit_incident_button.clicked.connect(self._edit_incident)
         self.delete_incident_button.clicked.connect(self._delete_incident)
         self.incident_list.currentRowChanged.connect(self._incident_selection_changed)
+        self.incident_list.itemDoubleClicked.connect(self._incident_double_clicked)
         self.meter_import_button.clicked.connect(self._import_meter)
         self.meter_recompare_button.clicked.connect(self._recompare_meter_items)
         self.meter_update_button.clicked.connect(self._update_meter_item)
@@ -447,6 +448,10 @@ class JournalEditorDialog(QDialog):
 
     def _incident_selection_changed(self, _row: int) -> None:
         self._refresh_incident_actions()
+
+    def _incident_double_clicked(self, item: QListWidgetItem) -> None:
+        self.incident_list.setCurrentItem(item)
+        self._edit_incident()
 
     def _add_incident(self) -> None:
         if not self._client_is_active or self.selected_staff_id() is None:
@@ -788,6 +793,7 @@ class JournalEditorDialog(QDialog):
                 is_hidden = value.get("status") == "検針日以外"
                 hidden_count += int(is_hidden)
                 comparison = self._meter_comparisons.get(item.journal_meter_item_id)
+                needs_attention = self._requires_attention(item)
                 has_note = comparison is not None and (
                     comparison.state is not JournalMeterComparisonState.MATCH
                     or comparison.confirmed
@@ -818,10 +824,17 @@ class JournalEditorDialog(QDialog):
                         )
                         lines.append(f"最新値: {latest}")
                 row = QListWidgetItem(
-                    f"{item.label} / {_METER_PURPOSE[item.purpose]} / "
+                    (f"⚠ 要確認　{item.label}" if needs_attention else item.label)
+                    + f" / {_METER_PURPOSE[item.purpose]} / "
                     f"{item.period_start_date}〜{item.period_end_date} (終了日を除く)\n"
                     + "\n".join(lines)
                 )
+                if needs_attention:
+                    row.setBackground(QBrush(QColor("#fff4ce")))
+                    row.setForeground(QBrush(QColor("#5c3c00")))
+                    font = row.font()
+                    font.setBold(True)
+                    row.setFont(font)
                 row.setData(_METER_ITEM_ROLE, item.journal_meter_item_id)
                 row.setToolTip("\n".join(lines))
                 self.meter_list.addItem(row)
