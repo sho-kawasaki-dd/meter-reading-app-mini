@@ -51,12 +51,21 @@ from meter_reading_mini.runtime import (
     read_meter_series_id,
     validate_meter_backup_against_common,
 )
-from work_log_mini.core.content_hash import calculate_content_hash, calculate_meter_comparison_hash
+from work_log_mini.core.content_hash import (
+    calculate_content_hash,
+    calculate_meter_comparison_hash,
+    calculate_weather_comparison_hash,
+)
+from work_log_mini.core.contracts import ClientRecord, StaffRecord
+from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.integrity import _journal_content
 from work_log_mini.db.migrations import create_database as create_work_log_database
+from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.runtime import register_application as register_work_log_application
 from work_log_mini.runtime import work_log_backup_databases
 
@@ -333,6 +342,79 @@ def _insert_work_log_client_reference(
                 (staff_id, content_hash),
             )
     return client_id
+
+
+def _insert_weather_items(paths: AppPaths) -> tuple[tuple[str, str, str], ...]:
+    manual_json = serialize_manual_weather_value(WeatherField.WEATHER_DAY, "晴")
+    fetched_value = {"status": "value", "value": "20", "quality": None, "raw": "20"}
+    fetched_json = json.dumps(
+        fetched_value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    station_id = "00000000-0000-4000-8000-000000000003"
+    fetched_hash = calculate_weather_comparison_hash(
+        "s1", "61", "47759", WeatherField.TEMPERATURE_MAX.value, fetched_value
+    )
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE weather_settings SET available_time = '07:30'")
+        work_log.execute(
+            "INSERT INTO weather_stations "
+            "(station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
+            "observes_weather_day, observes_weather_night, observes_temperature_max, "
+            "observes_temperature_min, observes_humidity_average, observes_humidity_minimum, "
+            "confirmed_at, is_active, created_at) "
+            "VALUES (?, 's1', '61', '47759', '京都', '京都', 1, 0, 1, 0, 0, 0, "
+            "'2026-01-01 00:00:00', 1, '2026-01-01 00:00:00')",
+            (station_id,),
+        )
+        work_log.execute(
+            "INSERT INTO journal_weather_items (journal_id, item_id, source, value_json) "
+            "VALUES ('journal', 'weather_day', 'manual', ?)",
+            (manual_json,),
+        )
+        work_log.execute(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+            "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
+            "VALUES ('journal', 'temperature_max', 'fetched', ?, ?, 's1', '61', '47759', "
+            "'京都', '2026-01-01', '2026-01-02 00:00:00', ?)",
+            (fetched_json, station_id, fetched_hash),
+        )
+        digest = calculate_content_hash(
+            _journal_content(work_log, "journal", date(2026, 1, 1), ZoneInfo("Asia/Tokyo"))
+        )
+        work_log.execute(
+            "UPDATE journals SET content_hash = ? WHERE journal_id = 'journal'", (digest,)
+        )
+        work_log.execute(
+            "UPDATE journal_revisions SET content_hash = ? WHERE journal_id = 'journal'",
+            (digest,),
+        )
+    return (
+        ("temperature_max", "fetched", fetched_json),
+        ("weather_day", "manual", manual_json),
+    )
+
+
+class _RestoredWorkLogCommon:
+    def __init__(self, client_id: str) -> None:
+        self._client_id = client_id
+
+    def list_clients(self, *, include_inactive: bool = False) -> list[ClientRecord]:
+        del include_inactive
+        return [ClientRecord(self._client_id, "復元対象", 0, True)]
+
+    def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+        del include_inactive
+        return [StaffRecord("00000000-0000-4000-8000-000000000002", "担当", True)]
+
+    def get_timezone(self) -> str:
+        return "Asia/Tokyo"
 
 
 def _work_log_restore_databases(paths: AppPaths, databases):
@@ -854,6 +936,7 @@ def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path)
     _create_bundle(source, databases)
 
     dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+    recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
     with _prepare(source, databases, paths.data_dir, dependencies=dependencies) as prepared:
         preview = next(
             item for item in prepared.preview.databases if item.database_id == "work-log"
@@ -874,6 +957,30 @@ def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path)
             assert candidate.execute(
                 "SELECT singleton, available_time FROM weather_settings"
             ).fetchone() == (1, "06:00")
+            assert candidate.execute("SELECT COUNT(*) FROM journal_weather_items").fetchone() == (
+                0,
+            )
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="f" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+    with closing(connect_work_log(paths.work_log_db_path)) as restored:
+        assert restored.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "06:00")
+        assert restored.execute("SELECT COUNT(*) FROM journal_weather_items").fetchone() == (0,)
 
 
 def test_v1_startup_backup_is_restorable_after_application_migration(tmp_path: Path) -> None:
@@ -1005,6 +1112,7 @@ def test_v2_work_log_bundle_is_migrated_and_restored_as_v3(tmp_path: Path) -> No
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")
+        assert connection.execute("SELECT COUNT(*) FROM journal_weather_items").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("include_meter", [False, True])
@@ -1013,7 +1121,8 @@ def test_phase_two_bundles_preserve_work_log_and_reject_broken_client_references
     include_meter: bool,
 ) -> None:
     paths, databases = _environment(tmp_path, with_work_log=True)
-    _insert_work_log_client_reference(paths)
+    client_id = _insert_work_log_client_reference(paths, include_timezone_dependent_content=True)
+    expected_weather_items = _insert_weather_items(paths)
     dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
     preserved_before = _dump_database(paths.work_log_db_path)
     matching_ids = ("common", "meter-reading") if include_meter else ("common",)
@@ -1023,15 +1132,51 @@ def test_phase_two_bundles_preserve_work_log_and_reject_broken_client_references
         {identifier: databases[identifier] for identifier in matching_ids},
     )
 
-    with _prepare(
-        matching_path,
-        databases,
-        paths.data_dir,
-        dependencies=dependencies,
-    ) as prepared:
+    recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
+    with _prepare(matching_path, databases, paths.data_dir, dependencies=dependencies) as prepared:
         assert prepared.preview.replacement_database_ids == matching_ids
         assert "work-log" in prepared.preview.preserved_database_ids
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="e" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
     assert _dump_database(paths.work_log_db_path) == preserved_before
+    with closing(connect_work_log(paths.work_log_db_path)) as restored:
+        assert restored.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "07:30")
+        assert restored.execute(
+            "SELECT item_id, source, value_json FROM journal_weather_items "
+            "WHERE journal_id = 'journal'"
+        ).fetchall() == list(expected_weather_items)
+        repository = SQLiteJournalRepository(restored)
+        service = WorkLogService(
+            _RestoredWorkLogCommon(client_id),
+            repository,
+            weather_repository=repository,
+            clock=lambda: datetime(2026, 1, 3, tzinfo=UTC),
+        )
+        visible_items = service.get_journal_weather_items("journal")
+        assert [(item.item_id.value, item.source) for item in visible_items] == [
+            ("temperature_max", "fetched"),
+            ("weather_day", "manual"),
+        ]
+        comparison_plan = service.prepare_journal_weather_comparison("journal")
+        assert comparison_plan.compare_existing
+        assert len(comparison_plan.targets) == 1
+        assert comparison_plan.targets[0].previous_items == (visible_items[0],)
 
     common_without_client = tmp_path / "common-without-client.db"
     create_database(common_without_client)

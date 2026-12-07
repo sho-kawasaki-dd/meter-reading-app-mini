@@ -20,8 +20,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QTableWidgetItem,
+    QWidget,
 )
 
+from building_manager_mini.ui.application_host import ApplicationHostWindow
 from work_log_mini.core.contracts import (
     ClientRecord,
     HandoverHistoryRecord,
@@ -48,15 +50,18 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.photos import process_photo
 from work_log_mini.core.weather_contracts import (
     JournalWeatherContext,
     JournalWeatherFetchedItem,
     JournalWeatherFetchPlan,
     JournalWeatherFetchResult,
+    JournalWeatherFetchTarget,
     JournalWeatherItemComparison,
     JournalWeatherItemRecord,
     JournalWeatherItemReviewInput,
+    WeatherStationRecord,
 )
 from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.ui.handover_dialog import HandoverDialog
@@ -1621,6 +1626,128 @@ def test_weather_manual_edit_save_discard_and_read_only(qtbot, monkeypatch) -> N
     assert editable.has_unsaved_changes()
     assert editable.save_changes()
     assert WeatherField.WEATHER_DAY not in service.weather_items
+
+
+def test_weather_recomparison_runs_after_switching_away_and_reopening_editor(
+    qtbot, monkeypatch
+) -> None:
+    class AvailableWeatherService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weather_comparison_requests: list[str] = []
+            self.weather_fetch_requests: list[tuple[str, bool]] = []
+            station = WeatherStationRecord(
+                "00000000-0000-4000-8000-000000000003",
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47759"),
+                "京都",
+                "京都",
+                frozenset({WeatherField.TEMPERATURE_MAX}),
+                "2026-04-01 00:00:00",
+                True,
+            )
+            item = JournalWeatherItemRecord(
+                WeatherField.TEMPERATURE_MAX,
+                "fetched",
+                '{"quality":null,"raw":"20","status":"value","value":"20"}',
+                station.station_id,
+                station.jma_station_name,
+                "s1",
+                "61",
+                "47759",
+                "2026-04-01",
+                "2026-04-02 00:00:00",
+                "a" * 64,
+            )
+            self.weather_items = {WeatherField.TEMPERATURE_MAX: item}
+            self.comparison_target = JournalWeatherFetchTarget(
+                station,
+                (WeatherField.TEMPERATURE_MAX,),
+                (item,),
+            )
+
+        def get_journal_weather_context(self, journal_id: str) -> JournalWeatherContext:
+            return replace(
+                super().get_journal_weather_context(journal_id),
+                available=True,
+                available_in_ms=0,
+            )
+
+        def prepare_journal_weather_fetch(
+            self,
+            journal_id: str,
+            fields: tuple[WeatherField, ...] | None = None,
+            *,
+            include_manual_references: bool = False,
+        ) -> JournalWeatherFetchPlan:
+            del fields, include_manual_references
+            return JournalWeatherFetchPlan(
+                journal_id,
+                self.journal.business_date,
+                datetime(2026, 4, 2, tzinfo=UTC),
+                0,
+                (),
+                False,
+            )
+
+        def prepare_journal_weather_comparison(self, journal_id: str) -> JournalWeatherFetchPlan:
+            self.weather_comparison_requests.append(journal_id)
+            return JournalWeatherFetchPlan(
+                journal_id,
+                self.journal.business_date,
+                datetime(2026, 4, 2, tzinfo=UTC),
+                0,
+                (self.comparison_target,),
+                False,
+                compare_existing=True,
+            )
+
+        def fetch_journal_weather(
+            self,
+            plan: JournalWeatherFetchPlan,
+            *,
+            cancel_event: Event | None = None,
+            force_refresh: bool = True,
+        ) -> tuple[JournalWeatherFetchResult, ...]:
+            del cancel_event
+            self.weather_fetch_requests.append((plan.journal_id, force_refresh))
+            return ()
+
+    service = AvailableWeatherService()
+    work_log_page = WorkLogPage(service)
+    pages = {"work-log": work_log_page, "meter-reading": QWidget()}
+    host = ApplicationHostWindow(
+        (("work-log", "業務日誌"), ("meter-reading", "検針")),
+        opener=pages.__getitem__,
+        on_selected=lambda _application_id: None,
+        on_error=lambda error: pytest.fail(str(error)),
+    )
+    qtbot.addWidget(host)
+    host.show()
+
+    def show_and_wait_for_comparison(dialog: JournalEditorDialog) -> int:
+        expected_requests = len(service.weather_comparison_requests) + 1
+        dialog.show()
+        qtbot.waitUntil(
+            lambda: len(service.weather_comparison_requests) >= expected_requests,
+            timeout=5000,
+        )
+        qtbot.waitUntil(lambda: dialog._weather_cancel_event is None, timeout=5000)
+        dialog.close()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(JournalEditorDialog, "exec", show_and_wait_for_comparison)
+
+    assert host.open_application("work-log")
+    work_log_page._show_journal_dialog(service.journal)
+    assert service.weather_comparison_requests == ["journal"]
+
+    assert host.open_application("meter-reading")
+    assert host.open_application("work-log")
+    assert host.current_page is work_log_page
+    work_log_page._show_journal_dialog(service.journal)
+
+    assert service.weather_comparison_requests == ["journal", "journal"]
+    assert service.weather_fetch_requests == [("journal", False), ("journal", False)]
 
 
 def test_weather_tab_shows_available_time_in_business_timezone(qtbot) -> None:
