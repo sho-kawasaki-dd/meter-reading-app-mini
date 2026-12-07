@@ -638,9 +638,56 @@ def test_v3_weather_rows_pass_single_and_cross_database_validation(tmp_path: Pat
             "INSERT INTO journal_weather_fetch_attempts VALUES (?, ?, ?, ?, ?)",
             ("journal-1", "measurement", "failed", "network_error", "2026-04-02 00:00:00"),
         )
+        content = _journal_content(
+            connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+        )
+        digest = calculate_content_hash(content)
+        connection.execute("UPDATE journals SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
 
     validate_database(work_log_path)
     validate_against_common(work_log_path, common_path)
+
+
+def test_weather_content_hash_excludes_metadata_and_detects_tampering(tmp_path: Path) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        assert (
+            _journal_content(
+                connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+            )
+            == EMPTY_CONTENT
+        )
+        _insert_weather_station(connection)
+        _insert_fetched_weather(connection)
+        content = _journal_content(
+            connection, "journal-1", date.fromisoformat(JOURNAL_DATE), ZoneInfo("Asia/Tokyo")
+        )
+        assert content["weather_items"]
+        digest = calculate_content_hash(content)
+        connection.execute("UPDATE journals SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_revisions SET content_hash = ?", (digest,))
+        connection.execute("UPDATE journal_weather_items SET retrieved_at = '2026-04-03 00:00:00'")
+        assert (
+            calculate_content_hash(
+                _journal_content(
+                    connection,
+                    "journal-1",
+                    date.fromisoformat(JOURNAL_DATE),
+                    ZoneInfo("Asia/Tokyo"),
+                )
+            )
+            == digest
+        )
+    validate_against_common(work_log_path, common_path)
+
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("UPDATE journal_weather_items SET jma_station_name = '変更後'")
+    with pytest.raises(ValueError, match="内容ハッシュ"):
+        validate_against_common(work_log_path, common_path)
 
 
 @pytest.mark.parametrize(

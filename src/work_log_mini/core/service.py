@@ -72,7 +72,9 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WeatherFetchError, WorkLogError
-from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.jma_daily_parser import (
+    WeatherField,
+)
 from work_log_mini.core.jma_station_url import (
     JmaStationKind,
     JmaStationUrlError,
@@ -87,12 +89,15 @@ from work_log_mini.core.meter_values import (
 )
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
+    JournalWeatherFetchedItem,
     WeatherPageFetcher,
     WeatherStationConfirmation,
     WeatherStationFetchRequest,
     WeatherStationRecord,
     WeatherStationRepository,
 )
+from work_log_mini.core.weather_service import WeatherJournalRepository, WeatherJournalServiceMixin
+from work_log_mini.core.weather_values import serialize_manual_weather_value
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -109,10 +114,14 @@ def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
     return isinstance(value, dict)
 
 
-class JournalRepository(Protocol):
-    def transaction(self) -> AbstractContextManager[None]: ...
-
+class JournalRepository(WeatherJournalRepository, Protocol):
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]: ...
+
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]: ...
+
+    def set_manual_weather_item(
+        self, journal_id: str, item_id: WeatherField, value_json: str | None
+    ) -> None: ...
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
 
@@ -145,6 +154,10 @@ class JournalRepository(Protocol):
     def list_journal_search_meter_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, int, str, str, str]]: ...
+
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]: ...
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -326,7 +339,7 @@ class MeterSettingsRepository(Protocol):
     def delete_client_meter_item(self, client_id: str, item_id: str) -> None: ...
 
 
-class WorkLogService:
+class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
     def __init__(
         self,
         common_settings: CommonSettingsReader,
@@ -353,6 +366,7 @@ class WorkLogService:
         self._weather_repository = weather_repository
         self._weather_fetcher = weather_fetcher
         self._clock = clock
+        self._weather_settings_generation = 0
 
     def get_max_photo_count(self) -> int:
         count = self._journals.get_max_photo_count()
@@ -378,6 +392,7 @@ class WorkLogService:
         repository = self._require_weather_repository()
         with repository.transaction():
             repository.set_weather_available_time(value)
+        self._weather_settings_generation += 1
 
     def weather_available_at(self, business_date: date) -> datetime:
         available_time = time.fromisoformat(self.get_weather_available_time())
@@ -1786,6 +1801,39 @@ class WorkLogService:
                 )
             )
 
+        weather_labels = {
+            "weather_day": ("天気概況 (昼)", 0),
+            "weather_night": ("天気概況 (夜)", 1),
+        }
+        for journal_id, item_id, value_json in self._journals.list_journal_search_weather_items(
+            query.client_id, query.start_date, query.end_date
+        ):
+            try:
+                content: object = json.loads(value_json)
+                if not _is_json_object(content):
+                    raise ValueError("天気の値がオブジェクトではありません。")
+                status = content.get("status")
+                if not isinstance(status, str) or status not in {
+                    "value",
+                    "symbol_only",
+                    "blank",
+                    "not_observed",
+                    "unrecognized",
+                }:
+                    raise ValueError("天気の状態が不正です。")
+                if status != "value":
+                    continue
+                text = content.get("value")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("天気概況の値が不正です。")
+                label, order = weather_labels[item_id]
+            except (ValueError, KeyError) as error:
+                raise WorkLogError("日誌の天気データが不正です。") from error
+            if journal_id in sources_by_journal:
+                sources_by_journal[journal_id].append(
+                    JournalSearchSourceText(journal_id, "weather", label, text, (1, 1, order))
+                )
+
         incidents = self._journals.list_journal_search_incidents(
             query.client_id,
             None if start_utc is None else start_utc.strftime(_UTC_FORMAT),
@@ -1893,6 +1941,8 @@ class WorkLogService:
         staff_id: str,
         meter_items: list[JournalMeterItemRecord] | None = None,
         meter_reviews: Sequence[JournalMeterItemReviewInput] = (),
+        weather_inputs: Mapping[WeatherField, str | None] | None = None,
+        fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
     ) -> JournalRecord:
         staff = self._require_active_staff(staff_id)
         timezone = self._business_timezone()
@@ -1940,6 +1990,39 @@ class WorkLogService:
             if meter_reviews and meter_items is None:
                 raise WorkLogError("最新値の更新確認には検針項目の保存が必要です。")
             self._save_updated_meter_reviews(normalized_items, meter_reviews, staff)
+            weather_changed = False
+            previous_weather_content = self._journals.list_weather_content(journal_id)
+            if fetched_weather:
+                self._save_fetched_weather(current, fetched_weather, weather_inputs)
+            if weather_inputs is not None:
+                previous_weather = {
+                    item.item_id: item
+                    for item in self._journals.list_journal_weather_items(journal_id)
+                }
+                for item_id, text in weather_inputs.items():
+                    if type(item_id) is not WeatherField:
+                        raise WorkLogError("天気の項目が不正です。")
+                    previous = previous_weather.get(item_id)
+                    if previous is not None and previous.source not in {"manual", "fetched"}:
+                        raise WorkLogError("日誌の天気の出所が不正です。")
+                    if text is None:
+                        if previous is not None and previous.source != "manual":
+                            raise WorkLogError("取得した天気の写しは消去できません。")
+                        value_json = None
+                    else:
+                        value_json = serialize_manual_weather_value(item_id, text)
+                    if previous is None and value_json is None:
+                        continue
+                    if (
+                        previous is not None
+                        and previous.source == "manual"
+                        and previous.value_json == value_json
+                    ):
+                        continue
+                    self._journals.set_manual_weather_item(journal_id, item_id, value_json)
+            weather_changed = previous_weather_content != self._journals.list_weather_content(
+                journal_id
+            )
             content_hash = self._content_hash(
                 current.client_id, current.business_date, normalized, timezone, current.journal_id
             )
@@ -1952,7 +2035,13 @@ class WorkLogService:
                 staff_name=staff.display_name,
                 content_hash=content_hash,
                 fields=normalized,
-                reason="meter_imported" if meter_changed else "journal_saved",
+                reason=(
+                    "meter_imported"
+                    if meter_changed
+                    else "weather_updated"
+                    if weather_changed
+                    else "journal_saved"
+                ),
             )
         updated = self._journals.get_journal_by_id(journal_id)
         if updated is None:
@@ -2348,6 +2437,9 @@ class WorkLogService:
     def business_date_today(self) -> date:
         return utc_now().astimezone(self._business_timezone()).date()
 
+    def business_timezone_name(self) -> str:
+        return self._business_timezone().key
+
     def _content_hash(
         self,
         client_id: str,
@@ -2378,6 +2470,7 @@ class WorkLogService:
                 content_fields,
                 incidents,
                 self._journals.list_meter_content(journal_id) if journal_id is not None else (),
+                self._journals.list_weather_content(journal_id) if journal_id is not None else (),
             )
         )
 

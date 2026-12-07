@@ -25,7 +25,13 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.weather_contracts import (
+    JournalWeatherFetchAttempt,
+    JournalWeatherFetchedItem,
+    JournalWeatherItemRecord,
+)
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import validate_database
 from work_log_mini.db.migrations import create_database
@@ -52,6 +58,12 @@ class CommonSettings:
 
 
 class Journals:
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]:
+        del client_id, start_date, end_date
+        return []
+
     def list_journal_search_meter_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, int, str, str, str]]:
@@ -61,6 +73,35 @@ class Journals:
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
         del journal_id
         return []
+
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
+        del journal_id
+        return []
+
+    def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
+        del journal_id
+        return []
+
+    def set_manual_weather_item(
+        self, journal_id: str, item_id: WeatherField, value_json: str | None
+    ) -> None:
+        del journal_id, item_id, value_json
+
+    def set_fetched_weather_item(
+        self, journal_id: str, item: JournalWeatherFetchedItem, value_json: str, digest: str
+    ) -> None:
+        raise NotImplementedError
+
+    def list_weather_fetch_attempts(self, journal_id: str) -> list[JournalWeatherFetchAttempt]:
+        raise NotImplementedError
+
+    def set_weather_fetch_attempt(
+        self, journal_id: str, attempt: JournalWeatherFetchAttempt
+    ) -> None:
+        raise NotImplementedError
+
+    def clear_weather_fetch_attempt(self, journal_id: str, role: str) -> None:
+        raise NotImplementedError
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id

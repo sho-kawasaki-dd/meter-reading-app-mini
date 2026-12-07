@@ -4,7 +4,8 @@ import codecs
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from email.message import Message
 from http.client import HTTPMessage
 from importlib.metadata import version
@@ -70,6 +71,23 @@ class JmaRequestGate:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self._last_started: float | None = None
+
+    @contextmanager
+    def acquire(self, cancel_event: Event | None = None) -> Generator[None]:
+        if cancel_event is None:
+            self.lock.acquire()
+        else:
+            while True:
+                if cancel_event.is_set():
+                    raise JmaFetchError("気象庁への取得を取り消しました。")
+                if self.lock.acquire(timeout=0.1):
+                    break
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JmaFetchError("気象庁への取得を取り消しました。")
+            yield
+        finally:
+            self.lock.release()
 
     def wait_for_start(self, clock: Clock, wait: Wait, cancel_event: Event | None = None) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -199,7 +217,7 @@ class JmaDailyClient:
             },
             method="GET",
         )
-        with self._request_gate.lock:
+        with self._request_gate.acquire(cancel_event):
             for retry_index in range(len(RETRY_DELAYS_SECONDS) + 1):
                 self._request_gate.wait_for_start(self._clock, self._wait, cancel_event)
                 try:

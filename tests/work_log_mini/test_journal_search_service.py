@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -171,6 +172,139 @@ def test_search_rejects_missing_client_and_invalid_periods(tmp_path: Path) -> No
         for query in invalid_queries:
             with pytest.raises(WorkLogError):
                 service.search_journals(query)
+    finally:
+        connection.close()
+
+
+def test_search_uses_only_saved_weather_summaries_with_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, connection = _create_service(tmp_path / "work_log.db")
+    try:
+
+        class ForbiddenFetcher:
+            def fetch_daily_page(self, *_args: object, **_kwargs: object) -> None:
+                raise AssertionError("検索時に気象庁へアクセスしてはいけません。")
+
+        monkeypatch.setattr(service, "_weather_fetcher", ForbiddenFetcher())
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        other = service.create_journal(OTHER_CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        meter_value = {
+            "status": "確定",
+            "value": "33",
+            "unit": "m3",
+            "decimal_places": 2,
+            "missing_reasons": [],
+            "warnings": [],
+            "occurrence_date": None,
+            "occurrence_at": None,
+            "excluded_day_count": 0,
+            "day_readings": [],
+        }
+        connection.execute(
+            "INSERT INTO journal_meter_items VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "meter-item",
+                journal.journal_id,
+                "setting",
+                0,
+                "晴の検針",
+                "daily_usage",
+                "definition",
+                "definition",
+                "operational",
+                0,
+                "meter-reading",
+                "series",
+                8,
+                1,
+                "2026-04-01",
+                "2026-04-02",
+                "2026-04-02 00:00:00",
+                json.dumps(meter_value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                "a" * 64,
+            ),
+        )
+        station_id = "00000000-0000-0000-0000-000000000001"
+        connection.execute(
+            "INSERT INTO weather_stations VALUES (?, 's1', '44', '47662', '東京', '東京', "
+            "1, 1, 1, 1, 1, 1, '2026-04-02 00:00:00', 1, '2026-04-02 00:00:00')",
+            (station_id,),
+        )
+
+        def insert_weather(journal_id: str, item_id: str, value: dict[str, object]) -> None:
+            connection.execute(
+                "INSERT INTO journal_weather_items "
+                "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+                "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
+                "VALUES (?, ?, 'fetched', ?, ?, 's1', '44', '47662', '東京', '2026-04-01', "
+                "'2026-04-02 00:00:00', ?)",
+                (
+                    journal_id,
+                    item_id,
+                    json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    station_id,
+                    "a" * 64,
+                ),
+            )
+
+        insert_weather(
+            journal.journal_id,
+            "weather_night",
+            {"status": "value", "value": "雨", "quality": None, "raw": "雨"},
+        )
+        insert_weather(
+            journal.journal_id,
+            "weather_day",
+            {"status": "value", "value": "晴", "quality": "quasi_normal", "raw": "晴)"},
+        )
+        insert_weather(
+            journal.journal_id,
+            "temperature_max",
+            {"status": "value", "value": "24", "quality": None, "raw": "24"},
+        )
+        insert_weather(
+            other.journal_id,
+            "weather_day",
+            {"status": "value", "value": "雪", "quality": None, "raw": "雪"},
+        )
+        hits = service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "晴 雨"))
+        assert [hit.journal_id for hit in hits] == [journal.journal_id]
+        assert [match.display_name for match in hits[0].matches] == [
+            "検針『晴の検針』",
+            "天気概況 (昼)",
+            "天気概況 (夜)",
+        ]
+        for excluded in ("24", "雪", "quasi_normal", ")"):
+            assert not service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, excluded))
+        assert not service.search_journals(
+            JournalSearchQuery(CLIENT_ID, date(2026, 4, 2), date(2026, 4, 2), "晴")
+        )
+
+        for status in ("symbol_only", "blank", "not_observed", "unrecognized"):
+            connection.execute(
+                "UPDATE journal_weather_items SET value_json = ? "
+                "WHERE journal_id = ? AND item_id = 'weather_day'",
+                (json.dumps({"status": status, "value": None}), journal.journal_id),
+            )
+            matches = service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "晴"))
+            assert [match.source_type for match in matches[0].matches] == ["meter"]
+    finally:
+        connection.close()
+
+
+def test_search_reports_invalid_weather_json(tmp_path: Path) -> None:
+    service, connection = _create_service(tmp_path / "work_log.db")
+    try:
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        connection.execute(
+            "INSERT INTO journal_weather_items (journal_id, item_id, source, value_json) "
+            "VALUES (?, 'weather_day', 'manual', ?)",
+            (journal.journal_id, '{"status": []}'),
+        )
+        with pytest.raises(WorkLogError, match="天気データが不正"):
+            service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "晴"))
     finally:
         connection.close()
 

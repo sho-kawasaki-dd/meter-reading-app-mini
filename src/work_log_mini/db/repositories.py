@@ -33,6 +33,9 @@ from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
+    JournalWeatherFetchAttempt,
+    JournalWeatherFetchedItem,
+    JournalWeatherItemRecord,
     WeatherStationRecord,
 )
 from work_log_mini.db.connection import transaction
@@ -69,6 +72,33 @@ def list_meter_content(connection: sqlite3.Connection, journal_id: str) -> list[
     ]
 
 
+def list_weather_content(
+    connection: sqlite3.Connection, journal_id: str
+) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for row in connection.execute(
+        "SELECT item_id, source, value_json, station_kind, prec_no, block_no, jma_station_name "
+        "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
+        (journal_id,),
+    ):
+        item: dict[str, object] = {
+            "item_id": str(row[0]),
+            "source": str(row[1]),
+            "value": json.loads(str(row[2])),
+        }
+        if row[1] == "fetched":
+            item.update(
+                {
+                    "station_kind": str(row[3]),
+                    "prec_no": str(row[4]),
+                    "block_no": str(row[5]),
+                    "jma_station_name": str(row[6]),
+                }
+            )
+        result.append(item)
+    return result
+
+
 class SQLiteJournalRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -80,6 +110,110 @@ class SQLiteJournalRepository:
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
         return list_meter_content(self._connection, journal_id)
+
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
+        return list_weather_content(self._connection, journal_id)
+
+    def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
+        rows = self._weather_read(
+            "SELECT item_id, source, value_json, station_id, jma_station_name "
+            "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
+            (journal_id,),
+        )
+        try:
+            return [
+                JournalWeatherItemRecord(
+                    WeatherField(self._weather_text(row[0])),
+                    self._weather_text(row[1]),
+                    self._weather_text(row[2]),
+                    None if row[3] is None else self._weather_text(row[3]),
+                    None if row[4] is None else self._weather_text(row[4]),
+                )
+                for row in rows
+            ]
+        except ValueError as error:
+            raise WorkLogError("日誌の天気項目が不正です。") from error
+
+    def set_manual_weather_item(
+        self, journal_id: str, item_id: WeatherField, value_json: str | None
+    ) -> None:
+        if value_json is None:
+            self._execute_write(
+                "DELETE FROM journal_weather_items "
+                "WHERE journal_id = ? AND item_id = ? AND source = 'manual'",
+                (journal_id, item_id.value),
+            )
+        else:
+            self._execute_write(
+                "INSERT INTO journal_weather_items (journal_id, item_id, source, value_json) "
+                "VALUES (?, ?, 'manual', ?) ON CONFLICT(journal_id, item_id) DO UPDATE SET "
+                "source = 'manual', value_json = excluded.value_json, station_id = NULL, "
+                "station_kind = NULL, prec_no = NULL, block_no = NULL, jma_station_name = NULL, "
+                "observed_date = NULL, retrieved_at = NULL, comparison_hash = NULL",
+                (journal_id, item_id.value, value_json),
+            )
+
+    def set_fetched_weather_item(
+        self, journal_id: str, item: JournalWeatherFetchedItem, value_json: str, digest: str
+    ) -> None:
+        reference = item.station.reference
+        self._execute_write(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+            "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
+            "VALUES (?, ?, 'fetched', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(journal_id, item_id) DO UPDATE SET source = excluded.source, "
+            "value_json = excluded.value_json, station_id = excluded.station_id, "
+            "station_kind = excluded.station_kind, prec_no = excluded.prec_no, "
+            "block_no = excluded.block_no, jma_station_name = excluded.jma_station_name, "
+            "observed_date = excluded.observed_date, retrieved_at = excluded.retrieved_at, "
+            "comparison_hash = excluded.comparison_hash",
+            (
+                journal_id,
+                item.item_id.value,
+                value_json,
+                item.station.station_id,
+                reference.station_kind.value,
+                reference.prec_no,
+                reference.block_no,
+                item.station.jma_station_name,
+                item.business_date.isoformat(),
+                item.retrieved_at,
+                digest,
+            ),
+        )
+
+    def list_weather_fetch_attempts(self, journal_id: str) -> list[JournalWeatherFetchAttempt]:
+        return [
+            JournalWeatherFetchAttempt(*(self._weather_text(value) for value in row))
+            for row in self._weather_read(
+                "SELECT station_role, result, reason_code, attempted_at "
+                "FROM journal_weather_fetch_attempts WHERE journal_id = ? ORDER BY station_role",
+                (journal_id,),
+            )
+        ]
+
+    def set_weather_fetch_attempt(
+        self, journal_id: str, attempt: JournalWeatherFetchAttempt
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO journal_weather_fetch_attempts VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(journal_id, station_role) DO UPDATE SET result = excluded.result, "
+            "reason_code = excluded.reason_code, attempted_at = excluded.attempted_at",
+            (
+                journal_id,
+                attempt.station_role,
+                attempt.result,
+                attempt.reason_code,
+                attempt.attempted_at,
+            ),
+        )
+
+    def clear_weather_fetch_attempt(self, journal_id: str, role: str) -> None:
+        self._execute_write(
+            "DELETE FROM journal_weather_fetch_attempts WHERE journal_id = ? AND station_role = ?",
+            (journal_id, role),
+        )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         rows = self._connection.execute(
@@ -348,6 +482,26 @@ class SQLiteJournalRepository:
                 "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
                 "AND (? IS NULL OR j.business_date <= ?) "
                 "ORDER BY j.business_date DESC, m.display_order",
+                (client_id, start, start, end, end),
+            )
+        ]
+
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]:
+        if (start_date is None) != (end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        start = None if start_date is None else start_date.isoformat()
+        end = None if end_date is None else end_date.isoformat()
+        return [
+            (str(row[0]), str(row[1]), str(row[2]))
+            for row in self._connection.execute(
+                "SELECT w.journal_id, w.item_id, w.value_json "
+                "FROM journal_weather_items AS w JOIN journals AS j ON j.journal_id = w.journal_id "
+                "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
+                "AND (? IS NULL OR j.business_date <= ?) "
+                "AND w.item_id IN ('weather_day', 'weather_night') "
+                "ORDER BY j.business_date DESC, w.item_id",
                 (client_id, start, start, end, end),
             )
         ]
