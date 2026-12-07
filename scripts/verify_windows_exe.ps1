@@ -126,6 +126,79 @@ function Find-IdSuffix(
     throw "操作部品の ID「$Suffix」が見つかりません。"
 }
 
+function Find-ComboNextToLabel(
+    [System.Windows.Automation.AutomationElement]$Parent,
+    [string]$Label
+) {
+    $labelElement = Find-Name $Parent $Label ([System.Windows.Automation.ControlType]::Text)
+    $labelRectangle = $labelElement.Current.BoundingRectangle
+    $labelCenterY = $labelRectangle.Top + $labelRectangle.Height / 2
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ComboBox
+    )
+    $combos = $Parent.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    $closest = $null
+    $closestDistance = [double]::PositiveInfinity
+    foreach ($combo in $combos) {
+        $rectangle = $combo.Current.BoundingRectangle
+        $distance = [Math]::Abs($labelCenterY - ($rectangle.Top + $rectangle.Height / 2))
+        if ($distance -lt $closestDistance) {
+            $closest = $combo
+            $closestDistance = $distance
+        }
+    }
+    if ($null -eq $closest) {
+        throw "ラベル「$Label」に対応するコンボボックスが見つかりません。"
+    }
+    return $closest
+}
+
+function Select-ComboItem(
+    [System.Windows.Automation.AutomationElement]$Combo,
+    [string]$ItemName,
+    [int]$ProcessId
+) {
+    $expand = $Combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expand.Expand()
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+            $ProcessId
+        ),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ListItem
+        ),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            $ItemName
+        )
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $item = $null
+    do {
+        $item = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $condition
+        )
+        if ($null -eq $item) {
+            Start-Sleep -Milliseconds 100
+        }
+    } while ($null -eq $item -and [DateTime]::UtcNow -lt $deadline)
+    if ($null -eq $item) {
+        throw "コンボボックスの選択肢「$ItemName」が見つかりません。"
+    }
+    Send-PopupClick $item
+    $value = $Combo.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while ($value.Current.Value -ne $ItemName -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    if ($value.Current.Value -ne $ItemName) {
+        throw "コンボボックスで「$ItemName」を選択できませんでした。"
+    }
+}
+
 function Send-Click(
     [IntPtr]$Window,
     [System.Windows.Automation.AutomationElement]$Element,
@@ -893,6 +966,96 @@ if clients != [("exe検証クライアント", 1, 1)]:
     $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Close-Host $commonV1Id
     Write-Output '共通 DB v1 の exe 移行・移行前自動保全 ZIP・クライアント登録を確認しました。'
+
+    $prepareWeatherStaff = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+database = Path(sys.argv[1]) / "common" / "common.db"
+with sqlite3.connect(database, autocommit=True) as connection:
+    connection.execute(
+        "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, ?, 1)",
+        ("00000000-0000-4000-8000-000000000051", "exe検証担当"),
+    )
+'@
+    Invoke-ProjectPython @('-c', $prepareWeatherStaff, $commonV1Directory)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $commonV1Directory
+    $weatherApp = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $weatherApp.Id
+    $weatherAppId = Wait-LockProcess $commonV1Directory
+    Register-Process $weatherAppId
+    $selection = Wait-Window $weatherAppId '建物管理 mini'
+    $appCombo = $selection.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ComboBox
+        )
+    )
+    if ($null -eq $appCombo) {
+        throw 'アプリ選択欄が見つかりません。'
+    }
+    Select-LastComboItem $selection $appCombo '業務日誌'
+    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    $workLogPage = Wait-Window $weatherAppId '建物管理 mini'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (
+        -not (Has-Name $workLogPage '表示・作成' ([System.Windows.Automation.ControlType]::Button)) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Has-Name $workLogPage '表示・作成' ([System.Windows.Automation.ControlType]::Button))) {
+        throw '業務日誌の画面が表示されませんでした。'
+    }
+    $staffCombo = Find-ComboNextToLabel $workLogPage '操作・保存担当者 (値・備考は提出対象)'
+    Select-ComboItem $staffCombo 'exe検証担当' $weatherAppId
+    $clientCombo = Find-ComboNextToLabel $workLogPage 'クライアント'
+    Select-ComboItem $clientCombo 'exe検証クライアント' $weatherAppId
+    $openJournal = Find-Name $workLogPage '表示・作成' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$workLogPage.Current.NativeWindowHandle) $openJournal
+    $journalEditor = Wait-Window $weatherAppId '業務日誌編集'
+    $weatherTab = Find-Name $journalEditor '天気' ([System.Windows.Automation.ControlType]::TabItem)
+    Send-Click ([IntPtr]$journalEditor.Current.NativeWindowHandle) $weatherTab
+    $weatherEdit = Find-Name $journalEditor '天気概況 (昼)' ([System.Windows.Automation.ControlType]::Edit)
+    $weatherEdit.GetCurrentPattern(
+        [System.Windows.Automation.ValuePattern]::Pattern
+    ).SetValue('晴')
+    $saveJournal = Find-Name $journalEditor '保存' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$journalEditor.Current.NativeWindowHandle) $saveJournal
+    $weatherManualCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+database = Path(sys.argv[1]) / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    item = connection.execute(
+        "SELECT source, value_json FROM journal_weather_items WHERE item_id = 'weather_day'"
+    ).fetchone()
+    revision = connection.execute(
+        "SELECT revision, reason FROM journal_revisions ORDER BY revision DESC LIMIT 1"
+    ).fetchone()
+    station_count = connection.execute("SELECT COUNT(*) FROM weather_stations").fetchone()[0]
+    attempt_count = connection.execute(
+        "SELECT COUNT(*) FROM journal_weather_fetch_attempts"
+    ).fetchone()[0]
+if item is None or item[0] != "manual" or json.loads(item[1])["value"] != "晴":
+    raise RuntimeError(f"exe の天気手入力が保存されていません: {item}")
+if revision is None or revision[0] != 2 or revision[1] != "weather_updated":
+    raise RuntimeError(f"天気の手入力による版上げが不正です: {revision}")
+if station_count != 0 or attempt_count != 0:
+    raise RuntimeError(
+        f"地点未割当の手入力シナリオで取得が試行されています: {station_count}, {attempt_count}"
+    )
+'@
+    Invoke-ProjectPython @('-c', $weatherManualCheck, $commonV1Directory)
+    $journalEditor.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    Close-Host $weatherAppId
+    Write-Output 'Windows exe の地点未割当・天気手入力・保存・weather_updated 版上げを確認しました。'
 
     $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
     New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
