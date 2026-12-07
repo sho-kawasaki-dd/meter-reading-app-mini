@@ -52,6 +52,12 @@ class CommonSettings:
 
 
 class Journals:
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]:
+        del client_id, start_date, end_date
+        return []
+
     def list_journal_search_meter_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, int, str, str, str]]:
@@ -59,6 +65,10 @@ class Journals:
         return []
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
+        del journal_id
+        return []
+
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
         del journal_id
         return []
 

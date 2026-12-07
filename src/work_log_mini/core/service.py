@@ -114,6 +114,8 @@ class JournalRepository(Protocol):
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]: ...
 
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]: ...
+
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
 
     def replace_journal_meter_items(
@@ -145,6 +147,10 @@ class JournalRepository(Protocol):
     def list_journal_search_meter_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, int, str, str, str]]: ...
+
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]: ...
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -1786,6 +1792,39 @@ class WorkLogService:
                 )
             )
 
+        weather_labels = {
+            "weather_day": ("天気概況 (昼)", 0),
+            "weather_night": ("天気概況 (夜)", 1),
+        }
+        for journal_id, item_id, value_json in self._journals.list_journal_search_weather_items(
+            query.client_id, query.start_date, query.end_date
+        ):
+            try:
+                content: object = json.loads(value_json)
+                if not _is_json_object(content):
+                    raise ValueError("天気の値がオブジェクトではありません。")
+                status = content.get("status")
+                if not isinstance(status, str) or status not in {
+                    "value",
+                    "symbol_only",
+                    "blank",
+                    "not_observed",
+                    "unrecognized",
+                }:
+                    raise ValueError("天気の状態が不正です。")
+                if status != "value":
+                    continue
+                text = content.get("value")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("天気概況の値が不正です。")
+                label, order = weather_labels[item_id]
+            except (ValueError, KeyError) as error:
+                raise WorkLogError("日誌の天気データが不正です。") from error
+            if journal_id in sources_by_journal:
+                sources_by_journal[journal_id].append(
+                    JournalSearchSourceText(journal_id, "weather", label, text, (1, 1, order))
+                )
+
         incidents = self._journals.list_journal_search_incidents(
             query.client_id,
             None if start_utc is None else start_utc.strftime(_UTC_FORMAT),
@@ -2378,6 +2417,7 @@ class WorkLogService:
                 content_fields,
                 incidents,
                 self._journals.list_meter_content(journal_id) if journal_id is not None else (),
+                self._journals.list_weather_content(journal_id) if journal_id is not None else (),
             )
         )
 

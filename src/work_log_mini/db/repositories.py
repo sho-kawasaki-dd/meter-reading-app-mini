@@ -69,6 +69,33 @@ def list_meter_content(connection: sqlite3.Connection, journal_id: str) -> list[
     ]
 
 
+def list_weather_content(
+    connection: sqlite3.Connection, journal_id: str
+) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for row in connection.execute(
+        "SELECT item_id, source, value_json, station_kind, prec_no, block_no, jma_station_name "
+        "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
+        (journal_id,),
+    ):
+        item: dict[str, object] = {
+            "item_id": str(row[0]),
+            "source": str(row[1]),
+            "value": json.loads(str(row[2])),
+        }
+        if row[1] == "fetched":
+            item.update(
+                {
+                    "station_kind": str(row[3]),
+                    "prec_no": str(row[4]),
+                    "block_no": str(row[5]),
+                    "jma_station_name": str(row[6]),
+                }
+            )
+        result.append(item)
+    return result
+
+
 class SQLiteJournalRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -80,6 +107,9 @@ class SQLiteJournalRepository:
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
         return list_meter_content(self._connection, journal_id)
+
+    def list_weather_content(self, journal_id: str) -> list[dict[str, object]]:
+        return list_weather_content(self._connection, journal_id)
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         rows = self._connection.execute(
@@ -348,6 +378,26 @@ class SQLiteJournalRepository:
                 "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
                 "AND (? IS NULL OR j.business_date <= ?) "
                 "ORDER BY j.business_date DESC, m.display_order",
+                (client_id, start, start, end, end),
+            )
+        ]
+
+    def list_journal_search_weather_items(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str, str]]:
+        if (start_date is None) != (end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        start = None if start_date is None else start_date.isoformat()
+        end = None if end_date is None else end_date.isoformat()
+        return [
+            (str(row[0]), str(row[1]), str(row[2]))
+            for row in self._connection.execute(
+                "SELECT w.journal_id, w.item_id, w.value_json "
+                "FROM journal_weather_items AS w JOIN journals AS j ON j.journal_id = w.journal_id "
+                "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
+                "AND (? IS NULL OR j.business_date <= ?) "
+                "AND w.item_id IN ('weather_day', 'weather_night') "
+                "ORDER BY j.business_date DESC, w.item_id",
                 (client_id, start, start, end, end),
             )
         ]

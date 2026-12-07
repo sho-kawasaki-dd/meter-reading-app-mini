@@ -268,6 +268,19 @@ def test_journal_and_incident_changes_preserve_meter_content_hash(tmp_path: Path
             "INSERT INTO journal_meter_item_sources VALUES (?, ?, ?, ?)",
             ("source", "meter-item", "definition", None),
         )
+        connection.execute(
+            "INSERT INTO journal_weather_items (journal_id, item_id, source, value_json) "
+            "VALUES (?, 'weather_day', 'manual', ?)",
+            (
+                journal.journal_id,
+                json.dumps(
+                    {"status": "value", "value": "晴", "quality": None, "raw": "晴"},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            ),
+        )
         content = _journal_content(
             connection, journal.journal_id, journal.business_date, ZoneInfo("Asia/Tokyo")
         )
@@ -293,6 +306,7 @@ def test_journal_and_incident_changes_preserve_meter_content_hash(tmp_path: Path
                 connection, journal.journal_id, journal.business_date, ZoneInfo("Asia/Tokyo")
             )
             assert content["meter_items"]
+            assert content["weather_items"]
             assert updated.content_hash == calculate_content_hash(content)
             validate_against_common(tmp_path / "work_log.db", common_path)
 

@@ -62,6 +62,7 @@ def build_journal_content(
     fields: Sequence[Mapping[str, object]],
     incidents: Sequence[Mapping[str, object]],
     meter_items: Sequence[Mapping[str, object]] = (),
+    weather_items: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object]:
     content: dict[str, object] = {
         "business_date": business_date,
@@ -70,6 +71,8 @@ def build_journal_content(
     }
     if meter_items:
         content["meter_items"] = [dict(item) for item in meter_items]
+    if weather_items:
+        content["weather_items"] = [dict(item) for item in weather_items]
     return content
 
 
