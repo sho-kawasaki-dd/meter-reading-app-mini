@@ -110,6 +110,19 @@ def test_runtime_factory_ignores_meter_legacy_path(tmp_path: Path) -> None:
     runtime.shutdown()
 
 
+def test_runtime_can_leave_without_journal_page_confirmation(tmp_path: Path) -> None:
+    runtime = WorkLogRuntime(
+        AppPaths.from_root(tmp_path),
+        dependencies=WorkLogRuntimeDependencies(),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+
+    assert runtime.can_leave(QWidget())
+
+    runtime.shutdown()
+
+
 def test_runtime_injects_read_only_meter_reader_for_configured_database(
     tmp_path: Path, qapp: QApplication
 ) -> None:

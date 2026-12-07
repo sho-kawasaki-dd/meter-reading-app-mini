@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import html
-import json
 import logging
 from datetime import date, time, timedelta
 
 from PySide6.QtCore import QDate, QModelIndex, QPersistentModelIndex, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QShowEvent
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -21,9 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
-    QScrollArea,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -34,18 +28,11 @@ from PySide6.QtWidgets import (
 from work_log_mini.core.contracts import (
     IncidentInput,
     IncidentRecord,
-    JournalFieldInput,
-    JournalFieldRecord,
     JournalListRecord,
-    JournalMeterComparisonState,
-    JournalMeterItemComparison,
-    JournalMeterItemRecord,
-    JournalMeterItemReviewInput,
     JournalRecord,
     JournalSearchHit,
     JournalSearchMatch,
     JournalSearchQuery,
-    MeterImportPreviewItem,
     MeterSettingsService,
     WorkLogPageService,
 )
@@ -53,6 +40,7 @@ from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
@@ -62,70 +50,15 @@ _CLIENT_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 1
 _JOURNAL_DATE_ROLE = Qt.ItemDataRole.UserRole + 2
 _INCIDENT_ID_ROLE = Qt.ItemDataRole.UserRole + 3
 _JOURNAL_SEARCH_HIT_ROLE = Qt.ItemDataRole.UserRole + 4
-_METER_ITEM_ROLE = Qt.ItemDataRole.UserRole + 5
-_METER_PURPOSE = {"operational": "業務", "billing": "請求", "audit": "監査"}
+_ERROR_STYLE = (
+    "QLabel { background: #fde7e9; color: #8a1f11; border: 1px solid #c50f1f; "
+    "padding: 6px; font-weight: bold; }"
+)
 _ATTENTION_STYLE = (
     "QLabel { background: #fff4ce; color: #5c3c00; border: 1px solid #d39e00; "
     "padding: 6px; font-weight: bold; }"
 )
 _NORMAL_NOTICE_STYLE = "QLabel { padding: 6px; }"
-_ERROR_STYLE = (
-    "QLabel { background: #fde7e9; color: #8a1f11; border: 1px solid #c50f1f; "
-    "padding: 6px; font-weight: bold; }"
-)
-
-
-class _MeterImportDialog(QDialog):
-    def __init__(
-        self,
-        service: WorkLogPageService,
-        preview: tuple[MeterImportPreviewItem, ...],
-        parent: QWidget,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("検針データの取込プレビュー")
-        self._preview = preview
-        self.items = QListWidget(self)
-        self.items.setWordWrap(True)
-        for index, item in enumerate(preview):
-            if item.value is None:
-                details = item.error or "取得失敗"
-            else:
-                details = service.format_meter_preview(item)
-                if item.value.status.value == "検針日以外":
-                    details += " (通常表示しない)"
-                details += (
-                    f" / 目的: {_METER_PURPOSE[str(item.purpose)]} / 期間: "
-                    f"{item.value.period_start_date.isoformat()}〜"
-                    f"{item.value.period_end_date.isoformat()} (終了日を除く)"
-                )
-            row = QListWidgetItem(f"{item.item.label}\n{details}")
-            row.setData(_METER_ITEM_ROLE, index)
-            row.setToolTip(details)
-            if item.error is not None or item.value is None:
-                row.setFlags(row.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-            else:
-                row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                row.setCheckState(Qt.CheckState.Checked)
-            self.items.addItem(row)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("取り込む項目を選択してください。保存までは確定されません。", self))
-        layout.addWidget(self.items)
-        layout.addWidget(buttons)
-        self.resize(800, 500)
-
-    def selected_items(self) -> tuple[MeterImportPreviewItem, ...]:
-        selected: list[MeterImportPreviewItem] = []
-        for index in range(self.items.count()):
-            row = self.items.item(index)
-            if row.checkState() == Qt.CheckState.Checked:
-                selected.append(self._preview[index])
-        return tuple(selected)
 
 
 class _JournalSearchDelegate(QStyledItemDelegate):
@@ -314,15 +247,7 @@ class WorkLogPage(QWidget):
         super().__init__()
         self._service = service
         self._meter_settings_service = meter_settings_service
-        self._journal: JournalRecord | None = None
-        self._baseline: dict[str, tuple[str | None, str | None]] = {}
-        self._value_edits: dict[str, QLineEdit | QPlainTextEdit] = {}
-        self._note_edits: dict[str, QPlainTextEdit] = {}
         self._previous_client_id: str | None = None
-        self._meter_items: list[JournalMeterItemRecord] = []
-        self._meter_baseline: list[JournalMeterItemRecord] = []
-        self._meter_comparisons: dict[str, JournalMeterItemComparison] = {}
-        self._pending_meter_reviews: list[JournalMeterItemReviewInput] = []
 
         self.setWindowTitle("業務日誌")
         self.client_combo = QComboBox(self)
@@ -365,7 +290,6 @@ class WorkLogPage(QWidget):
             "選択中のクライアントの記入欄を設定します。他のクライアントには影響しません。"
         )
         self.settings_button = QPushButton("業務日誌設定", self)
-        self.save_button = QPushButton("保存", self)
         self.journal_list = QListWidget(self)
         self.incident_list = QListWidget(self)
         self.add_incident_button = QPushButton("追加", self)
@@ -377,22 +301,6 @@ class WorkLogPage(QWidget):
         self.open_handover_button = QPushButton("申し送りを開く", self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
-        self.meter_import_button = QPushButton("検針データを取込", self)
-        self.meter_recompare_button = QPushButton("再確認", self)
-        self.meter_update_button = QPushButton("最新値に更新", self)
-        self.meter_keep_button = QPushButton("現状維持 (確認済み)", self)
-        self.meter_remove_button = QPushButton("選択項目を日誌から外す", self)
-        self.meter_show_hidden = QCheckBox("検針日以外の項目を表示", self)
-        self.meter_summary = QLabel(self)
-        self.meter_summary.setWordWrap(True)
-        self.meter_list = QListWidget(self)
-        self.meter_list.setWordWrap(True)
-
-        self.field_container = QWidget(self)
-        self.field_form = QFormLayout(self.field_container)
-        self.field_scroll = QScrollArea(self)
-        self.field_scroll.setWidgetResizable(True)
-        self.field_scroll.setWidget(self.field_container)
 
         self.client_combo.currentIndexChanged.connect(self._client_changed)
         self.business_date_edit.dateChanged.connect(self._business_date_changed)
@@ -402,7 +310,6 @@ class WorkLogPage(QWidget):
         self.open_button.clicked.connect(self._open_selected_date)
         self.template_button.clicked.connect(self._edit_template)
         self.settings_button.clicked.connect(self._edit_settings)
-        self.save_button.clicked.connect(self._save_clicked)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
         self.add_incident_button.clicked.connect(self._add_incident)
         self.edit_incident_button.clicked.connect(self._edit_incident)
@@ -411,13 +318,6 @@ class WorkLogPage(QWidget):
         self.handover_viewer_combo.currentIndexChanged.connect(self._handover_viewer_changed)
         self.staff_combo.currentIndexChanged.connect(self._staff_changed)
         self.open_handover_button.clicked.connect(self._open_handover_dialog)
-        self.meter_import_button.clicked.connect(self._import_meter)
-        self.meter_recompare_button.clicked.connect(self._recompare_meter_items)
-        self.meter_update_button.clicked.connect(self._update_meter_item)
-        self.meter_keep_button.clicked.connect(self._keep_meter_item)
-        self.meter_remove_button.clicked.connect(self._remove_meter_item)
-        self.meter_show_hidden.toggled.connect(self._render_meter_items)
-        self.meter_list.currentRowChanged.connect(self._meter_selection_changed)
 
         selectors = QHBoxLayout()
         selectors.addWidget(QLabel("クライアント", self))
@@ -432,7 +332,6 @@ class WorkLogPage(QWidget):
         saver_layout.addWidget(self.staff_combo)
         saver_layout.addStretch(1)
         saver_layout.addWidget(self.settings_button)
-        saver_layout.addWidget(self.save_button)
 
         handover_notice = QFrame(self)
         handover_notice.setFrameShape(QFrame.Shape.StyledPanel)
@@ -461,16 +360,6 @@ class WorkLogPage(QWidget):
         incident_actions.addWidget(self.delete_incident_button)
         incident_actions.addStretch(1)
 
-        meter_actions = QHBoxLayout()
-        meter_actions.addWidget(QLabel("検針データ", self))
-        meter_actions.addWidget(self.meter_import_button)
-        meter_actions.addWidget(self.meter_recompare_button)
-        meter_actions.addWidget(self.meter_update_button)
-        meter_actions.addWidget(self.meter_keep_button)
-        meter_actions.addWidget(self.meter_remove_button)
-        meter_actions.addWidget(self.meter_show_hidden)
-        meter_actions.addStretch(1)
-
         layout = QVBoxLayout(self)
         layout.addLayout(saver_layout)
         layout.addWidget(self.staff_warning_label)
@@ -484,10 +373,6 @@ class WorkLogPage(QWidget):
         layout.addWidget(QLabel("個別対応事項 (選択中の業務日と重なる事項)", self))
         layout.addWidget(self.incident_list, 1)
         layout.addLayout(incident_actions)
-        layout.addLayout(meter_actions)
-        layout.addWidget(self.meter_summary)
-        layout.addWidget(self.meter_list, 1)
-        layout.addWidget(self.field_scroll, 2)
         layout.addWidget(self.status_label)
         self.journal_list.setItemDelegate(_JournalSearchDelegate(self.journal_list))
         self.reload()
@@ -537,7 +422,6 @@ class WorkLogPage(QWidget):
         self._refresh_handover_summary()
 
         if not clients:
-            self._clear_journal()
             self.incident_list.clear()
             self.client_combo.setEnabled(False)
             self._update_journal_search_widgets()
@@ -553,18 +437,6 @@ class WorkLogPage(QWidget):
         self.client_combo.setEnabled(True)
         self.open_button.setEnabled(True)
         self._refresh_client_view()
-
-    def has_unsaved_changes(self) -> bool:
-        if self._journal is None:
-            return False
-        return (
-            any(
-                self._current_field_value(field_id) != values
-                for field_id, values in self._baseline.items()
-            )
-            or self._meter_items != self._meter_baseline
-            or bool(self._pending_meter_reviews)
-        )
 
     def _refresh_handover_summary(self) -> None:
         viewer_id = self.handover_viewer_combo.currentData()
@@ -617,7 +489,6 @@ class WorkLogPage(QWidget):
 
     def _staff_changed(self, _index: int) -> None:
         self.staff_warning_label.setVisible(not isinstance(self.staff_combo.currentData(), str))
-        self._refresh_meter_actions()
 
     def _open_handover_dialog(self) -> None:
         actor_id = self.staff_combo.currentData()
@@ -635,101 +506,18 @@ class WorkLogPage(QWidget):
         finally:
             self._refresh_handover_summary()
 
-    def save_changes(self) -> None:
-        if not self.has_unsaved_changes():
-            return
-        if self._journal is None:
-            raise WorkLogError("保存する日誌がありません。")
-        staff_id = self.staff_combo.currentData()
-        if not isinstance(staff_id, str):
-            raise WorkLogError("保存担当者を選択してください。")
-        self._service.set_last_saved_staff_id(staff_id)
-        fields = [
-            JournalFieldInput(
-                field_id,
-                self._editor_text(self._value_edits[field_id]) or None,
-                self._editor_text(self._note_edits[field_id]) or None,
-            )
-            for field_id in self._value_edits
-        ]
-        self._journal = self._service.save_journal(
-            self._journal.journal_id,
-            fields,
-            staff_id,
-            self._meter_items,
-            self._pending_meter_reviews,
-        )
-        self._populate_journal(self._journal)
-        self._refresh_journal_list(select_date=self._journal.business_date)
-        self.status_label.setText(f"版 {self._journal.revision} を保存しました。")
-
     def _client_changed(self, _index: int) -> None:
         new_client_id = self.client_combo.currentData()
         if new_client_id == self._previous_client_id:
-            return
-        if not self._confirm_pending_changes():
-            self.client_combo.blockSignals(True)
-            old_index = self.client_combo.findData(self._previous_client_id)
-            self.client_combo.setCurrentIndex(old_index)
-            self.client_combo.blockSignals(False)
             return
         self._previous_client_id = new_client_id
         self._refresh_client_view()
 
     def _business_date_changed(self, selected: QDate) -> None:
-        if self._journal is None:
-            self._refresh_incident_list()
-            return
-        if self._date_from_qdate(selected) == self._journal.business_date:
-            return
-        if not self._confirm_pending_changes():
-            self.business_date_edit.blockSignals(True)
-            self.business_date_edit.setDate(
-                QDate(
-                    self._journal.business_date.year,
-                    self._journal.business_date.month,
-                    self._journal.business_date.day,
-                )
-            )
-            self.business_date_edit.blockSignals(False)
-            return
-        self._clear_journal()
-        self.status_label.setText("選択した業務日を表示・作成してください。")
+        del selected
         self._refresh_incident_list()
 
-    def _confirm_pending_changes(self) -> bool:
-        if not self.has_unsaved_changes():
-            return True
-        answer = QMessageBox.question(
-            self,
-            "未保存の変更",
-            "変更を保存しますか？\n「破棄」を選ぶと編集内容は失われます。",
-            QMessageBox.StandardButton.Save
-            | QMessageBox.StandardButton.Discard
-            | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if answer == QMessageBox.StandardButton.Save:
-            try:
-                self.save_changes()
-            except WorkLogError as error:
-                QMessageBox.warning(self, "保存できません", error.message)
-                return False
-            except Exception:
-                logger.exception("業務日誌を保存できませんでした")
-                QMessageBox.critical(self, "保存できません", "業務日誌の保存に失敗しました。")
-                return False
-            return True
-        return answer == QMessageBox.StandardButton.Discard
-
-    def showEvent(self, event: QShowEvent) -> None:
-        super().showEvent(event)
-        if self._journal is not None:
-            self._recompare_meter_items()
-
     def _open_selected_date(self) -> None:
-        if not self._confirm_pending_changes():
-            return
         client_id = self.client_combo.currentData()
         if not isinstance(client_id, str):
             self.status_label.setText("クライアントを選択してください。")
@@ -737,7 +525,6 @@ class WorkLogPage(QWidget):
         business_date = self._selected_date()
         try:
             journal = self._service.get_journal(client_id, business_date)
-            created = journal is None
             if journal is None:
                 if not self._selected_client_is_active():
                     raise WorkLogError("無効化済みクライアントに新しい日誌は作成できません。")
@@ -747,28 +534,60 @@ class WorkLogPage(QWidget):
                 self._service.set_last_saved_staff_id(staff_id)
                 journal = self._service.create_journal(client_id, business_date, staff_id)
                 self.status_label.setText("日誌を作成しました。")
-            self._populate_journal(journal)
-            if created:
-                self._refresh_journal_list(select_date=business_date)
-            self._refresh_incident_list()
+            self._show_journal_dialog(journal)
         except WorkLogError as error:
             QMessageBox.warning(self, "日誌を開けません", error.message)
             self.status_label.setText(error.message)
         except Exception:
             logger.exception("業務日誌を開けませんでした")
             QMessageBox.critical(self, "日誌を開けません", "業務日誌の読み込みに失敗しました。")
+        finally:
+            self._refresh_journal_list(select_date=business_date)
+            self._refresh_incident_list()
 
     def _open_listed_journal(self, item: QListWidgetItem) -> None:
         business_date = item.data(_JOURNAL_DATE_ROLE)
-        if not isinstance(business_date, date) or not self._confirm_pending_changes():
+        client_id = self.client_combo.currentData()
+        if not isinstance(business_date, date) or not isinstance(client_id, str):
             return
-        self._clear_journal()
         self.business_date_edit.blockSignals(True)
         self.business_date_edit.setDate(
             QDate(business_date.year, business_date.month, business_date.day)
         )
         self.business_date_edit.blockSignals(False)
-        self._open_selected_date()
+        try:
+            journal = self._service.get_journal(client_id, business_date)
+            if journal is None:
+                raise WorkLogError("日誌が見つかりません。画面を再読み込みしてください。")
+            self._show_journal_dialog(journal)
+        except WorkLogError as error:
+            QMessageBox.warning(self, "日誌を開けません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("業務日誌を開けませんでした")
+            QMessageBox.critical(self, "日誌を開けません", "業務日誌の読み込みに失敗しました。")
+        finally:
+            self._refresh_journal_list(select_date=business_date)
+            self._refresh_incident_list()
+
+    def _show_journal_dialog(self, journal: JournalRecord) -> None:
+        selected_staff_id = self.staff_combo.currentData()
+        dialog = JournalEditorDialog(
+            self._service,
+            journal,
+            client_name=self.client_combo.currentText(),
+            client_is_active=self._selected_client_is_active(),
+            staff=self._service.list_staff(),
+            selected_staff_id=(selected_staff_id if isinstance(selected_staff_id, str) else None),
+            parent=self,
+        )
+        try:
+            dialog.exec()
+        finally:
+            staff_id = dialog.selected_staff_id()
+            staff_index = self.staff_combo.findData(staff_id)
+            if staff_index >= 0:
+                self.staff_combo.setCurrentIndex(staff_index)
 
     def _edit_template(self) -> None:
         client_id = self.client_combo.currentData()
@@ -834,16 +653,6 @@ class WorkLogPage(QWidget):
                 self, "検針項目を開けません", "検針項目の設定を読み込めませんでした。"
             )
 
-    def _save_clicked(self) -> None:
-        try:
-            self.save_changes()
-        except WorkLogError as error:
-            QMessageBox.warning(self, "保存できません", error.message)
-            self.status_label.setText(error.message)
-        except Exception:
-            logger.exception("業務日誌を保存できませんでした")
-            QMessageBox.critical(self, "保存できません", "業務日誌の保存に失敗しました。")
-
     def _refresh_client_view(self) -> None:
         client_id = self.client_combo.currentData()
         self._update_journal_search_widgets()
@@ -859,13 +668,7 @@ class WorkLogPage(QWidget):
         self.template_button.setEnabled(self._selected_client_is_active())
         self._refresh_journal_list()
         self._refresh_incident_list()
-        current_date = self._selected_date()
-        self._journal = self._service.get_journal(client_id, current_date)
-        if self._journal is None:
-            self._clear_journal()
-            self.status_label.setText("業務日を選択して「表示・作成」を押してください。")
-        else:
-            self._populate_journal(self._journal)
+        self.status_label.setText("業務日を選択して「表示・作成」を押してください。")
 
     def _all_period_toggled(self, _checked: bool) -> None:
         self._update_journal_search_widgets()
@@ -1038,8 +841,6 @@ class WorkLogPage(QWidget):
         self.delete_incident_button.setEnabled(can_edit)
 
     def _add_incident(self) -> None:
-        if not self._confirm_pending_changes():
-            return
         try:
             dialog = IncidentEditorDialog(
                 self._service.list_incident_staff(),
@@ -1059,7 +860,7 @@ class WorkLogPage(QWidget):
 
     def _edit_incident(self) -> None:
         item = self.incident_list.currentItem()
-        if item is None or not self._confirm_pending_changes():
+        if item is None:
             return
         incident_id = item.data(_INCIDENT_ID_ROLE)
         client_id = self.client_combo.currentData()
@@ -1157,7 +958,7 @@ class WorkLogPage(QWidget):
 
     def _delete_incident(self) -> None:
         item = self.incident_list.currentItem()
-        if item is None or not self._confirm_pending_changes():
+        if item is None:
             return
         incident_id = item.data(_INCIDENT_ID_ROLE)
         client_id = self.client_combo.currentData()
@@ -1213,275 +1014,6 @@ class WorkLogPage(QWidget):
             logger.exception("個別対応事項を削除できませんでした")
             QMessageBox.critical(self, "削除できません", "個別対応事項の削除に失敗しました。")
 
-    def _populate_journal(self, journal: JournalRecord) -> None:
-        self._journal = journal
-        self.business_date_edit.setDate(
-            QDate(
-                journal.business_date.year,
-                journal.business_date.month,
-                journal.business_date.day,
-            )
-        )
-        self._clear_field_widgets()
-        editable = self._selected_client_is_active()
-        self._meter_items = self._service.get_journal_meter_items(journal.journal_id)
-        self._meter_baseline = list(self._meter_items)
-        self._pending_meter_reviews.clear()
-        self.meter_import_button.setEnabled(editable)
-        self.meter_remove_button.setEnabled(editable)
-        self.meter_recompare_button.setEnabled(bool(self._meter_items))
-        self._recompare_meter_items()
-        self._render_meter_items()
-        for field in journal.fields:
-            self._add_journal_field(field, editable)
-        self._baseline = {field.field_id: (field.value, field.note) for field in journal.fields}
-        self.save_button.setEnabled(editable)
-        self.status_label.setText(
-            f"{journal.business_date.isoformat()}　版 {journal.revision}　"
-            f"最終変更: {journal.updated_by_name} ({journal.updated_at} UTC)"
-        )
-
-    def _render_meter_items(self, _checked: bool = False) -> None:
-        self.meter_list.clear()
-        hidden_count = 0
-        try:
-            for item in self._meter_items:
-                value: dict[str, object] = json.loads(item.value_json)
-                is_hidden = value.get("status") == "検針日以外"
-                hidden_count += int(is_hidden)
-                comparison = self._meter_comparisons.get(item.journal_meter_item_id)
-                has_note = comparison is not None and (
-                    comparison.state is not JournalMeterComparisonState.MATCH
-                    or comparison.confirmed
-                    or comparison.permission_revoked
-                    or comparison.detail is not None
-                )
-                if is_hidden and not self.meter_show_hidden.isChecked() and not has_note:
-                    continue
-                details = self._service.format_meter_item(item.value_json, item.value_kind)
-                lines = [details]
-                if comparison is not None:
-                    state = comparison.state.value
-                    if comparison.confirmed:
-                        state += " (確認済み)"
-                    lines.append(f"比較: {state}")
-                    if comparison.detail:
-                        lines.append(comparison.detail)
-                    if comparison.error:
-                        lines.append(comparison.error)
-                    if comparison.permission_revoked:
-                        lines.append("検針の提出許可が取り消されています。")
-                    if (
-                        comparison.state is not JournalMeterComparisonState.MATCH
-                        and comparison.latest_value_json is not None
-                    ):
-                        latest = self._service.format_meter_item(
-                            comparison.latest_value_json, item.value_kind
-                        )
-                        lines.append(f"最新値: {latest}")
-                row = QListWidgetItem(
-                    f"{item.label} / {_METER_PURPOSE[item.purpose]} / "
-                    f"{item.period_start_date}〜{item.period_end_date} (終了日を除く)\n"
-                    + "\n".join(lines)
-                )
-                row.setData(_METER_ITEM_ROLE, item.journal_meter_item_id)
-                row.setToolTip("\n".join(lines))
-                self.meter_list.addItem(row)
-        except (ValueError, KeyError, TypeError):
-            logger.exception("検針データの写しを表示できませんでした")
-            QMessageBox.critical(self, "表示できません", "検針データの写しを表示できません。")
-            return
-        self.meter_summary.setText(f"検針日以外: {hidden_count} 件")
-        self._refresh_meter_actions()
-
-    def _recompare_meter_items(self) -> None:
-        if self._journal is None:
-            self._meter_comparisons.clear()
-            self._render_meter_items()
-            return
-        try:
-            comparisons = self._service.recompare_journal_meter_items(self._journal.journal_id)
-            self._meter_comparisons = {
-                item.item.journal_meter_item_id: item for item in comparisons
-            }
-        except WorkLogError as error:
-            self._meter_comparisons.clear()
-            self.status_label.setText(error.message)
-        except Exception:
-            logger.exception("検針データを再確認できませんでした")
-            self._meter_comparisons.clear()
-            self.status_label.setText("検針データの再確認に失敗しました。")
-        self._render_meter_items()
-
-    def _refresh_meter_actions(self) -> None:
-        row = self.meter_list.currentItem()
-        item_id = row.data(_METER_ITEM_ROLE) if row is not None else None
-        comparison = self._meter_comparisons.get(item_id) if isinstance(item_id, str) else None
-        editable = self._journal is not None and self._selected_client_is_active()
-        has_saver = isinstance(self.staff_combo.currentData(), str)
-        self.meter_recompare_button.setEnabled(bool(self._meter_items))
-        self.meter_update_button.setEnabled(
-            editable and comparison is not None and comparison.can_update
-        )
-        self.meter_keep_button.setEnabled(
-            editable
-            and has_saver
-            and comparison is not None
-            and comparison.state is not JournalMeterComparisonState.RETRIEVAL_FAILED
-            and comparison.state is not JournalMeterComparisonState.MATCH
-            and not comparison.confirmed
-        )
-
-    def _meter_selection_changed(self, _row: int) -> None:
-        self._refresh_meter_actions()
-
-    def _update_meter_item(self) -> None:
-        if self._journal is None or not self._selected_client_is_active():
-            return
-        row = self.meter_list.currentItem()
-        item_id = row.data(_METER_ITEM_ROLE) if row is not None else None
-        comparison = self._meter_comparisons.get(item_id) if isinstance(item_id, str) else None
-        if comparison is None:
-            return
-        try:
-            latest, review = self._service.stage_latest_meter_item(
-                self._journal.journal_id, comparison
-            )
-            self._meter_items = [
-                latest if item.journal_meter_item_id == latest.journal_meter_item_id else item
-                for item in self._meter_items
-            ]
-            self._pending_meter_reviews = [
-                item
-                for item in self._pending_meter_reviews
-                if item.journal_meter_item_id != review.journal_meter_item_id
-            ]
-            self._pending_meter_reviews.append(review)
-            self._render_meter_items()
-            self.status_label.setText("最新値を編集画面に反映しました。日誌を保存してください。")
-        except WorkLogError as error:
-            QMessageBox.warning(self, "更新できません", error.message)
-        except Exception:
-            logger.exception("検針データを最新値に更新できませんでした")
-            QMessageBox.critical(self, "更新できません", "最新値への更新に失敗しました。")
-
-    def _keep_meter_item(self) -> None:
-        if self._journal is None or not self._selected_client_is_active():
-            return
-        row = self.meter_list.currentItem()
-        item_id = row.data(_METER_ITEM_ROLE) if row is not None else None
-        comparison = self._meter_comparisons.get(item_id) if isinstance(item_id, str) else None
-        staff_id = self.staff_combo.currentData()
-        if comparison is None or not isinstance(staff_id, str):
-            return
-        try:
-            self._service.keep_journal_meter_item(self._journal.journal_id, comparison, staff_id)
-            self._recompare_meter_items()
-            self.status_label.setText("現状維持を確認済みとして記録しました。")
-        except WorkLogError as error:
-            QMessageBox.warning(self, "確認できません", error.message)
-        except Exception:
-            logger.exception("検針データの確認を記録できませんでした")
-            QMessageBox.critical(self, "確認できません", "確認記録の保存に失敗しました。")
-
-    def _import_meter(self) -> None:
-        if self._journal is None or not self._selected_client_is_active():
-            return
-        try:
-            preview = self._service.preview_meter_import(self._journal.journal_id)
-            dialog = _MeterImportDialog(self._service, preview, self)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            self._meter_items = self._service.merge_meter_import(
-                self._journal.journal_id, self._meter_items, dialog.selected_items()
-            )
-            current_hashes = {
-                item.journal_meter_item_id: item.comparison_hash for item in self._meter_items
-            }
-            self._pending_meter_reviews = [
-                review
-                for review in self._pending_meter_reviews
-                if current_hashes.get(review.journal_meter_item_id) == review.reviewed_latest_hash
-            ]
-            self._render_meter_items()
-            self.status_label.setText(
-                "検針データを編集画面に反映しました。日誌を保存してください。"
-            )
-        except WorkLogError as error:
-            QMessageBox.warning(self, "取込できません", error.message)
-        except Exception:
-            logger.exception("検針データを取り込めませんでした")
-            QMessageBox.critical(self, "取込できません", "検針データの取込に失敗しました。")
-
-    def _remove_meter_item(self) -> None:
-        if self._journal is None or not self._selected_client_is_active():
-            return
-        row = self.meter_list.currentItem()
-        if row is None:
-            return
-        item_id = row.data(_METER_ITEM_ROLE)
-        self._meter_items = [
-            item for item in self._meter_items if item.journal_meter_item_id != item_id
-        ]
-        self._pending_meter_reviews = [
-            review
-            for review in self._pending_meter_reviews
-            if review.journal_meter_item_id != item_id
-        ]
-        self._render_meter_items()
-        self.status_label.setText("検針項目を日誌から外しました。日誌を保存してください。")
-
-    def _add_journal_field(self, field: JournalFieldRecord, editable: bool) -> None:
-        if field.input_type == "text":
-            value_edit: QLineEdit | QPlainTextEdit = QPlainTextEdit(
-                field.value or "", self.field_container
-            )
-            value_edit.setMaximumHeight(90)
-        else:
-            value_edit = QLineEdit(field.value or "", self.field_container)
-        note_edit = QPlainTextEdit(field.note or "", self.field_container)
-        note_edit.setMaximumHeight(70)
-        value_edit.setReadOnly(not editable)
-        note_edit.setReadOnly(not editable)
-        value_label = f"{field.label} ({self._input_type_name(field.input_type)})"
-        self.field_form.addRow(value_label, value_edit)
-        self.field_form.addRow("備考 (提出対象)", note_edit)
-        self._value_edits[field.field_id] = value_edit
-        self._note_edits[field.field_id] = note_edit
-
-    def _clear_journal(self) -> None:
-        self._journal = None
-        self._meter_items.clear()
-        self._meter_baseline.clear()
-        self._meter_comparisons.clear()
-        self._pending_meter_reviews.clear()
-        self.meter_list.clear()
-        self.meter_summary.clear()
-        self.meter_import_button.setEnabled(False)
-        self.meter_recompare_button.setEnabled(False)
-        self.meter_update_button.setEnabled(False)
-        self.meter_keep_button.setEnabled(False)
-        self.meter_remove_button.setEnabled(False)
-        self._baseline.clear()
-        self._clear_field_widgets()
-        self.staff_combo.setEnabled(True)
-        self.save_button.setEnabled(False)
-
-    def _clear_field_widgets(self) -> None:
-        while self.field_form.rowCount():
-            self.field_form.removeRow(0)
-        self._value_edits.clear()
-        self._note_edits.clear()
-
-    def _current_field_value(self, field_id: str) -> tuple[str | None, str | None]:
-        value = self._editor_text(self._value_edits[field_id]) or None
-        note = self._editor_text(self._note_edits[field_id]) or None
-        return value, note
-
-    @staticmethod
-    def _editor_text(editor: QLineEdit | QPlainTextEdit) -> str:
-        return editor.text() if isinstance(editor, QLineEdit) else editor.toPlainText()
-
     def _selected_date(self) -> date:
         return self._date_from_qdate(self.business_date_edit.date())
 
@@ -1492,7 +1024,3 @@ class WorkLogPage(QWidget):
     def _selected_client_is_active(self) -> bool:
         index = self.client_combo.currentIndex()
         return index >= 0 and bool(self.client_combo.itemData(index, _CLIENT_ACTIVE_ROLE))
-
-    @staticmethod
-    def _input_type_name(input_type: str) -> str:
-        return {"time": "時刻", "text": "テキスト", "number": "数値"}.get(input_type, input_type)

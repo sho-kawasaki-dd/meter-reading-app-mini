@@ -26,7 +26,6 @@ from building_manager_mini.db.migrations import open_database_readonly
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.settings import load_ui_settings, set_application_settings
-from building_manager_mini.ui.application_host import confirm_leave_application
 from meter_reading_mini.public_api import create_reader
 from work_log_mini.core.contracts import (
     ClientRecord,
@@ -255,13 +254,8 @@ class WorkLogRuntime(ApplicationRuntime):
             raise
 
     def can_leave(self, page: object) -> bool:
-        if not isinstance(page, WorkLogPage):
-            return True
-        return confirm_leave_application(
-            page,
-            has_unsaved_changes=page.has_unsaved_changes,
-            save_changes=page.save_changes,
-        )
+        del page
+        return True
 
     def reload_common_settings(self) -> None:
         if self._page is not None:
