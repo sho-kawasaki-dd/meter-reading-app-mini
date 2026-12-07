@@ -172,7 +172,10 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 - [x] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.4 節の v3 構造検査を追加し、不正な `value_json`・ハッシュ不一致・出所と列の不整合・`a1` の天気概況・天気概況の地点が `a1` の割当・未知のクライアントの割当・未知の確認担当者を拒否することをテストする。地点の観測項目フラグを後から変更しても既存写しを拒否しないことを確認する。BM-Phase 2・3・4 の ZIP (業務日誌なし・v1・v2) の復元が成功することをテストする。
 - [x] 配布物: `schema_v2.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v3 照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲート (Ruff・format・Pyright・`uv run pytest --cov`) を確認する。全体テストは 3,068 passed・1 skipped、総カバレッジ 92%。
-- [ ] 必須 CI の成功を確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v2 DB の起動時移行と BM-Phase 4 の ZIP 復元を確認する。
+- [x] Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v2 DB の起動時移行と BM-Phase 4 相当の ZIP 復元を確認する。
+- [ ] 必須 CI の成功を確認する。
+
+2026-12-07 の Windows 検証: `f01ea8f` の exe を新規出力先へビルドし、更新した `verify_windows_exe.ps1` の通し検証が成功した。v2 スキーマで作成した試料について、検針の起動時に業務日誌 DB が v3 へ移行され、設定値の保持と移行前 v2 DB を含む自動保全 ZIP を確認した。同じ試料から作成した BM-Phase 4 相当の 3 DB ZIP を exe から復元し、v2 → v3 の候補表示と設定値の復元を確認した。過去に実際に作成された ZIP ではなく、検証用に生成した ZIP である。対象コミットの必須 CI は未確認。
 
 ### PR ③ 観測地点と設定
 
