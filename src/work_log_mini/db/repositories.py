@@ -29,7 +29,22 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
+from work_log_mini.core.weather_contracts import (
+    ClientWeatherStationAssignment,
+    WeatherStationRecord,
+)
 from work_log_mini.db.connection import transaction
+
+_WEATHER_FIELD_COLUMNS = (
+    (WeatherField.WEATHER_DAY, "observes_weather_day"),
+    (WeatherField.WEATHER_NIGHT, "observes_weather_night"),
+    (WeatherField.TEMPERATURE_MAX, "observes_temperature_max"),
+    (WeatherField.TEMPERATURE_MIN, "observes_temperature_min"),
+    (WeatherField.HUMIDITY_AVERAGE, "observes_humidity_average"),
+    (WeatherField.HUMIDITY_MINIMUM, "observes_humidity_minimum"),
+)
 
 
 def list_meter_content(connection: sqlite3.Connection, journal_id: str) -> list[dict[str, object]]:
@@ -605,6 +620,181 @@ class SQLiteJournalRepository:
         if row is None or type(row[0]) is not int:
             raise WorkLogError("写真の上限枚数を取得できません。")
         return row[0]
+
+    def get_weather_available_time(self) -> str:
+        row = self._weather_read(
+            "SELECT available_time FROM weather_settings WHERE singleton = 1"
+        ).fetchone()
+        if row is None or not isinstance(row[0], str):
+            raise WorkLogError("天気の取得可能時刻を取得できません。")
+        return row[0]
+
+    def set_weather_available_time(self, value: str) -> None:
+        cursor = self._execute_write(
+            "UPDATE weather_settings SET available_time = ? WHERE singleton = 1",
+            (value,),
+        )
+        if cursor.rowcount != 1:
+            raise WorkLogError("天気の取得可能時刻を保存できません。")
+
+    def list_weather_stations(self, *, include_inactive: bool = True) -> list[WeatherStationRecord]:
+        columns = ", ".join(column for _, column in _WEATHER_FIELD_COLUMNS)
+        rows = self._weather_read(
+            "SELECT station_id, station_kind, prec_no, block_no, jma_station_name, "
+            f"display_name, {columns}, confirmed_at, is_active FROM weather_stations "
+            "WHERE (? = 1 OR is_active = 1) ORDER BY display_name, station_id",
+            (int(include_inactive),),
+        ).fetchall()
+        records: list[WeatherStationRecord] = []
+        for row in rows:
+            try:
+                reference = JmaStationReference(
+                    JmaStationKind(self._weather_text(row[1])),
+                    self._weather_text(row[2]),
+                    self._weather_text(row[3]),
+                )
+                field_flags = tuple(
+                    self._weather_integer(row[index])
+                    for index, _ in enumerate(_WEATHER_FIELD_COLUMNS, start=6)
+                )
+                if any(flag not in (0, 1) for flag in field_flags):
+                    raise ValueError
+                observed_fields = frozenset(
+                    field
+                    for (field, _), flag in zip(_WEATHER_FIELD_COLUMNS, field_flags, strict=True)
+                    if flag == 1
+                )
+                active = self._weather_integer(row[13])
+                if active not in (0, 1):
+                    raise ValueError
+                records.append(
+                    WeatherStationRecord(
+                        self._weather_text(row[0]),
+                        reference,
+                        self._weather_text(row[4]),
+                        self._weather_text(row[5]),
+                        observed_fields,
+                        self._weather_text(row[12]),
+                        bool(active),
+                    )
+                )
+            except (IndexError, TypeError, ValueError) as error:
+                raise WorkLogError("観測地点の登録内容が不正です。") from error
+        return records
+
+    def get_weather_station(self, station_id: str) -> WeatherStationRecord | None:
+        return next(
+            (
+                station
+                for station in self.list_weather_stations(include_inactive=True)
+                if station.station_id == station_id
+            ),
+            None,
+        )
+
+    def insert_weather_station(self, station: WeatherStationRecord) -> None:
+        field_columns = ", ".join(column for _, column in _WEATHER_FIELD_COLUMNS)
+        placeholders = ", ".join("?" for _ in range(15))
+        columns = (
+            "station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
+            f"{field_columns}, confirmed_at, is_active, created_at"
+        )
+        values: tuple[object, ...] = (
+            station.station_id,
+            station.reference.station_kind.value,
+            station.reference.prec_no,
+            station.reference.block_no,
+            station.jma_station_name,
+            station.display_name,
+            *(int(field in station.observed_fields) for field, _ in _WEATHER_FIELD_COLUMNS),
+            station.confirmed_at,
+            int(station.is_active),
+            station.confirmed_at,
+        )
+        self._execute_write(
+            f"INSERT INTO weather_stations ({columns}) VALUES ({placeholders})", values
+        )
+
+    def update_weather_station_name(self, station_id: str, display_name: str) -> None:
+        cursor = self._execute_write(
+            "UPDATE weather_stations SET display_name = ? WHERE station_id = ? AND is_active = 1",
+            (display_name, station_id),
+        )
+        if cursor.rowcount != 1:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+
+    def update_weather_station_observations(
+        self,
+        station_id: str,
+        station_name: str,
+        observed_fields: frozenset[WeatherField],
+        confirmed_at: str,
+    ) -> None:
+        assignments = ", ".join(f"{column} = ?" for _, column in _WEATHER_FIELD_COLUMNS)
+        values: tuple[object, ...] = (
+            station_name,
+            *(int(field in observed_fields) for field, _ in _WEATHER_FIELD_COLUMNS),
+            confirmed_at,
+            station_id,
+        )
+        cursor = self._execute_write(
+            "UPDATE weather_stations SET jma_station_name = ?, "
+            f"{assignments}, confirmed_at = ? WHERE station_id = ? AND is_active = 1",
+            values,
+        )
+        if cursor.rowcount != 1:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+
+    def disable_weather_station(self, station_id: str) -> None:
+        exists = self._weather_read(
+            "SELECT EXISTS(SELECT 1 FROM client_weather_stations "
+            "WHERE summary_station_id = ? OR measurement_station_id = ?) "
+            "OR EXISTS(SELECT 1 FROM journal_weather_items WHERE station_id = ?)",
+            (station_id, station_id, station_id),
+        ).fetchone()
+        if exists is None or type(exists[0]) is not int:
+            raise WorkLogError("観測地点の参照状態を確認できません。")
+        if exists[0]:
+            cursor = self._execute_write(
+                "UPDATE weather_stations SET is_active = 0 WHERE station_id = ? AND is_active = 1",
+                (station_id,),
+            )
+        else:
+            cursor = self._execute_write(
+                "DELETE FROM weather_stations WHERE station_id = ? AND is_active = 1",
+                (station_id,),
+            )
+        if cursor.rowcount != 1:
+            raise WorkLogError("有効な観測地点が見つかりません。")
+
+    def get_client_weather_stations(self, client_id: str) -> ClientWeatherStationAssignment:
+        row = self._weather_read(
+            "SELECT summary_station_id, measurement_station_id FROM client_weather_stations "
+            "WHERE client_id = ?",
+            (client_id,),
+        ).fetchone()
+        return ClientWeatherStationAssignment(
+            client_id,
+            None if row is None or row[0] is None else self._weather_text(row[0]),
+            None if row is None or row[1] is None else self._weather_text(row[1]),
+        )
+
+    def save_client_weather_stations(
+        self,
+        client_id: str,
+        summary_station_id: str | None,
+        measurement_station_id: str | None,
+        updated_at: str,
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO client_weather_stations "
+            "(client_id, summary_station_id, measurement_station_id, updated_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET "
+            "summary_station_id = excluded.summary_station_id, "
+            "measurement_station_id = excluded.measurement_station_id, "
+            "updated_at = excluded.updated_at",
+            (client_id, summary_station_id, measurement_station_id, updated_at),
+        )
 
     def set_max_photo_count(self, count: int) -> None:
         self._execute_write(
@@ -1263,6 +1453,24 @@ class SQLiteJournalRepository:
     def _integer(value: object) -> int:
         if type(value) is not int:
             raise WorkLogError("業務日誌 DB の数値が不正です。")
+        return value
+
+    def _weather_read(self, query: str, values: tuple[object, ...] = ()) -> sqlite3.Cursor:
+        try:
+            return self._connection.execute(query, values)
+        except sqlite3.DatabaseError as error:
+            raise WorkLogError("観測地点の DB 読み込みに失敗しました。") from error
+
+    @staticmethod
+    def _weather_text(value: object) -> str:
+        if not isinstance(value, str):
+            raise WorkLogError("観測地点の DB 文字列が不正です。")
+        return value
+
+    @staticmethod
+    def _weather_integer(value: object) -> int:
+        if type(value) is not int:
+            raise WorkLogError("観測地点の DB 数値が不正です。")
         return value
 
     def _execute_write(self, query: str, values: tuple[object, ...]) -> sqlite3.Cursor:

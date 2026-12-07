@@ -7,6 +7,10 @@ class WorkLogError(Exception):
         super().__init__(message)
 
 
+class WeatherFetchError(Exception):
+    """気象庁のページを取得・解析できない。"""
+
+
 class WorkLogIntegrityError(WorkLogError):
     pass
 

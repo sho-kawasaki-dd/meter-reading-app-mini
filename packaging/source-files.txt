@@ -261,6 +261,7 @@ src/work_log_mini/core/journal_search.py
 src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
+src/work_log_mini/core/weather_contracts.py
 src/work_log_mini/db/__init__.py
 src/work_log_mini/db/connection.py
 src/work_log_mini/db/integrity.py
@@ -278,6 +279,7 @@ src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
+src/work_log_mini/ui/weather_settings_dialog.py
 src/work_log_mini/weather_fetch/__init__.py
 src/work_log_mini/weather_fetch/jma_client.py
 tests/__init__.py
@@ -416,5 +418,7 @@ tests/work_log_mini/test_migrations.py
 tests/work_log_mini/test_repositories.py
 tests/work_log_mini/test_service.py
 tests/work_log_mini/test_ui.py
+tests/work_log_mini/test_weather_service.py
+tests/work_log_mini/test_weather_settings_ui.py
 tests/work_log_mini/test_runtime.py
 uv.lock

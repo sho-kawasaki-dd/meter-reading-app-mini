@@ -8,6 +8,7 @@ from collections.abc import Callable
 from email.message import Message
 from http.client import HTTPMessage
 from importlib.metadata import version
+from threading import Event
 from typing import IO, Protocol
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -18,6 +19,7 @@ from urllib.request import (
     build_opener,
 )
 
+from work_log_mini.core.errors import WeatherFetchError
 from work_log_mini.core.jma_daily_parser import (
     JmaDailyPage,
     WeatherField,
@@ -40,7 +42,7 @@ _CHARSET_PATTERN = re.compile(
 )
 
 
-class JmaFetchError(Exception):
+class JmaFetchError(WeatherFetchError):
     """気象庁の日別値ページを取得できない、または安全に解釈できない。"""
 
 
@@ -69,11 +71,19 @@ class JmaRequestGate:
         self.lock = threading.Lock()
         self._last_started: float | None = None
 
-    def wait_for_start(self, clock: Clock, wait: Wait) -> None:
+    def wait_for_start(self, clock: Clock, wait: Wait, cancel_event: Event | None = None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JmaFetchError("気象庁への取得を取り消しました。")
         if self._last_started is not None:
             remaining = MIN_REQUEST_INTERVAL_SECONDS - (clock() - self._last_started)
             if remaining > 0:
-                wait(remaining)
+                if cancel_event is not None:
+                    if cancel_event.wait(remaining):
+                        raise JmaFetchError("気象庁への取得を取り消しました。")
+                else:
+                    wait(remaining)
+        if cancel_event is not None and cancel_event.is_set():
+            raise JmaFetchError("気象庁への取得を取り消しました。")
         self._last_started = clock()
 
 
@@ -178,6 +188,7 @@ class JmaDailyClient:
         *,
         expected_station_name: str | None = None,
         expected_observed_fields: tuple[WeatherField, ...] = (),
+        cancel_event: Event | None = None,
     ) -> JmaDailyPage:
         """指定地点・年月の日別値ページを取得して解析する。"""
         url = build_jma_daily_url(station, year, month)
@@ -190,9 +201,11 @@ class JmaDailyClient:
         )
         with self._request_gate.lock:
             for retry_index in range(len(RETRY_DELAYS_SECONDS) + 1):
-                self._request_gate.wait_for_start(self._clock, self._wait)
+                self._request_gate.wait_for_start(self._clock, self._wait, cancel_event)
                 try:
                     body, encoding = self._get_response(request)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JmaFetchError("気象庁への取得を取り消しました。")
                     return parse_jma_daily_page(
                         body,
                         station_kind=station.station_kind,
@@ -205,15 +218,21 @@ class JmaDailyClient:
                 except HTTPError as error:
                     error.close()
                     if 500 <= error.code <= 599 and retry_index < len(RETRY_DELAYS_SECONDS):
-                        self._wait(RETRY_DELAYS_SECONDS[retry_index])
+                        self._wait_before_retry(RETRY_DELAYS_SECONDS[retry_index], cancel_event)
                         continue
                     raise JmaFetchError(f"気象庁から HTTP {error.code} が返されました。") from error
                 except OSError as error:
                     if retry_index < len(RETRY_DELAYS_SECONDS):
-                        self._wait(RETRY_DELAYS_SECONDS[retry_index])
+                        self._wait_before_retry(RETRY_DELAYS_SECONDS[retry_index], cancel_event)
                         continue
                     raise JmaFetchError("気象庁の日別値ページへ接続できませんでした。") from error
         raise AssertionError("再試行ループが不正に終了しました。")
+
+    def _wait_before_retry(self, delay: float, cancel_event: Event | None) -> None:
+        if cancel_event is None:
+            self._wait(delay)
+        elif cancel_event.wait(delay):
+            raise JmaFetchError("気象庁への取得を取り消しました。")
 
     def _get_response(self, request: Request) -> tuple[bytes, str | None]:
         response = self._opener(request, REQUEST_TIMEOUT_SECONDS)

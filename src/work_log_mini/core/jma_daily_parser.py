@@ -11,10 +11,11 @@ from enum import StrEnum
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
+from work_log_mini.core.errors import WeatherFetchError
 from work_log_mini.core.jma_station_url import JmaStationKind
 
 
-class JmaDailyPageError(ValueError):
+class JmaDailyPageError(ValueError, WeatherFetchError):
     """日別値ページの内容または構成が想定と異なる。"""
 
 

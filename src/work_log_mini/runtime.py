@@ -34,6 +34,7 @@ from work_log_mini.core.contracts import (
     StaffRecord,
 )
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.weather_contracts import WeatherPageFetcher
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.integrity import (
     validate_against_common,
@@ -53,12 +54,17 @@ from work_log_mini.db.migrations import (
 )
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.ui.work_log_page import WorkLogPage
+from work_log_mini.weather_fetch.jma_client import JmaDailyClient
 
 _APPLICATION_ID = "work-log"
 
 
 def _create_page(service: WorkLogService) -> QWidget:
-    return WorkLogPage(service, meter_settings_service=service)
+    return WorkLogPage(
+        service,
+        meter_settings_service=service,
+        weather_settings_service=service,
+    )
 
 
 class _CommonSettingsAdapter(CommonSettingsReader):
@@ -169,6 +175,7 @@ class WorkLogRuntimeDependencies:
     meter_reader_factory: Callable[[Path, ZoneInfo, Callable[[], datetime]], MeterCatalogReader] = (
         create_reader
     )
+    weather_fetcher_factory: Callable[[], WeatherPageFetcher] = JmaDailyClient
 
 
 class WorkLogRuntime(ApplicationRuntime):
@@ -233,6 +240,8 @@ class WorkLogRuntime(ApplicationRuntime):
                     self.paths.db_path, timezone, utc_now
                 ),
                 meter_settings_repository=journal_repository,
+                weather_repository=journal_repository,
+                weather_fetcher=self.dependencies.weather_fetcher_factory(),
                 last_saved_staff_id=(saved_staff_id if isinstance(saved_staff_id, str) else None),
                 save_last_staff_id=lambda staff_id: save_staff_selection(
                     "last_saved_staff_id", staff_id
