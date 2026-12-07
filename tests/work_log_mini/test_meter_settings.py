@@ -1375,11 +1375,11 @@ def test_meter_diff_note_can_stage_latest_value_from_journal_page(
     dialog.show()
     qapp.processEvents()
     assert recompare_calls == [journal.journal_id]
-    assert dialog.tabs.tabText(1) == "検針データ (1) !"
+    assert dialog.tabs.tabText(2) == "検針データ (1) !"
     assert not dialog.meter_attention_label.isHidden()
     dialog.tabs.setCurrentIndex(0)
     dialog.open_meter_tab_button.click()
-    assert dialog.tabs.currentIndex() == 1
+    assert dialog.tabs.currentIndex() == 2
     dialog.hide()
     dialog.show()
     qapp.processEvents()
@@ -1414,8 +1414,8 @@ def test_meter_diff_note_can_stage_latest_value_from_journal_page(
     assert dialog.meter_update_button.isEnabled()
     dialog.meter_update_button.click()
     assert dialog.has_unsaved_changes()
-    assert dialog.tabs.tabText(1).startswith("検針データ (1)")
-    assert "●" in dialog.tabs.tabText(1)
+    assert dialog.tabs.tabText(2).startswith("検針データ (1)")
+    assert "●" in dialog.tabs.tabText(2)
     assert dialog.save_changes()
     updated_item = service.get_journal_meter_items(journal.journal_id)[0]
     assert '"value":"3.5"' in updated_item.value_json
