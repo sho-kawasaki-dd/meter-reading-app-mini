@@ -255,6 +255,8 @@ src/work_log_mini/core/__init__.py
 src/work_log_mini/core/content_hash.py
 src/work_log_mini/core/contracts.py
 src/work_log_mini/core/errors.py
+src/work_log_mini/core/jma_daily_parser.py
+src/work_log_mini/core/jma_station_url.py
 src/work_log_mini/core/journal_search.py
 src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/photos.py
@@ -389,6 +391,15 @@ tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
+tests/work_log_mini/fixtures/jma/README.md
+tests/work_log_mini/fixtures/jma/kyoto_2026-10.html
+tests/work_log_mini/fixtures/jma/kyoto_2026-11.html
+tests/work_log_mini/fixtures/jma/kyotanabe_2026-10.html
+tests/work_log_mini/fixtures/jma/kyotanabe_2026-11.html
+tests/work_log_mini/fixtures/jma/processed/kyoto_2026-11_missing-day-28.html
+tests/work_log_mini/fixtures/jma/processed/kyotanabe_2026-11_missing-day-28.html
+tests/work_log_mini/test_jma_daily_parser.py
+tests/work_log_mini/test_jma_station_url.py
 tests/work_log_mini/test_meter_settings.py
 tests/work_log_mini/test_meter_restore_switch.py
 tests/work_log_mini/test_journal_search.py
