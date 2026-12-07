@@ -85,6 +85,8 @@ class BackupDatabase:
     validate_candidate: Callable[[Path], None]
     # 第 1 引数は検査対象 DB の候補、第 2 引数は共通 DB の候補。担当者・系統の整合を検査する。
     validate_against_common: Callable[[Path, Path], None]
+    read_lineage_id: Callable[[Path], str | None] | None = None
+    assign_lineage_id: Callable[[Path, str], None] | None = None
 
     def __post_init__(self) -> None:
         if not all(
@@ -97,6 +99,12 @@ class BackupDatabase:
             )
         ):
             raise TypeError("バックアップ対象 DB の処理はすべて呼び出し可能である必要があります。")
+        if (self.read_lineage_id is None) != (self.assign_lineage_id is None):
+            raise TypeError("系統 ID の読取と付与は両方登録してください。")
+        if self.read_lineage_id is not None and not callable(self.read_lineage_id):
+            raise TypeError("系統 ID の読取処理が呼び出し可能ではありません。")
+        if self.assign_lineage_id is not None and not callable(self.assign_lineage_id):
+            raise TypeError("系統 ID の付与処理が呼び出し可能ではありません。")
 
 
 @dataclass(frozen=True, slots=True)

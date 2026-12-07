@@ -13,7 +13,7 @@ from contextlib import ExitStack, closing
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from PySide6.QtGui import QCloseEvent
@@ -40,7 +40,7 @@ from meter_reading_mini.db import migrations
 from meter_reading_mini.db.backup import copy_database
 from meter_reading_mini.db.connection import connect, connect_readonly, transaction
 from meter_reading_mini.db.migrations import SCHEMA_VERSION, create_schema, open_database
-from meter_reading_mini.runtime import MeterRuntimeDependencies
+from meter_reading_mini.runtime import MeterRuntimeDependencies, read_meter_series_id
 from meter_reading_mini.ui.display_settings import DisplaySettings
 from tests.meter_reading_mini.app_host_helpers import run_meter_host
 
@@ -874,6 +874,7 @@ def test_run_app_migrates_v8_with_automatic_bundle(
     assert result == app_module.STARTUP_SUCCESS, errors
     with closing(sqlite3.connect(paths.db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+    assert read_meter_series_id(paths.db_path) is not None
     assert len(list(paths.backup_root.glob("automatic-*.zip"))) == 1
     assert not paths.recovery_pending_path.exists()
 
@@ -1148,7 +1149,7 @@ def test_meter_selection_preserves_common_staff_and_migration_records_on_reopen(
         old_database_path.parent.mkdir()
         old_database_path.write_bytes(b"old database must not be inspected")
     else:
-        expected_metadata = []
+        expected_metadata = None
     original_common = paths.common_db_path.read_bytes()
 
     for _ in range(2):
@@ -1166,7 +1167,12 @@ def test_meter_selection_preserves_common_staff_and_migration_records_on_reopen(
     assert paths.common_db_path.read_bytes() == original_common
     with closing(connect_readonly(paths.db_path)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert conn.execute("SELECT * FROM meter_app_metadata").fetchall() == expected_metadata
+        metadata = conn.execute("SELECT * FROM meter_app_metadata").fetchall()
+        if expected_metadata is None:
+            assert len(metadata) == 1
+            assert str(UUID(metadata[0][1])) == metadata[0][1]
+        else:
+            assert metadata == expected_metadata
 
 
 def test_meter_creation_failure_keeps_only_valid_common_database_and_allows_retry(
@@ -1441,7 +1447,9 @@ runpy.run_module("building_manager_mini", run_name="__main__")
     assert paths.common_db_path.is_file()
     with closing(sqlite3.connect(paths.db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert connection.execute("SELECT * FROM meter_app_metadata").fetchall() == []
+        metadata = connection.execute("SELECT * FROM meter_app_metadata").fetchall()
+        assert len(metadata) == 1
+        assert str(UUID(metadata[0][1])) == metadata[0][1]
 
 
 def test_common_entry_point_recovers_interrupted_initial_migration_before_selection(

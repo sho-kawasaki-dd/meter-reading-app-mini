@@ -28,7 +28,15 @@ from building_manager_mini.paths import AppPaths
 type AutomaticBackupSkip = Callable[[Mapping[str, Path]], bool]
 type BusinessDateDependencies = Mapping[str, Callable[[], bool]]
 type BackupCreator = Callable[[Path, str, Callable[[], datetime]], None]
-type RestorePreparer = Callable[[Path, str, Callable[[], datetime]], BackupRestoreSession]
+type RestorePreparer = Callable[
+    [
+        Path,
+        str,
+        Callable[[], datetime],
+        tuple[str, Literal["same", "separate"], str] | None,
+    ],
+    BackupRestoreSession,
+]
 type LegacyRestorePreparer = Callable[
     [Path, LegacyRestorePlan, str, Callable[[], datetime]], LegacyRestoreSession
 ]
@@ -139,8 +147,13 @@ class BackupRestoreService:
     def create_user_backup(self, destination: Path) -> None:
         self._create_backup(destination, self._app_version, self._now)
 
-    def prepare_restore(self, source: Path) -> BackupRestoreSession:
-        return self._prepare_restore(source, uuid4().hex, self._now)
+    def prepare_restore(
+        self,
+        source: Path,
+        *,
+        lineage_choice: tuple[str, Literal["same", "separate"], str] | None = None,
+    ) -> BackupRestoreSession:
+        return self._prepare_restore(source, uuid4().hex, self._now, lineage_choice)
 
     def prepare_legacy_restore(self, source: Path, plan: LegacyRestorePlan) -> LegacyRestoreSession:
         if self._prepare_legacy_restore is None:

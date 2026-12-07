@@ -7,6 +7,7 @@ from datetime import datetime
 from importlib.metadata import entry_points
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 from building_manager_mini.core.application_contracts import (
     ApplicationRegistration,
@@ -68,13 +69,20 @@ def create_backup_restore_service(
         )
 
     def prepare_restore(
-        source: Path, operation_id: str, now: Callable[[], datetime]
+        source: Path,
+        operation_id: str,
+        now: Callable[[], datetime],
+        lineage_choice: tuple[str, Literal["same", "separate"], str] | None,
     ) -> BackupRestoreSession:
         prepared = prepare_restore_bundle(
             source,
             backup_databases,
             paths.data_dir,
             business_date_dependencies=business_date_dependencies,
+            lineage_choices=(
+                {lineage_choice[0]: lineage_choice[1]} if lineage_choice is not None else None
+            ),
+            expected_archive_sha256=(lineage_choice[2] if lineage_choice is not None else None),
         )
 
         def restore() -> BundleRestoreResult:

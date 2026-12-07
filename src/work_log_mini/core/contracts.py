@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import StrEnum
 from typing import Protocol
 
 from meter_reading_mini.public_api.contracts import (
@@ -174,6 +175,46 @@ class JournalMeterItemRecord:
     sources: tuple[JournalMeterSource, ...]
 
 
+class JournalMeterComparisonState(StrEnum):
+    MATCH = "一致"
+    CHANGED = "差分あり"
+    SOURCE_MISSING = "取得元で削除・無効化"
+    RETRIEVAL_FAILED = "取得失敗"
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterItemComparison:
+    item: JournalMeterItemRecord
+    state: JournalMeterComparisonState
+    latest_item: JournalMeterItemRecord | None
+    latest_value_json: str | None
+    latest_comparison_hash: str | None
+    detail: str | None
+    error: str | None
+    permission_revoked: bool
+    can_update: bool
+    confirmed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterItemReviewInput:
+    journal_meter_item_id: str
+    selection: str
+    comparison_state: str
+    reviewed_latest_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterItemReviewRecord:
+    review_number: int
+    selection: str
+    comparison_state: str
+    reviewed_latest_hash: str | None
+    staff_id: str
+    staff_name: str
+    reviewed_at: str
+
+
 @dataclass(frozen=True, slots=True)
 class JournalFieldRecord:
     field_id: str
@@ -334,6 +375,18 @@ class WorkLogPageService(Protocol):
 
     def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]: ...
 
+    def recompare_journal_meter_items(
+        self, journal_id: str
+    ) -> tuple[JournalMeterItemComparison, ...]: ...
+
+    def stage_latest_meter_item(
+        self, journal_id: str, comparison: JournalMeterItemComparison
+    ) -> tuple[JournalMeterItemRecord, JournalMeterItemReviewInput]: ...
+
+    def keep_journal_meter_item(
+        self, journal_id: str, comparison: JournalMeterItemComparison, staff_id: str
+    ) -> None: ...
+
     def merge_meter_import(
         self,
         journal_id: str,
@@ -429,6 +482,8 @@ class WorkLogPageService(Protocol):
         fields: list[JournalFieldInput],
         staff_id: str,
         meter_items: list[JournalMeterItemRecord] | None = None,
+        meter_reviews: tuple[JournalMeterItemReviewInput, ...]
+        | list[JournalMeterItemReviewInput] = (),
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

@@ -52,6 +52,8 @@ from work_log_mini.core.contracts import (
     ClientMeterSettings,
     ClientRecord,
     JournalFieldInput,
+    JournalMeterComparisonState,
+    JournalMeterItemReviewInput,
     JournalSearchQuery,
     MeterImportPreviewItem,
     StaffRecord,
@@ -671,6 +673,336 @@ def test_meter_snapshots_save_replace_and_remove_with_journal_versions(
     assert repository.list_journal_meter_items(journal.journal_id) == []
 
 
+def test_meter_recompare_keep_and_update_preserve_revision_rules(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, repository, _service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    journal = WorkLogService(_Common(), repository).create_journal(
+        CLIENT_ID, date(2026, 4, 1), "staff"
+    )
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: _Reader(),
+        meter_settings_repository=repository,
+    )
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    stored = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "0")])
+    journal = service.save_journal(journal.journal_id, [], "staff", stored)
+    latest_value = Decimal("1.25")
+
+    class ComparisonReader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            values = tuple(
+                MeterPublicValue(
+                    requested.target_type,
+                    requested.target_id,
+                    requested.value_kind,
+                    MeterPublicValueStatus.CONFIRMED,
+                    latest_value,
+                    "kWh",
+                    2,
+                    request.business_date,
+                    date(2026, 4, 2),
+                    used_measurement_definition_ids=(requested.target_id,),
+                )
+                for requested in request.items
+            )
+            return MeterPublicReadResponse(self.describe(), values, self.list_catalog())
+
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: ComparisonReader(),
+        meter_settings_repository=repository,
+    )
+    before = connection.execute(
+        "SELECT revision, content_hash, updated_at FROM journals WHERE journal_id = ?",
+        (journal.journal_id,),
+    ).fetchone()
+    changes = connection.total_changes
+    comparison = service.recompare_journal_meter_items(journal.journal_id)[0]
+    assert connection.total_changes == changes
+    assert comparison.state is JournalMeterComparisonState.CHANGED
+    assert comparison.latest_value_json and '"value":"1.25"' in comparison.latest_value_json
+    assert comparison.can_update
+
+    service.keep_journal_meter_item(journal.journal_id, comparison, "staff")
+    assert (
+        connection.execute(
+            "SELECT revision, content_hash, updated_at FROM journals WHERE journal_id = ?",
+            (journal.journal_id,),
+        ).fetchone()
+        == before
+    )
+    confirmed = service.recompare_journal_meter_items(journal.journal_id)[0]
+    assert confirmed.confirmed
+
+    latest_value = Decimal("2")
+    changed_again = service.recompare_journal_meter_items(journal.journal_id)[0]
+    assert changed_again.state is JournalMeterComparisonState.CHANGED
+    assert not changed_again.confirmed
+    latest_value = Decimal("1.25")
+    confirmed = service.recompare_journal_meter_items(journal.journal_id)[0]
+    assert confirmed.confirmed
+
+    latest, review = service.stage_latest_meter_item(journal.journal_id, confirmed)
+    updated = service.save_journal(journal.journal_id, [], "staff", [latest], [review])
+    assert updated.revision == journal.revision + 1
+    assert '"value":"1.25"' in service.get_journal_meter_items(journal.journal_id)[0].value_json
+    assert connection.execute(
+        "SELECT selection, comparison_state, reviewed_latest_hash "
+        "FROM journal_meter_item_reviews ORDER BY review_number"
+    ).fetchall() == [
+        ("kept", JournalMeterComparisonState.CHANGED.value, comparison.latest_comparison_hash),
+        ("updated", JournalMeterComparisonState.CHANGED.value, review.reviewed_latest_hash),
+    ]
+
+    latest_value = Decimal("2")
+
+    class DisabledDefinitionReader(ComparisonReader):
+        def list_catalog(self) -> MeterPublicCatalog:
+            catalog = super().list_catalog()
+            return replace(
+                catalog,
+                definitions=tuple(
+                    replace(definition, is_active=False)
+                    if definition.measurement_definition_id == DAILY_ID
+                    else definition
+                    for definition in catalog.definitions
+                ),
+            )
+
+    disabled_service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: DisabledDefinitionReader(),
+        meter_settings_repository=repository,
+    )
+    disabled = disabled_service.recompare_journal_meter_items(journal.journal_id)[0]
+    assert disabled.state is JournalMeterComparisonState.SOURCE_MISSING
+    assert disabled.latest_item is not None
+    assert disabled.can_update
+    latest, disabled_review = disabled_service.stage_latest_meter_item(journal.journal_id, disabled)
+    disabled_service.save_journal(journal.journal_id, [], "staff", [latest], [disabled_review])
+    assert (
+        '"value":"2"' in disabled_service.get_journal_meter_items(journal.journal_id)[0].value_json
+    )
+
+
+def test_meter_recompare_reports_other_series_and_revoked_permission(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, repository, _service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: _Reader(),
+        meter_settings_repository=repository,
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "0")])
+    service.save_journal(journal.journal_id, [], "staff", staged)
+    connection.execute(
+        "UPDATE journal_meter_items SET source_series_id = 'another-series' "
+        "WHERE journal_meter_item_id = ?",
+        (staged[0].journal_meter_item_id,),
+    )
+
+    class Reader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            pytest.fail("別系統の写しを現在の検針 DB へ問い合わせてはいけません。")
+
+    current = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: Reader(),
+        meter_settings_repository=repository,
+    )
+    comparison = current.recompare_journal_meter_items(journal.journal_id)[0]
+    assert comparison.state is JournalMeterComparisonState.SOURCE_MISSING
+    assert comparison.detail == "別系統"
+    assert comparison.latest_comparison_hash is None
+    current.keep_journal_meter_item(journal.journal_id, comparison, "staff")
+    assert current.recompare_journal_meter_items(journal.journal_id)[0].confirmed
+
+    connection.execute(
+        "UPDATE journal_meter_items SET source_series_id = ? WHERE journal_meter_item_id = ?",
+        (SERIES_ID, staged[0].journal_meter_item_id),
+    )
+    current.delete_client_meter_permission(CLIENT_ID, SERIES_ID, DAILY_ID)
+    latest_value = Decimal("2")
+
+    class RevokedPermissionReader(Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            values = tuple(
+                MeterPublicValue(
+                    requested.target_type,
+                    requested.target_id,
+                    requested.value_kind,
+                    MeterPublicValueStatus.CONFIRMED,
+                    latest_value,
+                    "kWh",
+                    2,
+                    request.business_date,
+                    date(2026, 4, 2),
+                    used_measurement_definition_ids=(requested.target_id,),
+                )
+                for requested in request.items
+            )
+            return MeterPublicReadResponse(self.describe(), values, self.list_catalog())
+
+    revoked = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: RevokedPermissionReader(),
+        meter_settings_repository=repository,
+    ).recompare_journal_meter_items(journal.journal_id)[0]
+    assert revoked.state is JournalMeterComparisonState.CHANGED
+    assert revoked.permission_revoked
+    assert not revoked.can_update
+
+
+def test_meter_recompare_returns_failure_state_for_unavailable_reader(meter_service) -> None:
+    _connection, repository, _service = meter_service
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: _Reader(),
+        meter_settings_repository=repository,
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    saved = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "0")])
+    service.save_journal(journal.journal_id, [], "staff", saved)
+
+    class FailedReader(_Reader):
+        def describe(self) -> MeterPublicApiDescription:
+            raise MeterPublicApiError(
+                MeterPublicApiErrorCode.DATABASE_NOT_FOUND, "検針 DB がありません。"
+            )
+
+    failed = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: FailedReader(),
+        meter_settings_repository=repository,
+    ).recompare_journal_meter_items(journal.journal_id)[0]
+    assert failed.state is JournalMeterComparisonState.RETRIEVAL_FAILED
+    assert failed.error and "検針 DB がありません" in failed.error
+
+
+def test_meter_recompare_keeps_formula_with_disabled_definition_but_marks_no_active_version(
+    meter_service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _connection, repository, _service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: _Reader(),
+        meter_settings_repository=repository,
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(FORMULA_ID, "formula", "period_total", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID, RAW_ID], [item])
+    formula_version = MeterPublicUsedFormulaVersion(
+        FORMULA_ID, date(2026, 1, 1), (DAILY_ID, WEEKLY_ID, RAW_ID)
+    )
+
+    def formula_value(*, active: bool) -> MeterPublicValue:
+        return MeterPublicValue(
+            MeterPublicTargetType.FORMULA,
+            FORMULA_ID,
+            MeterPublicValueKind.PERIOD_TOTAL,
+            (MeterPublicValueStatus.CONFIRMED if active else MeterPublicValueStatus.UNAVAILABLE),
+            Decimal("10") if active else None,
+            "kWh",
+            2,
+            date(2026, 4, 1),
+            date(2026, 4, 2),
+            missing_reasons=(
+                ()
+                if active
+                else (MeterPublicMissingReason(MeterPublicMissingReasonCode.UNMEASURED, 1),)
+            ),
+            information=(
+                (MeterPublicInformation(MeterPublicInformationCode.DISABLED_DEFINITION, 1),)
+                if active
+                else ()
+            ),
+            used_measurement_definition_ids=((DAILY_ID, WEEKLY_ID, RAW_ID) if active else ()),
+            used_formula_versions=(formula_version,) if active else (),
+        )
+
+    initial = MeterImportPreviewItem(
+        item,
+        MeterPublicApiDescription(SERIES_ID, 9),
+        "operational",
+        formula_value(active=True),
+        None,
+    )
+    staged = service.merge_meter_import(journal.journal_id, [], [initial])
+    service.save_journal(journal.journal_id, [], "staff", staged)
+
+    class FormulaReader(_Reader):
+        active = True
+
+        def list_catalog(self) -> MeterPublicCatalog:
+            catalog = super().list_catalog()
+            if self.active:
+                return catalog
+            return replace(
+                catalog,
+                formulas=(
+                    replace(
+                        catalog.formulas[0],
+                        versions=(replace(catalog.formulas[0].versions[0], is_active=False),),
+                    ),
+                ),
+            )
+
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            value = formula_value(active=self.active)
+            return MeterPublicReadResponse(self.describe(), (value,), self.list_catalog())
+
+    reader = FormulaReader()
+    comparing = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: reader,
+        meter_settings_repository=repository,
+    )
+    same = comparing.recompare_journal_meter_items(journal.journal_id)[0]
+    assert same.state is JournalMeterComparisonState.MATCH
+    assert same.detail and "無効化された測定定義" in same.detail
+
+    reader.active = False
+    unavailable = comparing.recompare_journal_meter_items(journal.journal_id)[0]
+    assert unavailable.state is JournalMeterComparisonState.SOURCE_MISSING
+    assert unavailable.latest_comparison_hash is None
+    assert unavailable.latest_item is None
+    assert not unavailable.can_update
+    comparing.keep_journal_meter_item(journal.journal_id, unavailable, "staff")
+    assert comparing.recompare_journal_meter_items(journal.journal_id)[0].confirmed
+    reader.active = True
+    restored = comparing.recompare_journal_meter_items(journal.journal_id)[0]
+    assert restored.state is JournalMeterComparisonState.MATCH
+    assert not restored.confirmed
+
+
 def test_meter_and_field_changes_share_revision_reason_and_hidden_items_affect_hash(
     meter_service, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -944,6 +1276,99 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
     page.close()
 
 
+def test_meter_diff_note_can_stage_latest_value_from_journal_page(
+    meter_service, monkeypatch: pytest.MonkeyPatch, qapp
+) -> None:
+    _connection, repository, _service = meter_service
+    monkeypatch.setattr(
+        "work_log_mini.core.service.utc_now", lambda: datetime(2026, 4, 2, tzinfo=UTC)
+    )
+    latest_value = Decimal("0")
+
+    class ComparisonReader(_Reader):
+        def read_values(self, request: MeterPublicReadRequest) -> MeterPublicReadResponse:
+            values = tuple(
+                MeterPublicValue(
+                    requested.target_type,
+                    requested.target_id,
+                    requested.value_kind,
+                    MeterPublicValueStatus.CONFIRMED,
+                    latest_value,
+                    "kWh",
+                    2,
+                    request.business_date,
+                    date(2026, 4, 2),
+                    used_measurement_definition_ids=(requested.target_id,),
+                )
+                for requested in request.items
+            )
+            return MeterPublicReadResponse(self.describe(), values, self.list_catalog())
+
+    service = WorkLogService(
+        _Common(),
+        repository,
+        meter_reader_factory=lambda _zone: ComparisonReader(),
+        meter_settings_repository=repository,
+    )
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(
+        WEEKLY_ID,
+        "definition",
+        "daily_usage",
+        0,
+        only_reading_days=True,
+    )
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [WEEKLY_ID], [item])
+    candidate = _import_candidate(item, "0")
+    assert candidate.value is not None
+    hidden = replace(
+        candidate,
+        value=replace(
+            candidate.value,
+            status=MeterPublicValueStatus.NOT_READING_DAY,
+            value=None,
+        ),
+    )
+    initial = service.merge_meter_import(journal.journal_id, [], [hidden])
+    service.save_journal(journal.journal_id, [], "staff", initial)
+
+    latest_value = Decimal("3.5")
+    page = WorkLogPage(service)
+    page.staff_combo.setCurrentIndex(0)
+    page.business_date_edit.setDate(QDate(2026, 4, 1))
+    page._open_selected_date()
+    assert page.meter_list.count() == 1
+    assert "差分あり" in page.meter_list.item(0).text()
+    assert '"value":"3.5"' not in page.meter_list.item(0).text()
+    assert "3.5 kWh" in page.meter_list.item(0).text()
+
+    page.show()
+    page.hide()
+    latest_value = Decimal("4.25")
+    page.show()
+    qapp.processEvents()
+    assert "4.25 kWh" in page.meter_list.item(0).text()
+    latest_value = Decimal("3.5")
+    page.meter_recompare_button.click()
+    qapp.processEvents()
+    assert "3.5 kWh" in page.meter_list.item(0).text()
+
+    page.meter_list.setCurrentRow(0)
+    assert page.meter_update_button.isEnabled()
+    page.meter_update_button.click()
+    assert page.has_unsaved_changes()
+    page.save_changes()
+    updated_item = service.get_journal_meter_items(journal.journal_id)[0]
+    assert '"value":"3.5"' in updated_item.value_json
+    assert (
+        repository.get_latest_journal_meter_item_review(
+            updated_item.journal_meter_item_id
+        ).selection
+        == "updated"
+    )
+    page.close()
+
+
 def test_meter_import_preview_disables_unavailable_items(meter_service, qapp) -> None:
     _connection, _repository, service = meter_service
     valid = _import_candidate(_item(DAILY_ID, "definition", "daily_usage", 0), "0")
@@ -992,7 +1417,7 @@ def test_meter_import_ui_is_read_only_for_inactive_client(
     page.close()
 
 
-@pytest.mark.parametrize("failure_point", ["item", "sources", "revision", "commit"])
+@pytest.mark.parametrize("failure_point", ["item", "sources", "review", "revision", "commit"])
 def test_meter_snapshot_save_rolls_back_all_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
 ) -> None:
@@ -1013,6 +1438,12 @@ def test_meter_snapshot_save_rolls_back_all_changes(
         item = _item(DAILY_ID, "definition", "daily_usage", 0)
         service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
         staged = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "1")])
+        review = JournalMeterItemReviewInput(
+            staged[0].journal_meter_item_id,
+            "updated",
+            JournalMeterComparisonState.CHANGED.value,
+            staged[0].comparison_hash,
+        )
         execute = repository._execute_write
         executemany = repository._executemany_write
         update = repository.update_journal
@@ -1021,6 +1452,10 @@ def test_meter_snapshot_save_rolls_back_all_changes(
             result = execute(query, values)
             if failure_point == "item" and query.startswith("INSERT INTO journal_meter_items "):
                 raise RuntimeError("写し保存の失敗")
+            if failure_point == "review" and query.startswith(
+                "INSERT INTO journal_meter_item_reviews "
+            ):
+                raise RuntimeError("確認記録の保存失敗")
             return result
 
         def fail_sources(query: str, values: list[tuple[object, ...]]) -> None:
@@ -1054,9 +1489,12 @@ def test_meter_snapshot_save_rolls_back_all_changes(
         monkeypatch.setattr(repository, "_executemany_write", fail_sources)
         monkeypatch.setattr(repository, "update_journal", fail_revision)
         with pytest.raises((RuntimeError, sqlite3.IntegrityError)):
-            service.save_journal(journal.journal_id, [], "staff", staged)
+            service.save_journal(journal.journal_id, [], "staff", staged, [review])
         assert connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM journal_meter_item_sources").fetchone() == (
+            0,
+        )
+        assert connection.execute("SELECT COUNT(*) FROM journal_meter_item_reviews").fetchone() == (
             0,
         )
         assert connection.execute("SELECT revision, content_hash FROM journals").fetchone() == (
@@ -1252,6 +1690,15 @@ def test_meter_item_editor_defaults_non_daily_reading_day_only_filter(qtbot) -> 
     assert not dialog.reading_days_checkbox.isChecked()
     assert not dialog.reading_days_checkbox.isEnabled()
     assert dialog.value_kind_combo.currentData() == "period_total"
+
+    raw_index = dialog.target_combo.findData(RAW_ID)
+    dialog.target_combo.setCurrentIndex(raw_index)
+    labels = {
+        dialog.value_kind_combo.itemData(index): dialog.value_kind_combo.itemText(index)
+        for index in range(dialog.value_kind_combo.count())
+    }
+    assert labels["period_max"] == "月初〜対象業務日の最大値"
+    assert labels["period_min"] == "月初〜対象業務日の最小値"
 
 
 def test_formula_schema_check_rejects_definition_only_value_kind(meter_service) -> None:

@@ -387,6 +387,7 @@ tests/work_log_mini/test_connection.py
 tests/work_log_mini/test_errors.py
 tests/work_log_mini/test_integrity.py
 tests/work_log_mini/test_meter_settings.py
+tests/work_log_mini/test_meter_restore_switch.py
 tests/work_log_mini/test_journal_search.py
 tests/work_log_mini/test_journal_search_repository.py
 tests/work_log_mini/test_journal_search_service.py

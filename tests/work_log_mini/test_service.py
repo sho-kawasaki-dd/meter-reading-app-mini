@@ -16,6 +16,7 @@ from work_log_mini.core.contracts import (
     JournalFieldRecord,
     JournalListRecord,
     JournalMeterItemRecord,
+    JournalMeterItemReviewRecord,
     JournalRecord,
     JournalSearchIncidentRecord,
     JournalSearchSourceText,
@@ -69,6 +70,33 @@ class Journals:
         self, journal_id: str, items: list[JournalMeterItemRecord]
     ) -> None:
         del journal_id, items
+
+    def get_latest_journal_meter_item_review(
+        self, journal_meter_item_id: str
+    ) -> JournalMeterItemReviewRecord | None:
+        del journal_meter_item_id
+        return None
+
+    def create_journal_meter_item_review(
+        self,
+        journal_meter_item_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_latest_hash: str | None,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        del (
+            journal_meter_item_id,
+            selection,
+            comparison_state,
+            reviewed_latest_hash,
+            staff_id,
+            staff_name,
+            reviewed_at,
+        )
 
     def list_journals(self, client_id: str) -> list[JournalListRecord]:
         return (

@@ -6,9 +6,11 @@ import json
 import sqlite3
 import zipfile
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -18,6 +20,7 @@ from building_manager_mini.core.application_contracts import BackupDatabase
 from building_manager_mini.core.backup_bundle import (
     MANIFEST_NAME,
     BackupBundleError,
+    BundleLineageChoiceRequired,
     BundleManifest,
     inspect_bundle_archive,
 )
@@ -38,7 +41,15 @@ from building_manager_mini.startup import (
     register_backup_databases,
     register_recovery_databases,
     validate_application_migration_rollback,
+    validate_recovery_databases,
     validate_registered_database_state,
+)
+from meter_reading_mini.db.migrations import open_database as open_meter_database
+from meter_reading_mini.runtime import (
+    meter_backup_databases,
+    meter_recovery_databases,
+    read_meter_series_id,
+    validate_meter_backup_against_common,
 )
 from work_log_mini.core.content_hash import calculate_content_hash, calculate_meter_comparison_hash
 from work_log_mini.db import migrations as work_log_migrations
@@ -152,6 +163,93 @@ def _dump_database(path: Path) -> list[str]:
 def _copy_database(source: sqlite3.Connection, destination: Path) -> None:
     with closing(sqlite3.connect(destination, autocommit=True)) as output:
         source.backup(output)
+
+
+@pytest.mark.parametrize(("choice", "same_series"), [("same", True), ("separate", False)])
+def test_uuidless_bundle_requires_lineage_confirmation_and_restores_selected_series(
+    tmp_path: Path, choice: str, same_series: bool
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    ensure_dirs(paths)
+    create_database(paths.common_db_path)
+    with closing(
+        open_meter_database(paths.db_path, paths.backup_dir, backup_timestamp=lambda: "test")
+    ):
+        pass
+    current_series_id = read_meter_series_id(paths.db_path)
+    assert current_series_id is not None
+
+    source_path = tmp_path / "source-meter.db"
+    with closing(
+        open_meter_database(source_path, paths.backup_dir, backup_timestamp=lambda: "test")
+    ):
+        pass
+    with closing(sqlite3.connect(source_path, autocommit=True)) as connection:
+        connection.execute("DELETE FROM meter_app_metadata")
+
+    source_meter_database = replace(
+        meter_backup_databases(paths.data_dir)["meter-reading"], path=source_path
+    )
+    source_databases = register_backup_databases(paths, {"meter-reading": source_meter_database})
+    archive_path = tmp_path / "uuidless.zip"
+    _create_bundle(archive_path, source_databases)
+    databases = register_backup_databases(paths, meter_backup_databases(paths.data_dir))
+
+    with pytest.raises(BundleLineageChoiceRequired) as required:
+        _prepare(archive_path, databases, paths.data_dir)
+    assert required.value.database_id == "meter-reading"
+    assert required.value.current_lineage_id == current_series_id
+    archive_contents = archive_path.read_bytes()
+    archive_path.write_bytes(archive_contents + b"changed")
+    with pytest.raises(BackupBundleError, match="確認後に復元元 ZIP が変更"):
+        _prepare(
+            archive_path,
+            databases,
+            paths.data_dir,
+            lineage_choices={"meter-reading": choice},
+            expected_archive_sha256=required.value.archive_sha256,
+        )
+    archive_path.write_bytes(archive_contents)
+
+    recovery_databases = register_recovery_databases(
+        paths, meter_recovery_databases(paths.data_dir)
+    )
+
+    def validate_set() -> None:
+        validate_recovery_databases(recovery_databases)
+        validate_meter_backup_against_common(paths.db_path, paths.common_db_path)
+
+    prepared = _prepare(
+        archive_path,
+        databases,
+        paths.data_dir,
+        lineage_choices={"meter-reading": choice},
+    )
+    assigned_series_id = dict(prepared.preview.lineage_assignments)["meter-reading"]
+    assert (assigned_series_id == current_series_id) is same_series
+    before_current_db = paths.db_path.read_bytes()
+    result = apply_prepared_bundle_restore(
+        prepared,
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id=uuid4().hex,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        business_date_dependencies={"meter-reading": lambda: False},
+        skip_automatic_backup=lambda _snapshots: False,
+        copy_database=_copy_database,
+        validate_set=validate_set,
+    )
+
+    assert read_meter_series_id(paths.db_path) == assigned_series_id
+    assert before_current_db != paths.db_path.read_bytes()
+    assert result.automatic_backup_path is not None
+    assert result.automatic_backup_path.is_file()
+    assert not paths.recovery_pending_path.exists()
 
 
 def _insert_work_log_client_reference(

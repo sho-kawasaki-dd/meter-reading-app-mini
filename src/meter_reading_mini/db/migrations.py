@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from importlib.resources import files
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from meter_reading_mini.core.contract_models import SIGNED_DECIMAL_STRING_PATTERN
 from meter_reading_mini.core.errors import (
@@ -900,6 +900,7 @@ def create_schema(
     *,
     version: int = SCHEMA_VERSION,
     specs: dict[int, SchemaSpec] = SCHEMA_SPECS,
+    source_series_id: str | None = None,
 ) -> None:
     if schema_sql is None:
         schema_sql = (
@@ -910,6 +911,11 @@ def create_schema(
         reasons = inspect_schema(conn, version, specs)
         if reasons:
             raise UnsupportedSchemaError("新規スキーマの検査に失敗しました: " + "、".join(reasons))
+        if source_series_id is not None:
+            conn.execute(
+                "INSERT INTO meter_app_metadata (singleton, source_series_id) VALUES (1, ?)",
+                (_validate_uuid(source_series_id, label="系統 UUID"),),
+            )
         _set_user_version(conn, version)
 
 
@@ -965,7 +971,12 @@ def open_database(
 
         conn = connect(path)
         if not existed_before_connect:
-            create_schema(conn, version=schema_version, specs=specs)
+            create_schema(
+                conn,
+                version=schema_version,
+                specs=specs,
+                source_series_id=str(uuid4()) if schema_version == SCHEMA_VERSION else None,
+            )
             return conn
 
         current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])

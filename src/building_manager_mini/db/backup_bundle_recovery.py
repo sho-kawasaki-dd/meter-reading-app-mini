@@ -99,6 +99,7 @@ def create_verified_automatic_backup(
                 data_root,
                 business_date_dependencies=dependencies,
                 disk_usage=disk_usage,
+                allow_missing_lineage=True,
             )
         else:
             prepared_restore = prepare_restore_bundle(
@@ -106,6 +107,7 @@ def create_verified_automatic_backup(
                 snapshot_databases,
                 data_root,
                 business_date_dependencies=dependencies,
+                allow_missing_lineage=True,
             )
         with prepared_restore:
             if (
