@@ -1607,17 +1607,13 @@ def test_incident_tab_actions_use_modal_editor(qtbot, monkeypatch) -> None:
     assert service.incidents == []
 
 
-def test_meter_items_needing_review_have_a_warning_badge(qtbot) -> None:
+def test_meter_items_needing_review_have_a_warning_badge(qtbot, monkeypatch) -> None:
     service = Service()
-    dialog = JournalEditorDialog(
-        service,
-        service.journal,
-        client_name="建物",
-        client_is_active=True,
-        staff=service.list_staff(),
-        selected_staff_id="staff",
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: pytest.fail("保存済み項目の表示で未保存確認が出ています。"),
     )
-    qtbot.addWidget(dialog)
     item = JournalMeterItemRecord(
         "meter-item",
         "client-item",
@@ -1639,7 +1635,16 @@ def test_meter_items_needing_review_have_a_warning_badge(qtbot) -> None:
         (),
     )
     confirmed_item = replace(item, journal_meter_item_id="confirmed-item", label="確認済み")
-    dialog._meter_items = [item, confirmed_item]
+    service.meter_items = [item, confirmed_item]
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
     dialog._meter_comparisons = {
         item.journal_meter_item_id: JournalMeterItemComparison(
             item=item,
@@ -1675,6 +1680,8 @@ def test_meter_items_needing_review_have_a_warning_badge(qtbot) -> None:
     assert attention_row.foreground().color() == QColor("#5c3c00")
     assert attention_row.font().bold()
     assert not confirmed_row.text().startswith("⚠ 要確認")
+    assert not dialog.has_unsaved_changes()
+    assert dialog.close()
 
 
 def test_long_incident_save_keeps_confirmation_prompt_in_editor(qtbot, monkeypatch) -> None:
