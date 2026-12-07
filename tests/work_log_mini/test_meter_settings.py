@@ -1425,6 +1425,23 @@ def test_meter_diff_note_can_stage_latest_value_from_journal_page(
         ).selection
         == "updated"
     )
+    latest_value = Decimal("4")
+    dialog.meter_recompare_button.click()
+    qapp.processEvents()
+    dialog.meter_list.setCurrentRow(0)
+    assert dialog.meter_keep_button.isEnabled()
+    dialog.staff_combo.setCurrentIndex(-1)
+    assert not dialog.staff_reason_label.isHidden()
+    assert not dialog.meter_keep_button.isEnabled()
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData("staff"))
+    assert dialog.meter_keep_button.isEnabled()
+    dialog.meter_keep_button.click()
+    kept_item = service.get_journal_meter_items(journal.journal_id)[0]
+    assert (
+        repository.get_latest_journal_meter_item_review(kept_item.journal_meter_item_id).selection
+        == "kept"
+    )
+    assert "!" not in dialog.tabs.tabText(2)
     dialog.close()
     page.close()
 
