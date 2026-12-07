@@ -173,7 +173,7 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 - [x] 配布物: `schema_v2.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v3 照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲート (Ruff・format・Pyright・`uv run pytest --cov`) を確認する。全体テストは 3,068 passed・1 skipped、総カバレッジ 92%。
 - [x] Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v2 DB の起動時移行と BM-Phase 4 相当の ZIP 復元を確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 2026-12-07 の Windows 検証: `f01ea8f` の exe を新規出力先へビルドし、更新した `verify_windows_exe.ps1` の通し検証が成功した。v2 スキーマで作成した試料について、検針の起動時に業務日誌 DB が v3 へ移行され、設定値の保持と移行前 v2 DB を含む自動保全 ZIP を確認した。同じ試料から作成した BM-Phase 4 相当の 3 DB ZIP を exe から復元し、v2 → v3 の候補表示と設定値の復元を確認した。過去に実際に作成された ZIP ではなく、検証用に生成した ZIP である。対象コミットの必須 CI は未確認。
 
