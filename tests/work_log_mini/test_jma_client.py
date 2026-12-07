@@ -159,6 +159,64 @@ def test_cancelled_fetch_does_not_start_a_request() -> None:
     assert attempts == 0
 
 
+def test_cancel_interrupts_wait_for_another_request() -> None:
+    gate = JmaRequestGate()
+    cancel_event = threading.Event()
+    started = threading.Event()
+    finished = threading.Event()
+    errors: list[Exception] = []
+
+    def opener(_request: Request, _timeout: float) -> FakeResponse:
+        raise AssertionError("取消された要求を送ってはいけません。")
+
+    def fetch() -> None:
+        started.set()
+        try:
+            _client(opener, gate=gate).fetch_daily_page(KYOTO, 2026, 11, cancel_event=cancel_event)
+        except JmaFetchError as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    gate.lock.acquire()
+    worker = threading.Thread(target=fetch)
+    worker.start()
+    try:
+        assert started.wait(timeout=2)
+        assert not finished.wait(timeout=0.15)
+        cancel_event.set()
+        assert finished.wait(timeout=2)
+        assert len(errors) == 1 and "取り消しました" in str(errors[0])
+    finally:
+        gate.lock.release()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+
+
+def test_cancel_interrupts_interval_and_retry_waits() -> None:
+    class CancelOnWait(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            del timeout
+            self.set()
+            return True
+
+    gate = JmaRequestGate()
+    gate.wait_for_start(lambda: 0.0, lambda _delay: None)
+    with pytest.raises(JmaFetchError, match="取り消しました"):
+        gate.wait_for_start(lambda: 0.0, lambda _delay: None, CancelOnWait())
+
+    calls = 0
+
+    def opener(_request: Request, _timeout: float) -> FakeResponse:
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("timeout")
+
+    with pytest.raises(JmaFetchError, match="取り消しました"):
+        _client(opener).fetch_daily_page(KYOTO, 2026, 11, cancel_event=CancelOnWait())
+    assert calls == 1
+
+
 @pytest.mark.parametrize(
     ("url", "status"),
     [

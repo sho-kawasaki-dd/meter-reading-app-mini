@@ -33,6 +33,8 @@ from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
+    JournalWeatherFetchAttempt,
+    JournalWeatherFetchedItem,
     JournalWeatherItemRecord,
     WeatherStationRecord,
 )
@@ -150,6 +152,68 @@ class SQLiteJournalRepository:
                 "observed_date = NULL, retrieved_at = NULL, comparison_hash = NULL",
                 (journal_id, item_id.value, value_json),
             )
+
+    def set_fetched_weather_item(
+        self, journal_id: str, item: JournalWeatherFetchedItem, value_json: str, digest: str
+    ) -> None:
+        reference = item.station.reference
+        self._execute_write(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+            "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
+            "VALUES (?, ?, 'fetched', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(journal_id, item_id) DO UPDATE SET source = excluded.source, "
+            "value_json = excluded.value_json, station_id = excluded.station_id, "
+            "station_kind = excluded.station_kind, prec_no = excluded.prec_no, "
+            "block_no = excluded.block_no, jma_station_name = excluded.jma_station_name, "
+            "observed_date = excluded.observed_date, retrieved_at = excluded.retrieved_at, "
+            "comparison_hash = excluded.comparison_hash",
+            (
+                journal_id,
+                item.item_id.value,
+                value_json,
+                item.station.station_id,
+                reference.station_kind.value,
+                reference.prec_no,
+                reference.block_no,
+                item.station.jma_station_name,
+                item.business_date.isoformat(),
+                item.retrieved_at,
+                digest,
+            ),
+        )
+
+    def list_weather_fetch_attempts(self, journal_id: str) -> list[JournalWeatherFetchAttempt]:
+        return [
+            JournalWeatherFetchAttempt(*(self._weather_text(value) for value in row))
+            for row in self._weather_read(
+                "SELECT station_role, result, reason_code, attempted_at "
+                "FROM journal_weather_fetch_attempts WHERE journal_id = ? ORDER BY station_role",
+                (journal_id,),
+            )
+        ]
+
+    def set_weather_fetch_attempt(
+        self, journal_id: str, attempt: JournalWeatherFetchAttempt
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO journal_weather_fetch_attempts VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(journal_id, station_role) DO UPDATE SET result = excluded.result, "
+            "reason_code = excluded.reason_code, attempted_at = excluded.attempted_at",
+            (
+                journal_id,
+                attempt.station_role,
+                attempt.result,
+                attempt.reason_code,
+                attempt.attempted_at,
+            ),
+        )
+
+    def clear_weather_fetch_attempt(self, journal_id: str, role: str) -> None:
+        self._execute_write(
+            "DELETE FROM journal_weather_fetch_attempts WHERE journal_id = ? AND station_role = ?",
+            (journal_id, role),
+        )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         rows = self._connection.execute(

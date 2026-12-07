@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import date, datetime
 from threading import Event
 from typing import Protocol
 
-from work_log_mini.core.jma_daily_parser import JmaDailyPage, WeatherField
+from work_log_mini.core.jma_daily_parser import JmaDailyPage, JmaWeatherValue, WeatherField
 from work_log_mini.core.jma_station_url import JmaStationReference
 
 
@@ -53,6 +54,61 @@ class ClientWeatherStationAssignment:
     client_id: str
     summary_station_id: str | None
     measurement_station_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherFetchTarget:
+    station: WeatherStationRecord
+    fields: tuple[WeatherField, ...]
+    previous_items: tuple[JournalWeatherItemRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherFetchPlan:
+    journal_id: str
+    business_date: date
+    available_at: datetime
+    settings_generation: int
+    targets: tuple[JournalWeatherFetchTarget, ...]
+    allow_replacement: bool
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherFetchResult:
+    target: JournalWeatherFetchTarget
+    page: JmaDailyPage | None
+    error: str | None
+    reason_code: str | None
+    attempted_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherFetchedItem:
+    item_id: WeatherField
+    value: JmaWeatherValue
+    station: WeatherStationRecord
+    business_date: date
+    retrieved_at: str
+    previous_item: JournalWeatherItemRecord | None
+    allow_replacement: bool
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherFetchAttempt:
+    station_role: str
+    result: str
+    reason_code: str
+    attempted_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherContext:
+    available_at: datetime
+    available: bool
+    available_in_ms: int
+    summary_station: WeatherStationRecord | None
+    measurement_station: WeatherStationRecord | None
+    attempts: tuple[JournalWeatherFetchAttempt, ...]
 
 
 class WeatherPageFetcher(Protocol):

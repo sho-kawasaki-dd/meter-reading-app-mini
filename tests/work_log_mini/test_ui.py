@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from io import BytesIO
 from threading import Event
 
@@ -48,7 +48,13 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.photos import process_photo
-from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
+from work_log_mini.core.weather_contracts import (
+    JournalWeatherContext,
+    JournalWeatherFetchedItem,
+    JournalWeatherFetchPlan,
+    JournalWeatherFetchResult,
+    JournalWeatherItemRecord,
+)
 from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
@@ -98,6 +104,27 @@ class Service:
     def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         del journal_id
         return list(self.weather_items.values())
+
+    def get_journal_weather_context(self, journal_id: str) -> JournalWeatherContext:
+        del journal_id
+        return JournalWeatherContext(
+            datetime(2026, 4, 2, tzinfo=UTC), False, 60_000, None, None, ()
+        )
+
+    def prepare_journal_weather_fetch(
+        self, journal_id: str, fields: tuple[WeatherField, ...] | None = None
+    ) -> JournalWeatherFetchPlan:
+        raise NotImplementedError
+
+    def fetch_journal_weather(
+        self, plan: JournalWeatherFetchPlan, *, cancel_event: Event | None = None
+    ) -> tuple[JournalWeatherFetchResult, ...]:
+        raise NotImplementedError
+
+    def stage_journal_weather(
+        self, plan: JournalWeatherFetchPlan, results: tuple[JournalWeatherFetchResult, ...]
+    ) -> tuple[JournalWeatherFetchedItem, ...]:
+        raise NotImplementedError
 
     def get_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id
@@ -438,9 +465,11 @@ class Service:
         meter_reviews: tuple[JournalMeterItemReviewInput, ...]
         | list[JournalMeterItemReviewInput] = (),
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
+        fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
+        assert not fetched_weather
         del meter_reviews
         if meter_items is not None:
             self.meter_items = list(meter_items)
@@ -766,10 +795,14 @@ def test_journal_editor_dialog_requires_staff_and_closes_with_save_discard_or_ca
         ("close", QMessageBox.StandardButton.Save, True, True),
         ("close", QMessageBox.StandardButton.Discard, True, False),
         ("close", QMessageBox.StandardButton.Cancel, False, False),
+        ("escape", QMessageBox.StandardButton.Save, True, True),
+        ("escape", QMessageBox.StandardButton.Discard, True, False),
+        ("escape", QMessageBox.StandardButton.Cancel, False, False),
     ],
 )
+@pytest.mark.parametrize("change_kind", ["field", "weather"])
 def test_journal_editor_close_choices_work_for_reject_and_window_close(
-    qtbot, monkeypatch, close_method, answer, should_close, should_save
+    qtbot, monkeypatch, close_method, answer, should_close, should_save, change_kind
 ) -> None:
     service = Service()
     dialog = JournalEditorDialog(
@@ -783,7 +816,10 @@ def test_journal_editor_close_choices_work_for_reject_and_window_close(
     qtbot.addWidget(dialog)
     editor = dialog._value_edits["field"]
     assert isinstance(editor, QPlainTextEdit)
-    editor.setPlainText("閉じる選択")
+    if change_kind == "field":
+        editor.setPlainText("閉じる選択")
+    else:
+        dialog.weather_edits[WeatherField.WEATHER_DAY].setText("晴")
     monkeypatch.setattr(
         QMessageBox,
         "question",
@@ -791,15 +827,28 @@ def test_journal_editor_close_choices_work_for_reject_and_window_close(
     )
     dialog.show()
 
-    getattr(dialog, close_method)()
+    if close_method == "escape":
+        qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    else:
+        getattr(dialog, close_method)()
 
     assert dialog.isVisible() == (not should_close)
     assert service.journal.revision == (2 if should_save else 1)
     if should_save:
-        assert service.journal.fields[0].value == "閉じる選択"
+        if change_kind == "field":
+            assert service.journal.fields[0].value == "閉じる選択"
+        else:
+            assert service.weather_items[WeatherField.WEATHER_DAY].source == "manual"
     elif not should_close:
         assert dialog.has_unsaved_changes()
-        assert editor.toPlainText() == "閉じる選択"
+        if change_kind == "field":
+            assert editor.toPlainText() == "閉じる選択"
+        else:
+            assert dialog.weather_edits[WeatherField.WEATHER_DAY].text() == "晴"
+        monkeypatch.setattr(
+            QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Discard
+        )
+        dialog.close()
 
 
 def test_journal_editor_dialog_keeps_open_and_inputs_when_close_save_fails(

@@ -675,6 +675,47 @@ def test_meter_snapshots_save_replace_and_remove_with_journal_versions(
     assert repository.list_journal_meter_items(journal.journal_id) == []
 
 
+def test_meter_and_weather_save_prioritizes_meter_revision_reason(meter_service) -> None:
+    connection, _repository, service = meter_service
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    item = _item(DAILY_ID, "definition", "daily_usage", 0)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID], [item])
+    meter_items = service.merge_meter_import(journal.journal_id, [], [_import_candidate(item, "0")])
+
+    saved = service.save_journal(
+        journal.journal_id,
+        [],
+        "staff",
+        meter_items,
+        weather_inputs={WeatherField.WEATHER_DAY: "晴"},
+    )
+    assert saved.revision == journal.revision + 1
+    assert connection.execute(
+        "SELECT reason FROM journal_revisions WHERE journal_id = ? AND revision = ?",
+        (journal.journal_id, saved.revision),
+    ).fetchone() == ("meter_imported",)
+    unchanged = service.save_journal(
+        journal.journal_id,
+        [],
+        "staff",
+        meter_items,
+        weather_inputs={WeatherField.WEATHER_DAY: "晴"},
+    )
+    assert unchanged.revision == saved.revision
+    changed = service.save_journal(
+        journal.journal_id,
+        [],
+        "staff",
+        meter_items,
+        weather_inputs={WeatherField.WEATHER_DAY: "雨"},
+    )
+    assert changed.revision == saved.revision + 1
+    assert connection.execute(
+        "SELECT reason FROM journal_revisions WHERE journal_id = ? AND revision = ?",
+        (journal.journal_id, changed.revision),
+    ).fetchone() == ("weather_updated",)
+
+
 def test_meter_recompare_keep_and_update_preserve_revision_rules(
     meter_service, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -18,7 +18,11 @@ def serialize_manual_weather_value(field: object, text: object) -> str:
         raise WorkLogError("天気の項目または入力値が不正です。")
     value = text.strip()
     if field in _SUMMARY_FIELDS:
-        if not value or len(value) > 100 or any(unicodedata.category(c) == "Cc" for c in text):
+        if (
+            not value
+            or len(value) > 100
+            or any(unicodedata.category(c) in {"Cc", "Zl", "Zp"} for c in text)
+        ):
             raise WorkLogError("天気概況は制御文字を含まない 100 文字以内で入力してください。")
     else:
         if _DECIMAL.fullmatch(value) is None:

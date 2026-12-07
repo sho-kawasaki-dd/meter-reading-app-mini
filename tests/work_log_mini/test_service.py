@@ -27,7 +27,11 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.service import WorkLogService
-from work_log_mini.core.weather_contracts import JournalWeatherItemRecord
+from work_log_mini.core.weather_contracts import (
+    JournalWeatherFetchAttempt,
+    JournalWeatherFetchedItem,
+    JournalWeatherItemRecord,
+)
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import validate_database
 from work_log_mini.db.migrations import create_database
@@ -82,6 +86,22 @@ class Journals:
         self, journal_id: str, item_id: WeatherField, value_json: str | None
     ) -> None:
         del journal_id, item_id, value_json
+
+    def set_fetched_weather_item(
+        self, journal_id: str, item: JournalWeatherFetchedItem, value_json: str, digest: str
+    ) -> None:
+        raise NotImplementedError
+
+    def list_weather_fetch_attempts(self, journal_id: str) -> list[JournalWeatherFetchAttempt]:
+        raise NotImplementedError
+
+    def set_weather_fetch_attempt(
+        self, journal_id: str, attempt: JournalWeatherFetchAttempt
+    ) -> None:
+        raise NotImplementedError
+
+    def clear_weather_fetch_attempt(self, journal_id: str, role: str) -> None:
+        raise NotImplementedError
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id
