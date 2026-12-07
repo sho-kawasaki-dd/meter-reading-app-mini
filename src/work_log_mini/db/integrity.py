@@ -5,6 +5,7 @@ import io
 import json
 import re
 import sqlite3
+import uuid
 import warnings
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -20,7 +21,15 @@ from work_log_mini.core.content_hash import (
     build_journal_content,
     calculate_content_hash,
     calculate_meter_comparison_hash,
+    calculate_weather_comparison_hash,
     is_content_hash,
+)
+from work_log_mini.core.jma_daily_parser import (
+    JmaWeatherValue,
+    WeatherField,
+    WeatherQuality,
+    WeatherValueStatus,
+    normalize_weather_value,
 )
 from work_log_mini.core.meter_values import validate_meter_value
 from work_log_mini.db.connection import connect_readonly
@@ -32,6 +41,17 @@ _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _PHOTO_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _UTC_FORMAT = "%Y-%m-%d %H:%M:%S"
 _METER_HASH = re.compile(r"[0-9a-f]{64}\Z")
+_WEATHER_HASH = re.compile(r"[0-9a-f]{64}\Z")
+_WEATHER_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_WEATHER_REASON = re.compile(r"[a-z][a-z0-9_-]*\Z")
+_WEATHER_NUMERIC_FIELDS = frozenset(
+    {
+        WeatherField.TEMPERATURE_MAX,
+        WeatherField.TEMPERATURE_MIN,
+        WeatherField.HUMIDITY_AVERAGE,
+        WeatherField.HUMIDITY_MINIMUM,
+    }
+)
 _METER_DECIMAL_KEYS = frozenset(
     {
         "decimal",
@@ -152,6 +172,87 @@ def _parse_canonical_meter_value(value_json: object, item_id: str) -> dict[str, 
         raise ValueError(f"検針値 JSON を正規化できません: {item_id}") from error
     if normalized != value_json:
         raise ValueError(f"検針値 JSON が正規化形式ではありません: {item_id}")
+    return value
+
+
+def _parse_canonical_weather_value(
+    value_json: object, item_id: str, source: str
+) -> dict[str, _JsonValue]:
+    if not isinstance(value_json, str):
+        raise ValueError(f"天気値 JSON が文字列ではありません: {item_id}")
+    try:
+        value: _JsonValue = json.loads(value_json, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"天気値 JSON の形式が不正です: {item_id}") from error
+    if (
+        not _is_json_object(value)
+        or set(value) != {"status", "value", "quality", "raw"}
+        or not isinstance(value["status"], str)
+        or not isinstance(value["raw"], str)
+    ):
+        raise ValueError(f"天気値 JSON の項目が不正です: {item_id}")
+
+    try:
+        field = WeatherField(item_id)
+        status = WeatherValueStatus(value["status"])
+    except ValueError as error:
+        raise ValueError(f"天気値 JSON の識別子または status が不正です: {item_id}") from error
+    quality_value = value["quality"]
+    try:
+        quality = None if quality_value is None else WeatherQuality(quality_value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"天気値 JSON の quality が不正です: {item_id}") from error
+    field_value = value["value"]
+    raw = value["raw"]
+
+    if status is WeatherValueStatus.VALUE:
+        if not isinstance(field_value, str) or not field_value:
+            raise ValueError(f"天気値 JSON の value が不正です: {item_id}")
+        if field in _WEATHER_NUMERIC_FIELDS:
+            if _DECIMAL.fullmatch(field_value) is None:
+                raise ValueError(
+                    f"天気値 JSON の Decimal が plain decimal ではありません: {item_id}"
+                )
+            if field_value.startswith("-") and field_value[1:].replace(".", "").strip("0") == "":
+                raise ValueError(f"天気値 JSON の Decimal に負のゼロがあります: {item_id}")
+        elif not field_value.strip() or any(ord(char) < 32 for char in field_value):
+            raise ValueError(f"天気値 JSON の天気概況が不正です: {item_id}")
+    elif field_value is not None:
+        raise ValueError(f"天気値 JSON の status と value が一致しません: {item_id}")
+
+    if status is WeatherValueStatus.SYMBOL_ONLY:
+        if quality is None or raw.strip() not in {"×", "///", "#", "--"}:
+            raise ValueError(f"天気値 JSON の品質記号が不正です: {item_id}")
+    elif (
+        status
+        in {
+            WeatherValueStatus.BLANK,
+            WeatherValueStatus.NOT_OBSERVED,
+            WeatherValueStatus.UNRECOGNIZED,
+        }
+        and quality is not None
+    ):
+        raise ValueError(f"天気値 JSON の status と quality が一致しません: {item_id}")
+
+    if source == "manual":
+        if status is not WeatherValueStatus.VALUE or quality is not None:
+            raise ValueError(f"手入力天気 JSON の出所が不正です: {item_id}")
+    elif status is WeatherValueStatus.NOT_OBSERVED and raw:
+        raise ValueError(f"未観測天気 JSON の raw が不正です: {item_id}")
+    elif source == "fetched" and status is not WeatherValueStatus.NOT_OBSERVED:
+        parsed: JmaWeatherValue = normalize_weather_value(raw, field)
+        if (parsed.status, parsed.value, parsed.quality) != (status, field_value, quality):
+            raise ValueError(f"天気値 JSON の再正規化結果が一致しません: {item_id}")
+
+    normalized = json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if normalized != value_json:
+        raise ValueError(f"天気値 JSON が正規化形式ではありません: {item_id}")
     return value
 
 
@@ -292,6 +393,156 @@ def _validate_meter_tables(connection: sqlite3.Connection) -> None:
             raise ValueError(f"検針データの確認記録番号が連続していません: {item_id}")
 
 
+def _validate_weather_tables(connection: sqlite3.Connection) -> None:
+    settings = connection.execute(
+        "SELECT singleton, available_time FROM weather_settings"
+    ).fetchall()
+    if (
+        len(settings) != 1
+        or settings[0][0] != 1
+        or not isinstance(settings[0][1], str)
+        or _WEATHER_TIME.fullmatch(settings[0][1]) is None
+    ):
+        raise ValueError("天気の設定 singleton または取得可能時刻が不正です。")
+
+    stations: dict[str, tuple[str, str, str]] = {}
+    for row in connection.execute(
+        "SELECT station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
+        "observes_weather_day, observes_weather_night, observes_temperature_max, "
+        "observes_temperature_min, observes_humidity_average, observes_humidity_minimum, "
+        "confirmed_at, is_active, created_at FROM weather_stations"
+    ):
+        station_id = row[0]
+        try:
+            if not isinstance(station_id, str) or str(uuid.UUID(station_id)) != station_id:
+                raise ValueError
+        except ValueError as error:
+            raise ValueError("観測地点 ID が UUID ではありません。") from error
+        if (
+            row[1] not in {"s1", "a1"}
+            or not isinstance(row[2], str)
+            or re.fullmatch(r"[0-9]{2}", row[2]) is None
+            or not isinstance(row[3], str)
+            or re.fullmatch(r"[0-9]{4,5}", row[3]) is None
+            or not isinstance(row[4], str)
+            or not row[4].strip()
+            or not isinstance(row[5], str)
+            or not row[5].strip()
+            or any(type(flag) is not int or flag not in (0, 1) for flag in row[6:12])
+            or (row[1] == "a1" and (row[6] != 0 or row[7] != 0))
+            or type(row[13]) is not int
+            or row[13] not in (0, 1)
+        ):
+            raise ValueError(f"観測地点の登録内容が不正です: {station_id}")
+        _parse_utc(row[12], "観測地点の確認日時")
+        _parse_utc(row[14], "観測地点の作成日時")
+        stations[station_id] = (str(row[1]), str(row[2]), str(row[3]))
+
+    for row in connection.execute(
+        "SELECT client_id, summary_station_id, measurement_station_id, updated_at "
+        "FROM client_weather_stations"
+    ):
+        _parse_utc(row[3], "クライアント天気地点の更新日時")
+        if row[1] is not None:
+            station = stations.get(str(row[1]))
+            if station is None or station[0] != "s1":
+                raise ValueError(f"天気概況の地点割当が不正です: {row[0]}")
+        if row[2] is not None and str(row[2]) not in stations:
+            raise ValueError(f"気温・湿度の地点割当が不正です: {row[0]}")
+
+    journals = {
+        str(row[0]): str(row[1])
+        for row in connection.execute("SELECT journal_id, business_date FROM journals")
+    }
+    item_keys: set[tuple[str, str]] = set()
+    for row in connection.execute(
+        "SELECT journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+        "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash "
+        "FROM journal_weather_items"
+    ):
+        journal_id, item_id, source = str(row[0]), str(row[1]), str(row[2])
+        if journal_id not in journals or item_id not in {item.value for item in WeatherField}:
+            raise ValueError(f"日誌の天気項目識別子が不正です: {journal_id}/{item_id}")
+        if source not in {"fetched", "manual"}:
+            raise ValueError(f"日誌の天気項目の出所が不正です: {journal_id}/{item_id}")
+        value = _parse_canonical_weather_value(row[3], item_id, source)
+        item_keys.add((journal_id, item_id))
+
+        if source == "manual":
+            if any(value is not None for value in row[4:]):
+                raise ValueError(f"手入力天気に取得情報があります: {journal_id}/{item_id}")
+            continue
+
+        station_id = str(row[4])
+        station = stations.get(station_id)
+        identity = (row[5], row[6], row[7])
+        is_summary = item_id in {
+            WeatherField.WEATHER_DAY.value,
+            WeatherField.WEATHER_NIGHT.value,
+        }
+        if (
+            station is None
+            or identity != station
+            or not isinstance(row[8], str)
+            or not row[8].strip()
+            or row[9] != journals[journal_id]
+            or (is_summary and row[5] != "s1")
+            or not isinstance(row[11], str)
+            or _WEATHER_HASH.fullmatch(row[11]) is None
+        ):
+            raise ValueError(f"取得天気の地点写しまたは対象日が不正です: {journal_id}/{item_id}")
+        _parse_utc(row[10], "天気の取得日時")
+        if (
+            calculate_weather_comparison_hash(str(row[5]), str(row[6]), str(row[7]), item_id, value)
+            != row[11]
+        ):
+            raise ValueError(f"天気の比較用ハッシュが一致しません: {journal_id}/{item_id}")
+
+    review_numbers: dict[tuple[str, str], list[int]] = {}
+    for row in connection.execute(
+        "SELECT journal_id, item_id, review_number, selection, comparison_state, "
+        "reviewed_snapshot_hash, reviewed_latest_hash, staff_id, staff_name, reviewed_at "
+        "FROM journal_weather_item_reviews"
+    ):
+        key = (str(row[0]), str(row[1]))
+        if (
+            key not in item_keys
+            or type(row[2]) is not int
+            or row[2] < 1
+            or row[3] not in {"kept", "updated"}
+            or row[4] not in {"match", "changed"}
+            or (row[3] == "updated" and row[4] != "changed")
+            or not isinstance(row[5], str)
+            or _WEATHER_HASH.fullmatch(row[5]) is None
+            or not isinstance(row[6], str)
+            or _WEATHER_HASH.fullmatch(row[6]) is None
+            or not isinstance(row[7], str)
+            or not row[7]
+            or not isinstance(row[8], str)
+            or not row[8].strip()
+        ):
+            raise ValueError(f"天気の確認記録が不正です: {key[0]}/{key[1]}")
+        _parse_utc(row[9], "天気の確認日時")
+        review_numbers.setdefault(key, []).append(row[2])
+    for key, numbers in review_numbers.items():
+        if sorted(numbers) != list(range(1, len(numbers) + 1)):
+            raise ValueError(f"天気の確認記録番号が連続していません: {key[0]}/{key[1]}")
+
+    for row in connection.execute(
+        "SELECT journal_id, station_role, result, reason_code, attempted_at "
+        "FROM journal_weather_fetch_attempts"
+    ):
+        if (
+            row[0] not in journals
+            or row[1] not in {"summary", "measurement"}
+            or row[2] not in {"pending_unpublished", "failed"}
+            or not isinstance(row[3], str)
+            or _WEATHER_REASON.fullmatch(row[3]) is None
+        ):
+            raise ValueError(f"天気の取得試行結果が不正です: {row[0]}/{row[1]}")
+        _parse_utc(row[4], "天気の取得試行日時")
+
+
 def _validate_photos(connection: sqlite3.Connection) -> None:
     incident_id: str | None = None
     expected_order = 0
@@ -411,6 +662,8 @@ def _validate_rows(connection: sqlite3.Connection, version: int) -> None:
     _validate_photos(connection)
     if version >= 2:
         _validate_meter_tables(connection)
+    if version >= 3:
+        _validate_weather_tables(connection)
 
 
 def validate_database_version(path: Path, version: int) -> None:
@@ -541,6 +794,8 @@ def validate_against_common(
                 "SELECT client_id FROM client_meter_permissions",
                 "SELECT client_id FROM client_meter_items",
             )
+        if work_log_version >= 3:
+            client_queries += ("SELECT client_id FROM client_weather_stations",)
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))
@@ -562,6 +817,8 @@ def validate_against_common(
         )
         if work_log_version >= 2:
             staff_queries += ("SELECT staff_id FROM journal_meter_item_reviews",)
+        if work_log_version >= 3:
+            staff_queries += ("SELECT staff_id FROM journal_weather_item_reviews",)
         referenced_staff: set[str] = set()
         for query in staff_queries:
             referenced_staff.update(_used_ids(connection, query))

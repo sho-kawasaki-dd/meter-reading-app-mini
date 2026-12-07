@@ -8,8 +8,8 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 2
-SUPPORTED_LEGACY_VERSIONS = frozenset({1})
+SCHEMA_VERSION = 3
+SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2})
 
 
 class WorkLogSchemaError(ValueError):
@@ -32,6 +32,8 @@ def _statements(sql: str) -> list[str]:
 def _schema_sql(version: int = SCHEMA_VERSION) -> str:
     if version == 1:
         filename = "schema_v1.sql"
+    elif version == 2:
+        filename = "schema_v2.sql"
     elif version == SCHEMA_VERSION:
         filename = "schema.sql"
     else:
@@ -59,7 +61,7 @@ def _expected_schema(version: int) -> list[tuple[str, str, str, str]]:
         connection.close()
 
 
-SCHEMA_SPECS = {version: _expected_schema(version) for version in (1, SCHEMA_VERSION)}
+SCHEMA_SPECS = {version: _expected_schema(version) for version in (1, 2, SCHEMA_VERSION)}
 SCHEMA_SPEC = SCHEMA_SPECS[SCHEMA_VERSION]
 
 
@@ -93,8 +95,8 @@ def validate_schema(connection: sqlite3.Connection) -> None:
     validate_schema_version(connection, version)
 
 
-def _create_table_statement(table_name: str) -> str:
-    for statement in _statements(_schema_sql()):
+def _create_table_statement(table_name: str, version: int = SCHEMA_VERSION) -> str:
+    for statement in _statements(_schema_sql(version)):
         match = re.match(r"CREATE TABLE ([a-z_]+) \(", statement)
         if match is not None and match.group(1) == table_name:
             return statement
@@ -103,7 +105,7 @@ def _create_table_statement(table_name: str) -> str:
 
 def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE journal_revisions RENAME TO journal_revisions_v1")
-    connection.execute(_create_table_statement("journal_revisions"))
+    connection.execute(_create_table_statement("journal_revisions", 2))
     columns = (
         "journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
         "content_hash, content_hash_version, reason"
@@ -114,10 +116,30 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE journal_revisions_v1")
 
     existing_objects = {item[1] for item in SCHEMA_SPECS[1]}
+    for statement in _statements(_schema_sql(2)):
+        match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
+        if match is not None and match.group(1) not in existing_objects:
+            connection.execute(statement)
+
+
+def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE journal_revisions RENAME TO journal_revisions_v2")
+    connection.execute(_create_table_statement("journal_revisions"))
+    columns = (
+        "journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
+        "content_hash, content_hash_version, reason"
+    )
+    connection.execute(
+        f"INSERT INTO journal_revisions ({columns}) SELECT {columns} FROM journal_revisions_v2"
+    )
+    connection.execute("DROP TABLE journal_revisions_v2")
+
+    existing_objects = {item[1] for item in SCHEMA_SPECS[2]}
     for statement in _statements(_schema_sql()):
         match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
         if match is not None and match.group(1) not in existing_objects:
             connection.execute(statement)
+    connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
 
 
 def migrate_database(path: Path) -> None:
@@ -141,6 +163,11 @@ def migrate_database(path: Path) -> None:
             validate_schema_version(connection, version)
             if version == 1:
                 _migrate_v1_to_v2(connection)
+                connection.execute("PRAGMA user_version = 2")
+                validate_schema_version(connection, 2)
+                version = 2
+            if version == 2:
+                _migrate_v2_to_v3(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             validate_schema(connection)
             connection.execute("COMMIT")
@@ -164,6 +191,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         for statement in _statements(_schema_sql()):
             connection.execute(statement)
         connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
         validate_schema(connection)
         connection.execute("COMMIT")
     except BaseException:

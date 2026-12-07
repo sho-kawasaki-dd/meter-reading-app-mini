@@ -297,6 +297,11 @@ def _parse_value(raw: str, field: WeatherField) -> JmaWeatherValue:
     return JmaWeatherValue(WeatherValueStatus.VALUE, text, quality, raw)
 
 
+def normalize_weather_value(raw: str, field: WeatherField) -> JmaWeatherValue:
+    """気象庁の生値を項目別の正規化結果へ変換する。"""
+    return _parse_value(raw, field)
+
+
 def parse_jma_daily_page(
     html: str | bytes,
     *,

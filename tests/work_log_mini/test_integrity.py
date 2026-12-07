@@ -18,6 +18,7 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from work_log_mini.core.content_hash import (
     calculate_content_hash,
     calculate_meter_comparison_hash,
+    calculate_weather_comparison_hash,
 )
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
@@ -521,6 +522,335 @@ def test_cross_database_validation_hashes_fields_and_incident_snapshots(
         )
 
     validate_against_common(work_log_path, common_path)
+
+
+def _insert_weather_station(
+    connection: sqlite3.Connection,
+    *,
+    station_id: str = "00000000-0000-4000-8000-000000000003",
+    kind: str = "s1",
+) -> str:
+    connection.execute(
+        "INSERT INTO weather_stations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            station_id,
+            kind,
+            "61",
+            "47772",
+            "京都",
+            "京都",
+            int(kind == "s1"),
+            int(kind == "s1"),
+            1,
+            1,
+            1,
+            1,
+            "2026-04-01 00:00:00",
+            1,
+            "2026-04-01 00:00:00",
+        ),
+    )
+    return station_id
+
+
+def _weather_value_json(
+    *,
+    status: str = "value",
+    value: str | None = "晴",
+    quality: str | None = None,
+    raw: str = "晴",
+) -> str:
+    return json.dumps(
+        {"status": status, "value": value, "quality": quality, "raw": raw},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _insert_fetched_weather(
+    connection: sqlite3.Connection,
+    *,
+    item_id: str = "weather_day",
+    station_id: str = "00000000-0000-4000-8000-000000000003",
+    kind: str = "s1",
+    prec_no: str = "61",
+    block_no: str = "47772",
+    value_json: str | None = None,
+    comparison_hash: str | None = None,
+) -> None:
+    normalized = json.loads(value_json or _weather_value_json())
+    digest = comparison_hash or calculate_weather_comparison_hash(
+        kind, prec_no, block_no, item_id, normalized
+    )
+    connection.execute(
+        "INSERT INTO journal_weather_items VALUES (?, ?, 'fetched', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "journal-1",
+            item_id,
+            value_json or _weather_value_json(),
+            station_id,
+            kind,
+            prec_no,
+            block_no,
+            "京都",
+            JOURNAL_DATE,
+            "2026-04-02 00:00:00",
+            digest,
+        ),
+    )
+
+
+def test_v3_weather_rows_pass_single_and_cross_database_validation(tmp_path: Path) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        station_id = _insert_weather_station(connection)
+        connection.execute(
+            "INSERT INTO client_weather_stations VALUES (?, ?, ?, ?)",
+            (CLIENT_ID, station_id, station_id, "2026-04-01 00:00:00"),
+        )
+        _insert_fetched_weather(connection)
+        manual_value = _weather_value_json(value="5", raw="手入力表記")
+        connection.execute(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json) VALUES (?, ?, 'manual', ?)",
+            ("journal-1", "temperature_max", manual_value),
+        )
+        connection.execute(
+            "INSERT INTO journal_weather_item_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-1",
+                "weather_day",
+                1,
+                "kept",
+                "changed",
+                "a" * 64,
+                "b" * 64,
+                STAFF_ID,
+                "担当者",
+                "2026-04-02 00:00:00",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_weather_fetch_attempts VALUES (?, ?, ?, ?, ?)",
+            ("journal-1", "measurement", "failed", "network_error", "2026-04-02 00:00:00"),
+        )
+
+    validate_database(work_log_path)
+    validate_against_common(work_log_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("value_json", "message"),
+    [
+        (_weather_value_json(status="unknown"), "status"),
+        (
+            _weather_value_json(status="symbol_only", value=None, quality="unknown", raw="晴"),
+            "quality",
+        ),
+        (
+            _weather_value_json(status="not_observed", value=None, quality=None, raw="unexpected"),
+            "未観測天気 JSON の raw",
+        ),
+        (_weather_value_json(value="1e2", raw="100"), "plain decimal"),
+        ('{ "quality":null,"raw":"晴","status":"value","value":"晴" }', "正規化形式"),
+    ],
+)
+def test_v3_weather_validation_rejects_noncanonical_values(
+    tmp_path: Path, value_json: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_weather_station(connection)
+        _insert_fetched_weather(
+            connection,
+            item_id="temperature_max" if "1e2" in value_json else "weather_day",
+            value_json=value_json,
+        )
+
+    with pytest.raises(ValueError, match=message):
+        validate_database(path)
+
+
+def test_v3_weather_validation_rejects_bad_hash_station_and_a1_summary(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_weather_station(connection)
+        _insert_fetched_weather(connection, comparison_hash="0" * 64)
+    with pytest.raises(ValueError, match="比較用ハッシュ"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM journal_weather_items")
+        connection.execute(
+            "UPDATE weather_stations SET prec_no = '62' WHERE station_id = ?",
+            ("00000000-0000-4000-8000-000000000003",),
+        )
+        _insert_fetched_weather(connection)
+    with pytest.raises(ValueError, match="地点写し"):
+        validate_database(path)
+
+    path = tmp_path / "amedas.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        station_id = _insert_weather_station(
+            connection,
+            station_id="00000000-0000-4000-8000-000000000004",
+            kind="a1",
+        )
+        _insert_fetched_weather(
+            connection,
+            station_id=station_id,
+            kind="a1",
+            item_id="weather_day",
+        )
+    with pytest.raises(ValueError, match="地点写し"):
+        validate_database(path)
+
+
+def test_v3_weather_validation_requires_settings_and_summary_station_kind(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM weather_settings")
+    with pytest.raises(ValueError, match="singleton"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+        station_id = _insert_weather_station(
+            connection,
+            station_id="00000000-0000-4000-8000-000000000004",
+            kind="a1",
+        )
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO client_weather_stations VALUES (?, ?, NULL, ?)",
+            (CLIENT_ID, station_id, "2026-04-01 00:00:00"),
+        )
+    with pytest.raises(ValueError, match="天気概況の地点割当"):
+        validate_database(path)
+
+
+def test_v3_weather_validation_rejects_bad_source_columns_and_settings(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json) VALUES (?, ?, 'fetched', ?)",
+            ("journal-1", "weather_day", _weather_value_json()),
+        )
+    with pytest.raises(ValueError, match="地点写し"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM journal_weather_items")
+        station_id = _insert_weather_station(connection)
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json, station_id) "
+            "VALUES (?, ?, 'manual', ?, ?)",
+            ("journal-1", "weather_day", _weather_value_json(), station_id),
+        )
+    with pytest.raises(ValueError, match="手入力天気"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM journal_weather_items")
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("UPDATE weather_settings SET available_time = '24:00'")
+    with pytest.raises(ValueError, match="singleton"):
+        validate_database(path)
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [("unexpected", "network_error"), ("failed", "Invalid Reason")],
+)
+def test_v3_weather_validation_rejects_invalid_fetch_attempt_values(
+    tmp_path: Path, result: str, reason: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "INSERT INTO journal_weather_fetch_attempts VALUES (?, ?, ?, ?, ?)",
+            ("journal-1", "measurement", result, reason, "2026-04-02 00:00:00"),
+        )
+
+    with pytest.raises(ValueError, match="取得試行結果"):
+        validate_database(path)
+
+
+def test_weather_station_observation_flags_may_change_after_snapshot(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_weather_station(connection)
+        _insert_fetched_weather(
+            connection,
+            item_id="temperature_max",
+            value_json=_weather_value_json(value="5", raw="5"),
+        )
+        connection.execute("UPDATE weather_stations SET observes_temperature_max = 0")
+
+    validate_database(path)
+
+
+def test_cross_database_validation_checks_weather_client_and_review_staff(
+    tmp_path: Path,
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        station_id = _insert_weather_station(connection)
+        connection.execute(
+            "INSERT INTO client_weather_stations VALUES (?, ?, NULL, ?)",
+            ("missing-client", station_id, "2026-04-01 00:00:00"),
+        )
+    with pytest.raises(ValueError, match="存在しないクライアント"):
+        validate_against_common(work_log_path, common_path)
+
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("DELETE FROM client_weather_stations")
+        _insert_fetched_weather(connection)
+        connection.execute(
+            "INSERT INTO journal_weather_item_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-1",
+                "weather_day",
+                1,
+                "kept",
+                "changed",
+                "a" * 64,
+                "b" * 64,
+                "missing-staff",
+                "担当者",
+                "2026-04-02 00:00:00",
+            ),
+        )
+    with pytest.raises(ValueError, match="存在しない担当者"):
+        validate_against_common(work_log_path, common_path)
 
 
 def test_integrity_helpers_validate_canonical_values() -> None:

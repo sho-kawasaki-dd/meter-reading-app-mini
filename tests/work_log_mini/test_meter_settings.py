@@ -68,7 +68,7 @@ from work_log_mini.core.meter_values import (
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect, transaction
 from work_log_mini.db.integrity import validate_database
-from work_log_mini.db.migrations import create_database
+from work_log_mini.db.migrations import SCHEMA_VERSION, create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog, _MeterImportDialog
 from work_log_mini.ui.meter_settings_dialog import (
@@ -270,7 +270,7 @@ def test_meter_settings_save_catalog_rules_and_report_formula_warnings(meter_ser
     assert "未許可の構成項目" in warning_by_item[formula_item.item_id]
     assert "無効化された構成項目" in warning_by_item[formula_item.item_id]
     assert settings.permission_warnings == ()
-    assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+    assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
 def test_meter_settings_reject_daily_reading_day_filter_and_invalid_formula_kind(

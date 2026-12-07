@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from PySide6.QtWidgets import QApplication, QWidget
 
+from building_manager_mini.core.backup_bundle import inspect_bundle_archive
 from building_manager_mini.core.settings_contracts import Client, CommonSettingsError, Staff
 from building_manager_mini.db.migrations import (
     _schema_ddl,
@@ -29,8 +31,11 @@ from building_manager_mini.settings import load_ui_settings
 from building_manager_mini.settings_context import open_settings_service
 from building_manager_mini.startup import (
     StartupDatabaseError,
+    StartupDatabaseState,
+    migrate_registered_application_database,
     register_backup_databases,
     register_recovery_databases,
+    validate_application_migration_rollback,
     validate_registered_database_state,
 )
 from meter_reading_mini.public_api.contracts import (
@@ -308,7 +313,12 @@ def test_work_log_v1_and_v2_readonly_validation_and_common_checks(
                 connection.execute(statement)
             connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
     else:
-        create_database(paths.work_log_db_path)
+        paths.work_log_db_path.parent.mkdir(parents=True, exist_ok=True)
+        schema = files("work_log_mini.db").joinpath("schema_v2.sql").read_text(encoding="utf-8")
+        with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+            for statement in _work_log_statements(schema):
+                connection.execute(statement)
+            connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
 
     content_hash = calculate_content_hash(
         {"business_date": "2026-04-01", "fields": [], "incidents": []}
@@ -383,6 +393,107 @@ def test_work_log_records_block_timezone_changes(tmp_path: Path) -> None:
         pytest.raises(CommonSettingsError, match="変更できません"),
     ):
         service.save_timezone("America/New_York")
+
+
+def test_registered_v2_migration_uses_startup_backup_and_validation_flow(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_common(paths)
+    paths.work_log_db_path.parent.mkdir(parents=True, exist_ok=True)
+    schema = files("work_log_mini.db").joinpath("schema_v2.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+        for statement in _work_log_statements(schema):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+
+    registration = register_application()
+    migrations = registration.database_migrations
+    recovery = register_recovery_databases(
+        paths, registration.recovery_databases(paths.data_dir), migrations
+    )
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+
+    def validate_set() -> None:
+        validate_registered_database_state(paths, (registration,), recovery, backups, migrations)
+
+    assert (
+        validate_registered_database_state(paths, (registration,), recovery, backups, migrations)
+        is StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+    )
+    assert migrate_registered_application_database(
+        paths,
+        "work-log",
+        migrations["work-log"],
+        recovery,
+        backups,
+        app_version="0.3.0",
+        validate_set=validate_set,
+        validate_rollback_set=lambda: None,
+    )
+    validate_set()
+
+    with closing(connect(paths.work_log_db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert connection.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "06:00")
+    automatic_bundles = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_bundles) == 1
+    manifest = inspect_bundle_archive(automatic_bundles[0])
+    assert {item.database_id: item.schema_version for item in manifest.databases} == {
+        "common": 2,
+        "work-log": 2,
+    }
+
+
+def test_interrupted_registered_v2_migration_restores_v2_database(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths.from_root(tmp_path / "data")
+    _create_common(paths)
+    paths.work_log_db_path.parent.mkdir(parents=True, exist_ok=True)
+    schema = files("work_log_mini.db").joinpath("schema_v2.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
+        for statement in _work_log_statements(schema):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+
+    registration = register_application()
+    original_migration = registration.database_migrations["work-log"]
+
+    def migrate_then_interrupt(path: Path) -> None:
+        original_migration.migrate(path)
+        raise RuntimeError("移行後に中断")
+
+    migration = replace(original_migration, migrate=migrate_then_interrupt)
+    migrations = {"work-log": migration}
+    recovery = register_recovery_databases(
+        paths, registration.recovery_databases(paths.data_dir), migrations
+    )
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+
+    def validate_set() -> None:
+        validate_registered_database_state(paths, (registration,), recovery, backups, migrations)
+
+    with pytest.raises(StartupDatabaseError, match="移行前の DB 状態へ戻しました"):
+        migrate_registered_application_database(
+            paths,
+            "work-log",
+            migration,
+            recovery,
+            backups,
+            app_version="0.3.0",
+            validate_set=validate_set,
+            validate_rollback_set=lambda: validate_application_migration_rollback(
+                paths, recovery, backups, migrations
+            ),
+        )
+
+    with closing(connect(paths.work_log_db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        migration.validate_schema_version(paths.work_log_db_path, 2)
+    assert not paths.recovery_pending_path.exists()
 
 
 def test_work_log_database_without_common_database_is_recovery_only(tmp_path: Path) -> None:
