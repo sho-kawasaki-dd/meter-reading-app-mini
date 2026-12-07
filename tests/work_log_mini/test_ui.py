@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QDate, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -1846,7 +1846,7 @@ def test_incident_dialog_imports_dropped_photos_within_limit(qtbot, tmp_path) ->
 
     directory_only = _file_mime_data(tmp_path)
     enter = QDragEnterEvent(
-        QPoint(10, 10),
+        QPointF(10, 10),
         Qt.DropAction.CopyAction,
         directory_only,
         Qt.MouseButton.LeftButton,
@@ -1857,7 +1857,7 @@ def test_incident_dialog_imports_dropped_photos_within_limit(qtbot, tmp_path) ->
 
     mime_data = _file_mime_data(first, second)
     enter = QDragEnterEvent(
-        QPoint(10, 10),
+        QPointF(10, 10),
         Qt.DropAction.CopyAction,
         mime_data,
         Qt.MouseButton.LeftButton,
