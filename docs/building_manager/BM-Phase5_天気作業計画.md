@@ -1,6 +1,6 @@
 # BM-Phase 5 天気 作業計画
 
-- 作成日: 2026-12-07 ／ 状態: 計画 (未着手)。
+- 作成日: 2026-12-07 ／ 状態: 作業中。
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D16・D19・D25・4.1 (観測地点)・4.2 (版数)・5.2 (差分注記)・5.3 (天気) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 3](implemented/BM-Phase3_業務日誌基本作業計画.md) の完了 (済)、[業務日誌 編集ダイアログ化](../work_log/implemented/業務日誌編集ダイアログ化計画.md) の完了 (`main` へのマージと必須 CI 成功)。BM-Phase 4 との並行は可能だが、BM-Phase 4 は完了済みのため、その差分注記・確認記録・内容ハッシュ・登録アプリ DB 版上げ移行の方式を前提とする。
 - 関連: [BM-Phase 0](implemented/BM-Phase0_文書整理・技術検証計画.md) 4.5・5.2 (気象庁ページの取得・解析の試作)、[BM-Phase 4](implemented/BM-Phase4_検針データ取込作業計画.md) (差分注記の方式)、[BM-Phase 6](業務日誌アプリ要件定義.md#8-フェーズ計画) (出典・品質記号の出力、出力直前の再比較)
@@ -132,7 +132,7 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
-| ① | `feature/bm-phase5-jma-parser` | 依存追加・URL 読取・日別値ページの解析・HTTP 取得部・外部通信の境界テスト | 未着手 |
+| ① | `feature/bm-phase5-jma-parser` | 依存追加・URL 読取・日別値ページの解析・HTTP 取得部・外部通信の境界テスト | 作業中 |
 | ② | `feature/bm-phase5-weather-db-v3` | 業務日誌 DB v3 (スキーマ・移行・版別検査・候補検査)・配布物 | 未着手 |
 | ③ | `feature/bm-phase5-weather-stations` | 観測地点マスタ・クライアント割当・取得可能時刻の Service と設定画面 | 未着手 |
 | ④ | `feature/bm-phase5-weather-fetch-save` | 天気タブ・自動取得・手入力・保存・版上げ・内容ハッシュ・試行結果・検索 | 未着手 |
@@ -144,8 +144,8 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 #### A. 依存と仕様の再確認
 
-- [ ] `uv add beautifulsoup4` で依存を追加し、`uv lock` の差分を確認する。`beautifulsoup4` と推移依存を [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブ・[bundle-files.txt](../../packaging/bundle-files.txt) に加え、配布物検査を更新する。
-- [ ] 気象庁の値欄の記号・天気概況・アメダスの観測要素の説明を再確認し、1.2 節の品質記号の対応と差異があれば利用者に確認して更新する (2026-12-07 に値欄の記号を確認済み)。
+- [x] `uv add beautifulsoup4` で依存を追加し、`uv lock` の差分を確認する。`beautifulsoup4` と推移依存を [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象に加え、配布物検査を更新する。Pure Python モジュールは PyInstaller の PYZ に収録されるため、`bundle-files.txt` の実ファイル項目は増やさず、監査対象モジュール検査に追加する。
+- [x] 気象庁の [値欄の記号](https://www.data.jma.go.jp/stats/mdrr/man/remark.html)・[天気概況](https://www.data.jma.go.jp/stats/mdrr/man/gaikyo.html)・[アメダスの観測要素](https://www.jma.go.jp/jma/kishou/know/amedas/kaisetsu.html) の説明を 2026-12-07 に再確認した。1.2 節の品質記号との仕様差はなかった。
 
 #### B. URL 読取と解析
 

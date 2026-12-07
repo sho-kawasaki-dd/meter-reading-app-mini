@@ -58,14 +58,16 @@ def test_project_source_manifest_matches_locked_package_versions() -> None:
     audit, sandbox_validation, entries = sources.read_sources()
     assert audit == "pending"
     assert sandbox_validation == "pending"
-    assert len(entries) == 47
+    assert len(entries) == 49
     assert {entry.component for entry in entries} >= {
         "Qt-qtbase",
         "Qt-qtcharts",
         "PySide6-shiboken6",
         "CPython",
+        "beautifulsoup4",
         "pydantic-core",
         "pyinstaller",
+        "soupsieve",
     }
 
 
