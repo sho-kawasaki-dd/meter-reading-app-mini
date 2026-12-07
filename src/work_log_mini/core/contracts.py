@@ -20,7 +20,9 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchedItem,
     JournalWeatherFetchPlan,
     JournalWeatherFetchResult,
+    JournalWeatherItemComparison,
     JournalWeatherItemRecord,
+    JournalWeatherItemReviewInput,
 )
 
 
@@ -386,12 +388,35 @@ class WorkLogPageService(Protocol):
     def get_journal_weather_context(self, journal_id: str) -> JournalWeatherContext: ...
 
     def prepare_journal_weather_fetch(
-        self, journal_id: str, fields: tuple[WeatherField, ...] | None = None
+        self,
+        journal_id: str,
+        fields: tuple[WeatherField, ...] | None = None,
+        *,
+        include_manual_references: bool = False,
     ) -> JournalWeatherFetchPlan: ...
 
     def fetch_journal_weather(
-        self, plan: JournalWeatherFetchPlan, *, cancel_event: Event | None = None
+        self,
+        plan: JournalWeatherFetchPlan,
+        *,
+        cancel_event: Event | None = None,
+        force_refresh: bool = True,
     ) -> tuple[JournalWeatherFetchResult, ...]: ...
+
+    def prepare_journal_weather_comparison(self, journal_id: str) -> JournalWeatherFetchPlan: ...
+
+    def complete_journal_weather_comparison(
+        self,
+        plan: JournalWeatherFetchPlan,
+        results: tuple[JournalWeatherFetchResult, ...],
+    ) -> tuple[JournalWeatherItemComparison, ...]: ...
+
+    def keep_journal_weather_item(
+        self,
+        journal_id: str,
+        comparison: JournalWeatherItemComparison,
+        staff_id: str,
+    ) -> None: ...
 
     def stage_journal_weather(
         self, plan: JournalWeatherFetchPlan, results: tuple[JournalWeatherFetchResult, ...]
@@ -514,6 +539,7 @@ class WorkLogPageService(Protocol):
         | list[JournalMeterItemReviewInput] = (),
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
+        weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

@@ -36,6 +36,7 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchAttempt,
     JournalWeatherFetchedItem,
     JournalWeatherItemRecord,
+    JournalWeatherItemReviewRecord,
     WeatherStationRecord,
 )
 from work_log_mini.db.connection import transaction
@@ -116,7 +117,8 @@ class SQLiteJournalRepository:
 
     def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         rows = self._weather_read(
-            "SELECT item_id, source, value_json, station_id, jma_station_name "
+            "SELECT item_id, source, value_json, station_id, jma_station_name, station_kind, "
+            "prec_no, block_no, observed_date, retrieved_at, comparison_hash "
             "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
             (journal_id,),
         )
@@ -128,6 +130,12 @@ class SQLiteJournalRepository:
                     self._weather_text(row[2]),
                     None if row[3] is None else self._weather_text(row[3]),
                     None if row[4] is None else self._weather_text(row[4]),
+                    None if row[5] is None else self._weather_text(row[5]),
+                    None if row[6] is None else self._weather_text(row[6]),
+                    None if row[7] is None else self._weather_text(row[7]),
+                    None if row[8] is None else self._weather_text(row[8]),
+                    None if row[9] is None else self._weather_text(row[9]),
+                    None if row[10] is None else self._weather_text(row[10]),
                 )
                 for row in rows
             ]
@@ -213,6 +221,66 @@ class SQLiteJournalRepository:
         self._execute_write(
             "DELETE FROM journal_weather_fetch_attempts WHERE journal_id = ? AND station_role = ?",
             (journal_id, role),
+        )
+
+    def get_latest_journal_weather_item_review(
+        self, journal_id: str, item_id: WeatherField
+    ) -> JournalWeatherItemReviewRecord | None:
+        row = self._weather_read(
+            "SELECT review_number, selection, comparison_state, reviewed_snapshot_hash, "
+            "reviewed_latest_hash, staff_id, staff_name, reviewed_at "
+            "FROM journal_weather_item_reviews WHERE journal_id = ? AND item_id = ? "
+            "ORDER BY review_number DESC LIMIT 1",
+            (journal_id, item_id.value),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return JournalWeatherItemReviewRecord(
+                self._weather_integer(row[0]),
+                self._weather_text(row[1]),
+                self._weather_text(row[2]),
+                self._weather_text(row[3]),
+                self._weather_text(row[4]),
+                self._weather_text(row[5]),
+                self._weather_text(row[6]),
+                self._weather_text(row[7]),
+            )
+        except (TypeError, ValueError) as error:
+            raise WorkLogError("天気の確認履歴が不正です。") from error
+
+    def create_journal_weather_item_review(
+        self,
+        journal_id: str,
+        item_id: WeatherField,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_snapshot_hash: str,
+        reviewed_latest_hash: str,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO journal_weather_item_reviews "
+            "(journal_id, item_id, review_number, selection, comparison_state, "
+            "reviewed_snapshot_hash, reviewed_latest_hash, staff_id, staff_name, reviewed_at) "
+            "SELECT ?, ?, COALESCE(MAX(review_number), 0) + 1, ?, ?, ?, ?, ?, ?, ? "
+            "FROM journal_weather_item_reviews WHERE journal_id = ? AND item_id = ?",
+            (
+                journal_id,
+                item_id.value,
+                selection,
+                comparison_state,
+                reviewed_snapshot_hash,
+                reviewed_latest_hash,
+                staff_id,
+                staff_name,
+                reviewed_at,
+                journal_id,
+                item_id.value,
+            ),
         )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:

@@ -46,11 +46,14 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.weather_contracts import (
+    JournalWeatherComparisonState,
     JournalWeatherContext,
     JournalWeatherFetchedItem,
     JournalWeatherFetchPlan,
     JournalWeatherFetchResult,
+    JournalWeatherItemComparison,
     JournalWeatherItemRecord,
+    JournalWeatherItemReviewInput,
 )
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 
@@ -106,19 +109,23 @@ class _WeatherWorker(QRunnable):
         plan: JournalWeatherFetchPlan,
         cancel_event: Event,
         generation: int,
+        force_refresh: bool,
     ) -> None:
         super().__init__()
         self._service = service
         self._plan = plan
         self._cancel_event = cancel_event
         self._generation = generation
+        self._force_refresh = force_refresh
         self.signals = _WeatherSignals()
 
     @Slot()
     def run(self) -> None:
         try:
             results = self._service.fetch_journal_weather(
-                self._plan, cancel_event=self._cancel_event
+                self._plan,
+                cancel_event=self._cancel_event,
+                force_refresh=self._force_refresh,
             )
             self.signals.finished.emit(self._generation, results, None)
         except Exception as error:
@@ -208,11 +215,17 @@ class JournalEditorDialog(QDialog):
         self._weather_baseline: dict[WeatherField, str] = {}
         self._weather_context: JournalWeatherContext | None = None
         self._weather_staged: dict[WeatherField, JournalWeatherFetchedItem] = {}
+        self._weather_references: dict[WeatherField, JournalWeatherFetchedItem] = {}
+        self._weather_comparisons: dict[WeatherField, JournalWeatherItemComparison] = {}
+        self._pending_weather_reviews: dict[WeatherField, JournalWeatherItemReviewInput] = {}
         self._weather_errors: dict[WeatherField, str] = {}
         self._weather_generation = 0
         self._weather_cancel_event: Event | None = None
         self._weather_worker: _WeatherWorker | None = None
         self._weather_plan: JournalWeatherFetchPlan | None = None
+        self._weather_job_kind = "fetch"
+        self._weather_force_refresh = True
+        self._weather_compare_after_fetch = False
         self._weather_availability_timer = QTimer(self)
         self._weather_availability_timer.setSingleShot(True)
         self._weather_availability_timer.timeout.connect(self._refresh_weather_context)
@@ -220,6 +233,8 @@ class JournalEditorDialog(QDialog):
         self.weather_status_labels: dict[WeatherField, QLabel] = {}
         self.weather_clear_buttons: dict[WeatherField, QPushButton] = {}
         self.weather_replace_buttons: dict[WeatherField, QPushButton] = {}
+        self.weather_update_buttons: dict[WeatherField, QPushButton] = {}
+        self.weather_keep_buttons: dict[WeatherField, QPushButton] = {}
 
         self.setWindowTitle("業務日誌編集")
         self.header_label = QLabel(self)
@@ -250,6 +265,13 @@ class JournalEditorDialog(QDialog):
         attention_layout = QHBoxLayout()
         attention_layout.addWidget(self.meter_attention_label, 1)
         attention_layout.addWidget(self.open_meter_tab_button)
+        self.weather_attention_label = QLabel(self)
+        self.weather_attention_label.setWordWrap(True)
+        self.weather_attention_label.setStyleSheet(_ATTENTION_STYLE)
+        self.open_weather_tab_button = QPushButton("天気タブを開く", self)
+        weather_attention_layout = QHBoxLayout()
+        weather_attention_layout.addWidget(self.weather_attention_label, 1)
+        weather_attention_layout.addWidget(self.open_weather_tab_button)
 
         self.tabs = QTabWidget(self)
         self.field_container = QWidget(self)
@@ -315,12 +337,14 @@ class JournalEditorDialog(QDialog):
         weather_widget = QWidget(self)
         weather_layout = QVBoxLayout(weather_widget)
         self.weather_fetch_button = QPushButton("天気を取得", weather_widget)
+        self.weather_recompare_button = QPushButton("再確認", weather_widget)
         self.weather_cancel_button = QPushButton("取得を取り消す", weather_widget)
         self.weather_fetch_status = QLabel(weather_widget)
         self.weather_fetch_status.setWordWrap(True)
         self.weather_fetch_status.setTextFormat(Qt.TextFormat.PlainText)
         fetch_actions = QHBoxLayout()
         fetch_actions.addWidget(self.weather_fetch_button)
+        fetch_actions.addWidget(self.weather_recompare_button)
         fetch_actions.addWidget(self.weather_cancel_button)
         fetch_actions.addStretch(1)
         weather_layout.addLayout(fetch_actions)
@@ -346,17 +370,26 @@ class JournalEditorDialog(QDialog):
             edit.setAccessibleName(label)
             clear_button = QPushButton("手入力値を消去", row_widget)
             replace_button = QPushButton("現在の割当地点で取得し直す", row_widget)
+            update_button = QPushButton("最新値に更新", row_widget)
+            keep_button = QPushButton("現状維持 (確認済み)", row_widget)
             actions = QHBoxLayout()
             actions.addWidget(edit, 1)
             actions.addWidget(clear_button)
             row.addWidget(status)
             row.addLayout(actions)
             row.addWidget(replace_button)
+            review_actions = QHBoxLayout()
+            review_actions.addWidget(update_button)
+            review_actions.addWidget(keep_button)
+            review_actions.addStretch(1)
+            row.addLayout(review_actions)
             weather_form.addRow(label, row_widget)
             self.weather_edits[field] = edit
             self.weather_status_labels[field] = status
             self.weather_clear_buttons[field] = clear_button
             self.weather_replace_buttons[field] = replace_button
+            self.weather_update_buttons[field] = update_button
+            self.weather_keep_buttons[field] = keep_button
             edit.textChanged.connect(
                 lambda text, item_id=field: self._weather_text_changed(item_id, text)
             )
@@ -365,6 +398,12 @@ class JournalEditorDialog(QDialog):
             )
             replace_button.clicked.connect(
                 lambda _checked=False, item_id=field: self._start_weather_fetch((item_id,))
+            )
+            update_button.clicked.connect(
+                lambda _checked=False, item_id=field: self._update_weather_item(item_id)
+            )
+            keep_button.clicked.connect(
+                lambda _checked=False, item_id=field: self._keep_weather_item(item_id)
             )
         weather_layout.addLayout(weather_form)
         weather_layout.addStretch(1)
@@ -392,6 +431,7 @@ class JournalEditorDialog(QDialog):
         layout.addWidget(self.staff_reason_label)
         layout.addWidget(self.read_only_label)
         layout.addLayout(attention_layout)
+        layout.addLayout(weather_attention_layout)
         layout.addWidget(self.tabs, 1)
         layout.addLayout(footer)
 
@@ -399,8 +439,14 @@ class JournalEditorDialog(QDialog):
         self.open_meter_tab_button.clicked.connect(
             lambda: self.tabs.setCurrentIndex(self._meter_tab_index)
         )
+        self.open_weather_tab_button.clicked.connect(
+            lambda: self.tabs.setCurrentIndex(self._weather_tab_index)
+        )
         self.save_button.clicked.connect(self.save_changes)
         self.weather_fetch_button.clicked.connect(lambda: self._start_weather_fetch())
+        self.weather_recompare_button.clicked.connect(
+            lambda: self._start_weather_comparison(force_refresh=True)
+        )
         self.weather_cancel_button.clicked.connect(self._cancel_weather_fetch)
         self.close_button.clicked.connect(self.reject)
         self.add_incident_button.clicked.connect(self._add_incident)
@@ -435,7 +481,13 @@ class JournalEditorDialog(QDialog):
                 and self._weather_context is not None
                 and self._weather_context.available
             ):
-                self._start_weather_fetch()
+                self._start_weather_fetch(
+                    force_refresh=False,
+                    compare_after=True,
+                    include_manual_references=True,
+                )
+            elif self._weather_context is not None and self._weather_context.available:
+                self._start_weather_comparison(force_refresh=False)
 
     def reject(self) -> None:
         if self._confirm_close():
@@ -463,6 +515,7 @@ class JournalEditorDialog(QDialog):
             or bool(self._pending_meter_reviews)
             or bool(self._weather_inputs)
             or bool(self._weather_staged)
+            or bool(self._pending_weather_reviews)
         )
 
     def save_changes(self) -> bool:
@@ -499,6 +552,7 @@ class JournalEditorDialog(QDialog):
                 self._pending_meter_reviews,
                 self._weather_inputs,
                 tuple(self._weather_staged.values()),
+                tuple(self._pending_weather_reviews.values()),
             )
         except WorkLogError as error:
             self._show_work_log_error("保存できません", error)
@@ -556,6 +610,9 @@ class JournalEditorDialog(QDialog):
         self._weather_items = {item.item_id: item for item in weather_items}
         self._weather_inputs.clear()
         self._weather_staged.clear()
+        self._weather_references.clear()
+        self._weather_comparisons.clear()
+        self._pending_weather_reviews.clear()
         self._weather_errors.clear()
         try:
             self._weather_context = self._service.get_journal_weather_context(journal.journal_id)
@@ -583,7 +640,8 @@ class JournalEditorDialog(QDialog):
     def _load_weather_items(self) -> None:
         self._weather_baseline.clear()
         for field in WeatherField:
-            item = self._weather_items.get(field)
+            saved_item = self._weather_items.get(field)
+            item = saved_item
             staged = self._weather_staged.get(field)
             baseline = ""
             status_text = "未取得"
@@ -659,6 +717,15 @@ class JournalEditorDialog(QDialog):
                         status_text += " / 現在の地点割当なし"
                 else:
                     raise WorkLogError("日誌の天気の出所が不正です。")
+            if staged is not None and saved_item is not None and saved_item.source == "manual":
+                saved_value: object = json.loads(saved_item.value_json)
+                if (
+                    not isinstance(saved_value, dict)
+                    or saved_value.get("status") != "value"
+                    or not isinstance(saved_value.get("value"), str)
+                ):
+                    raise WorkLogError("日誌の手入力天気データが不正です。")
+                baseline = saved_value["value"]
             elif station is None:
                 status_text += " / 観測地点が割り当てられていません"
             elif field not in station.observed_fields:
@@ -683,6 +750,24 @@ class JournalEditorDialog(QDialog):
                         f"{state}: {reason} ({attempt.attempted_at} UTC)。"
                         "時間をおいて再取得するか、手入力してください。"
                     )
+            comparison = self._weather_comparisons.get(field)
+            if comparison is not None:
+                if comparison.state is JournalWeatherComparisonState.RETRIEVAL_FAILED:
+                    status_text += f" / 比較取得失敗: {comparison.error}"
+                elif comparison.state is JournalWeatherComparisonState.CHANGED:
+                    status_text += (
+                        " / 差分あり (確認済み)" if comparison.confirmed else " / 差分あり"
+                    )
+                else:
+                    status_text += " / 一致"
+                if comparison.latest_value_json is not None:
+                    latest = self._weather_value_description(comparison.latest_value_json)
+                    status_text += f" / 最新値: {latest}"
+            reference = self._weather_references.get(field)
+            if item is not None and item.source == "manual" and reference is not None:
+                status_text += " / 気象庁の最新値: " + self._weather_value_description(
+                    self._weather_item_value_json(reference)
+                )
             if context is not None and not context.available:
                 available = context.available_at.astimezone(
                     ZoneInfo(self._service.business_timezone_name())
@@ -703,8 +788,48 @@ class JournalEditorDialog(QDialog):
             edit.blockSignals(False)
             self.weather_status_labels[field].setText(status_text)
 
+    @staticmethod
+    def _weather_item_value_json(item: JournalWeatherFetchedItem) -> str:
+        return json.dumps(
+            {
+                "status": item.value.status.value,
+                "value": item.value.value,
+                "quality": None if item.value.quality is None else item.value.quality.value,
+                "raw": item.value.raw,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _weather_value_description(value_json: str) -> str:
+        value: object = json.loads(value_json)
+        if not isinstance(value, dict):
+            raise WorkLogError("日誌の天気データが不正です。")
+        status = value.get("status")
+        raw_value = value.get("value")
+        quality = value.get("quality")
+        raw = value.get("raw")
+        if not isinstance(status, str) or not isinstance(raw, str):
+            raise WorkLogError("日誌の天気データが不正です。")
+        if status == "value" and isinstance(raw_value, str):
+            display = raw_value
+        elif status in _WEATHER_STATUS and raw_value is None:
+            display = _WEATHER_STATUS[status]
+        else:
+            raise WorkLogError("日誌の天気の状態が不正です。")
+        if quality is not None:
+            if not isinstance(quality, str) or quality not in _WEATHER_QUALITY:
+                raise WorkLogError("日誌の天気の品質記号が不正です。")
+            display += f" / {_WEATHER_QUALITY[quality]} (表記: {raw})"
+        elif status == "unrecognized":
+            display += f" (表記: {raw})"
+        return display
+
     def _weather_text_changed(self, field: WeatherField, text: str) -> None:
         removed_stage = text and self._weather_staged.pop(field, None) is not None
+        self._pending_weather_reviews.pop(field, None)
         baseline = self._weather_baseline[field]
         if text == baseline:
             self._weather_inputs.pop(field, None)
@@ -716,6 +841,53 @@ class JournalEditorDialog(QDialog):
             self._load_weather_items()
         self._refresh_state()
 
+    def _update_weather_item(self, field: WeatherField) -> None:
+        comparison = self._weather_comparisons.get(field)
+        if (
+            not self._client_is_active
+            or comparison is None
+            or comparison.latest_item is None
+            or comparison.latest_comparison_hash is None
+            or comparison.item.comparison_hash is None
+            or comparison.state is not JournalWeatherComparisonState.CHANGED
+            or comparison.confirmed
+        ):
+            return
+        self._weather_staged[field] = comparison.latest_item
+        self._pending_weather_reviews[field] = JournalWeatherItemReviewInput(
+            field,
+            "updated",
+            JournalWeatherComparisonState.CHANGED.value,
+            comparison.item.comparison_hash,
+            comparison.latest_comparison_hash,
+        )
+        self._load_weather_items()
+        self._refresh_state()
+        self.status_label.setText("最新値を編集画面に反映しました。日誌を保存してください。")
+
+    def _keep_weather_item(self, field: WeatherField) -> None:
+        comparison = self._weather_comparisons.get(field)
+        staff_id = self.selected_staff_id()
+        if (
+            not self._client_is_active
+            or comparison is None
+            or staff_id is None
+            or comparison.state is not JournalWeatherComparisonState.CHANGED
+            or comparison.confirmed
+        ):
+            return
+        try:
+            self._service.keep_journal_weather_item(self._journal.journal_id, comparison, staff_id)
+            self._weather_comparisons[field] = replace(comparison, confirmed=True)
+            self._load_weather_items()
+            self._refresh_state()
+            self.status_label.setText("現状維持を確認済みとして記録しました。")
+        except WorkLogError as error:
+            self._show_work_log_error("確認できません", error)
+        except Exception:
+            logger.exception("天気の確認を記録できませんでした")
+            QMessageBox.critical(self, "確認できません", "天気の確認記録を保存できませんでした。")
+
     def _clear_weather(self, field: WeatherField) -> None:
         self.weather_edits[field].clear()
 
@@ -726,6 +898,12 @@ class JournalEditorDialog(QDialog):
             self._client_is_active and not busy and context is not None and context.available
         )
         self.weather_fetch_button.setEnabled(bool(can_fetch))
+        self.weather_recompare_button.setEnabled(
+            not busy
+            and context is not None
+            and context.available
+            and any(item.source == "fetched" for item in self._weather_items.values())
+        )
         self.weather_cancel_button.setEnabled(busy)
         for field, edit in self.weather_edits.items():
             edit.setEnabled(self._client_is_active and not busy)
@@ -754,6 +932,23 @@ class JournalEditorDialog(QDialog):
                     and field not in self._weather_inputs
                 )
             )
+            comparison = self._weather_comparisons.get(field)
+            can_review = bool(
+                self._client_is_active
+                and not busy
+                and comparison is not None
+                and comparison.state is JournalWeatherComparisonState.CHANGED
+                and not comparison.confirmed
+                and comparison.latest_item is not None
+                and field not in self._weather_inputs
+                and field not in self._weather_staged
+            )
+            self.weather_update_buttons[field].setEnabled(can_review)
+            self.weather_keep_buttons[field].setEnabled(
+                can_review and self.selected_staff_id() is not None
+            )
+            self.weather_update_buttons[field].setVisible(can_review)
+            self.weather_keep_buttons[field].setVisible(can_review)
 
     def _schedule_weather_availability(self) -> None:
         self._weather_availability_timer.stop()
@@ -778,11 +973,22 @@ class JournalEditorDialog(QDialog):
         self._refresh_state()
         self._schedule_weather_availability()
 
-    def _start_weather_fetch(self, fields: tuple[WeatherField, ...] | None = None) -> None:
+    def _start_weather_fetch(
+        self,
+        fields: tuple[WeatherField, ...] | None = None,
+        *,
+        force_refresh: bool = True,
+        compare_after: bool = False,
+        include_manual_references: bool = True,
+    ) -> None:
         if not self._client_is_active or self._weather_cancel_event is not None:
             return
         try:
-            plan = self._service.prepare_journal_weather_fetch(self._journal.journal_id, fields)
+            plan = self._service.prepare_journal_weather_fetch(
+                self._journal.journal_id,
+                fields,
+                include_manual_references=include_manual_references,
+            )
         except WorkLogError as error:
             self.weather_fetch_status.setText(f"天気を取得できません: {error.message}")
             self._refresh_state()
@@ -794,16 +1000,58 @@ class JournalEditorDialog(QDialog):
             return
         if not plan.targets:
             self.weather_fetch_status.setText("取得対象の未入力項目または観測地点がありません。")
+            if compare_after:
+                self._start_weather_comparison(force_refresh=False)
             return
+        self._weather_compare_after_fetch = compare_after
+        self._start_weather_job(plan, "fetch", force_refresh)
+
+    def _start_weather_comparison(self, *, force_refresh: bool) -> None:
+        if self._weather_cancel_event is not None:
+            return
+        try:
+            plan = self._service.prepare_journal_weather_comparison(self._journal.journal_id)
+        except WorkLogError as error:
+            self.weather_fetch_status.setText(f"天気を再確認できません: {error.message}")
+            self._refresh_state()
+            return
+        except Exception:
+            logger.exception("天気の比較対象を確認できませんでした")
+            self.weather_fetch_status.setText("天気の比較対象を確認できませんでした。")
+            QMessageBox.critical(self, "天気を再確認できません", "天気の再確認に失敗しました。")
+            return
+        if not plan.targets:
+            self._weather_comparisons.clear()
+            self._load_weather_items()
+            self.weather_fetch_status.setText(
+                "比較対象の取得済み天気がありません。"
+                if self._weather_context is not None and self._weather_context.available
+                else "取得可能時刻前のため比較を保留しています。"
+            )
+            self._refresh_state()
+            return
+        self._start_weather_job(plan, "compare", force_refresh)
+
+    def _start_weather_job(
+        self, plan: JournalWeatherFetchPlan, kind: str, force_refresh: bool
+    ) -> None:
         self._weather_generation += 1
         self._weather_plan = plan
         self._weather_cancel_event = Event()
+        self._weather_job_kind = kind
+        self._weather_force_refresh = force_refresh
         worker = _WeatherWorker(
-            self._service, plan, self._weather_cancel_event, self._weather_generation
+            self._service,
+            plan,
+            self._weather_cancel_event,
+            self._weather_generation,
+            force_refresh,
         )
         self._weather_worker = worker
         worker.signals.finished.connect(self._weather_fetch_finished)
-        self.weather_fetch_status.setText("天気を取得しています。")
+        self.weather_fetch_status.setText(
+            "天気を再確認しています。" if kind == "compare" else "天気を取得しています。"
+        )
         self._refresh_state()
         QThreadPool.globalInstance().start(worker)
 
@@ -815,6 +1063,7 @@ class JournalEditorDialog(QDialog):
         self._weather_cancel_event = None
         self._weather_plan = None
         self._weather_worker = None
+        self._weather_compare_after_fetch = False
         self.weather_fetch_status.setText("天気の取得を取り消しました。")
         self._refresh_state()
 
@@ -823,6 +1072,7 @@ class JournalEditorDialog(QDialog):
         if generation != self._weather_generation or self._weather_plan is None:
             return
         plan = self._weather_plan
+        kind = self._weather_job_kind
         self._weather_cancel_event = None
         self._weather_plan = None
         self._weather_worker = None
@@ -837,34 +1087,59 @@ class JournalEditorDialog(QDialog):
                 isinstance(result, JournalWeatherFetchResult) for result in results
             ):
                 raise WorkLogError("天気の取得結果が不正です。")
-            staged = self._service.stage_journal_weather(plan, results)
-            self._weather_context = self._service.get_journal_weather_context(plan.journal_id)
-            for result in results:
-                for field in result.target.fields:
-                    self._weather_errors.pop(field, None)
-                    if result.error is not None:
-                        self._weather_errors[field] = f"取得失敗: {result.error}"
-                    elif (
-                        result.page is not None
-                        and result.page.day_result(plan.business_date.day).record is None
+            if kind == "compare":
+                comparisons = self._service.complete_journal_weather_comparison(plan, results)
+                self._weather_comparisons = {item.item.item_id: item for item in comparisons}
+                self.weather_fetch_status.setText("天気の再確認が完了しました。")
+            else:
+                staged = self._service.stage_journal_weather(plan, results)
+                self._weather_context = self._service.get_journal_weather_context(plan.journal_id)
+                for result in results:
+                    for field in result.target.fields:
+                        self._weather_errors.pop(field, None)
+                        if result.error is not None:
+                            self._weather_errors[field] = f"取得失敗: {result.error}"
+                        elif (
+                            result.page is not None
+                            and result.page.day_result(plan.business_date.day).record is None
+                        ):
+                            self._weather_errors[field] = "取得待ち (対象日未掲載)"
+                for item in staged:
+                    if item.item_id in self._weather_inputs:
+                        continue
+                    if (
+                        item.previous_item is not None
+                        and item.previous_item.source == "manual"
+                        and not item.allow_replacement
                     ):
-                        self._weather_errors[field] = "取得待ち (対象日未掲載)"
-            for item in staged:
-                if item.item_id not in self._weather_inputs:
-                    self._weather_staged[item.item_id] = item
-            self.weather_fetch_status.setText(
-                "取得した値は保存するまで確定しません。"
-                if staged
-                else "取得できる値はありませんでした。"
-            )
+                        self._weather_references[item.item_id] = item
+                    else:
+                        self._weather_staged[item.item_id] = item
+                self.weather_fetch_status.setText(
+                    "取得した値は保存するまで確定しません。"
+                    if self._weather_staged
+                    else "天気の取得が完了しました。"
+                )
+                self._schedule_weather_availability()
             self._load_weather_items()
-            self._schedule_weather_availability()
         except WorkLogError as exc:
-            self.weather_fetch_status.setText(f"天気を取得できません: {exc.message}")
+            self.weather_fetch_status.setText(
+                f"天気を{'再確認' if kind == 'compare' else '取得'}できません: {exc.message}"
+            )
         except Exception:
             logger.exception("天気を取得できませんでした")
-            self.weather_fetch_status.setText("天気の取得に失敗しました。")
-            QMessageBox.critical(self, "天気を取得できません", "天気の取得に失敗しました。")
+            self.weather_fetch_status.setText(
+                f"天気の{'再確認' if kind == 'compare' else '取得'}に失敗しました。"
+            )
+            QMessageBox.critical(
+                self,
+                f"天気を{'再確認' if kind == 'compare' else '取得'}できません",
+                f"天気の{'再確認' if kind == 'compare' else '取得'}に失敗しました。",
+            )
+        compare_after = self._weather_compare_after_fetch and kind == "fetch"
+        self._weather_compare_after_fetch = False
+        if compare_after:
+            self._start_weather_comparison(force_refresh=False)
         self._refresh_state()
 
     def _refresh_incident_list(self) -> bool:
@@ -1188,15 +1463,32 @@ class JournalEditorDialog(QDialog):
         self.tabs.setTabText(
             self._meter_tab_index, f"検針データ ({len(self._meter_items)}){marker}"
         )
+        weather_attention_count = sum(
+            comparison.state is JournalWeatherComparisonState.RETRIEVAL_FAILED
+            or (
+                comparison.state is JournalWeatherComparisonState.CHANGED
+                and not comparison.confirmed
+            )
+            for comparison in self._weather_comparisons.values()
+        )
+        weather_dirty = bool(
+            self._weather_inputs or self._weather_staged or self._pending_weather_reviews
+        )
+        weather_marker = (" !" if weather_attention_count else "") + (" ●" if weather_dirty else "")
         self.tabs.setTabText(
             self._weather_tab_index,
-            "天気 ●" if self._weather_inputs or self._weather_staged else "天気",
+            f"天気{weather_marker}",
         )
         self.meter_attention_label.setText(
             f"検針データに要確認の項目が {attention_count} 件あります。内容を確認してください。"
         )
         self.meter_attention_label.setVisible(attention_count > 0)
         self.open_meter_tab_button.setVisible(attention_count > 0)
+        self.weather_attention_label.setText(
+            f"天気に要確認の項目が {weather_attention_count} 件あります。内容を確認してください。"
+        )
+        self.weather_attention_label.setVisible(weather_attention_count > 0)
+        self.open_weather_tab_button.setVisible(weather_attention_count > 0)
 
     def _requires_attention(self, item: JournalMeterItemRecord) -> bool:
         comparison = self._meter_comparisons.get(item.journal_meter_item_id)

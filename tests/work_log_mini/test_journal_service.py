@@ -39,7 +39,11 @@ from work_log_mini.core.jma_daily_parser import (
 )
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.service import WorkLogService
-from work_log_mini.core.weather_contracts import WeatherStationRecord
+from work_log_mini.core.weather_contracts import (
+    JournalWeatherComparisonState,
+    JournalWeatherItemReviewInput,
+    WeatherStationRecord,
+)
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import (
     _journal_content,
@@ -374,6 +378,459 @@ def test_weather_fetch_failure_is_recorded_without_revision(tmp_path: Path) -> N
         service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=staged)
         assert service.get_journal_weather_fetch_attempts(journal.journal_id) == []
         validate_database(path)
+
+
+def test_weather_recomparison_reviews_and_update_preserve_history(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+        now = datetime(2026, 4, 2, 1, tzinfo=UTC)
+        raw_value = ["20"]
+        jma_name = ["京都"]
+
+        class Fetcher:
+            fail = False
+
+            def fetch_daily_page(self, station, year, month, **_kwargs):
+                if self.fail:
+                    raise WeatherFetchError("通信失敗")
+                field = WeatherField.TEMPERATURE_MAX
+                return JmaDailyPage(
+                    jma_name[0],
+                    station.station_kind,
+                    year,
+                    month,
+                    frozenset({field}),
+                    frozenset(),
+                    (JmaDailyRecord(1, {field: normalize_weather_value(raw_value[0], field)}),),
+                )
+
+        fetcher = Fetcher()
+        service = WorkLogService(
+            CommonSettings(),
+            repository,
+            weather_repository=repository,
+            weather_fetcher=fetcher,
+            clock=lambda: now,
+        )
+        repository.insert_weather_station(
+            WeatherStationRecord(
+                WEATHER_STATION_ID,
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47772"),
+                "京都",
+                "京都",
+                frozenset({WeatherField.TEMPERATURE_MAX}),
+                "2026-04-01 00:00:00",
+                True,
+            )
+        )
+        service.save_client_weather_stations(CLIENT_ID, None, WEATHER_STATION_ID)
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        initial_plan = service.prepare_journal_weather_fetch(journal.journal_id)
+        initial = service.stage_journal_weather(
+            initial_plan, service.fetch_journal_weather(initial_plan)
+        )
+        journal = service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=initial)
+        snapshot = next(
+            item
+            for item in service.get_journal_weather_items(journal.journal_id)
+            if item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert snapshot.comparison_hash is not None
+
+        jma_name[0] = "京都の新しい地点名"
+        same_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        same = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                same_plan, service.fetch_journal_weather(same_plan, force_refresh=True)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert same.state is JournalWeatherComparisonState.MATCH
+
+        raw_value[0] = "21"
+        compare_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        fetched = service.fetch_journal_weather(compare_plan, force_refresh=True)
+        comparison = next(
+            item
+            for item in service.complete_journal_weather_comparison(compare_plan, fetched)
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert comparison.state is JournalWeatherComparisonState.CHANGED
+        assert comparison.latest_comparison_hash != snapshot.comparison_hash
+        assert service.get_journal(CLIENT_ID, journal.business_date) == journal
+        assert service.get_journal_weather_fetch_attempts(journal.journal_id) == []
+        assert connection.execute(
+            "SELECT COUNT(*) FROM journal_weather_item_reviews WHERE journal_id = ?",
+            (journal.journal_id,),
+        ).fetchone() == (0,)
+
+        service.keep_journal_weather_item(journal.journal_id, comparison, STAFF_ID)
+        same_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        same = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                same_plan, service.fetch_journal_weather(same_plan, force_refresh=False)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert same.state is JournalWeatherComparisonState.CHANGED
+        assert same.confirmed is True
+
+        journal = service.save_journal(
+            journal.journal_id,
+            [],
+            STAFF_ID,
+            weather_inputs={WeatherField.TEMPERATURE_MAX: "19"},
+        )
+        jma_name[0] = "京都"
+        replacement_plan = service.prepare_journal_weather_fetch(
+            journal.journal_id, (WeatherField.TEMPERATURE_MAX,)
+        )
+        replacement = service.stage_journal_weather(
+            replacement_plan,
+            service.fetch_journal_weather(replacement_plan, force_refresh=True),
+        )
+        assert replacement and replacement[0].allow_replacement
+        journal = service.save_journal(
+            journal.journal_id, [], STAFF_ID, fetched_weather=replacement
+        )
+        assert any(
+            item.item_id is WeatherField.TEMPERATURE_MAX and item.source == "fetched"
+            for item in service.get_journal_weather_items(journal.journal_id)
+        )
+        reloaded_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        assert reloaded_plan.targets
+        reloaded = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                reloaded_plan, service.fetch_journal_weather(reloaded_plan, force_refresh=False)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert reloaded.state is JournalWeatherComparisonState.MATCH
+        assert reloaded.confirmed is False
+
+        raw_value[0] = "22"
+        newer_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        newer = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                newer_plan, service.fetch_journal_weather(newer_plan, force_refresh=True)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert newer.state is JournalWeatherComparisonState.CHANGED
+        assert newer.confirmed is False
+        assert newer.latest_item is not None
+        assert newer.latest_comparison_hash is not None
+        assert newer.item.comparison_hash is not None
+        updated = service.save_journal(
+            journal.journal_id,
+            [],
+            STAFF_ID,
+            fetched_weather=(newer.latest_item,),
+            weather_reviews=(
+                JournalWeatherItemReviewInput(
+                    newer.item.item_id,
+                    "updated",
+                    JournalWeatherComparisonState.CHANGED.value,
+                    newer.item.comparison_hash,
+                    newer.latest_comparison_hash,
+                ),
+            ),
+        )
+        assert updated.revision == journal.revision + 1
+        updated_item = next(
+            item
+            for item in service.get_journal_weather_items(journal.journal_id)
+            if item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert json.loads(updated_item.value_json)["value"] == "22"
+        reviews = connection.execute(
+            "SELECT review_number, selection FROM journal_weather_item_reviews "
+            "WHERE journal_id = ? ORDER BY review_number",
+            (journal.journal_id,),
+        ).fetchall()
+        assert reviews == [(1, "kept"), (2, "updated")]
+
+        final_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        final = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                final_plan, service.fetch_journal_weather(final_plan, force_refresh=False)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert final.state is JournalWeatherComparisonState.MATCH
+        assert final.confirmed is False
+
+        fetcher.fail = True
+        failed_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        failed = next(
+            item
+            for item in service.complete_journal_weather_comparison(
+                failed_plan, service.fetch_journal_weather(failed_plan, force_refresh=True)
+            )
+            if item.item.item_id is WeatherField.TEMPERATURE_MAX
+        )
+        assert failed.state is JournalWeatherComparisonState.RETRIEVAL_FAILED
+        assert service.get_journal_weather_fetch_attempts(journal.journal_id) == []
+        validate_database(path)
+
+
+def test_weather_editor_comparison_attention_and_update_action(tmp_path: Path, qtbot) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+        raw_value = ["20"]
+
+        class Fetcher:
+            def fetch_daily_page(self, station, year, month, **_kwargs):
+                field = WeatherField.TEMPERATURE_MAX
+                return JmaDailyPage(
+                    "京都",
+                    station.station_kind,
+                    year,
+                    month,
+                    frozenset({field}),
+                    frozenset(),
+                    (JmaDailyRecord(1, {field: normalize_weather_value(raw_value[0], field)}),),
+                )
+
+        service = WorkLogService(
+            CommonSettings(),
+            repository,
+            weather_repository=repository,
+            weather_fetcher=Fetcher(),
+            clock=lambda: datetime(2026, 4, 2, 1, tzinfo=UTC),
+        )
+        repository.insert_weather_station(
+            WeatherStationRecord(
+                WEATHER_STATION_ID,
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47772"),
+                "京都",
+                "京都",
+                frozenset({WeatherField.TEMPERATURE_MAX}),
+                "2026-04-01 00:00:00",
+                True,
+            )
+        )
+        service.save_client_weather_stations(CLIENT_ID, None, WEATHER_STATION_ID)
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        plan = service.prepare_journal_weather_fetch(journal.journal_id)
+        staged = service.stage_journal_weather(plan, service.fetch_journal_weather(plan))
+        journal = service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=staged)
+
+        dialog = JournalEditorDialog(
+            service,
+            journal,
+            client_name="建物",
+            client_is_active=True,
+            staff=service.list_staff(),
+            selected_staff_id=STAFF_ID,
+        )
+        qtbot.addWidget(dialog)
+        dialog.show()
+        field = WeatherField.TEMPERATURE_MAX
+        qtbot.waitUntil(lambda: field in dialog._weather_comparisons)
+        assert dialog._weather_comparisons[field].state is JournalWeatherComparisonState.MATCH
+
+        raw_value[0] = "21"
+        dialog.weather_recompare_button.click()
+        qtbot.waitUntil(
+            lambda: (
+                field in dialog._weather_comparisons
+                and dialog._weather_comparisons[field].state
+                is JournalWeatherComparisonState.CHANGED
+            )
+        )
+        assert dialog.weather_attention_label.isVisible()
+        assert " !" in dialog.tabs.tabText(dialog._weather_tab_index)
+        dialog.tabs.setCurrentIndex(dialog._weather_tab_index)
+        assert dialog.weather_update_buttons[field].isVisible()
+        dialog.weather_update_buttons[field].click()
+        assert dialog.has_unsaved_changes()
+        assert dialog.save_changes()
+        saved = service.get_journal(CLIENT_ID, journal.business_date)
+        assert saved is not None
+        assert saved.revision == journal.revision + 1
+        assert connection.execute(
+            "SELECT selection, comparison_state FROM journal_weather_item_reviews "
+            "WHERE journal_id = ? ORDER BY review_number DESC LIMIT 1",
+            (journal.journal_id,),
+        ).fetchone() == ("updated", "changed")
+        dialog.close()
+
+
+def test_weather_manual_item_shows_latest_reference_and_replacement_is_pending(
+    tmp_path: Path, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+
+        class Fetcher:
+            def fetch_daily_page(self, station, year, month, **_kwargs):
+                field = WeatherField.TEMPERATURE_MAX
+                return JmaDailyPage(
+                    "京都",
+                    station.station_kind,
+                    year,
+                    month,
+                    frozenset({field}),
+                    frozenset(),
+                    (JmaDailyRecord(1, {field: normalize_weather_value("20", field)}),),
+                )
+
+        service = WorkLogService(
+            CommonSettings(),
+            repository,
+            weather_repository=repository,
+            weather_fetcher=Fetcher(),
+            clock=lambda: datetime(2026, 4, 2, 1, tzinfo=UTC),
+        )
+        repository.insert_weather_station(
+            WeatherStationRecord(
+                WEATHER_STATION_ID,
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47772"),
+                "京都",
+                "京都",
+                frozenset({WeatherField.TEMPERATURE_MAX}),
+                "2026-04-01 00:00:00",
+                True,
+            )
+        )
+        service.save_client_weather_stations(CLIENT_ID, None, WEATHER_STATION_ID)
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        journal = service.save_journal(
+            journal.journal_id,
+            [],
+            STAFF_ID,
+            weather_inputs={WeatherField.TEMPERATURE_MAX: "18"},
+        )
+        dialog = JournalEditorDialog(
+            service,
+            journal,
+            client_name="建物",
+            client_is_active=True,
+            staff=service.list_staff(),
+            selected_staff_id=STAFF_ID,
+        )
+        errors: list[tuple[object, ...]] = []
+        monkeypatch.setattr(QMessageBox, "critical", lambda *args, **_kwargs: errors.append(args))
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *_args, **_kwargs: QMessageBox.StandardButton.Discard,
+        )
+
+        qtbot.addWidget(dialog)
+        dialog.show()
+        field = WeatherField.TEMPERATURE_MAX
+        qtbot.waitUntil(lambda: field in dialog._weather_references)
+        assert field not in dialog._weather_inputs
+        assert "気象庁の最新値" in dialog.weather_status_labels[field].text()
+        assert dialog.weather_edits[field].text() == "18"
+        assert dialog.weather_replace_buttons[field].isEnabled()
+
+        dialog.weather_replace_buttons[field].click()
+        qtbot.waitUntil(lambda: field in dialog._weather_staged)
+        assert dialog.has_unsaved_changes()
+        assert dialog.weather_edits[field].text() == "18"
+        assert dialog.save_changes()
+        item = next(
+            item
+            for item in service.get_journal_weather_items(journal.journal_id)
+            if item.item_id is field
+        )
+        assert item.source == "fetched"
+        assert json.loads(item.value_json)["value"] == "20"
+        assert not errors
+        dialog.close()
+
+
+def test_weather_page_cache_ttl_force_refresh_and_shared_station(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+        monotonic_now = [0.0]
+        calls = 0
+
+        class Fetcher:
+            fail = True
+
+            def fetch_daily_page(self, station, year, month, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if self.fail:
+                    raise WeatherFetchError("通信失敗")
+                field = WeatherField.TEMPERATURE_MAX
+                return JmaDailyPage(
+                    "京都",
+                    station.station_kind,
+                    year,
+                    month,
+                    frozenset({field}),
+                    frozenset(),
+                    (
+                        JmaDailyRecord(
+                            1,
+                            {field: normalize_weather_value("20", field)},
+                        ),
+                    ),
+                )
+
+        fetcher = Fetcher()
+        common = CommonSettings()
+        common.clients.append(ClientRecord("second-client", "別建物", 2, True))
+        service = WorkLogService(
+            common,
+            repository,
+            weather_repository=repository,
+            weather_fetcher=fetcher,
+            clock=lambda: datetime(2026, 4, 2, 1, tzinfo=UTC),
+            weather_monotonic_clock=lambda: monotonic_now[0],
+        )
+        repository.insert_weather_station(
+            WeatherStationRecord(
+                WEATHER_STATION_ID,
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47772"),
+                "京都",
+                "京都",
+                frozenset({WeatherField.TEMPERATURE_MAX}),
+                "2026-04-01 00:00:00",
+                True,
+            )
+        )
+        service.save_client_weather_stations(CLIENT_ID, None, WEATHER_STATION_ID)
+        service.save_client_weather_stations("second-client", None, WEATHER_STATION_ID)
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        plan = service.prepare_journal_weather_fetch(journal.journal_id)
+        assert service.fetch_journal_weather(plan, force_refresh=False)[0].error == "通信失敗"
+        assert service.fetch_journal_weather(plan, force_refresh=False)[0].error == "通信失敗"
+        assert calls == 1
+        monotonic_now[0] = 60.0
+        assert service.fetch_journal_weather(plan, force_refresh=False)[0].error == "通信失敗"
+        assert calls == 2
+
+        fetcher.fail = False
+        assert service.fetch_journal_weather(plan, force_refresh=True)[0].page is not None
+        assert calls == 3
+        second_journal = service.create_journal("second-client", date(2026, 4, 1), STAFF_ID)
+        second_plan = service.prepare_journal_weather_fetch(second_journal.journal_id)
+        assert service.fetch_journal_weather(second_plan, force_refresh=False)[0].page is not None
+        assert calls == 3
+        monotonic_now[0] = 660.0
+        assert service.fetch_journal_weather(second_plan, force_refresh=False)[0].page is not None
+        assert calls == 4
+        assert service.fetch_journal_weather(second_plan, force_refresh=True)[0].page is not None
+        assert calls == 5
 
 
 def test_weather_fetch_distinguishes_stations_and_observation_exclusions(

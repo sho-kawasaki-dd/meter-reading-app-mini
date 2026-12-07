@@ -54,7 +54,9 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchedItem,
     JournalWeatherFetchPlan,
     JournalWeatherFetchResult,
+    JournalWeatherItemComparison,
     JournalWeatherItemRecord,
+    JournalWeatherItemReviewInput,
 )
 from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.ui.handover_dialog import HandoverDialog
@@ -113,14 +115,46 @@ class Service:
         )
 
     def prepare_journal_weather_fetch(
-        self, journal_id: str, fields: tuple[WeatherField, ...] | None = None
+        self,
+        journal_id: str,
+        fields: tuple[WeatherField, ...] | None = None,
+        *,
+        include_manual_references: bool = False,
     ) -> JournalWeatherFetchPlan:
+        del journal_id, fields, include_manual_references
         raise NotImplementedError
 
     def fetch_journal_weather(
-        self, plan: JournalWeatherFetchPlan, *, cancel_event: Event | None = None
+        self,
+        plan: JournalWeatherFetchPlan,
+        *,
+        cancel_event: Event | None = None,
+        force_refresh: bool = True,
     ) -> tuple[JournalWeatherFetchResult, ...]:
-        raise NotImplementedError
+        del plan, cancel_event, force_refresh
+        return ()
+
+    def prepare_journal_weather_comparison(self, journal_id: str) -> JournalWeatherFetchPlan:
+        return JournalWeatherFetchPlan(
+            journal_id, self.journal.business_date, datetime(2026, 4, 2, tzinfo=UTC), 0, (), False
+        )
+
+    def complete_journal_weather_comparison(
+        self,
+        plan: JournalWeatherFetchPlan,
+        results: tuple[JournalWeatherFetchResult, ...],
+    ) -> tuple[JournalWeatherItemComparison, ...]:
+        del plan, results
+        return ()
+
+    def keep_journal_weather_item(
+        self,
+        journal_id: str,
+        comparison: JournalWeatherItemComparison,
+        staff_id: str,
+    ) -> None:
+        del journal_id, comparison, staff_id
+        raise WorkLogError("テスト用サービスでは確認を記録できません。")
 
     def stage_journal_weather(
         self, plan: JournalWeatherFetchPlan, results: tuple[JournalWeatherFetchResult, ...]
@@ -467,10 +501,12 @@ class Service:
         | list[JournalMeterItemReviewInput] = (),
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
+        weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
         assert not fetched_weather
+        assert not weather_reviews
         del meter_reviews
         if meter_items is not None:
             self.meter_items = list(meter_items)
