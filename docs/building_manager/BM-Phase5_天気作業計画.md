@@ -158,11 +158,11 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 #### C. HTTP 取得部と境界
 
-- [ ] `weather_fetch/jma_client.py`: 注入した opener で、User-Agent・タイムアウト・HTTPS・ホスト固定・別ホストへのリダイレクト拒否・応答サイズ上限・文字コード判定・直列化と開始間隔 3 秒・再試行 (5xx・タイムアウトは最大 2 回、4xx・構成異常は再試行なし) をテストする。テストでは時計と待機を注入し、実際には待たない。
-- [ ] 要求 URL に地点・年月以外 (クライアント名・ID 等) が含まれないことをテストする。
-- [ ] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新し、通信モジュール (`urllib.request`・`urllib.error`・`http.client`・`http.cookiejar`・`socket`・`ssl`・`ftplib`・`smtplib`・`PySide6.QtNetwork` 等) の import が `work_log_mini/weather_fetch/` 以外 (検針・共通基盤・業務日誌の他モジュール) にないことを検査する。純粋な URL 解析用の `urllib.parse` は許可する。`core`・`db` が `weather_fetch` を import しないこと、`weather_fetch` を import するのは組立層だけであることも検査する。
-- [ ] 自動テストが気象庁へ接続しないことを保証する (テストで opener 未注入の実取得を呼ばない構成にし、ソケット接続を禁止するフィクスチャで確認する)。
-- [ ] `weather_fetch/` を Pyright strict と CI の独立 90% カバレッジゲートへ追加する。ローカル品質ゲート (Ruff・Pyright・業務日誌テスト・core/db/weather_fetch 90% 以上・配布物検査) と必須 CI の成功を確認する。
+- [x] `weather_fetch/jma_client.py`: 注入した opener で、User-Agent・タイムアウト・HTTPS・ホスト固定・別ホストへのリダイレクト拒否・応答サイズ上限・文字コード判定・直列化と開始間隔 3 秒・再試行 (5xx・タイムアウトは最大 2 回、4xx・構成異常は再試行なし) をテストする。テストでは時計と待機を注入し、実際には待たない。
+- [x] 要求 URL に地点・年月以外 (クライアント名・ID 等) が含まれないことをテストする。
+- [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新し、通信モジュール (`urllib.request`・`urllib.error`・`http.client`・`http.cookiejar`・`socket`・`ssl`・`ftplib`・`smtplib`・`PySide6.QtNetwork` 等) の import が `work_log_mini/weather_fetch/` 以外 (検針・共通基盤・業務日誌の他モジュール) にないことを検査する。純粋な URL 解析用の `urllib.parse` は許可する。`core`・`db` が `weather_fetch` を import しないこと、`weather_fetch` を import するのは組立層だけであることも検査する。
+- [x] 自動テストが気象庁へ接続しないことを保証する (テストで opener 未注入の実取得を呼ばない構成にし、ソケット接続を禁止するフィクスチャで確認する)。
+- [ ] `weather_fetch/` を Pyright strict と CI の独立 90% カバレッジゲートへ追加する。ローカル品質ゲート (Ruff・Pyright・業務日誌テスト・core/db/weather_fetch 90% 以上・配布物検査) と必須 CI の成功を確認する (ローカル検査は成功、必須 CI 成功待ち)。
 
 ### PR ② 業務日誌 DB v3
 

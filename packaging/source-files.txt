@@ -277,6 +277,8 @@ src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
+src/work_log_mini/weather_fetch/__init__.py
+src/work_log_mini/weather_fetch/jma_client.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
@@ -398,6 +400,7 @@ tests/work_log_mini/fixtures/jma/kyotanabe_2026-10.html
 tests/work_log_mini/fixtures/jma/kyotanabe_2026-11.html
 tests/work_log_mini/fixtures/jma/processed/kyoto_2026-11_missing-day-28.html
 tests/work_log_mini/fixtures/jma/processed/kyotanabe_2026-11_missing-day-28.html
+tests/work_log_mini/test_jma_client.py
 tests/work_log_mini/test_jma_daily_parser.py
 tests/work_log_mini/test_jma_station_url.py
 tests/work_log_mini/test_meter_settings.py
