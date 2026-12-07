@@ -60,6 +60,7 @@ from work_log_mini.core.contracts import (
     TemplateFieldRecord,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.meter_values import (
     format_meter_value,
     serialize_meter_value,
@@ -1295,6 +1296,31 @@ def test_meter_import_ui_stages_saves_hides_and_removes_items(
     assert saved is not None and saved.revision == 4
     dialog.close()
     page.close()
+
+
+def test_weather_search_excludes_unsaved_editor_input(meter_service, qtbot) -> None:
+    _connection, _repository, service = meter_service
+    journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), "staff")
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+    query = JournalSearchQuery(CLIENT_ID, None, None, "晴")
+
+    dialog.weather_edits[WeatherField.WEATHER_DAY].setText("晴")
+    assert service.search_journals(query) == []
+    assert dialog.save_changes()
+    assert [hit.journal_id for hit in service.search_journals(query)] == [journal.journal_id]
+
+    dialog.weather_edits[WeatherField.WEATHER_DAY].setText("雨")
+    assert service.search_journals(query)
+    assert service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "雨")) == []
+    assert dialog.save_changes()
 
 
 def test_meter_diff_note_can_stage_latest_value_from_journal_page(
