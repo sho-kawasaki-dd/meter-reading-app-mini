@@ -719,6 +719,8 @@ $workLogSchema = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_min
 $sourceWorkLogSchema = Join-Path $projectRoot 'src\work_log_mini\db\schema.sql'
 $workLogSchemaV1 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v1.sql'
 $sourceWorkLogSchemaV1 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v1.sql'
+$workLogSchemaV2 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v2.sql'
+$sourceWorkLogSchemaV2 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v2.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -735,7 +737,7 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1)) {
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2)) {
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
         throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
     }
@@ -750,6 +752,10 @@ $sourceWorkLogSchemaV1Hash = (Get-FileHash -LiteralPath $sourceWorkLogSchemaV1 -
 if ($bundledWorkLogSchemaV1Hash -ne $sourceWorkLogSchemaV1Hash) {
     throw "exe に同梱された業務日誌 DB v1 スキーマがソースと一致しません: $workLogSchemaV1"
 }
+if ((Get-FileHash -LiteralPath $workLogSchemaV2 -Algorithm SHA256).Hash -ne
+    (Get-FileHash -LiteralPath $sourceWorkLogSchemaV2 -Algorithm SHA256).Hash) {
+    throw "exe に同梱された業務日誌 DB v2 スキーマがソースと一致しません: $workLogSchemaV2"
+}
 Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
@@ -761,6 +767,7 @@ $emptyDataDirectory = Join-Path $runDirectory 'empty-data'
 $commonOnlyDirectory = Join-Path $runDirectory 'common-only-data'
 $threeDbDirectory = Join-Path $runDirectory 'three-db-data'
 $workLogV1Directory = Join-Path $runDirectory 'work-log-v1-data'
+$workLogV2Directory = Join-Path $runDirectory 'work-log-v2-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
 $phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
@@ -1501,8 +1508,12 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 2:
-        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v2 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 3:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v3 ではありません。")
+    if connection.execute(
+        "SELECT singleton, available_time FROM weather_settings"
+    ).fetchone() != (1, "06:00"):
+        raise RuntimeError("業務日誌 DB v1 の移行後に天気設定がありません。")
     connection.execute("SELECT COUNT(*) FROM journal_meter_items").fetchone()
 archives = sorted((root / "backups").glob("automatic-*.zip"))
 if len(archives) != 1:
@@ -1526,7 +1537,7 @@ with ZipFile(archives[0]) as archive:
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v1 → v2'
+        'work-log: 置換', 'スキーマ: v1 → v3'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
     Invoke-ProjectPython @(
@@ -1534,6 +1545,58 @@ with ZipFile(archives[0]) as archive:
     )
     Close-Host $workLogV1RestoreId
     Write-Output '業務日誌 DB v1 の exe 起動時移行・移行前自動保全 ZIP・Phase 3 の 3 DB ZIP 復元を確認しました。'
+
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV2Directory
+    $workLogV2Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV2Setup.Id
+    $workLogV2SetupId = Wait-LockProcess $workLogV2Directory
+    Register-Process $workLogV2SetupId
+    Open-MeterReading $workLogV2SetupId
+    Close-Host $workLogV2SetupId
+    $prepareWorkLogV2 = @'
+import sqlite3
+import sys
+from pathlib import Path
+from work_log_mini.db.migrations import _schema_sql, _statements
+
+database = Path(sys.argv[1]) / "work_log" / "work_log.db"
+for suffix in ("-wal", "-shm", "-journal"):
+    Path(f"{database}{suffix}").unlink(missing_ok=True)
+database.unlink()
+with sqlite3.connect(database, autocommit=True) as connection:
+    for statement in _statements(_schema_sql(2)):
+        connection.execute(statement)
+    connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+'@
+    Invoke-ProjectPython @('-c', $prepareWorkLogV2, $workLogV2Directory)
+    $workLogV2 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV2.Id
+    $workLogV2Id = Wait-LockProcess $workLogV2Directory
+    Register-Process $workLogV2Id
+    $workLogV2MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 3:
+        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v3 ではありません。")
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+if len(archives) != 1:
+    raise RuntimeError(f"業務日誌 DB v2 移行前の自動保全 ZIP 数が不正です: {len(archives)}")
+with ZipFile(archives[0]) as archive:
+    manifest = json.loads(archive.read("manifest.json"))
+    databases = {item["database_id"]: item for item in manifest["databases"]}
+    if databases["work-log"]["schema_version"] != 2:
+        raise RuntimeError("業務日誌 DB v2 移行前の自動保全 ZIP が v2 ではありません。")
+'@
+    Invoke-ProjectPython @('-c', $workLogV2MigrationCheck, $workLogV2Directory)
+    Close-Host $workLogV2Id
+    Write-Output '業務日誌 DB v2 の登録アプリ起動時移行・移行前自動保全 ZIP を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
     $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru

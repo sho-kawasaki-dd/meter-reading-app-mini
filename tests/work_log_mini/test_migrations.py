@@ -23,9 +23,10 @@ from work_log_mini.db.migrations import (
     validate_schema_file,
     validate_schema_version,
 )
+from work_log_mini.runtime import work_log_backup_databases
 
 
-def test_database_creation_and_open_have_the_same_v2_schema(tmp_path: Path) -> None:
+def test_database_creation_and_open_have_the_same_v3_schema(tmp_path: Path) -> None:
     created = tmp_path / "created.db"
     opened = tmp_path / "opened.db"
     create_database(created)
@@ -35,6 +36,9 @@ def test_database_creation_and_open_have_the_same_v2_schema(tmp_path: Path) -> N
         assert connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() == (
             10,
         )
+        assert connection.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "06:00")
     validate_schema_file(created)
 
 
@@ -46,7 +50,7 @@ def test_schema_validation_rejects_unknown_versions_and_changed_schema(tmp_path:
         with pytest.raises(WorkLogSchemaError, match="未対応"):
             validate_schema(connection)
     with closing(connect(path)) as connection:
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.execute("DROP TABLE handover_note_reads")
         with pytest.raises(WorkLogSchemaError, match="定義と一致"):
             validate_schema(connection)
@@ -135,7 +139,46 @@ def _create_v1_database(path: Path) -> None:
         )
 
 
-def test_v1_migration_preserves_journals_and_reaches_the_fresh_v2_schema(
+def _create_v2_database(path: Path) -> None:
+    schema = files("work_log_mini.db").joinpath("schema_v2.sql").read_text(encoding="utf-8")
+    content_hash = calculate_content_hash(
+        {"business_date": "2026-04-01", "fields": [], "incidents": []}
+    )
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for statement in migrations._statements(schema):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v2",
+                "client",
+                "2026-04-01",
+                1,
+                content_hash,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v2",
+                1,
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+                content_hash,
+                1,
+                "journal_saved",
+            ),
+        )
+
+
+def test_v1_migration_preserves_journals_and_reaches_the_fresh_v3_schema(
     tmp_path: Path,
 ) -> None:
     legacy = tmp_path / "legacy.db"
@@ -158,8 +201,8 @@ def test_v1_migration_preserves_journals_and_reaches_the_fresh_v2_schema(
     with closing(connect(legacy)) as migrated, closing(connect(fresh)) as created:
         validate_schema(migrated)
         assert migrated.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert migrations._schema_objects(migrated) == SCHEMA_SPECS[2]
-        assert migrations._schema_objects(created) == SCHEMA_SPECS[2]
+        assert migrations._schema_objects(migrated) == SCHEMA_SPECS[3]
+        assert migrations._schema_objects(created) == SCHEMA_SPECS[3]
         assert (
             migrated.execute("SELECT * FROM journals WHERE journal_id = 'journal-v1'").fetchone()
             == original_journal
@@ -181,6 +224,55 @@ def test_v1_migration_preserves_journals_and_reaches_the_fresh_v2_schema(
                 "b" * 64,
                 1,
                 "meter_imported",
+            ),
+        )
+        migrated.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v1",
+                3,
+                "2026-04-03 00:00:00",
+                "staff",
+                "担当",
+                "c" * 64,
+                1,
+                "weather_updated",
+            ),
+        )
+
+
+def test_v2_migration_preserves_revision_values_and_creates_weather_settings(
+    tmp_path: Path,
+) -> None:
+    legacy = tmp_path / "legacy-v2.db"
+    _create_v2_database(legacy)
+    with closing(connect(legacy)) as connection:
+        original_journal = connection.execute("SELECT * FROM journals").fetchone()
+        original_revision = connection.execute("SELECT * FROM journal_revisions").fetchone()
+        validate_schema_version(connection, 2)
+
+    migrate_database(legacy)
+    validate_database(legacy)
+
+    with closing(connect(legacy)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert migrations._schema_objects(connection) == SCHEMA_SPECS[3]
+        assert connection.execute("SELECT * FROM journals").fetchone() == original_journal
+        assert connection.execute("SELECT * FROM journal_revisions").fetchone() == original_revision
+        assert connection.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "06:00")
+        connection.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v2",
+                2,
+                "2026-04-02 00:00:00",
+                "staff",
+                "担当",
+                "b" * 64,
+                1,
+                "weather_updated",
             ),
         )
 
@@ -212,6 +304,89 @@ def test_v1_migration_rolls_back_schema_data_and_version_on_failure(
             ).fetchone()
             is None
         )
+
+
+def test_v2_migration_rolls_back_schema_data_and_version_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "legacy-v2.db"
+    _create_v2_database(path)
+    original_migration = migrations._migrate_v2_to_v3
+
+    def fail_after_migration(connection: sqlite3.Connection) -> None:
+        original_migration(connection)
+        raise RuntimeError("v3 移行後検査失敗")
+
+    monkeypatch.setattr(migrations, "_migrate_v2_to_v3", fail_after_migration)
+    with pytest.raises(RuntimeError, match="v3 移行後検査失敗"):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 2)
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("SELECT * FROM journal_revisions").fetchone()[1] == 1
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'weather_settings'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_v1_migration_rolls_back_when_intermediate_v2_validation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "legacy.db"
+    _create_v1_database(path)
+    original_validator = migrations.validate_schema_version
+
+    def fail_v2_validation(connection: sqlite3.Connection, version: int) -> None:
+        if version == 2:
+            raise RuntimeError("中間 v2 検査失敗")
+        original_validator(connection, version)
+
+    monkeypatch.setattr(migrations, "validate_schema_version", fail_v2_validation)
+    with pytest.raises(RuntimeError, match="中間 v2 検査失敗"):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        original_validator(connection, 1)
+        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+
+
+def test_v2_migration_rolls_back_when_final_schema_validation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "legacy-v2.db"
+    _create_v2_database(path)
+
+    def fail_final_validation(_connection: sqlite3.Connection) -> None:
+        raise RuntimeError("最終 v3 検査失敗")
+
+    monkeypatch.setattr(migrations, "validate_schema", fail_final_validation)
+    with pytest.raises(RuntimeError, match="最終 v3 検査失敗"):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 2)
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+
+
+def test_v2_backup_restore_candidate_migrates_to_v3(tmp_path: Path) -> None:
+    source = tmp_path / "source-v2.db"
+    candidate = tmp_path / "candidate-v2.db"
+    _create_v2_database(source)
+    candidate.write_bytes(source.read_bytes())
+    backup_database = work_log_backup_databases(tmp_path)["work-log"]
+
+    backup_database.migrate_candidate(candidate)
+    backup_database.validate_candidate(candidate)
+
+    with closing(connect(candidate)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert connection.execute(
+            "SELECT singleton, available_time FROM weather_settings"
+        ).fetchone() == (1, "06:00")
 
 
 def test_v2_meter_item_schema_rejects_formula_extrema(tmp_path: Path) -> None:

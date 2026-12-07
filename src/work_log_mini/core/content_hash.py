@@ -36,6 +36,27 @@ def calculate_meter_comparison_hash(
     return calculate_content_hash({"sources": normalized_sources, "value": dict(value)})
 
 
+def calculate_weather_comparison_hash(
+    station_kind: str,
+    prec_no: str,
+    block_no: str,
+    item_id: str,
+    value: Mapping[str, object],
+) -> str:
+    """地点識別・項目・正規化した天気値から比較用 SHA-256 を計算する。"""
+    return calculate_content_hash(
+        {
+            "station": {
+                "station_kind": station_kind,
+                "prec_no": prec_no,
+                "block_no": block_no,
+            },
+            "item_id": item_id,
+            "value": dict(value),
+        }
+    )
+
+
 def build_journal_content(
     business_date: str,
     fields: Sequence[Mapping[str, object]],

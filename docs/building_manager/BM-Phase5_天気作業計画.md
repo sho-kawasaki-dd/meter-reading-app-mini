@@ -166,12 +166,13 @@ PR ② で v3 スキーマを一括で定義し、以降の PR は同じ v3 を�
 
 ### PR ② 業務日誌 DB v3
 
-- [ ] `schema.sql` を `schema_v2.sql` に凍結し、3.2 節の表を `schema.sql` に追加して `SCHEMA_VERSION = 3`・版別検査定義を更新する。v1 → v2 ステップが `schema_v2.sql` の定義を使うよう改め、v2 → v3 移行と新規 DB 作成の両方で `weather_settings` の初期 singleton 行が作られ、v1 → v3 の段階移行で各段の版別検査が通ることをテストする。
-- [ ] v2 → v3 で `journal_revisions` を再作成して行を複写し、既存の版・内容ハッシュが変わらないことをテストする。移行の各段階・`user_version` 更新・版別検査の途中で失敗した場合に全体がロールバックされることを `tmp_path` のファイル DB でテストする。
-- [ ] 起動時の v2 → v3 移行が登録アプリ DB 版上げ移行の手順 (保全・自動保全 ZIP・中断記録・完了検査) で行われ、中断時に v2 へ戻ることをテストする。
-- [ ] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.4 節の v3 構造検査を追加し、不正な `value_json`・ハッシュ不一致・出所と列の不整合・`a1` の天気概況・天気概況の地点が `a1` の割当・未知のクライアントの割当・未知の確認担当者を拒否することをテストする。地点の観測項目フラグを後から変更しても既存写しを拒否しないことを確認する。BM-Phase 2・3・4 の ZIP (業務日誌なし・v1・v2) の復元が成功することをテストする。
-- [ ] 配布物: `schema_v2.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v3 照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
-- [ ] ローカル品質ゲートと必須 CI の成功を確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v2 DB の起動時移行と BM-Phase 4 の ZIP 復元を確認する。
+- [x] `schema.sql` を `schema_v2.sql` に凍結し、3.2 節の表を `schema.sql` に追加して `SCHEMA_VERSION = 3`・版別検査定義を更新する。v1 → v2 ステップが `schema_v2.sql` の定義を使うよう改め、v2 → v3 移行と新規 DB 作成の両方で `weather_settings` の初期 singleton 行が作られ、v1 → v3 の段階移行で各段の版別検査が通ることをテストする。
+- [x] v2 → v3 で `journal_revisions` を再作成して行を複写し、既存の版・内容ハッシュが変わらないことをテストする。移行の各段階・`user_version` 更新・版別検査の途中で失敗した場合に全体がロールバックされることを `tmp_path` のファイル DB でテストする。
+- [x] 起動時の v2 → v3 移行が登録アプリ DB 版上げ移行の手順 (保全・自動保全 ZIP・中断記録・完了検査) で行われ、中断時に v2 へ戻ることをテストする。
+- [x] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.4 節の v3 構造検査を追加し、不正な `value_json`・ハッシュ不一致・出所と列の不整合・`a1` の天気概況・天気概況の地点が `a1` の割当・未知のクライアントの割当・未知の確認担当者を拒否することをテストする。地点の観測項目フラグを後から変更しても既存写しを拒否しないことを確認する。BM-Phase 2・3・4 の ZIP (業務日誌なし・v1・v2) の復元が成功することをテストする。
+- [x] 配布物: `schema_v2.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v3 照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
+- [x] ローカル品質ゲート (Ruff・format・Pyright・`uv run pytest --cov`) を確認する。全体テストは 3,068 passed・1 skipped、総カバレッジ 92%。
+- [ ] 必須 CI の成功を確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v2 DB の起動時移行と BM-Phase 4 の ZIP 復元を確認する。
 
 ### PR ③ 観測地点と設定
 
