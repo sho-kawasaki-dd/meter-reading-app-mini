@@ -5,6 +5,7 @@ import io
 import json
 import re
 import sqlite3
+import unicodedata
 import uuid
 import warnings
 from contextlib import closing
@@ -682,6 +683,176 @@ def _validate_rows(connection: sqlite3.Connection, version: int) -> None:
         _validate_meter_tables(connection)
     if version >= 3:
         _validate_weather_tables(connection, version)
+    if version >= 6:
+        _validate_export_tables(connection)
+
+
+def _validate_export_tables(connection: sqlite3.Connection) -> None:
+    exports: dict[str, tuple[str, str, date, date]] = {}
+    for row in connection.execute(
+        "SELECT export_id, client_id, export_type, period_start_date, period_end_date, "
+        "exported_at, exported_by_staff_id, exported_by_name, file_name, byte_count, "
+        "sha256, page_count, warnings_json FROM journal_exports"
+    ):
+        (
+            export_id,
+            client_id,
+            export_type,
+            start_text,
+            end_text,
+            exported_at,
+            staff_id,
+            staff_name,
+            file_name,
+            byte_count,
+            digest,
+            page_count,
+            warnings_json,
+        ) = row
+        export_id = str(export_id)
+        if not isinstance(client_id, str) or not client_id:
+            raise ValueError(f"出力履歴のクライアント ID が不正です: {export_id}")
+        if export_type not in {"daily_html", "daily_pdf", "monthly_pdf"}:
+            raise ValueError(f"出力履歴の種別が不正です: {export_id}")
+        start = _validate_date(start_text, "出力履歴の開始日")
+        end = _validate_date(end_text, "出力履歴の終了日")
+        if start > end:
+            raise ValueError(f"出力履歴の期間が逆転しています: {export_id}")
+        if export_type in {"daily_html", "daily_pdf"} and start != end:
+            raise ValueError(f"日次出力履歴の期間が不正です: {export_id}")
+        if export_type == "monthly_pdf" and (
+            start.day != 1 or (start.year, start.month) != (end.year, end.month)
+        ):
+            raise ValueError(f"月次出力履歴の期間が不正です: {export_id}")
+        _parse_utc(exported_at, "出力履歴の出力日時")
+        if not isinstance(staff_id, str) or not staff_id:
+            raise ValueError(f"出力履歴の担当者 ID が不正です: {export_id}")
+        if not isinstance(staff_name, str) or not staff_name.strip():
+            raise ValueError(f"出力履歴の担当者名が不正です: {export_id}")
+        if (
+            not isinstance(file_name, str)
+            or not file_name
+            or "/" in file_name
+            or "\\" in file_name
+            or any(unicodedata.category(char) == "Cc" for char in file_name)
+        ):
+            raise ValueError(f"出力履歴のファイル名が不正です: {export_id}")
+        if type(byte_count) is not int or byte_count <= 0:
+            raise ValueError(f"出力履歴のバイト数が不正です: {export_id}")
+        if not isinstance(digest, str) or _PHOTO_SHA256.fullmatch(digest) is None:
+            raise ValueError(f"出力履歴の SHA-256 が不正です: {export_id}")
+        is_pdf = export_type in {"daily_pdf", "monthly_pdf"}
+        if is_pdf:
+            if type(page_count) is not int or page_count < 1:
+                raise ValueError(f"PDF 出力履歴のページ数が不正です: {export_id}")
+        elif page_count is not None:
+            raise ValueError(f"HTML 出力履歴のページ数が不正です: {export_id}")
+        if not isinstance(warnings_json, str):
+            raise ValueError(f"出力履歴の警告 JSON が不正です: {export_id}")
+        try:
+            warning_values = json.loads(warnings_json, parse_constant=_reject_json_constant)
+            normalized_warnings = json.dumps(
+                warning_values,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            raise ValueError(f"出力履歴の警告 JSON が不正です: {export_id}") from error
+        if not isinstance(warning_values, list) or normalized_warnings != warnings_json:
+            raise ValueError(f"出力履歴の警告 JSON が正規化されていません: {export_id}")
+        exports[export_id] = (str(export_type), client_id, start, end)
+
+    entry_counts: dict[str, int] = {}
+    entry_keys: set[tuple[str, str]] = set()
+    entry_rows = connection.execute(
+        "SELECT entries.export_id, entries.journal_id, entries.business_date, "
+        "entries.revision, entries.content_hash, journals.client_id, journals.business_date, "
+        "revisions.content_hash FROM journal_export_entries AS entries "
+        "LEFT JOIN journals ON journals.journal_id = entries.journal_id "
+        "LEFT JOIN journal_revisions AS revisions "
+        "ON revisions.journal_id = entries.journal_id "
+        "AND revisions.revision = entries.revision"
+    )
+    for row in entry_rows:
+        (
+            export_id,
+            journal_id,
+            date_text,
+            revision,
+            digest,
+            client_id,
+            journal_date,
+            revision_hash,
+        ) = row
+        export_id = str(export_id)
+        journal_id = str(journal_id)
+        export = exports.get(export_id)
+        if export is None:
+            raise ValueError(f"出力履歴項目の親履歴がありません: {export_id}")
+        export_type, export_client_id, start, end = export
+        business_date = _validate_date(date_text, "出力履歴の日誌業務日")
+        if (
+            journal_id == ""
+            or client_id is None
+            or journal_date != date_text
+            or revision_hash is None
+            or revision_hash != digest
+            or not isinstance(digest, str)
+            or _PHOTO_SHA256.fullmatch(digest) is None
+            or type(revision) is not int
+            or revision < 1
+        ):
+            raise ValueError(f"出力履歴の日誌版または内容ハッシュが不正です: {journal_id}")
+        if client_id != export_client_id:
+            raise ValueError(f"出力履歴の日誌が別のクライアントです: {journal_id}")
+        if not start <= business_date <= end:
+            raise ValueError(f"出力履歴の日誌が対象期間外です: {journal_id}")
+        if export_type in {"daily_html", "daily_pdf"} and business_date != start:
+            raise ValueError(f"日次出力履歴の日付が一致しません: {journal_id}")
+        entry_counts[export_id] = entry_counts.get(export_id, 0) + 1
+        entry_keys.add((export_id, journal_id))
+
+    for export_id, (export_type, _client_id, _start, _end) in exports.items():
+        count = entry_counts.get(export_id, 0)
+        if count == 0:
+            raise ValueError(f"出力履歴に日誌がありません: {export_id}")
+        if export_type in {"daily_html", "daily_pdf"} and count != 1:
+            raise ValueError(f"日次出力履歴に複数の日誌があります: {export_id}")
+
+    photo_orders: dict[tuple[str, str, str], list[int]] = {}
+    for row in connection.execute(
+        "SELECT export_id, journal_id, incident_id, photo_id, display_order, "
+        "source_sha256, output_sha256 FROM journal_export_photos"
+    ):
+        export_id, journal_id, incident_id, photo_id, display_order, source_hash, output_hash = row
+        export_id = str(export_id)
+        journal_id = str(journal_id)
+        if (export_id, journal_id) not in entry_keys:
+            raise ValueError(f"出力写真の親履歴項目がありません: {export_id}")
+        if (
+            not isinstance(incident_id, str)
+            or not incident_id
+            or not isinstance(photo_id, str)
+            or not photo_id
+            or type(display_order) is not int
+            or display_order < 0
+        ):
+            raise ValueError(f"出力写真の表示順または ID が不正です: {export_id}")
+        if (
+            not isinstance(source_hash, str)
+            or _PHOTO_SHA256.fullmatch(source_hash) is None
+            or not isinstance(output_hash, str)
+            or _PHOTO_SHA256.fullmatch(output_hash) is None
+        ):
+            raise ValueError(f"出力写真の SHA-256 が不正です: {export_id}")
+        key = (export_id, journal_id, incident_id)
+        photo_orders.setdefault(key, []).append(display_order)
+
+    for (export_id, _journal_id, _incident_id), orders in photo_orders.items():
+        if sorted(orders) != list(range(len(orders))):
+            raise ValueError(f"出力写真の表示順が連続していません: {export_id}")
 
 
 def validate_database_version(path: Path, version: int) -> None:
@@ -823,6 +994,8 @@ def validate_against_common(
             client_queries += ("SELECT client_id FROM client_weather_stations",)
         if work_log_version >= 4:
             client_queries += ("SELECT client_id FROM client_weather_hidden_items",)
+        if work_log_version >= 6:
+            client_queries += ("SELECT client_id FROM journal_exports",)
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))
@@ -846,6 +1019,8 @@ def validate_against_common(
             staff_queries += ("SELECT staff_id FROM journal_meter_item_reviews",)
         if work_log_version >= 3:
             staff_queries += ("SELECT staff_id FROM journal_weather_item_reviews",)
+        if work_log_version >= 6:
+            staff_queries += ("SELECT exported_by_staff_id FROM journal_exports",)
         referenced_staff: set[str] = set()
         for query in staff_queries:
             referenced_staff.update(_used_ids(connection, query))

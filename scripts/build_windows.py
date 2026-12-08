@@ -34,6 +34,7 @@ WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
 WORK_LOG_SCHEMA = Path("db") / "schema.sql"
 WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 WORK_LOG_SCHEMA_V4 = Path("db") / "schema_v4.sql"
+WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
@@ -66,6 +67,7 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / "db" / "schema_v2.sql",
     INTERNAL / "work_log_mini" / "db" / "schema_v3.sql",
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V4,
+    INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V5,
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -180,6 +182,10 @@ def _validate_distribution(directory: Path) -> None:
     source_work_log_schema_v4 = ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA_V4
     if work_log_schema_v4.read_bytes() != source_work_log_schema_v4.read_bytes():
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v4}")
+    work_log_schema_v5 = directory / INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V5
+    source_work_log_schema_v5 = ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA_V5
+    if work_log_schema_v5.read_bytes() != source_work_log_schema_v5.read_bytes():
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v5}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

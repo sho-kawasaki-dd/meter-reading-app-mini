@@ -31,6 +31,10 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
+from work_log_mini.core.output_contracts import (
+    JournalExportRecord,
+    LatestPdfExport,
+)
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherFetchAttempt,
@@ -111,6 +115,98 @@ class SQLiteJournalRepository:
     def transaction(self) -> Generator[None]:
         with transaction(self._connection):
             yield
+
+    def record_export(self, export: JournalExportRecord) -> None:
+        if not export.entries:
+            raise WorkLogError("出力履歴には 1 件以上の日誌が必要です。")
+
+        try:
+            with transaction(self._connection):
+                self._execute_write(
+                    "INSERT INTO journal_exports "
+                    "(export_id, client_id, export_type, period_start_date, period_end_date, "
+                    "exported_at, exported_by_staff_id, exported_by_name, file_name, byte_count, "
+                    "sha256, page_count, warnings_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        export.export_id,
+                        export.client_id,
+                        export.export_type,
+                        export.period_start_date.isoformat(),
+                        export.period_end_date.isoformat(),
+                        export.exported_at,
+                        export.exported_by_staff_id,
+                        export.exported_by_name,
+                        export.file_name,
+                        export.byte_count,
+                        export.sha256,
+                        export.page_count,
+                        export.warnings_json,
+                    ),
+                )
+                self._executemany_write(
+                    "INSERT INTO journal_export_entries "
+                    "(export_id, journal_id, business_date, revision, content_hash) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (
+                            export.export_id,
+                            entry.journal_id,
+                            entry.business_date.isoformat(),
+                            entry.revision,
+                            entry.content_hash,
+                        )
+                        for entry in export.entries
+                    ],
+                )
+                self._executemany_write(
+                    "INSERT INTO journal_export_photos "
+                    "(export_id, journal_id, incident_id, photo_id, display_order, "
+                    "source_sha256, output_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            export.export_id,
+                            entry.journal_id,
+                            photo.incident_id,
+                            photo.photo_id,
+                            photo.display_order,
+                            photo.source_sha256,
+                            photo.output_sha256,
+                        )
+                        for entry in export.entries
+                        for photo in entry.photos
+                    ],
+                )
+        except sqlite3.DatabaseError as error:
+            raise WorkLogError("出力履歴を保存できません。") from error
+
+    def get_latest_pdf_export(self, journal_id: str) -> LatestPdfExport | None:
+        try:
+            row = self._connection.execute(
+                "SELECT exports.export_id, exports.export_type, entries.revision, "
+                "exports.exported_at FROM journal_export_entries AS entries "
+                "JOIN journal_exports AS exports USING (export_id) "
+                "WHERE entries.journal_id = ? "
+                "AND exports.export_type IN ('daily_pdf', 'monthly_pdf') "
+                "ORDER BY exports.exported_at DESC, exports.export_id DESC LIMIT 1",
+                (journal_id,),
+            ).fetchone()
+        except sqlite3.DatabaseError as error:
+            raise WorkLogError("出力履歴の読み込みに失敗しました。") from error
+        if row is None:
+            return None
+        if row[1] == "daily_pdf":
+            export_type = "daily_pdf"
+        elif row[1] == "monthly_pdf":
+            export_type = "monthly_pdf"
+        else:
+            raise WorkLogError("出力履歴の PDF 種別が不正です。")
+        return LatestPdfExport(
+            export_id=str(row[0]),
+            export_type=export_type,
+            revision=self._integer(row[2]),
+            exported_at=str(row[3]),
+        )
 
     def list_meter_content(self, journal_id: str) -> list[dict[str, object]]:
         return list_meter_content(self._connection, journal_id)
