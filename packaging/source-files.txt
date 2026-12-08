@@ -273,6 +273,7 @@ src/work_log_mini/db/schema.sql
 src/work_log_mini/db/schema_v1.sql
 src/work_log_mini/db/schema_v2.sql
 src/work_log_mini/db/schema_v3.sql
+src/work_log_mini/db/schema_v4.sql
 src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py

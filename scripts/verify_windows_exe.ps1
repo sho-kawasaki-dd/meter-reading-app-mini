@@ -796,6 +796,8 @@ $workLogSchemaV2 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_m
 $sourceWorkLogSchemaV2 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v2.sql'
 $workLogSchemaV3 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v3.sql'
 $sourceWorkLogSchemaV3 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v3.sql'
+$workLogSchemaV4 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v4.sql'
+$sourceWorkLogSchemaV4 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v4.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -812,7 +814,7 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3)) {
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4)) {
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
         throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
     }
@@ -834,6 +836,10 @@ if ((Get-FileHash -LiteralPath $workLogSchemaV2 -Algorithm SHA256).Hash -ne
 if ((Get-FileHash -LiteralPath $workLogSchemaV3 -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $sourceWorkLogSchemaV3 -Algorithm SHA256).Hash) {
     throw "exe に同梱された業務日誌 DB v3 スキーマがソースと一致しません: $workLogSchemaV3"
+}
+if ((Get-FileHash -LiteralPath $workLogSchemaV4 -Algorithm SHA256).Hash -ne
+    (Get-FileHash -LiteralPath $sourceWorkLogSchemaV4 -Algorithm SHA256).Hash) {
+    throw "exe に同梱された業務日誌 DB v4 スキーマがソースと一致しません: $workLogSchemaV4"
 }
 Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
@@ -1029,6 +1035,24 @@ with sqlite3.connect(database, autocommit=True) as connection:
     $weatherEdit.GetCurrentPattern(
         [System.Windows.Automation.ValuePattern]::Pattern
     ).SetValue('晴')
+        $precipitationTotal = Find-Name $journalEditor '降水量の合計 (mm)' (
+            [System.Windows.Automation.ControlType]::Edit
+        )
+        $precipitationTotal.GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern
+        ).SetValue('12.3')
+        $precipitationMaximum = Find-Name $journalEditor '1 時間降水量の最大 (mm)' (
+            [System.Windows.Automation.ControlType]::Edit
+        )
+        $precipitationMaximum.GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern
+        ).SetValue('4.5')
+        $averageTemperature = Find-Name $journalEditor '平均気温 (℃)' (
+            [System.Windows.Automation.ControlType]::Edit
+        )
+        $averageTemperature.GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern
+        ).SetValue('16.7')
     $saveJournal = Find-Name $journalEditor '保存' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$journalEditor.Current.NativeWindowHandle) $saveJournal
     $weatherManualCheck = @'
@@ -1039,9 +1063,9 @@ from pathlib import Path
 
 database = Path(sys.argv[1]) / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    item = connection.execute(
-        "SELECT source, value_json FROM journal_weather_items WHERE item_id = 'weather_day'"
-    ).fetchone()
+    items = connection.execute(
+        "SELECT item_id, source, value_json FROM journal_weather_items"
+    ).fetchall()
     revision = connection.execute(
         "SELECT revision, reason FROM journal_revisions ORDER BY revision DESC LIMIT 1"
     ).fetchone()
@@ -1049,8 +1073,18 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
     attempt_count = connection.execute(
         "SELECT COUNT(*) FROM journal_weather_fetch_attempts"
     ).fetchone()[0]
-if item is None or item[0] != "manual" or json.loads(item[1])["value"] != "晴":
-    raise RuntimeError(f"exe の天気手入力が保存されていません: {item}")
+expected = {
+    "weather_day": "晴",
+    "precipitation_total": "12.3",
+    "precipitation_max_1h": "4.5",
+    "temperature_average": "16.7",
+}
+actual = {
+    item_id: (source, json.loads(value_json)["value"])
+    for item_id, source, value_json in items
+}
+if any(actual.get(item_id) != ("manual", value) for item_id, value in expected.items()):
+    raise RuntimeError(f"exe の天気項目の手入力が保存されていません: {actual}")
 if revision is None or revision[0] != 2 or revision[1] != "weather_updated":
     raise RuntimeError(f"天気の手入力による版上げが不正です: {revision}")
 if station_count != 0 or attempt_count != 0:
@@ -1406,7 +1440,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 9, "work-log": 3}
+versions = {"common": 2, "meter-reading": 9, "work-log": 5}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1676,14 +1710,16 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 4:
-        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v4 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v5 ではありません。")
     if connection.execute(
         "SELECT singleton, available_time FROM weather_settings"
     ).fetchone() != (1, "06:00"):
@@ -1711,7 +1747,7 @@ with ZipFile(archives[0]) as archive:
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v1 → v4'
+        'work-log: 置換', 'スキーマ: v1 → v5'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
     Invoke-ProjectPython @(
@@ -1745,8 +1781,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 4:
-        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v4 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
+        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v5 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (8,):
         raise RuntimeError("業務日誌 DB v2 の設定が保持されていません。")
     if connection.execute("SELECT singleton, available_time FROM weather_settings").fetchone() != (1, "06:00"):
@@ -1788,7 +1824,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $phase4Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v2 → v4'
+        'work-log: 置換', 'スキーマ: v2 → v5'
     )
     $workLogV2Id = Restore-Bundle $backup $phase4Bundle $workLogV2Directory $phase4Preview
     Invoke-ProjectPython @(
@@ -1807,9 +1843,114 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
 '@
     Invoke-ProjectPython @('-c', $checkPhase4Restore, $workLogV2Directory)
     Close-Host $workLogV2Id
-    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v4 移行・設定の復元を確認しました。'
+    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v5 移行・設定の復元を確認しました。'
+
+    $prepareWorkLogV4 = @'
+import sqlite3
+import sys
+from pathlib import Path
+from work_log_mini.db.migrations import _schema_sql, _statements
+
+database = Path(sys.argv[1]) / "work_log" / "work_log.db"
+database.unlink(missing_ok=True)
+database.with_name(database.name + "-wal").unlink(missing_ok=True)
+database.with_name(database.name + "-shm").unlink(missing_ok=True)
+with sqlite3.connect(database, autocommit=True) as connection:
+    for statement in _statements(_schema_sql(4)):
+        connection.execute(statement)
+    connection.execute("INSERT INTO work_log_settings (singleton, max_photo_count) VALUES (1, 13)")
+    connection.execute("INSERT INTO weather_settings (singleton, available_time) VALUES (1, '06:00')")
+    connection.execute(
+        "INSERT INTO weather_stations (station_id, station_kind, prec_no, block_no, "
+        "jma_station_name, display_name, observes_weather_day, observes_weather_night, "
+        "observes_temperature_max, observes_temperature_min, observes_humidity_average, "
+        "observes_humidity_minimum, confirmed_at, is_active, created_at) "
+        "VALUES (?, 's1', '61', '47772', '京都', '検証地点', 1, 1, 1, 1, 1, 1, ?, 1, ?)",
+        ("00000000-0000-4000-8000-000000000057", "2026-04-02 00:00:00", "2026-04-02 00:00:00"),
+    )
+    connection.execute("PRAGMA user_version = 4")
+'@
+    Invoke-ProjectPython @('-c', $prepareWorkLogV4, $workLogV1Directory)
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV1Directory
+    $workLogV4 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV4.Id
+    $workLogV4Id = Wait-LockProcess $workLogV1Directory
+    Register-Process $workLogV4Id
+    $selection = Wait-Window $workLogV4Id '建物管理 mini'
+    $appCombo = $selection.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ComboBox
+        )
+    )
+    if ($null -eq $appCombo) {
+        throw 'アプリ選択欄が見つかりません。'
+    }
+    Select-LastComboItem $selection $appCombo '業務日誌'
+    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $workLogV4Database = Join-Path $workLogV1Directory 'work_log\work_log.db'
+    while (
+        (-not (Test-Path -LiteralPath $workLogV4Database -PathType Leaf) -or
+         -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $workLogV4Database -PathType Leaf) -or
+        -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) {
+        throw '業務日誌 DB v4 の起動時移行と画面表示を確認できませんでした。'
+    }
+    $workLogV4MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
+        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v5 ではありません。")
+    if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (13,):
+        raise RuntimeError("業務日誌 DB v4 移行後に既存設定が保持されていません。")
+    if connection.execute(
+        "SELECT observes_precipitation_total, observes_precipitation_max_1h, "
+        "observes_temperature_average FROM weather_stations"
+    ).fetchone() != (0, 0, 0):
+        raise RuntimeError("業務日誌 DB v4 移行後の新項目フラグが不正です。")
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+matching = []
+for path in archives:
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        databases = {item["database_id"]: item for item in manifest["databases"]}
+        if databases.get("work-log", {}).get("schema_version") == 4:
+            matching.append(path)
+if len(matching) != 1:
+    raise RuntimeError(f"業務日誌 DB v4 移行前の自動保全 ZIP 数が不正です: {len(matching)}")
+with ZipFile(matching[0]) as archive, TemporaryDirectory(dir=root) as directory:
+    previous_path = Path(directory) / "work-log.db"
+    previous_path.write_bytes(archive.read("work-log.db"))
+    with closing(sqlite3.connect(previous_path.as_uri() + "?mode=ro", uri=True)) as previous:
+        if previous.execute("PRAGMA user_version").fetchone()[0] != 4:
+            raise RuntimeError("移行前の自動保全 ZIP 内の業務日誌 DB が v4 ではありません。")
+        if previous.execute(
+            "SELECT max_photo_count FROM work_log_settings"
+        ).fetchone() != (13,):
+            raise RuntimeError("移行前の自動保全 ZIP に既存設定が保持されていません。")
+'@
+    Invoke-ProjectPython @('-c', $workLogV4MigrationCheck, $workLogV1Directory)
+    Close-Host $workLogV4Id
+    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v5 移行・新項目の初期値を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
+    Write-Output '3 DB 検証用の新規保存先を初期化します。'
     $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $threeDb.Id
     $threeDbId = Wait-LockProcess $threeDbDirectory
@@ -1817,6 +1958,7 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
     Open-MeterReading $threeDbId
     Close-Host $threeDbId
 
+    Write-Output '新規保存先を再起動して業務日誌 DB を確認します。'
     $threeDb = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $threeDb.Id
     $threeDbId = Wait-LockProcess $threeDbDirectory
@@ -1870,7 +2012,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v4 → v4'
+        'work-log: 置換', 'スキーマ: v5 → v5'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')

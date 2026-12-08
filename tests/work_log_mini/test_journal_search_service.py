@@ -228,7 +228,11 @@ def test_search_uses_only_saved_weather_summaries_with_values(
         )
         station_id = "00000000-0000-0000-0000-000000000001"
         connection.execute(
-            "INSERT INTO weather_stations VALUES (?, 's1', '44', '47662', '東京', '東京', "
+            "INSERT INTO weather_stations (station_id, station_kind, prec_no, block_no, "
+            "jma_station_name, display_name, observes_weather_day, observes_weather_night, "
+            "observes_temperature_max, observes_temperature_min, observes_humidity_average, "
+            "observes_humidity_minimum, confirmed_at, is_active, created_at) "
+            "VALUES (?, 's1', '44', '47662', '東京', '東京', "
             "1, 1, 1, 1, 1, 1, '2026-04-02 00:00:00', 1, '2026-04-02 00:00:00')",
             (station_id,),
         )

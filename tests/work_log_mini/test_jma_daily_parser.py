@@ -21,7 +21,10 @@ FIXTURES = Path(__file__).parent / "fixtures" / "jma"
 ALL_FIELDS = frozenset(WeatherField)
 MEASUREMENT_FIELDS = frozenset(
     {
+        WeatherField.PRECIPITATION_TOTAL,
+        WeatherField.PRECIPITATION_MAX_1H,
         WeatherField.TEMPERATURE_MAX,
+        WeatherField.TEMPERATURE_AVERAGE,
         WeatherField.TEMPERATURE_MIN,
         WeatherField.HUMIDITY_AVERAGE,
         WeatherField.HUMIDITY_MINIMUM,
@@ -38,15 +41,18 @@ def _minimal_page(
     values: tuple[str, ...] | None = None,
 ) -> str:
     default_headers = (
+        "降水量 (mm) 最大1時間",
+        "降水量 (mm) 合計",
         "湿度（％） 最小",
         "年月日",
         "天気概況 夜",
         "気温（℃） 最低",
+        "気温（℃） 平均",
         "天気概況 昼",
         "湿度 (%) 平均",
         "気温(℃) 最高",
     )
-    default_values = ("40", "1", "曇（薄曇）", "-3.1", "晴)", "70", "-1.2]")
+    default_values = ("3.5", "12.5", "40", "1", "曇（薄曇）", "-3.1", "5.2", "晴)", "70", "-1.2]")
     columns = headers or default_headers
     row_values = values or default_values
     header_html = "".join(f"<th>{label}</th>" for label in columns)
@@ -67,10 +73,14 @@ def test_parse_kyoto_sample_finds_all_fields_from_grouped_headers() -> None:
     )
 
     assert page.station_name == "京都"
-    assert page.observed_fields == ALL_FIELDS
+    assert page.observed_fields == ALL_FIELDS - {WeatherField.PRECIPITATION_MAX_1H}
     assert len(page.records) == 30
     assert page.day_result(1).status is JmaDayStatus.PUBLISHED
     assert page.records[0].values[WeatherField.TEMPERATURE_MAX].status is WeatherValueStatus.VALUE
+    assert (
+        page.records[0].values[WeatherField.PRECIPITATION_TOTAL].status
+        is WeatherValueStatus.SYMBOL_ONLY
+    )
     assert page.records[0].values[WeatherField.TEMPERATURE_MIN].status is WeatherValueStatus.VALUE
     assert page.records[0].values[WeatherField.HUMIDITY_AVERAGE].status is WeatherValueStatus.VALUE
 
@@ -87,6 +97,9 @@ def test_parse_kyotanabe_sample_marks_weather_unobserved() -> None:
     assert page.station_name == "京田辺"
     assert page.observed_fields == MEASUREMENT_FIELDS
     assert len(page.records) == 30
+    assert page.records[0].values[WeatherField.PRECIPITATION_TOTAL].value == "0.0"
+    assert page.records[0].values[WeatherField.PRECIPITATION_MAX_1H].value == "0.0"
+    assert page.records[0].values[WeatherField.TEMPERATURE_AVERAGE].value == "14.7"
     assert all(
         page.records[0].values[field].status is WeatherValueStatus.NOT_OBSERVED
         for field in (WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGHT)
@@ -106,6 +119,9 @@ def test_parser_does_not_depend_on_column_positions_and_normalizes_headers() -> 
     assert record.values[WeatherField.TEMPERATURE_MAX].value == "-1.2"
     assert record.values[WeatherField.TEMPERATURE_MAX].quality is WeatherQuality.INSUFFICIENT
     assert record.values[WeatherField.TEMPERATURE_MIN].value == "-3.1"
+    assert record.values[WeatherField.PRECIPITATION_TOTAL].value == "12.5"
+    assert record.values[WeatherField.PRECIPITATION_MAX_1H].value == "3.5"
+    assert record.values[WeatherField.TEMPERATURE_AVERAGE].value == "5.2"
     assert record.values[WeatherField.HUMIDITY_AVERAGE].value == "70"
     assert record.values[WeatherField.HUMIDITY_MINIMUM].value == "40"
     assert record.values[WeatherField.WEATHER_DAY].quality is WeatherQuality.QUASI_NORMAL
@@ -207,6 +223,14 @@ def test_missing_optional_columns_are_not_observed_but_blank_columns_warn() -> N
         is WeatherValueStatus.NOT_OBSERVED
     )
     assert page.records[0].values[WeatherField.HUMIDITY_AVERAGE].status is WeatherValueStatus.BLANK
+    assert (
+        page.records[0].values[WeatherField.PRECIPITATION_TOTAL].status
+        is WeatherValueStatus.NOT_OBSERVED
+    )
+    assert (
+        page.records[0].values[WeatherField.TEMPERATURE_AVERAGE].status
+        is WeatherValueStatus.NOT_OBSERVED
+    )
 
 
 @pytest.mark.parametrize(
@@ -225,7 +249,7 @@ def test_one_unrecognized_field_does_not_discard_other_fields(
     table = soup.find("table", id="tablefix1")
     assert table is not None
     cells = table.find_all("tr")[1].find_all("td")
-    cells[6].string = replacement
+    cells[9].string = replacement
     page = parse_jma_daily_page(
         str(soup),
         station_kind=JmaStationKind.OBSERVATORY,
@@ -295,7 +319,10 @@ def test_additional_unrelated_columns_are_ignored() -> None:
         month=11,
     )
 
-    assert page.observed_fields == ALL_FIELDS
+    assert page.observed_fields == ALL_FIELDS - {
+        WeatherField.PRECIPITATION_MAX_1H,
+        WeatherField.TEMPERATURE_AVERAGE,
+    }
 
 
 def test_rejects_wrong_heading_location_or_period() -> None:
@@ -355,6 +382,19 @@ def test_rejects_wrong_measurement_unit() -> None:
             _minimal_page(
                 ("年月日", "気温(°F) 最高", "気温(°F) 最低"),
                 ("1", "10", "2"),
+            ),
+            station_kind=JmaStationKind.OBSERVATORY,
+            year=2026,
+            month=11,
+        )
+
+
+def test_rejects_wrong_precipitation_unit() -> None:
+    with pytest.raises(JmaDailyPageError, match="単位"):
+        parse_jma_daily_page(
+            _minimal_page(
+                ("年月日", "降水量 (cm) 合計", "気温(℃) 最高", "気温(℃) 最低"),
+                ("1", "10", "10", "2"),
             ),
             station_kind=JmaStationKind.OBSERVATORY,
             year=2026,

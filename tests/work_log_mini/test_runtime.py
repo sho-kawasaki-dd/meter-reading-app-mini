@@ -441,7 +441,7 @@ def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     validate_set()
 
     with closing(connect(paths.work_log_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (5,)
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")

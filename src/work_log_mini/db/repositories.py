@@ -44,7 +44,10 @@ from work_log_mini.db.connection import transaction
 _WEATHER_FIELD_COLUMNS = (
     (WeatherField.WEATHER_DAY, "observes_weather_day"),
     (WeatherField.WEATHER_NIGHT, "observes_weather_night"),
+    (WeatherField.PRECIPITATION_TOTAL, "observes_precipitation_total"),
+    (WeatherField.PRECIPITATION_MAX_1H, "observes_precipitation_max_1h"),
     (WeatherField.TEMPERATURE_MAX, "observes_temperature_max"),
+    (WeatherField.TEMPERATURE_AVERAGE, "observes_temperature_average"),
     (WeatherField.TEMPERATURE_MIN, "observes_temperature_min"),
     (WeatherField.HUMIDITY_AVERAGE, "observes_humidity_average"),
     (WeatherField.HUMIDITY_MINIMUM, "observes_humidity_minimum"),
@@ -888,7 +891,8 @@ class SQLiteJournalRepository:
                     for (field, _), flag in zip(_WEATHER_FIELD_COLUMNS, field_flags, strict=True)
                     if flag == 1
                 )
-                active = self._weather_integer(row[13])
+                confirmed_at_index = 6 + len(_WEATHER_FIELD_COLUMNS)
+                active = self._weather_integer(row[confirmed_at_index + 1])
                 if active not in (0, 1):
                     raise ValueError
                 records.append(
@@ -898,7 +902,7 @@ class SQLiteJournalRepository:
                         self._weather_text(row[4]),
                         self._weather_text(row[5]),
                         observed_fields,
-                        self._weather_text(row[12]),
+                        self._weather_text(row[confirmed_at_index]),
                         bool(active),
                     )
                 )
@@ -918,7 +922,7 @@ class SQLiteJournalRepository:
 
     def insert_weather_station(self, station: WeatherStationRecord) -> None:
         field_columns = ", ".join(column for _, column in _WEATHER_FIELD_COLUMNS)
-        placeholders = ", ".join("?" for _ in range(15))
+        placeholders = ", ".join("?" for _ in range(9 + len(_WEATHER_FIELD_COLUMNS)))
         columns = (
             "station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
             f"{field_columns}, confirmed_at, is_active, created_at"

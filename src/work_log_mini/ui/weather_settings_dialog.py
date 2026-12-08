@@ -35,7 +35,10 @@ from work_log_mini.core.weather_contracts import (
 _FIELD_LABELS = {
     WeatherField.WEATHER_DAY: "天気概況（昼）",
     WeatherField.WEATHER_NIGHT: "天気概況（夜）",
+    WeatherField.PRECIPITATION_TOTAL: "降水量の合計",
+    WeatherField.PRECIPITATION_MAX_1H: "1 時間降水量の最大",
     WeatherField.TEMPERATURE_MAX: "最高気温",
+    WeatherField.TEMPERATURE_AVERAGE: "平均気温",
     WeatherField.TEMPERATURE_MIN: "最低気温",
     WeatherField.HUMIDITY_AVERAGE: "平均湿度",
     WeatherField.HUMIDITY_MINIMUM: "最低湿度",
@@ -157,7 +160,7 @@ class WeatherStationSettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         assignment_form = QFormLayout()
         assignment_form.addRow("天気概況の観測地点", self.summary_station_combo)
-        assignment_form.addRow("気温・湿度の観測地点", self.measurement_station_combo)
+        assignment_form.addRow("気温・湿度・降水量の観測地点", self.measurement_station_combo)
         layout.addLayout(assignment_form)
         layout.addWidget(QLabel("登録済み観測地点", self))
         layout.addWidget(self.station_list)
@@ -486,7 +489,7 @@ class WeatherStationSettingsDialog(QDialog):
             QMessageBox.warning(self, "割当を確認", "天気概況の地点が不正です。")
             return
         if measurement_id is not None and not isinstance(measurement_id, str):
-            QMessageBox.warning(self, "割当を確認", "気温・湿度の地点が不正です。")
+            QMessageBox.warning(self, "割当を確認", "気温・湿度・降水量の地点が不正です。")
             return
         try:
             self._service.save_client_weather_stations(self._client_id, summary_id, measurement_id)

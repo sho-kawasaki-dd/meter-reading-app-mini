@@ -236,6 +236,21 @@ def test_weather_display_items_are_loaded_and_saved_with_assignments(qtbot) -> N
     assert dialog.result() == WeatherStationSettingsDialog.DialogCode.Accepted
 
 
+def test_new_weather_fields_are_available_for_display_configuration(qtbot) -> None:
+    service = _WeatherSettingsService(stations=[OBSERVATORY])
+    dialog = WeatherStationSettingsDialog(service, CLIENT_ID, "建物", True)
+    qtbot.addWidget(dialog)
+
+    assert set(dialog._display_checkboxes) == set(WeatherField)
+    dialog._display_checkboxes[WeatherField.PRECIPITATION_TOTAL].setChecked(False)
+    dialog._display_checkboxes[WeatherField.TEMPERATURE_AVERAGE].setChecked(False)
+    dialog._save()
+
+    assert service.saved_hidden_items == frozenset(
+        {WeatherField.PRECIPITATION_TOTAL, WeatherField.TEMPERATURE_AVERAGE}
+    )
+
+
 def test_weather_display_items_are_not_saved_when_loading_failed(qtbot, monkeypatch) -> None:
     class _FailingService(_WeatherSettingsService):
         def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:

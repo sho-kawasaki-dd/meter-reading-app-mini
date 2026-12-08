@@ -67,13 +67,21 @@ class _Fetcher:
         if self.fail:
             raise WeatherFetchError("試験用の通信失敗")
         observed_fields = frozenset(
-            {WeatherField.TEMPERATURE_MAX, WeatherField.TEMPERATURE_MIN}
+            {
+                WeatherField.PRECIPITATION_TOTAL,
+                WeatherField.PRECIPITATION_MAX_1H,
+                WeatherField.TEMPERATURE_MAX,
+                WeatherField.TEMPERATURE_AVERAGE,
+                WeatherField.TEMPERATURE_MIN,
+            }
             if station.station_kind is JmaStationKind.AMEDAS
             else {
                 WeatherField.WEATHER_DAY,
+                WeatherField.PRECIPITATION_TOTAL,
+                WeatherField.PRECIPITATION_MAX_1H,
                 WeatherField.TEMPERATURE_MAX,
+                WeatherField.TEMPERATURE_AVERAGE,
                 WeatherField.TEMPERATURE_MIN,
-                WeatherField.HUMIDITY_AVERAGE,
             }
         )
         return JmaDailyPage(
@@ -132,7 +140,14 @@ def test_register_station_persists_confirmed_fields_and_rejects_duplicate(
 
     assert station.display_name == "京都"
     assert station.observed_fields == frozenset(
-        {WeatherField.WEATHER_DAY, WeatherField.TEMPERATURE_MAX, WeatherField.TEMPERATURE_MIN}
+        {
+            WeatherField.WEATHER_DAY,
+            WeatherField.PRECIPITATION_TOTAL,
+            WeatherField.PRECIPITATION_MAX_1H,
+            WeatherField.TEMPERATURE_MAX,
+            WeatherField.TEMPERATURE_AVERAGE,
+            WeatherField.TEMPERATURE_MIN,
+        }
     )
     assert repository.list_weather_stations() == [station]
     with pytest.raises(WorkLogError, match="すでに登録"):

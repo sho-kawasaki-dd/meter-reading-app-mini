@@ -204,7 +204,7 @@ def test_weather_fetch_stages_and_saves_without_overwriting_manual_values(
         service.set_weather_available_time("06:00")
         plan = service.prepare_journal_weather_fetch(journal.journal_id)
         staged = service.stage_journal_weather(plan, service.fetch_journal_weather(plan))
-        assert len(calls) == 1 and len(staged) == 5
+        assert len(calls) == 1 and len(staged) == len(WeatherField) - 1
         assert len(service.get_journal_weather_items(journal.journal_id)) == 1
 
         def deny_commit(action: int, arg1: str | None, *_args: object) -> int:
@@ -252,6 +252,13 @@ def test_weather_fetch_stages_and_saves_without_overwriting_manual_values(
         assert items[WeatherField.WEATHER_DAY].source == "manual"
         assert items[WeatherField.TEMPERATURE_MAX].source == "fetched"
         assert json.loads(items[WeatherField.TEMPERATURE_MAX].value_json)["value"] == "20"
+        for field in (
+            WeatherField.PRECIPITATION_TOTAL,
+            WeatherField.PRECIPITATION_MAX_1H,
+            WeatherField.TEMPERATURE_AVERAGE,
+        ):
+            assert items[field].source == "fetched"
+            assert json.loads(items[field].value_json)["value"] == "20"
         validate_database(path)
 
         replacement = service.prepare_journal_weather_fetch(
@@ -1155,7 +1162,7 @@ def test_weather_editor_auto_fetch_cancel_and_save(tmp_path: Path, qtbot, monkey
             assert service.get_journal_weather_fetch_attempts(journal.journal_id) == []
 
             dialog.weather_fetch_button.click()
-            qtbot.waitUntil(lambda: len(dialog._weather_staged) == 6)
+            qtbot.waitUntil(lambda: len(dialog._weather_staged) == len(WeatherField))
             assert dialog.has_unsaved_changes()
             assert service.get_journal_weather_items(journal.journal_id) == []
             assert "未保存" in dialog.weather_status_labels[WeatherField.WEATHER_DAY].text()
@@ -1179,14 +1186,14 @@ def test_weather_editor_auto_fetch_cancel_and_save(tmp_path: Path, qtbot, monkey
             )
             qtbot.addWidget(dialog)
             dialog.show()
-            qtbot.waitUntil(lambda: len(dialog._weather_staged) == 6)
+            qtbot.waitUntil(lambda: len(dialog._weather_staged) == len(WeatherField))
             dialog.weather_edits[WeatherField.WEATHER_DAY].setText("雨")
             assert WeatherField.WEATHER_DAY not in dialog._weather_staged
             assert dialog.save_changes()
             items = {
                 item.item_id: item for item in service.get_journal_weather_items(journal.journal_id)
             }
-            assert len(items) == 6
+            assert len(items) == len(WeatherField)
             assert items[WeatherField.WEATHER_DAY].source == "manual"
             assert not dialog.has_unsaved_changes()
             replace_button = dialog.weather_replace_buttons[WeatherField.WEATHER_DAY]
@@ -1485,7 +1492,10 @@ def test_manual_weather_save_revision_and_review_history(tmp_path: Path) -> None
         (WeatherField.WEATHER_DAY, "晴\u2029雨"),
         (WeatherField.WEATHER_DAY, "晴" * 101),
         (WeatherField.TEMPERATURE_MAX, "100"),
+        (WeatherField.TEMPERATURE_AVERAGE, "100"),
         (WeatherField.TEMPERATURE_MIN, "-100"),
+        (WeatherField.PRECIPITATION_TOTAL, "-0.1"),
+        (WeatherField.PRECIPITATION_MAX_1H, "-1"),
         (WeatherField.HUMIDITY_AVERAGE, "-0.1"),
         (WeatherField.HUMIDITY_MINIMUM, "100.1"),
         (WeatherField.HUMIDITY_MINIMUM, "1e2"),
@@ -1573,11 +1583,14 @@ def test_manual_weather_accepts_numeric_boundaries(tmp_path: Path) -> None:
             weather_inputs={
                 WeatherField.TEMPERATURE_MIN: "-99.9",
                 WeatherField.TEMPERATURE_MAX: "99.9",
+                WeatherField.TEMPERATURE_AVERAGE: "0",
+                WeatherField.PRECIPITATION_TOTAL: "0",
+                WeatherField.PRECIPITATION_MAX_1H: "12.5",
                 WeatherField.HUMIDITY_MINIMUM: "0",
                 WeatherField.HUMIDITY_AVERAGE: "100",
             },
         )
-        assert len(service.get_journal_weather_items(journal.journal_id)) == 4
+        assert len(service.get_journal_weather_items(journal.journal_id)) == 7
         validate_database(tmp_path / "work_log.db")
     finally:
         connection.close()
@@ -1591,7 +1604,11 @@ def test_fetched_weather_requires_manual_replacement_and_keeps_review_history(
         journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
         station_id = "00000000-0000-4000-8000-000000000003"
         connection.execute(
-            "INSERT INTO weather_stations VALUES (?, 's1', '61', '47772', '京都', '京都', "
+            "INSERT INTO weather_stations (station_id, station_kind, prec_no, block_no, "
+            "jma_station_name, display_name, observes_weather_day, observes_weather_night, "
+            "observes_temperature_max, observes_temperature_min, observes_humidity_average, "
+            "observes_humidity_minimum, confirmed_at, is_active, created_at) "
+            "VALUES (?, 's1', '61', '47772', '京都', '京都', "
             "1, 1, 1, 1, 1, 1, '2026-04-02 00:00:00', 1, '2026-04-02 00:00:00')",
             (station_id,),
         )

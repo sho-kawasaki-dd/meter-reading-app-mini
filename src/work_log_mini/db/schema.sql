@@ -40,6 +40,15 @@ CREATE TABLE weather_stations (
     confirmed_at TEXT NOT NULL,
     is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
     created_at TEXT NOT NULL,
+    observes_precipitation_total INTEGER NOT NULL DEFAULT 0 CHECK (
+        observes_precipitation_total IN (0, 1)
+    ),
+    observes_precipitation_max_1h INTEGER NOT NULL DEFAULT 0 CHECK (
+        observes_precipitation_max_1h IN (0, 1)
+    ),
+    observes_temperature_average INTEGER NOT NULL DEFAULT 0 CHECK (
+        observes_temperature_average IN (0, 1)
+    ),
     CHECK (station_kind != 'a1' OR (observes_weather_day = 0 AND observes_weather_night = 0)),
     UNIQUE (station_kind, prec_no, block_no)
 );
@@ -55,7 +64,8 @@ CREATE TABLE client_weather_hidden_items (
     client_id TEXT NOT NULL,
     item_id TEXT NOT NULL CHECK (
         item_id IN (
-            'weather_day', 'weather_night', 'temperature_max', 'temperature_min',
+            'weather_day', 'weather_night', 'precipitation_total', 'precipitation_max_1h',
+            'temperature_max', 'temperature_average', 'temperature_min',
             'humidity_average', 'humidity_minimum'
         )
     ),
@@ -122,7 +132,8 @@ CREATE TABLE journal_weather_items (
     journal_id TEXT NOT NULL REFERENCES journals(journal_id) ON DELETE CASCADE,
     item_id TEXT NOT NULL CHECK (
         item_id IN (
-            'weather_day', 'weather_night', 'temperature_max', 'temperature_min',
+            'weather_day', 'weather_night', 'precipitation_total', 'precipitation_max_1h',
+            'temperature_max', 'temperature_average', 'temperature_min',
             'humidity_average', 'humidity_minimum'
         )
     ),
@@ -201,7 +212,8 @@ CREATE TABLE journal_weather_hidden_items (
     journal_id TEXT NOT NULL REFERENCES journals(journal_id) ON DELETE CASCADE,
     item_id TEXT NOT NULL CHECK (
         item_id IN (
-            'weather_day', 'weather_night', 'temperature_max', 'temperature_min',
+            'weather_day', 'weather_night', 'precipitation_total', 'precipitation_max_1h',
+            'temperature_max', 'temperature_average', 'temperature_min',
             'humidity_average', 'humidity_minimum'
         )
     ),
@@ -402,4 +414,4 @@ CREATE TABLE journal_meter_item_reviews (
 
 CREATE INDEX incidents_client_period ON incidents(client_id, starts_at, ends_at);
 CREATE INDEX handover_notes_visible ON handover_notes(state, due_date, created_at);
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;

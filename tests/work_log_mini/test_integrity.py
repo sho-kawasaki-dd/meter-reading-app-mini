@@ -531,7 +531,11 @@ def _insert_weather_station(
     kind: str = "s1",
 ) -> str:
     connection.execute(
-        "INSERT INTO weather_stations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO weather_stations (station_id, station_kind, prec_no, block_no, "
+        "jma_station_name, display_name, observes_weather_day, observes_weather_night, "
+        "observes_temperature_max, observes_temperature_min, observes_humidity_average, "
+        "observes_humidity_minimum, confirmed_at, is_active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station_id,
             kind,
@@ -720,6 +724,22 @@ def test_v3_weather_validation_rejects_noncanonical_values(
         )
 
     with pytest.raises(ValueError, match=message):
+        validate_database(path)
+
+
+def test_weather_integrity_rejects_negative_precipitation(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        station_id = _insert_weather_station(connection)
+        _insert_fetched_weather(
+            connection,
+            item_id="precipitation_total",
+            value_json=_weather_value_json(value="-0.1", raw="-0.1"),
+            station_id=station_id,
+        )
+
+    with pytest.raises(ValueError, match="降水量が負数"):
         validate_database(path)
 
 

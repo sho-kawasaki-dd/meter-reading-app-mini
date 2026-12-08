@@ -64,7 +64,10 @@ _METER_PURPOSE = {"operational": "業務", "billing": "請求", "audit": "監査
 _WEATHER_LABELS = {
     WeatherField.WEATHER_DAY: "天気概況 (昼)",
     WeatherField.WEATHER_NIGHT: "天気概況 (夜)",
+    WeatherField.PRECIPITATION_TOTAL: "降水量の合計 (mm)",
+    WeatherField.PRECIPITATION_MAX_1H: "1 時間降水量の最大 (mm)",
     WeatherField.TEMPERATURE_MAX: "最高気温 (℃)",
+    WeatherField.TEMPERATURE_AVERAGE: "平均気温 (℃)",
     WeatherField.TEMPERATURE_MIN: "最低気温 (℃)",
     WeatherField.HUMIDITY_AVERAGE: "平均湿度 (%)",
     WeatherField.HUMIDITY_MINIMUM: "最低湿度 (%)",
