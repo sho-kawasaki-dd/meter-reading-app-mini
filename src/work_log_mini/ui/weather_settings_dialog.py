@@ -85,13 +85,22 @@ class WeatherStationConfirmationDialog(QDialog):
         form = QFormLayout()
         form.addRow("表示名", self.display_name_edit)
         layout.addLayout(form)
-        fields_box = QGroupBox("取得できる項目（空欄の項目は必要に応じて対象外にできます）", self)
+        fields_box = QGroupBox("取得対象から外す項目", self)
         fields_layout = QVBoxLayout(fields_box)
+        fields_layout.addWidget(
+            QLabel(
+                "チェックした項目はこの地点の取得対象外になります。"
+                "確認月の全日が空欄だった項目のみ変更できます。",
+                fields_box,
+            )
+        )
         field_order = tuple(WeatherField)
         for field in sorted(confirmation.observed_fields, key=lambda item: field_order.index(item)):
             checkbox = QCheckBox(_FIELD_LABELS[field], self)
-            checkbox.setChecked(field in confirmation.all_blank_fields)
-            checkbox.setAccessibleName(f"対象外: {_FIELD_LABELS[field]}")
+            can_exclude = field in confirmation.all_blank_fields
+            checkbox.setChecked(can_exclude)
+            checkbox.setEnabled(can_exclude)
+            checkbox.setAccessibleName(f"取得対象外: {_FIELD_LABELS[field]}")
             self._checkboxes[field] = checkbox
             fields_layout.addWidget(checkbox)
         layout.addWidget(fields_box)

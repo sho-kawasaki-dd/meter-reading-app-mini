@@ -161,6 +161,16 @@ def test_station_confirmation_dialog_defaults_empty_warning_fields_to_excluded(q
     qtbot.addWidget(dialog)
 
     assert dialog.excluded_fields() == frozenset({WeatherField.TEMPERATURE_MAX})
+    assert dialog._checkboxes[WeatherField.TEMPERATURE_MAX].isEnabled()
+    assert not dialog._checkboxes[WeatherField.WEATHER_DAY].isEnabled()
+
+
+def test_station_confirmation_dialog_disables_nonblank_fields(qtbot) -> None:
+    dialog = WeatherStationConfirmationDialog(CONFIRMATION, "京都")
+    qtbot.addWidget(dialog)
+
+    assert dialog.excluded_fields() == frozenset()
+    assert all(not checkbox.isEnabled() for checkbox in dialog._checkboxes.values())
 
 
 def test_weather_station_assignment_ui_restricts_summary_to_s1_and_saves(qtbot) -> None:

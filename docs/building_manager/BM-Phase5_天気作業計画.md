@@ -232,7 +232,7 @@ PR④ の実装・ローカル検証済み: 天気タブの自動・明示取得
 - [ ] 一時保存先で利用者による手動受入確認を行う。実際の気象庁への取得は、官署とアメダスの地点登録・日誌の初回取得・再確認に限り、少数回の操作で確認し、結果を本書に記録する。
 - [ ] 必須 CI の成功を確認し、本書を完了 (凍結) として `docs/building_manager/implemented/` へ移動し、相対リンクを修正する。
 
-2026-12-08 の Windows ローカル検証 (PR ⑤ C): `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` が成功。`uv run pytest --cov` は 3,145 passed・1 skipped、総カバレッジ 91%。全 CI カバレッジゲートが成功し、業務日誌 `core` 90%・`db` 91%・`weather_fetch` 95%。新規一時出力先へ exe をビルドし、既存シナリオに加えて地点未割当で天気概況を手入力・保存し、`weather_updated` で版上げされ、取得試行がないことを確認した。業務日誌 v2 の ZIP 移行・復元も exe で確認した。利用者の手動受入・気象庁への実アクセスと必須 CI は未確認のため、フェーズ完了・凍結移動は保留する。
+2026-12-08 の Windows ローカル検証 (PR ⑤ C): `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` が成功。`uv run pytest --cov` は 3,145 passed・1 skipped、総カバレッジ 91%。全 CI カバレッジゲートが成功し、業務日誌 `core` 90%・`db` 91%・`weather_fetch` 95%。新規一時出力先へ exe をビルドし、既存シナリオに加えて地点未割当で天気概況を手入力・保存し、`weather_updated` で版上げされ、取得試行がないことを確認した。業務日誌 v2 の ZIP 移行・復元も exe で確認した。必須CI成功確認済み。利用者の手動受入・気象庁への実アクセスは未確認のため、フェーズ完了・凍結移動は保留する。
 
 ## 5. 完了条件
 
