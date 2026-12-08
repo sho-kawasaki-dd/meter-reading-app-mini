@@ -36,6 +36,7 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchAttempt,
     JournalWeatherFetchedItem,
     JournalWeatherItemRecord,
+    JournalWeatherItemReviewRecord,
     WeatherStationRecord,
 )
 from work_log_mini.db.connection import transaction
@@ -43,7 +44,10 @@ from work_log_mini.db.connection import transaction
 _WEATHER_FIELD_COLUMNS = (
     (WeatherField.WEATHER_DAY, "observes_weather_day"),
     (WeatherField.WEATHER_NIGHT, "observes_weather_night"),
+    (WeatherField.PRECIPITATION_TOTAL, "observes_precipitation_total"),
+    (WeatherField.PRECIPITATION_MAX_1H, "observes_precipitation_max_1h"),
     (WeatherField.TEMPERATURE_MAX, "observes_temperature_max"),
+    (WeatherField.TEMPERATURE_AVERAGE, "observes_temperature_average"),
     (WeatherField.TEMPERATURE_MIN, "observes_temperature_min"),
     (WeatherField.HUMIDITY_AVERAGE, "observes_humidity_average"),
     (WeatherField.HUMIDITY_MINIMUM, "observes_humidity_minimum"),
@@ -116,7 +120,8 @@ class SQLiteJournalRepository:
 
     def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         rows = self._weather_read(
-            "SELECT item_id, source, value_json, station_id, jma_station_name "
+            "SELECT item_id, source, value_json, station_id, jma_station_name, station_kind, "
+            "prec_no, block_no, observed_date, retrieved_at, comparison_hash "
             "FROM journal_weather_items WHERE journal_id = ? ORDER BY item_id",
             (journal_id,),
         )
@@ -128,6 +133,12 @@ class SQLiteJournalRepository:
                     self._weather_text(row[2]),
                     None if row[3] is None else self._weather_text(row[3]),
                     None if row[4] is None else self._weather_text(row[4]),
+                    None if row[5] is None else self._weather_text(row[5]),
+                    None if row[6] is None else self._weather_text(row[6]),
+                    None if row[7] is None else self._weather_text(row[7]),
+                    None if row[8] is None else self._weather_text(row[8]),
+                    None if row[9] is None else self._weather_text(row[9]),
+                    None if row[10] is None else self._weather_text(row[10]),
                 )
                 for row in rows
             ]
@@ -213,6 +224,66 @@ class SQLiteJournalRepository:
         self._execute_write(
             "DELETE FROM journal_weather_fetch_attempts WHERE journal_id = ? AND station_role = ?",
             (journal_id, role),
+        )
+
+    def get_latest_journal_weather_item_review(
+        self, journal_id: str, item_id: WeatherField
+    ) -> JournalWeatherItemReviewRecord | None:
+        row = self._weather_read(
+            "SELECT review_number, selection, comparison_state, reviewed_snapshot_hash, "
+            "reviewed_latest_hash, staff_id, staff_name, reviewed_at "
+            "FROM journal_weather_item_reviews WHERE journal_id = ? AND item_id = ? "
+            "ORDER BY review_number DESC LIMIT 1",
+            (journal_id, item_id.value),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return JournalWeatherItemReviewRecord(
+                self._weather_integer(row[0]),
+                self._weather_text(row[1]),
+                self._weather_text(row[2]),
+                self._weather_text(row[3]),
+                self._weather_text(row[4]),
+                self._weather_text(row[5]),
+                self._weather_text(row[6]),
+                self._weather_text(row[7]),
+            )
+        except (TypeError, ValueError) as error:
+            raise WorkLogError("天気の確認履歴が不正です。") from error
+
+    def create_journal_weather_item_review(
+        self,
+        journal_id: str,
+        item_id: WeatherField,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_snapshot_hash: str,
+        reviewed_latest_hash: str,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO journal_weather_item_reviews "
+            "(journal_id, item_id, review_number, selection, comparison_state, "
+            "reviewed_snapshot_hash, reviewed_latest_hash, staff_id, staff_name, reviewed_at) "
+            "SELECT ?, ?, COALESCE(MAX(review_number), 0) + 1, ?, ?, ?, ?, ?, ?, ? "
+            "FROM journal_weather_item_reviews WHERE journal_id = ? AND item_id = ?",
+            (
+                journal_id,
+                item_id.value,
+                selection,
+                comparison_state,
+                reviewed_snapshot_hash,
+                reviewed_latest_hash,
+                staff_id,
+                staff_name,
+                reviewed_at,
+                journal_id,
+                item_id.value,
+            ),
         )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
@@ -501,6 +572,8 @@ class SQLiteJournalRepository:
                 "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
                 "AND (? IS NULL OR j.business_date <= ?) "
                 "AND w.item_id IN ('weather_day', 'weather_night') "
+                "AND NOT EXISTS (SELECT 1 FROM journal_weather_hidden_items AS h "
+                "WHERE h.journal_id = w.journal_id AND h.item_id = w.item_id) "
                 "ORDER BY j.business_date DESC, w.item_id",
                 (client_id, start, start, end, end),
             )
@@ -818,7 +891,8 @@ class SQLiteJournalRepository:
                     for (field, _), flag in zip(_WEATHER_FIELD_COLUMNS, field_flags, strict=True)
                     if flag == 1
                 )
-                active = self._weather_integer(row[13])
+                confirmed_at_index = 6 + len(_WEATHER_FIELD_COLUMNS)
+                active = self._weather_integer(row[confirmed_at_index + 1])
                 if active not in (0, 1):
                     raise ValueError
                 records.append(
@@ -828,7 +902,7 @@ class SQLiteJournalRepository:
                         self._weather_text(row[4]),
                         self._weather_text(row[5]),
                         observed_fields,
-                        self._weather_text(row[12]),
+                        self._weather_text(row[confirmed_at_index]),
                         bool(active),
                     )
                 )
@@ -848,7 +922,7 @@ class SQLiteJournalRepository:
 
     def insert_weather_station(self, station: WeatherStationRecord) -> None:
         field_columns = ", ".join(column for _, column in _WEATHER_FIELD_COLUMNS)
-        placeholders = ", ".join("?" for _ in range(15))
+        placeholders = ", ".join("?" for _ in range(9 + len(_WEATHER_FIELD_COLUMNS)))
         columns = (
             "station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
             f"{field_columns}, confirmed_at, is_active, created_at"
@@ -949,6 +1023,37 @@ class SQLiteJournalRepository:
             "updated_at = excluded.updated_at",
             (client_id, summary_station_id, measurement_station_id, updated_at),
         )
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
+        rows = self._weather_read(
+            "SELECT item_id FROM client_weather_hidden_items WHERE client_id = ?",
+            (client_id,),
+        )
+        return self._weather_fields(rows)
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None:
+        self._execute_write(
+            "DELETE FROM client_weather_hidden_items WHERE client_id = ?", (client_id,)
+        )
+        self._executemany_write(
+            "INSERT INTO client_weather_hidden_items (client_id, item_id) VALUES (?, ?)",
+            [(client_id, item.value) for item in sorted(hidden_items)],
+        )
+
+    def list_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
+        rows = self._weather_read(
+            "SELECT item_id FROM journal_weather_hidden_items WHERE journal_id = ?",
+            (journal_id,),
+        )
+        return self._weather_fields(rows)
+
+    def _weather_fields(self, rows: sqlite3.Cursor) -> frozenset[WeatherField]:
+        try:
+            return frozenset(WeatherField(self._weather_text(row[0])) for row in rows)
+        except ValueError as error:
+            raise WorkLogError("天気の表示設定の DB 値が不正です。") from error
 
     def set_max_photo_count(self, count: int) -> None:
         self._execute_write(
@@ -1431,6 +1536,7 @@ class SQLiteJournalRepository:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        hidden_weather_items: frozenset[WeatherField],
     ) -> None:
         self._execute_write(
             "INSERT INTO journals "
@@ -1471,6 +1577,10 @@ class SQLiteJournalRepository:
             "content_hash, content_hash_version, reason) "
             "VALUES (?, 1, ?, ?, ?, ?, 1, 'journal_saved')",
             (journal_id, saved_at, staff_id, staff_name, content_hash),
+        )
+        self._executemany_write(
+            "INSERT INTO journal_weather_hidden_items (journal_id, item_id) VALUES (?, ?)",
+            [(journal_id, item.value) for item in sorted(hidden_weather_items)],
         )
 
     def update_journal(

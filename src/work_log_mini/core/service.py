@@ -7,7 +7,8 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
-from threading import Event
+from threading import Event, Lock
+from time import monotonic
 from typing import Protocol, TypeGuard
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -90,6 +91,8 @@ from work_log_mini.core.meter_values import (
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherFetchedItem,
+    JournalWeatherItemRecord,
+    JournalWeatherItemReviewInput,
     WeatherPageFetcher,
     WeatherStationConfirmation,
     WeatherStationFetchRequest,
@@ -297,7 +300,10 @@ class JournalRepository(WeatherJournalRepository, Protocol):
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        hidden_weather_items: frozenset[WeatherField],
     ) -> None: ...
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
 
     def update_journal(
         self,
@@ -354,6 +360,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         weather_repository: WeatherStationRepository | None = None,
         weather_fetcher: WeatherPageFetcher | None = None,
         clock: Callable[[], datetime] = utc_now,
+        weather_monotonic_clock: Callable[[], float] = monotonic,
     ) -> None:
         self._common_settings = common_settings
         self._journals = journals
@@ -367,6 +374,9 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         self._weather_fetcher = weather_fetcher
         self._clock = clock
         self._weather_settings_generation = 0
+        self._weather_monotonic_clock = weather_monotonic_clock
+        self._weather_page_cache = {}
+        self._weather_page_cache_lock = Lock()
 
     def get_max_photo_count(self) -> int:
         count = self._journals.get_max_photo_count()
@@ -435,6 +445,20 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 measurement_station_id,
                 self._clock().strftime(_UTC_FORMAT),
             )
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
+        self._require_existing_client(client_id)
+        return self._require_weather_repository().get_client_weather_hidden_items(client_id)
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None:
+        self._require_active_client(client_id)
+        if any(type(item) is not WeatherField for item in hidden_items):
+            raise WorkLogError("天気の表示設定の項目が不正です。")
+        repository = self._require_weather_repository()
+        with repository.transaction():
+            repository.save_client_weather_hidden_items(client_id, frozenset(hidden_items))
 
     def preview_weather_station(
         self, url: str, *, cancel_event: Event | None = None
@@ -1928,6 +1952,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 staff_name=staff.display_name,
                 content_hash=content_hash,
                 fields=fields,
+                hidden_weather_items=self._journals.get_client_weather_hidden_items(client_id),
             )
         record = self._journals.get_journal(client_id, business_date)
         if record is None:
@@ -1943,6 +1968,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         meter_reviews: Sequence[JournalMeterItemReviewInput] = (),
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
+        weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
     ) -> JournalRecord:
         staff = self._require_active_staff(staff_id)
         timezone = self._business_timezone()
@@ -1992,6 +2018,9 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             self._save_updated_meter_reviews(normalized_items, meter_reviews, staff)
             weather_changed = False
             previous_weather_content = self._journals.list_weather_content(journal_id)
+            previous_weather_items = {
+                item.item_id: item for item in self._journals.list_journal_weather_items(journal_id)
+            }
             if fetched_weather:
                 self._save_fetched_weather(current, fetched_weather, weather_inputs)
             if weather_inputs is not None:
@@ -1999,9 +2028,12 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     item.item_id: item
                     for item in self._journals.list_journal_weather_items(journal_id)
                 }
+                hidden_weather = self._journals.list_journal_weather_hidden_items(journal_id)
                 for item_id, text in weather_inputs.items():
                     if type(item_id) is not WeatherField:
                         raise WorkLogError("天気の項目が不正です。")
+                    if item_id in hidden_weather:
+                        raise WorkLogError("この日誌で表示しない天気の項目は入力できません。")
                     previous = previous_weather.get(item_id)
                     if previous is not None and previous.source not in {"manual", "fetched"}:
                         raise WorkLogError("日誌の天気の出所が不正です。")
@@ -2020,6 +2052,13 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     ):
                         continue
                     self._journals.set_manual_weather_item(journal_id, item_id, value_json)
+            self._save_updated_weather_reviews(
+                journal_id,
+                previous_weather_items,
+                fetched_weather,
+                weather_reviews,
+                staff,
+            )
             weather_changed = previous_weather_content != self._journals.list_weather_content(
                 journal_id
             )
@@ -2047,6 +2086,60 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         if updated is None:
             raise WorkLogError("保存した日誌を読み込めません。")
         return updated
+
+    def _save_updated_weather_reviews(
+        self,
+        journal_id: str,
+        previous_items: Mapping[WeatherField, JournalWeatherItemRecord],
+        fetched_items: Sequence[JournalWeatherFetchedItem],
+        reviews: Sequence[JournalWeatherItemReviewInput],
+        staff: StaffRecord,
+    ) -> None:
+        if not reviews:
+            return
+        fetched_by_id = {item.item_id: item for item in fetched_items}
+        current_items = {
+            item.item_id: item for item in self._journals.list_journal_weather_items(journal_id)
+        }
+        seen: set[WeatherField] = set()
+        reviewed_at = utc_now().strftime(_UTC_FORMAT)
+        for review in reviews:
+            previous = previous_items.get(review.item_id)
+            fetched = fetched_by_id.get(review.item_id)
+            current = current_items.get(review.item_id)
+            if (
+                type(review.item_id) is not WeatherField
+                or review.selection != "updated"
+                or review.comparison_state != "changed"
+                or review.item_id in seen
+                or previous is None
+                or previous.source != "fetched"
+                or previous.comparison_hash != review.reviewed_snapshot_hash
+                or fetched is None
+                or not fetched.from_comparison
+                or fetched.previous_item != previous
+                or current is None
+                or current.source != "fetched"
+                or current.comparison_hash != review.reviewed_latest_hash
+                or type(review.reviewed_snapshot_hash) is not str
+                or type(review.reviewed_latest_hash) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", review.reviewed_snapshot_hash) is None
+                or re.fullmatch(r"[0-9a-f]{64}", review.reviewed_latest_hash) is None
+                or review.reviewed_snapshot_hash == review.reviewed_latest_hash
+            ):
+                raise WorkLogError("天気の最新値更新確認が不正です。")
+            seen.add(review.item_id)
+            self._journals.create_journal_weather_item_review(
+                journal_id,
+                review.item_id,
+                selection=review.selection,
+                comparison_state=review.comparison_state,
+                reviewed_snapshot_hash=review.reviewed_snapshot_hash,
+                reviewed_latest_hash=review.reviewed_latest_hash,
+                staff_id=staff.staff_id,
+                staff_name=staff.display_name,
+                reviewed_at=reviewed_at,
+            )
 
     def _save_updated_meter_reviews(
         self,

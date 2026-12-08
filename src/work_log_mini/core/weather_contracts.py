@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import StrEnum
 from threading import Event
 from typing import Protocol
 
@@ -17,6 +18,51 @@ class JournalWeatherItemRecord:
     value_json: str
     station_id: str | None
     jma_station_name: str | None
+    station_kind: str | None = None
+    prec_no: str | None = None
+    block_no: str | None = None
+    observed_date: str | None = None
+    retrieved_at: str | None = None
+    comparison_hash: str | None = None
+
+
+class JournalWeatherComparisonState(StrEnum):
+    MATCH = "match"
+    CHANGED = "changed"
+    RETRIEVAL_FAILED = "retrieval_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherItemReviewInput:
+    item_id: WeatherField
+    selection: str
+    comparison_state: str
+    reviewed_snapshot_hash: str
+    reviewed_latest_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherItemReviewRecord:
+    review_number: int
+    selection: str
+    comparison_state: str
+    reviewed_snapshot_hash: str
+    reviewed_latest_hash: str
+    staff_id: str
+    staff_name: str
+    reviewed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalWeatherItemComparison:
+    item: JournalWeatherItemRecord
+    state: JournalWeatherComparisonState
+    latest_item: JournalWeatherFetchedItem | None
+    latest_value_json: str | None
+    latest_comparison_hash: str | None
+    detail: str | None
+    error: str | None
+    confirmed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +117,8 @@ class JournalWeatherFetchPlan:
     settings_generation: int
     targets: tuple[JournalWeatherFetchTarget, ...]
     allow_replacement: bool
+    compare_existing: bool = False
+    include_manual_references: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +139,7 @@ class JournalWeatherFetchedItem:
     retrieved_at: str
     previous_item: JournalWeatherItemRecord | None
     allow_replacement: bool
+    from_comparison: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +210,12 @@ class WeatherStationRepository(Protocol):
         updated_at: str,
     ) -> None: ...
 
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None: ...
+
 
 class WeatherStationSettingsService(Protocol):
     def get_weather_available_time(self) -> str: ...
@@ -178,6 +233,12 @@ class WeatherStationSettingsService(Protocol):
         client_id: str,
         summary_station_id: str | None,
         measurement_station_id: str | None,
+    ) -> None: ...
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
     ) -> None: ...
 
     def preview_weather_station(

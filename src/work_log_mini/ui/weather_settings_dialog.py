@@ -35,7 +35,10 @@ from work_log_mini.core.weather_contracts import (
 _FIELD_LABELS = {
     WeatherField.WEATHER_DAY: "天気概況（昼）",
     WeatherField.WEATHER_NIGHT: "天気概況（夜）",
+    WeatherField.PRECIPITATION_TOTAL: "降水量の合計",
+    WeatherField.PRECIPITATION_MAX_1H: "1 時間降水量の最大",
     WeatherField.TEMPERATURE_MAX: "最高気温",
+    WeatherField.TEMPERATURE_AVERAGE: "平均気温",
     WeatherField.TEMPERATURE_MIN: "最低気温",
     WeatherField.HUMIDITY_AVERAGE: "平均湿度",
     WeatherField.HUMIDITY_MINIMUM: "最低湿度",
@@ -85,13 +88,22 @@ class WeatherStationConfirmationDialog(QDialog):
         form = QFormLayout()
         form.addRow("表示名", self.display_name_edit)
         layout.addLayout(form)
-        fields_box = QGroupBox("取得できる項目（空欄の項目は必要に応じて対象外にできます）", self)
+        fields_box = QGroupBox("取得対象から外す項目", self)
         fields_layout = QVBoxLayout(fields_box)
+        fields_layout.addWidget(
+            QLabel(
+                "チェックした項目はこの地点の取得対象外になります。"
+                "確認月の全日が空欄だった項目のみ変更できます。",
+                fields_box,
+            )
+        )
         field_order = tuple(WeatherField)
         for field in sorted(confirmation.observed_fields, key=lambda item: field_order.index(item)):
             checkbox = QCheckBox(_FIELD_LABELS[field], self)
-            checkbox.setChecked(field in confirmation.all_blank_fields)
-            checkbox.setAccessibleName(f"対象外: {_FIELD_LABELS[field]}")
+            can_exclude = field in confirmation.all_blank_fields
+            checkbox.setChecked(can_exclude)
+            checkbox.setEnabled(can_exclude)
+            checkbox.setAccessibleName(f"取得対象外: {_FIELD_LABELS[field]}")
             self._checkboxes[field] = checkbox
             fields_layout.addWidget(checkbox)
         layout.addWidget(fields_box)
@@ -148,7 +160,7 @@ class WeatherStationSettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         assignment_form = QFormLayout()
         assignment_form.addRow("天気概況の観測地点", self.summary_station_combo)
-        assignment_form.addRow("気温・湿度の観測地点", self.measurement_station_combo)
+        assignment_form.addRow("気温・湿度・降水量の観測地点", self.measurement_station_combo)
         layout.addLayout(assignment_form)
         layout.addWidget(QLabel("登録済み観測地点", self))
         layout.addWidget(self.station_list)
@@ -161,6 +173,23 @@ class WeatherStationSettingsDialog(QDialog):
         action_row.addWidget(self.reconfirm_button)
         action_row.addWidget(self.disable_station_button)
         layout.addLayout(action_row)
+        display_box = QGroupBox("日誌に表示する天気の項目", self)
+        display_layout = QVBoxLayout(display_box)
+        display_note = QLabel(
+            "チェックを外した項目は、日誌の画面と出力に表示せず、取得・入力の対象からも外します。"
+            "変更は今後作成する日誌に適用され、作成済みの日誌には影響しません。",
+            display_box,
+        )
+        display_note.setWordWrap(True)
+        display_layout.addWidget(display_note)
+        self._display_checkboxes: dict[WeatherField, QCheckBox] = {}
+        for field in WeatherField:
+            checkbox = QCheckBox(_FIELD_LABELS[field], display_box)
+            checkbox.setChecked(True)
+            checkbox.setAccessibleName(f"日誌に表示: {_FIELD_LABELS[field]}")
+            self._display_checkboxes[field] = checkbox
+            display_layout.addWidget(checkbox)
+        layout.addWidget(display_box)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
@@ -174,7 +203,26 @@ class WeatherStationSettingsDialog(QDialog):
         self.reconfirm_button.clicked.connect(self._reconfirm_station)
         self.disable_station_button.clicked.connect(self._disable_station)
         self.station_list.currentRowChanged.connect(self._update_action_buttons)
+        self._hidden_items_loaded = False
+        self._load_hidden_items()
         self._load()
+
+    def hidden_items(self) -> frozenset[WeatherField]:
+        return frozenset(
+            field
+            for field, checkbox in self._display_checkboxes.items()
+            if not checkbox.isChecked()
+        )
+
+    def _load_hidden_items(self) -> None:
+        try:
+            hidden_items = self._service.get_client_weather_hidden_items(self._client_id)
+        except WorkLogError as error:
+            QMessageBox.warning(self, "表示項目を読み込めません", error.message)
+            return
+        for field, checkbox in self._display_checkboxes.items():
+            checkbox.setChecked(field not in hidden_items)
+        self._hidden_items_loaded = True
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._cancel_event is not None:
@@ -260,6 +308,8 @@ class WeatherStationSettingsDialog(QDialog):
         self.summary_station_combo.setEnabled(allowed)
         self.measurement_station_combo.setEnabled(allowed)
         self.add_station_button.setEnabled(allowed and self._worker is None)
+        for checkbox in self._display_checkboxes.values():
+            checkbox.setEnabled(allowed and self._hidden_items_loaded)
 
     def _selected_station(self) -> WeatherStationRecord | None:
         item = self.station_list.currentItem()
@@ -439,11 +489,17 @@ class WeatherStationSettingsDialog(QDialog):
             QMessageBox.warning(self, "割当を確認", "天気概況の地点が不正です。")
             return
         if measurement_id is not None and not isinstance(measurement_id, str):
-            QMessageBox.warning(self, "割当を確認", "気温・湿度の地点が不正です。")
+            QMessageBox.warning(self, "割当を確認", "気温・湿度・降水量の地点が不正です。")
             return
         try:
             self._service.save_client_weather_stations(self._client_id, summary_id, measurement_id)
         except WorkLogError as error:
             QMessageBox.warning(self, "割当を保存できません", error.message)
             return
+        if self._hidden_items_loaded:
+            try:
+                self._service.save_client_weather_hidden_items(self._client_id, self.hidden_items())
+            except WorkLogError as error:
+                QMessageBox.warning(self, "表示項目を保存できません", error.message)
+                return
         self.accept()

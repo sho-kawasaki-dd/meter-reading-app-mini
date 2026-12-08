@@ -9,6 +9,7 @@ import uuid
 import warnings
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TypeGuard
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -46,11 +47,17 @@ _WEATHER_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _WEATHER_REASON = re.compile(r"[a-z][a-z0-9_-]*\Z")
 _WEATHER_NUMERIC_FIELDS = frozenset(
     {
+        WeatherField.PRECIPITATION_TOTAL,
+        WeatherField.PRECIPITATION_MAX_1H,
         WeatherField.TEMPERATURE_MAX,
+        WeatherField.TEMPERATURE_AVERAGE,
         WeatherField.TEMPERATURE_MIN,
         WeatherField.HUMIDITY_AVERAGE,
         WeatherField.HUMIDITY_MINIMUM,
     }
+)
+_WEATHER_PRECIPITATION_FIELDS = frozenset(
+    {WeatherField.PRECIPITATION_TOTAL, WeatherField.PRECIPITATION_MAX_1H}
 )
 _METER_DECIMAL_KEYS = frozenset(
     {
@@ -215,6 +222,8 @@ def _parse_canonical_weather_value(
                 )
             if field_value.startswith("-") and field_value[1:].replace(".", "").strip("0") == "":
                 raise ValueError(f"天気値 JSON の Decimal に負のゼロがあります: {item_id}")
+            if field in _WEATHER_PRECIPITATION_FIELDS and Decimal(field_value) < 0:
+                raise ValueError(f"天気値 JSON の降水量が負数です: {item_id}")
         elif not field_value.strip() or any(ord(char) < 32 for char in field_value):
             raise ValueError(f"天気値 JSON の天気概況が不正です: {item_id}")
     elif field_value is not None:
@@ -393,7 +402,7 @@ def _validate_meter_tables(connection: sqlite3.Connection) -> None:
             raise ValueError(f"検針データの確認記録番号が連続していません: {item_id}")
 
 
-def _validate_weather_tables(connection: sqlite3.Connection) -> None:
+def _validate_weather_tables(connection: sqlite3.Connection, version: int) -> None:
     settings = connection.execute(
         "SELECT singleton, available_time FROM weather_settings"
     ).fetchall()
@@ -405,13 +414,22 @@ def _validate_weather_tables(connection: sqlite3.Connection) -> None:
     ):
         raise ValueError("天気の設定 singleton または取得可能時刻が不正です。")
 
-    stations: dict[str, tuple[str, str, str]] = {}
-    for row in connection.execute(
-        "SELECT station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
+    station_columns = (
+        "station_id, station_kind, prec_no, block_no, jma_station_name, display_name, "
         "observes_weather_day, observes_weather_night, observes_temperature_max, "
-        "observes_temperature_min, observes_humidity_average, observes_humidity_minimum, "
-        "confirmed_at, is_active, created_at FROM weather_stations"
-    ):
+        "observes_temperature_min, observes_humidity_average, observes_humidity_minimum"
+    )
+    if version >= 5:
+        station_columns += (
+            ", observes_precipitation_total, observes_precipitation_max_1h, "
+            "observes_temperature_average"
+        )
+    station_columns += ", confirmed_at, is_active, created_at"
+    flag_end = 15 if version >= 5 else 12
+    active_index = flag_end + 1
+    created_index = flag_end + 2
+    stations: dict[str, tuple[str, str, str]] = {}
+    for row in connection.execute(f"SELECT {station_columns} FROM weather_stations"):
         station_id = row[0]
         try:
             if not isinstance(station_id, str) or str(uuid.UUID(station_id)) != station_id:
@@ -428,14 +446,14 @@ def _validate_weather_tables(connection: sqlite3.Connection) -> None:
             or not row[4].strip()
             or not isinstance(row[5], str)
             or not row[5].strip()
-            or any(type(flag) is not int or flag not in (0, 1) for flag in row[6:12])
+            or any(type(flag) is not int or flag not in (0, 1) for flag in row[6:flag_end])
             or (row[1] == "a1" and (row[6] != 0 or row[7] != 0))
-            or type(row[13]) is not int
-            or row[13] not in (0, 1)
+            or type(row[active_index]) is not int
+            or row[active_index] not in (0, 1)
         ):
             raise ValueError(f"観測地点の登録内容が不正です: {station_id}")
-        _parse_utc(row[12], "観測地点の確認日時")
-        _parse_utc(row[14], "観測地点の作成日時")
+        _parse_utc(row[flag_end], "観測地点の確認日時")
+        _parse_utc(row[created_index], "観測地点の作成日時")
         stations[station_id] = (str(row[1]), str(row[2]), str(row[3]))
 
     for row in connection.execute(
@@ -448,7 +466,7 @@ def _validate_weather_tables(connection: sqlite3.Connection) -> None:
             if station is None or station[0] != "s1":
                 raise ValueError(f"天気概況の地点割当が不正です: {row[0]}")
         if row[2] is not None and str(row[2]) not in stations:
-            raise ValueError(f"気温・湿度の地点割当が不正です: {row[0]}")
+            raise ValueError(f"気温・湿度・降水量の地点割当が不正です: {row[0]}")
 
     journals = {
         str(row[0]): str(row[1])
@@ -663,7 +681,7 @@ def _validate_rows(connection: sqlite3.Connection, version: int) -> None:
     if version >= 2:
         _validate_meter_tables(connection)
     if version >= 3:
-        _validate_weather_tables(connection)
+        _validate_weather_tables(connection, version)
 
 
 def validate_database_version(path: Path, version: int) -> None:
@@ -803,6 +821,8 @@ def validate_against_common(
             )
         if work_log_version >= 3:
             client_queries += ("SELECT client_id FROM client_weather_stations",)
+        if work_log_version >= 4:
+            client_queries += ("SELECT client_id FROM client_weather_hidden_items",)
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))

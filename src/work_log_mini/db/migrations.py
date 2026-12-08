@@ -8,8 +8,8 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 3
-SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2})
+SCHEMA_VERSION = 5
+SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4})
 
 
 class WorkLogSchemaError(ValueError):
@@ -34,6 +34,10 @@ def _schema_sql(version: int = SCHEMA_VERSION) -> str:
         filename = "schema_v1.sql"
     elif version == 2:
         filename = "schema_v2.sql"
+    elif version == 3:
+        filename = "schema_v3.sql"
+    elif version == 4:
+        filename = "schema_v4.sql"
     elif version == SCHEMA_VERSION:
         filename = "schema.sql"
     else:
@@ -61,7 +65,7 @@ def _expected_schema(version: int) -> list[tuple[str, str, str, str]]:
         connection.close()
 
 
-SCHEMA_SPECS = {version: _expected_schema(version) for version in (1, 2, SCHEMA_VERSION)}
+SCHEMA_SPECS = {version: _expected_schema(version) for version in (1, 2, 3, 4, SCHEMA_VERSION)}
 SCHEMA_SPEC = SCHEMA_SPECS[SCHEMA_VERSION]
 
 
@@ -103,6 +107,14 @@ def _create_table_statement(table_name: str, version: int = SCHEMA_VERSION) -> s
     raise WorkLogSchemaError(f"業務日誌 DB の表定義がありません: {table_name}")
 
 
+def _create_missing_objects(connection: sqlite3.Connection, version: int) -> None:
+    existing_objects = {item[1] for item in SCHEMA_SPECS[version - 1]}
+    for statement in _statements(_schema_sql(version)):
+        match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
+        if match is not None and match.group(1) not in existing_objects:
+            connection.execute(statement)
+
+
 def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE journal_revisions RENAME TO journal_revisions_v1")
     connection.execute(_create_table_statement("journal_revisions", 2))
@@ -114,17 +126,12 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
         f"INSERT INTO journal_revisions ({columns}) SELECT {columns} FROM journal_revisions_v1"
     )
     connection.execute("DROP TABLE journal_revisions_v1")
-
-    existing_objects = {item[1] for item in SCHEMA_SPECS[1]}
-    for statement in _statements(_schema_sql(2)):
-        match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
-        if match is not None and match.group(1) not in existing_objects:
-            connection.execute(statement)
+    _create_missing_objects(connection, 2)
 
 
 def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE journal_revisions RENAME TO journal_revisions_v2")
-    connection.execute(_create_table_statement("journal_revisions"))
+    connection.execute(_create_table_statement("journal_revisions", 3))
     columns = (
         "journal_id, revision, saved_at, saved_by_staff_id, saved_by_name, "
         "content_hash, content_hash_version, reason"
@@ -133,13 +140,98 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
         f"INSERT INTO journal_revisions ({columns}) SELECT {columns} FROM journal_revisions_v2"
     )
     connection.execute("DROP TABLE journal_revisions_v2")
-
-    existing_objects = {item[1] for item in SCHEMA_SPECS[2]}
-    for statement in _statements(_schema_sql()):
-        match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
-        if match is not None and match.group(1) not in existing_objects:
-            connection.execute(statement)
+    _create_missing_objects(connection, 3)
     connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+
+
+def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+    _create_missing_objects(connection, 4)
+
+
+def _create_v5_table_statement(
+    table_name: str,
+    temporary_name: str,
+    reference_replacements: tuple[tuple[str, str], ...] = (),
+) -> str:
+    statement = _create_table_statement(table_name, 5)
+    prefix = f"CREATE TABLE {table_name} ("
+    if not statement.startswith(prefix):
+        raise WorkLogSchemaError(f"業務日誌 DB の表定義が不正です: {table_name}")
+    statement = statement.replace(prefix, f"CREATE TABLE {temporary_name} (", 1)
+    for old_reference, new_reference in reference_replacements:
+        if old_reference not in statement:
+            raise WorkLogSchemaError(f"業務日誌 DB の外部キー定義が不正です: {table_name}")
+        statement = statement.replace(old_reference, new_reference, 1)
+    return statement
+
+
+def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
+    temporary_tables = {
+        "weather_stations": "weather_stations_v5",
+        "client_weather_stations": "client_weather_stations_v5",
+        "journal_weather_items": "journal_weather_items_v5",
+        "journal_weather_item_reviews": "journal_weather_item_reviews_v5",
+        "client_weather_hidden_items": "client_weather_hidden_items_v5",
+        "journal_weather_hidden_items": "journal_weather_hidden_items_v5",
+    }
+    connection.execute(
+        _create_v5_table_statement("weather_stations", temporary_tables["weather_stations"])
+    )
+    connection.execute("INSERT INTO weather_stations_v5 SELECT *, 0, 0, 0 FROM weather_stations")
+    connection.execute(
+        _create_v5_table_statement(
+            "client_weather_stations",
+            temporary_tables["client_weather_stations"],
+            (("REFERENCES weather_stations(", "REFERENCES weather_stations_v5("),),
+        )
+    )
+    connection.execute(
+        "INSERT INTO client_weather_stations_v5 SELECT * FROM client_weather_stations"
+    )
+    connection.execute(
+        _create_v5_table_statement(
+            "journal_weather_items",
+            temporary_tables["journal_weather_items"],
+            (("REFERENCES weather_stations(", "REFERENCES weather_stations_v5("),),
+        )
+    )
+    connection.execute("INSERT INTO journal_weather_items_v5 SELECT * FROM journal_weather_items")
+    connection.execute(
+        _create_v5_table_statement(
+            "journal_weather_item_reviews",
+            temporary_tables["journal_weather_item_reviews"],
+            (
+                (
+                    "REFERENCES journal_weather_items(",
+                    "REFERENCES journal_weather_items_v5(",
+                ),
+            ),
+        )
+    )
+    connection.execute(
+        "INSERT INTO journal_weather_item_reviews_v5 SELECT * FROM journal_weather_item_reviews"
+    )
+    for table_name in ("client_weather_hidden_items", "journal_weather_hidden_items"):
+        temporary_name = temporary_tables[table_name]
+        connection.execute(_create_v5_table_statement(table_name, temporary_name))
+        connection.execute(f"INSERT INTO {temporary_name} SELECT * FROM {table_name}")
+
+    for table_name in (
+        "journal_weather_item_reviews",
+        "journal_weather_items",
+        "client_weather_stations",
+        "client_weather_hidden_items",
+        "journal_weather_hidden_items",
+        "weather_stations",
+    ):
+        connection.execute(f"DROP TABLE {table_name}")
+
+    for table_name, temporary_name in temporary_tables.items():
+        connection.execute(_create_table_statement(table_name, 5))
+        connection.execute(f"INSERT INTO {table_name} SELECT * FROM {temporary_name}")
+
+    for temporary_name in reversed(tuple(temporary_tables.values())):
+        connection.execute(f"DROP TABLE {temporary_name}")
 
 
 def migrate_database(path: Path) -> None:
@@ -168,6 +260,16 @@ def migrate_database(path: Path) -> None:
                 version = 2
             if version == 2:
                 _migrate_v2_to_v3(connection)
+                connection.execute("PRAGMA user_version = 3")
+                validate_schema_version(connection, 3)
+                version = 3
+            if version == 3:
+                _migrate_v3_to_v4(connection)
+                connection.execute("PRAGMA user_version = 4")
+                validate_schema_version(connection, 4)
+                version = 4
+            if version == 4:
+                _migrate_v4_to_v5(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             validate_schema(connection)
             connection.execute("COMMIT")
