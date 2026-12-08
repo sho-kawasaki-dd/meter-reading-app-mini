@@ -193,7 +193,7 @@ def _field_candidates(headers: dict[int, tuple[str, ...]], group: str, label: st
     return [
         column
         for column, labels in headers.items()
-        if normalized_group in "".join(labels) and any(normalized_label in part for part in labels)
+        if normalized_group in "".join(labels) and normalized_label in "".join(labels)
     ]
 
 

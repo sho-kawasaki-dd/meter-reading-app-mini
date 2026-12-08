@@ -70,10 +70,11 @@ def test_parse_kyoto_sample_finds_all_fields_from_grouped_headers() -> None:
         year=2026,
         month=11,
         expected_station_name="京都",
+        expected_observed_fields=(WeatherField.PRECIPITATION_MAX_1H,),
     )
 
     assert page.station_name == "京都"
-    assert page.observed_fields == ALL_FIELDS - {WeatherField.PRECIPITATION_MAX_1H}
+    assert page.observed_fields == ALL_FIELDS
     assert len(page.records) == 30
     assert page.day_result(1).status is JmaDayStatus.PUBLISHED
     assert page.records[0].values[WeatherField.TEMPERATURE_MAX].status is WeatherValueStatus.VALUE
@@ -83,6 +84,44 @@ def test_parse_kyoto_sample_finds_all_fields_from_grouped_headers() -> None:
     )
     assert page.records[0].values[WeatherField.TEMPERATURE_MIN].status is WeatherValueStatus.VALUE
     assert page.records[0].values[WeatherField.HUMIDITY_AVERAGE].status is WeatherValueStatus.VALUE
+    assert (
+        page.records[0].values[WeatherField.PRECIPITATION_MAX_1H].quality
+        is WeatherQuality.NO_PHENOMENON
+    )
+    assert page.records[1].values[WeatherField.PRECIPITATION_MAX_1H].value == "1.5"
+    assert page.records[14].values[WeatherField.PRECIPITATION_MAX_1H].value == "13.0"
+
+
+@pytest.mark.parametrize(
+    ("raw", "status", "value", "quality"),
+    [
+        ("6.0)", WeatherValueStatus.VALUE, "6.0", WeatherQuality.QUASI_NORMAL),
+        ("", WeatherValueStatus.BLANK, None, None),
+        ("*", WeatherValueStatus.UNRECOGNIZED, None, None),
+    ],
+)
+def test_grouped_hourly_precipitation_keeps_value_status(
+    raw: str,
+    status: WeatherValueStatus,
+    value: str | None,
+    quality: WeatherQuality | None,
+) -> None:
+    soup = BeautifulSoup(_read("kyoto_2026-11.html"), "html.parser")
+    table = soup.find("table", id="tablefix1")
+    assert table is not None
+    row = next(row for row in table.find_all("tr") if row.find("td") is not None)
+    row.find_all("td")[4].string = raw
+
+    page = parse_jma_daily_page(
+        str(soup),
+        station_kind=JmaStationKind.OBSERVATORY,
+        year=2026,
+        month=11,
+    )
+    parsed = page.records[0].values[WeatherField.PRECIPITATION_MAX_1H]
+
+    assert (parsed.status, parsed.value, parsed.quality) == (status, value, quality)
+    assert parsed.raw == raw
 
 
 def test_parse_kyotanabe_sample_marks_weather_unobserved() -> None:

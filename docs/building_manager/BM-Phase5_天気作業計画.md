@@ -270,9 +270,11 @@ DB は業務日誌 v4 とし、`client_weather_hidden_items (client_id, item_id)
 - [x] 気温と降水量の手入力を有限の plain decimal として検証し、単位を明示する。項目 ID を検査する全箇所 (Service・Repository・候補検査・DB 制約・UI) と検索／表示順を更新する。天気概況だけを記載事項検索対象とする既存仕様は維持する。
 - [x] パーサ、地点項目管理、保存・移行・復元、手入力、表示設定、差分・再比較を対象に回帰テストを追加する。DB スキーマの凍結ファイル・配布物 allowlist・ビルド検査・Windows 実行ファイル検証も v5 に更新する。
 - [x] 正本・README・本計画の確定仕様を更新し、Ruff・format・Pyright を確認する。
-- [x] 全テストとカバレッジゲート、Windows exe の一時保存先での既存 DB 移行・手動受入、Linux UI テスト・必須 CI の成功を確認する。
+- [ ] 全テストとカバレッジゲート、Windows exe の一時保存先での既存 DB 移行・手動受入、Linux UI テスト・必須 CI の成功を確認する。初回検証は下記のとおり成功したが、手動受入で発見した官署の見出し照合不具合の修正後の最終確認は未実施。
 
 2026-12-08 の PR ⑦ 検証記録: Windows で `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` が成功。`uv run pytest --cov -k "not test_runtime_can_leave_without_journal_page_confirmation"` は 3,164 passed・1 skipped・1 deselected、総カバレッジ 91%。既知の Windows 異常終了があるテスト 1 件を除外し、`time.tzset()` 非対応のテスト 1 件はスキップされた。CI と同じ全カバレッジ閾値 (全体・検針 core/db・公開 API・業務日誌 core/db/weather_fetch・共通 paths/entrypoint/launcher/settings/core/db) はすべて成功し、業務日誌 core は 90%、db は 91%。Windows x64 exe を `dist/bm-phase5-pr7-20261208/` 配下へ新規ビルドし、`verify_windows_exe.ps1` の全シナリオが成功した。一時保存先で既存業務日誌 DB v4 の v5 移行・移行前 ZIP 保全・新項目フラグ初期値を確認し、exe の天気 UI から降水量合計・1 時間降水量最大・平均気温を入力・保存して DB 値を確認した。Linux UI テストと必須 CI は利用者確認により成功済み。初回の全体テストで発見した旧 DB 整合性検査の v5 列参照と登録移行テストの期待スキーマ版数を修正後、再実行して成功した。
+
+2026-12-08 の手動受入と追加修正: 利用者の手動受入は京都の「1 時間降水量の最大」の取得以外は良好だった。官署の見出しは「降水量(mm) → 最大 → 1時間」と別セルに分かれるが、パーサが単一セルの「最大1時間」を探していたため、観測項目外と誤判定していた。列ごとの見出し階層を結合して照合するよう修正し、京都の既存 HTML 試料で全項目の認識、11 月 2 日の 1.5 mm・15 日の 13.0 mm、品質記号・空欄・未知表記を検証した。パーサ・HTTP 取得・天気 Service・地点設定 UI の関連テストは 93 passed、変更ファイルの Ruff・format と全体の Pyright は成功。修正版 exe は `dist/bm-phase5-pr7-hourly-fix-20261208/` 配下へ新規ビルドし、ビルド内の構成検査が成功した。修正版での全体テスト・カバレッジ・Linux UI テスト・必須 CI・exe 手動再受入は未実施。既存の京都地点には誤判定した観測有無が保存されているため、修正版で地点の再確認・保存を行ってから、対象日誌の天気取得・再確認を行う。既存の日誌値や実行中の旧 exe は変更していない。
 
 ## 5. 完了条件
 
