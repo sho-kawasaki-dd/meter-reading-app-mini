@@ -121,8 +121,6 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "src/work_log_mini/db/schema.sql" in snapshot
     assert "src/work_log_mini/db/schema_v1.sql" in snapshot
     assert "src/work_log_mini/db/schema_v2.sql" in snapshot
-    assert "src/work_log_mini/db/schema_v3.sql" in snapshot
-    assert "src/work_log_mini/db/schema_v4.sql" in snapshot
     assert "_internal/work_log_mini/db/schema.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
@@ -132,16 +130,8 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/work_log_mini/db/schema_v2.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
-    assert "_internal/work_log_mini/db/schema_v3.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v4.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
     assert Path("_internal/work_log_mini/db/schema_v1.sql") in builder.build_windows.REQUIRED_FILES
     assert Path("_internal/work_log_mini/db/schema_v2.sql") in builder.build_windows.REQUIRED_FILES
-    assert Path("_internal/work_log_mini/db/schema_v3.sql") in builder.build_windows.REQUIRED_FILES
-    assert Path("_internal/work_log_mini/db/schema_v4.sql") in builder.build_windows.REQUIRED_FILES
     assert "src/meter_reading_mini/db/schema_v4.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v5.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v6.sql" in snapshot

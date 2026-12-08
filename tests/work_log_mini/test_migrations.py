@@ -26,7 +26,7 @@ from work_log_mini.db.migrations import (
 from work_log_mini.runtime import work_log_backup_databases
 
 
-def test_database_creation_and_open_have_the_same_latest_schema(tmp_path: Path) -> None:
+def test_database_creation_and_open_have_the_same_v3_schema(tmp_path: Path) -> None:
     created = tmp_path / "created.db"
     opened = tmp_path / "opened.db"
     create_database(created)
@@ -178,7 +178,7 @@ def _create_v2_database(path: Path) -> None:
         )
 
 
-def test_v1_migration_preserves_journals_and_reaches_the_fresh_latest_schema(
+def test_v1_migration_preserves_journals_and_reaches_the_fresh_v3_schema(
     tmp_path: Path,
 ) -> None:
     legacy = tmp_path / "legacy.db"
@@ -201,8 +201,8 @@ def test_v1_migration_preserves_journals_and_reaches_the_fresh_latest_schema(
     with closing(connect(legacy)) as migrated, closing(connect(fresh)) as created:
         validate_schema(migrated)
         assert migrated.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert migrations._schema_objects(migrated) == SCHEMA_SPECS[SCHEMA_VERSION]
-        assert migrations._schema_objects(created) == SCHEMA_SPECS[SCHEMA_VERSION]
+        assert migrations._schema_objects(migrated) == SCHEMA_SPECS[3]
+        assert migrations._schema_objects(created) == SCHEMA_SPECS[3]
         assert (
             migrated.execute("SELECT * FROM journals WHERE journal_id = 'journal-v1'").fetchone()
             == original_journal
@@ -255,8 +255,8 @@ def test_v2_migration_preserves_revision_values_and_creates_weather_settings(
     validate_database(legacy)
 
     with closing(connect(legacy)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert migrations._schema_objects(connection) == SCHEMA_SPECS[SCHEMA_VERSION]
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert migrations._schema_objects(connection) == SCHEMA_SPECS[3]
         assert connection.execute("SELECT * FROM journals").fetchone() == original_journal
         assert connection.execute("SELECT * FROM journal_revisions").fetchone() == original_revision
         assert connection.execute(
@@ -372,7 +372,7 @@ def test_v2_migration_rolls_back_when_final_schema_validation_fails(
         assert connection.execute("PRAGMA user_version").fetchone() == (2,)
 
 
-def test_v2_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:
+def test_v2_backup_restore_candidate_migrates_to_v3(tmp_path: Path) -> None:
     source = tmp_path / "source-v2.db"
     candidate = tmp_path / "candidate-v2.db"
     _create_v2_database(source)
@@ -383,226 +383,10 @@ def test_v2_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:
     backup_database.validate_candidate(candidate)
 
     with closing(connect(candidate)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")
-
-
-def _create_v3_database(path: Path) -> None:
-    _create_v2_database(path)
-    with closing(connect(path)) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        migrations._migrate_v2_to_v3(connection)
-        connection.execute("PRAGMA user_version = 3")
-        connection.execute("UPDATE weather_settings SET available_time = '07:30'")
-        validate_schema_version(connection, 3)
-        connection.execute("COMMIT")
-
-
-def _create_v4_database(path: Path) -> None:
-    _create_v3_database(path)
-    with closing(connect(path)) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        migrations._migrate_v3_to_v4(connection)
-        connection.execute("PRAGMA user_version = 4")
-        validate_schema_version(connection, 4)
-        station_id = "00000000-0000-4000-8000-000000000003"
-        timestamp = "2026-04-02 00:00:00"
-        connection.execute(
-            "INSERT INTO weather_stations (station_id, station_kind, prec_no, block_no, "
-            "jma_station_name, display_name, observes_weather_day, observes_weather_night, "
-            "observes_temperature_max, observes_temperature_min, observes_humidity_average, "
-            "observes_humidity_minimum, confirmed_at, is_active, created_at) "
-            "VALUES (?, 's1', '61', '47772', '京都', '京都', 1, 1, 1, 1, 1, 1, ?, 1, ?)",
-            (station_id, timestamp, timestamp),
-        )
-        connection.execute(
-            "INSERT INTO client_weather_stations VALUES (?, ?, NULL, ?)",
-            ("client", station_id, timestamp),
-        )
-        connection.execute(
-            "INSERT INTO client_weather_hidden_items VALUES (?, ?)",
-            ("client", "humidity_minimum"),
-        )
-        connection.execute(
-            "INSERT INTO journal_weather_items "
-            "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
-            "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
-            "VALUES (?, 'temperature_max', 'manual', ?, NULL, NULL, NULL, NULL, NULL, "
-            "NULL, NULL, NULL)",
-            (
-                "journal-v2",
-                '{"quality":null,"raw":"12.3","status":"value","value":"12.3"}',
-            ),
-        )
-        connection.execute(
-            "INSERT INTO journal_weather_item_reviews VALUES "
-            "(?, 'temperature_max', 1, 'kept', 'match', ?, ?, 'staff', '担当', ?)",
-            ("journal-v2", "a" * 64, "b" * 64, timestamp),
-        )
-        connection.execute(
-            "INSERT INTO journal_weather_hidden_items VALUES (?, ?)",
-            ("journal-v2", "humidity_minimum"),
-        )
-        connection.execute("COMMIT")
-
-
-def test_v3_migration_adds_hidden_item_tables_and_keeps_existing_journals_visible(
-    tmp_path: Path,
-) -> None:
-    legacy = tmp_path / "legacy-v3.db"
-    _create_v3_database(legacy)
-    with closing(connect(legacy)) as connection:
-        original_journal = connection.execute("SELECT * FROM journals").fetchone()
-        original_revision = connection.execute("SELECT * FROM journal_revisions").fetchone()
-
-    migrate_database(legacy)
-    validate_database(legacy)
-
-    with closing(connect(legacy)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert migrations._schema_objects(connection) == SCHEMA_SPECS[SCHEMA_VERSION]
-        assert connection.execute("SELECT * FROM journals").fetchone() == original_journal
-        assert connection.execute("SELECT * FROM journal_revisions").fetchone() == original_revision
-        assert connection.execute("SELECT available_time FROM weather_settings").fetchone() == (
-            "07:30",
-        )
-        assert connection.execute(
-            "SELECT COUNT(*) FROM client_weather_hidden_items"
-        ).fetchone() == (0,)
-        assert connection.execute(
-            "SELECT COUNT(*) FROM journal_weather_hidden_items"
-        ).fetchone() == (0,)
-
-
-def test_v4_migration_preserves_weather_data_and_defaults_new_station_flags(
-    tmp_path: Path,
-) -> None:
-    legacy = tmp_path / "legacy-v4.db"
-    _create_v4_database(legacy)
-    with closing(connect(legacy)) as connection:
-        original_item = connection.execute(
-            "SELECT * FROM journal_weather_items WHERE journal_id = 'journal-v2'"
-        ).fetchone()
-        original_review = connection.execute(
-            "SELECT * FROM journal_weather_item_reviews WHERE journal_id = 'journal-v2'"
-        ).fetchone()
-
-    migrate_database(legacy)
-
-    with closing(connect(legacy)) as connection:
-        validate_schema(connection)
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute(
-            "SELECT observes_weather_day, observes_temperature_max, "
-            "observes_precipitation_total, observes_precipitation_max_1h, "
-            "observes_temperature_average FROM weather_stations"
-        ).fetchone() == (1, 1, 0, 0, 0)
-        assert (
-            connection.execute(
-                "SELECT * FROM journal_weather_items WHERE journal_id = 'journal-v2'"
-            ).fetchone()
-            == original_item
-        )
-        assert (
-            connection.execute(
-                "SELECT * FROM journal_weather_item_reviews WHERE journal_id = 'journal-v2'"
-            ).fetchone()
-            == original_review
-        )
-        assert connection.execute("SELECT item_id FROM client_weather_hidden_items").fetchone() == (
-            "humidity_minimum",
-        )
-        assert connection.execute(
-            "SELECT item_id FROM journal_weather_hidden_items"
-        ).fetchone() == ("humidity_minimum",)
-        connection.execute(
-            "INSERT INTO client_weather_hidden_items VALUES (?, ?)",
-            ("client", "precipitation_total"),
-        )
-
-
-def test_v4_migration_rolls_back_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "legacy-v4.db"
-    _create_v4_database(path)
-    original_migration = migrations._migrate_v4_to_v5
-
-    def fail_after_migration(connection: sqlite3.Connection) -> None:
-        original_migration(connection)
-        raise RuntimeError("v5 移行後検査失敗")
-
-    monkeypatch.setattr(migrations, "_migrate_v4_to_v5", fail_after_migration)
-    with pytest.raises(RuntimeError, match="v5 移行後検査失敗"):
-        migrate_database(path)
-
-    with closing(connect(path)) as connection:
-        validate_schema_version(connection, 4)
-        assert connection.execute(
-            "SELECT item_id FROM journal_weather_items WHERE journal_id = 'journal-v2'"
-        ).fetchone() == ("temperature_max",)
-        assert (
-            connection.execute(
-                "SELECT name FROM pragma_table_info('weather_stations') "
-                "WHERE name = 'observes_precipitation_total'"
-            ).fetchone()
-            is None
-        )
-
-
-def test_v3_migration_rolls_back_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "legacy-v3.db"
-    _create_v3_database(path)
-    original_migration = migrations._migrate_v3_to_v4
-
-    def fail_after_migration(connection: sqlite3.Connection) -> None:
-        original_migration(connection)
-        raise RuntimeError("v4 移行後検査失敗")
-
-    monkeypatch.setattr(migrations, "_migrate_v3_to_v4", fail_after_migration)
-    with pytest.raises(RuntimeError, match="v4 移行後検査失敗"):
-        migrate_database(path)
-
-    with closing(connect(path)) as connection:
-        validate_schema_version(connection, 3)
-        assert (
-            connection.execute(
-                "SELECT name FROM sqlite_master WHERE name = 'journal_weather_hidden_items'"
-            ).fetchone()
-            is None
-        )
-
-
-def test_v3_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:
-    candidate = tmp_path / "candidate-v3.db"
-    _create_v3_database(candidate)
-    backup_database = work_log_backup_databases(tmp_path)["work-log"]
-
-    backup_database.migrate_candidate(candidate)
-    backup_database.validate_candidate(candidate)
-
-    with closing(connect(candidate)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-
-
-def test_v4_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:
-    candidate = tmp_path / "candidate-v4.db"
-    _create_v4_database(candidate)
-    backup_database = work_log_backup_databases(tmp_path)["work-log"]
-
-    backup_database.migrate_candidate(candidate)
-    backup_database.validate_candidate(candidate)
-
-    with closing(connect(candidate)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        assert connection.execute(
-            "SELECT observes_precipitation_total, observes_precipitation_max_1h, "
-            "observes_temperature_average FROM weather_stations"
-        ).fetchone() == (0, 0, 0)
 
 
 def test_v2_meter_item_schema_rejects_formula_extrema(tmp_path: Path) -> None:

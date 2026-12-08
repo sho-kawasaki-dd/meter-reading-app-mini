@@ -31,7 +31,6 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchAttempt,
     JournalWeatherFetchedItem,
     JournalWeatherItemRecord,
-    JournalWeatherItemReviewRecord,
 )
 from work_log_mini.db.connection import connect
 from work_log_mini.db.integrity import validate_database
@@ -83,14 +82,6 @@ class Journals:
         del journal_id
         return []
 
-    def list_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
-        del journal_id
-        return frozenset()
-
-    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
-        del client_id
-        return frozenset()
-
     def set_manual_weather_item(
         self, journal_id: str, item_id: WeatherField, value_json: str | None
     ) -> None:
@@ -111,37 +102,6 @@ class Journals:
 
     def clear_weather_fetch_attempt(self, journal_id: str, role: str) -> None:
         raise NotImplementedError
-
-    def get_latest_journal_weather_item_review(
-        self, journal_id: str, item_id: WeatherField
-    ) -> JournalWeatherItemReviewRecord | None:
-        del journal_id, item_id
-        return None
-
-    def create_journal_weather_item_review(
-        self,
-        journal_id: str,
-        item_id: WeatherField,
-        *,
-        selection: str,
-        comparison_state: str,
-        reviewed_snapshot_hash: str,
-        reviewed_latest_hash: str,
-        staff_id: str,
-        staff_name: str,
-        reviewed_at: str,
-    ) -> None:
-        del (
-            journal_id,
-            item_id,
-            selection,
-            comparison_state,
-            reviewed_snapshot_hash,
-            reviewed_latest_hash,
-            staff_id,
-            staff_name,
-            reviewed_at,
-        )
 
     def list_journal_meter_items(self, journal_id: str) -> list[JournalMeterItemRecord]:
         del journal_id
@@ -388,10 +348,9 @@ class Journals:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
-        hidden_weather_items: frozenset[WeatherField],
     ) -> None:
         del journal_id, client_id, business_date, saved_at, staff_id
-        del staff_name, content_hash, fields, hidden_weather_items
+        del staff_name, content_hash, fields
 
     def update_journal(
         self,

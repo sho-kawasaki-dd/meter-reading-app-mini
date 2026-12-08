@@ -22,10 +22,7 @@ class JmaDailyPageError(ValueError, WeatherFetchError):
 class WeatherField(StrEnum):
     WEATHER_DAY = "weather_day"
     WEATHER_NIGHT = "weather_night"
-    PRECIPITATION_TOTAL = "precipitation_total"
-    PRECIPITATION_MAX_1H = "precipitation_max_1h"
     TEMPERATURE_MAX = "temperature_max"
-    TEMPERATURE_AVERAGE = "temperature_average"
     TEMPERATURE_MIN = "temperature_min"
     HUMIDITY_AVERAGE = "humidity_average"
     HUMIDITY_MINIMUM = "humidity_minimum"
@@ -102,8 +99,6 @@ _QUALITY_ONLY: dict[str, WeatherQuality] = {
 _NUMERIC_VALUE = re.compile(r"(?P<number>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?P<mark>[)\]]?)\Z")
 _WEATHER_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff々〆ヶー・、，。()（）\[\]［］]+")
 _HEADING = re.compile(r"(?P<station>.+?)\([^)]*\)(?P<year>[0-9]{4})年(?P<month>[0-9]{1,2})月")
-_SUMMARY_FIELDS = frozenset({WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGHT})
-_NUMERIC_FIELDS = frozenset(WeatherField) - _SUMMARY_FIELDS
 _FIELD_ORDER = tuple(WeatherField)
 
 
@@ -182,8 +177,6 @@ def _has_unit(labels: tuple[str, ...], unit: str) -> bool:
     joined = "".join(labels)
     if unit == "celsius":
         return "°C" in joined or "℃" in joined
-    if unit == "mm":
-        return "mm" in joined
     return "%" in joined or "％" in joined
 
 
@@ -193,7 +186,7 @@ def _field_candidates(headers: dict[int, tuple[str, ...]], group: str, label: st
     return [
         column
         for column, labels in headers.items()
-        if normalized_group in "".join(labels) and normalized_label in "".join(labels)
+        if normalized_group in "".join(labels) and any(normalized_label in part for part in labels)
     ]
 
 
@@ -265,7 +258,12 @@ def _parse_value(raw: str, field: WeatherField) -> JmaWeatherValue:
     if quality_only is not None:
         return JmaWeatherValue(WeatherValueStatus.SYMBOL_ONLY, None, quality_only, raw)
 
-    if field in _NUMERIC_FIELDS:
+    if field in {
+        WeatherField.TEMPERATURE_MAX,
+        WeatherField.TEMPERATURE_MIN,
+        WeatherField.HUMIDITY_AVERAGE,
+        WeatherField.HUMIDITY_MINIMUM,
+    }:
         match = _NUMERIC_VALUE.fullmatch(normalized)
         if match is None:
             return JmaWeatherValue(WeatherValueStatus.UNRECOGNIZED, None, None, raw)
@@ -285,7 +283,7 @@ def _parse_value(raw: str, field: WeatherField) -> JmaWeatherValue:
         )
         return JmaWeatherValue(WeatherValueStatus.VALUE, format(number, "f"), quality, raw)
 
-    if field not in _SUMMARY_FIELDS:
+    if field not in {WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGHT}:
         return JmaWeatherValue(WeatherValueStatus.UNRECOGNIZED, None, None, raw)
     text = normalized
     quality: WeatherQuality | None = None
@@ -337,10 +335,7 @@ def parse_jma_daily_page(
     day_column = _date_column(headers)
     columns: dict[WeatherField, int] = {}
     for field, group, label, unit in (
-        (WeatherField.PRECIPITATION_TOTAL, "降水量", "合計", "mm"),
-        (WeatherField.PRECIPITATION_MAX_1H, "降水量", "最大1時間", "mm"),
         (WeatherField.TEMPERATURE_MAX, "気温", "最高", "celsius"),
-        (WeatherField.TEMPERATURE_AVERAGE, "気温", "平均", "celsius"),
         (WeatherField.TEMPERATURE_MIN, "気温", "最低", "celsius"),
         (WeatherField.HUMIDITY_AVERAGE, "湿度", "平均", "percent"),
         (WeatherField.HUMIDITY_MINIMUM, "湿度", "最小", "percent"),

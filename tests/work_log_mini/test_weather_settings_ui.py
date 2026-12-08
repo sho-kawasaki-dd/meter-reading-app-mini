@@ -51,8 +51,6 @@ class _WeatherSettingsService:
         self.stations = list(stations or [])
         self.assignment = ClientWeatherStationAssignment(CLIENT_ID, None, None)
         self.saved_assignments: tuple[str | None, str | None] | None = None
-        self.hidden_items: frozenset[WeatherField] = frozenset()
-        self.saved_hidden_items: frozenset[WeatherField] | None = None
         self.registered: tuple[WeatherStationConfirmation, str, frozenset[WeatherField]] | None = (
             None
         )
@@ -79,17 +77,6 @@ class _WeatherSettingsService:
     ) -> None:
         del client_id
         self.saved_assignments = summary_station_id, measurement_station_id
-
-    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
-        del client_id
-        return self.hidden_items
-
-    def save_client_weather_hidden_items(
-        self, client_id: str, hidden_items: frozenset[WeatherField]
-    ) -> None:
-        del client_id
-        self.saved_hidden_items = hidden_items
-        self.hidden_items = hidden_items
 
     def preview_weather_station(
         self, url: str, *, cancel_event: Event | None = None
@@ -174,16 +161,6 @@ def test_station_confirmation_dialog_defaults_empty_warning_fields_to_excluded(q
     qtbot.addWidget(dialog)
 
     assert dialog.excluded_fields() == frozenset({WeatherField.TEMPERATURE_MAX})
-    assert dialog._checkboxes[WeatherField.TEMPERATURE_MAX].isEnabled()
-    assert not dialog._checkboxes[WeatherField.WEATHER_DAY].isEnabled()
-
-
-def test_station_confirmation_dialog_disables_nonblank_fields(qtbot) -> None:
-    dialog = WeatherStationConfirmationDialog(CONFIRMATION, "京都")
-    qtbot.addWidget(dialog)
-
-    assert dialog.excluded_fields() == frozenset()
-    assert all(not checkbox.isEnabled() for checkbox in dialog._checkboxes.values())
 
 
 def test_weather_station_assignment_ui_restricts_summary_to_s1_and_saves(qtbot) -> None:
@@ -217,59 +194,6 @@ def test_inactive_client_cannot_change_weather_settings(qtbot) -> None:
     assert not dialog.summary_station_combo.isEnabled()
     assert not dialog.measurement_station_combo.isEnabled()
     assert not dialog.add_station_button.isEnabled()
-    assert all(not checkbox.isEnabled() for checkbox in dialog._display_checkboxes.values())
-
-
-def test_weather_display_items_are_loaded_and_saved_with_assignments(qtbot) -> None:
-    service = _WeatherSettingsService(stations=[OBSERVATORY])
-    service.hidden_items = frozenset({WeatherField.WEATHER_NIGHT})
-    dialog = WeatherStationSettingsDialog(service, CLIENT_ID, "建物", True)
-    qtbot.addWidget(dialog)
-
-    assert not dialog._display_checkboxes[WeatherField.WEATHER_NIGHT].isChecked()
-    assert dialog._display_checkboxes[WeatherField.WEATHER_DAY].isChecked()
-    dialog._display_checkboxes[WeatherField.WEATHER_NIGHT].setChecked(True)
-    dialog._display_checkboxes[WeatherField.HUMIDITY_MINIMUM].setChecked(False)
-    dialog._save()
-
-    assert service.saved_hidden_items == frozenset({WeatherField.HUMIDITY_MINIMUM})
-    assert dialog.result() == WeatherStationSettingsDialog.DialogCode.Accepted
-
-
-def test_new_weather_fields_are_available_for_display_configuration(qtbot) -> None:
-    service = _WeatherSettingsService(stations=[OBSERVATORY])
-    dialog = WeatherStationSettingsDialog(service, CLIENT_ID, "建物", True)
-    qtbot.addWidget(dialog)
-
-    assert set(dialog._display_checkboxes) == set(WeatherField)
-    dialog._display_checkboxes[WeatherField.PRECIPITATION_TOTAL].setChecked(False)
-    dialog._display_checkboxes[WeatherField.TEMPERATURE_AVERAGE].setChecked(False)
-    dialog._save()
-
-    assert service.saved_hidden_items == frozenset(
-        {WeatherField.PRECIPITATION_TOTAL, WeatherField.TEMPERATURE_AVERAGE}
-    )
-
-
-def test_weather_display_items_are_not_saved_when_loading_failed(qtbot, monkeypatch) -> None:
-    class _FailingService(_WeatherSettingsService):
-        def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
-            raise WorkLogError("試験用の読込失敗")
-
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        "work_log_mini.ui.weather_settings_dialog.QMessageBox.warning",
-        lambda _parent, _title, message: warnings.append(str(message)),
-    )
-    service = _FailingService(stations=[OBSERVATORY])
-    dialog = WeatherStationSettingsDialog(service, CLIENT_ID, "建物", True)
-    qtbot.addWidget(dialog)
-
-    assert warnings == ["試験用の読込失敗"]
-    assert all(not checkbox.isEnabled() for checkbox in dialog._display_checkboxes.values())
-    dialog._save()
-    assert service.saved_hidden_items is None
-    assert service.saved_assignments == (None, None)
 
 
 def test_station_confirmation_runs_asynchronously_then_opens_confirmation_flow(
