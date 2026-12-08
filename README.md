@@ -89,11 +89,27 @@ uv sync --locked
 依存関係を追加・変更するときは `uv lock` で `uv.lock` を更新し、差分を確認してから
 `uv sync --locked` でロックファイルどおりに同期します。通常の環境構築・CI では `uv sync --locked` を使用します。
 
+### Windows で PDF 出力を実行する場合
+
+WeasyPrint の実行には Pango が必要です。MSYS2 をインストールし、UCRT64 ターミナルで次を実行します。
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-pango
+```
+
+その後、アプリやテストを起動する PowerShell で DLL の場所を設定します (既定の MSYS2 インストール先の場合)。
+
+```powershell
+$env:WEASYPRINT_DLL_DIRECTORIES = 'C:\msys64\ucrt64\bin'
+```
+
+この設定をした同じ PowerShell から `uv run ...` を実行してください。MSYS2 の場所を変更した場合は、UCRT64 の `bin` ディレクトリに合わせて値を変更します。
+
 ## 検査・テスト
 
 以下はリポジトリのルートで実行する共通の品質ゲートです。
 検査対象は `pyproject.toml` に定義しています。Ruff・Pyright・pytest に対象外設定はありません。
-coverage は `core/mobile_reading.py` を含むパッケージ全体を対象とし、全体・`core/`・`db/` の行 coverage それぞれ 90% 以上を必須にします。GitHub Actions では Windows / Ubuntu の両ジョブで各閾値を個別に検査します。
+coverage は `core/mobile_reading.py` を含むパッケージ全体を対象とし、全体・各アプリの `core/`・`db/`・業務日誌の `weather_fetch/`・`pdf_render/` の行 coverage それぞれ 90% 以上を必須にします。GitHub Actions では Windows / Ubuntu の両ジョブで各閾値を個別に検査します。
 
 ```powershell
 uv run playwright install chromium
@@ -249,7 +265,9 @@ Linux では Qt の OS 依存も必要です。Ubuntu 系の準備例:
 
 ```sh
 sudo apt-get update
-sudo apt-get install --yes libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libxcb-cursor0
+sudo apt-get install --yes \
+  libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libxcb-cursor0 \
+  libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
 uv sync --locked
 uv run python -m building_manager_mini
 ```

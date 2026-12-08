@@ -38,6 +38,21 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
+      - name: Install Pango (Windows)
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@8c6ee775b9f68e990fd88a6be4453a5c82761d31
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-pango
+
+      - name: Set WeasyPrint DLL directory (Windows)
+        if: runner.os == 'Windows'
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: echo "WEASYPRINT_DLL_DIRECTORIES=$env:MSYS2_LOCATION\ucrt64\bin" >> $env:GITHUB_ENV
+
       - name: Check lint
         run: uv run ruff check
 
@@ -47,11 +62,11 @@ jobs:
       - name: Check types
         run: uv run pyright
 
-      - name: Install Qt system dependencies (Ubuntu)
+      - name: Install Qt and Pango system dependencies (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1
+          sudo apt-get install -y libegl1 libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
 
       - name: Install Playwright Chromium (Ubuntu)
         if: runner.os == 'Linux'
@@ -91,6 +106,9 @@ jobs:
 
       - name: Check work-log weather fetch coverage threshold
         run: uv run coverage report --include="*/work_log_mini/weather_fetch/*" --fail-under=90
+
+      - name: Check work-log PDF render coverage threshold
+        run: uv run coverage report --include="*/work_log_mini/pdf_render/*" --fail-under=90
 
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90

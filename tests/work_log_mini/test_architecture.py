@@ -179,6 +179,23 @@ def test_external_communication_imports_are_confined_to_weather_fetch() -> None:
         assert not forbidden, f"通信モジュールを境界外で import しています: {path}: {forbidden}"
 
 
+def test_pdf_renderer_import_boundaries() -> None:
+    pdf_render = WORK_LOG / "pdf_render"
+    for path in _python_files(WORK_LOG):
+        imports = _imports(path)
+        if path.is_relative_to(pdf_render):
+            assert not any(name == "PySide6" or name.startswith("PySide6.") for name in imports)
+        else:
+            assert not any(
+                name == "weasyprint" or name.startswith("weasyprint.") for name in imports
+            )
+        if path.is_relative_to(WORK_LOG / "core") or path.is_relative_to(WORK_LOG / "db"):
+            assert not any(
+                name == "work_log_mini.pdf_render" or name.startswith("work_log_mini.pdf_render.")
+                for name in imports
+            )
+
+
 def test_weather_fetch_is_only_imported_by_the_work_log_runtime_assembly() -> None:
     runtime = WORK_LOG / "runtime.py"
     for path in _python_files(ROOT / "src"):
