@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event
@@ -26,6 +27,7 @@ from work_log_mini.core.contracts import (
     IncidentPhotoRecord,
     IncidentStaffRecord,
     JournalFieldInput,
+    JournalSearchQuery,
     ProcessedPhoto,
     StaffRecord,
     TemplateFieldRecord,
@@ -378,6 +380,119 @@ def test_weather_fetch_failure_is_recorded_without_revision(tmp_path: Path) -> N
         service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=staged)
         assert service.get_journal_weather_fetch_attempts(journal.journal_id) == []
         validate_database(path)
+
+
+def test_weather_hidden_items_are_snapshotted_and_excluded_from_journal_use(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+
+        class Fetcher:
+            def fetch_daily_page(self, station, year, month, **_kwargs):
+                values = {
+                    field: normalize_weather_value(
+                        "晴"
+                        if field in {WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGHT}
+                        else "20",
+                        field,
+                    )
+                    for field in WeatherField
+                }
+                return JmaDailyPage(
+                    "京都",
+                    station.station_kind,
+                    year,
+                    month,
+                    frozenset(WeatherField),
+                    frozenset(),
+                    (JmaDailyRecord(1, values),),
+                )
+
+        service = WorkLogService(
+            CommonSettings(),
+            repository,
+            weather_repository=repository,
+            weather_fetcher=Fetcher(),
+            clock=lambda: datetime(2026, 4, 2, 1, tzinfo=UTC),
+        )
+        repository.insert_weather_station(
+            WeatherStationRecord(
+                WEATHER_STATION_ID,
+                JmaStationReference(JmaStationKind.OBSERVATORY, "61", "47772"),
+                "京都",
+                "京都",
+                frozenset(WeatherField),
+                "2026-04-01 00:00:00",
+                True,
+            )
+        )
+        service.save_client_weather_stations(CLIENT_ID, WEATHER_STATION_ID, WEATHER_STATION_ID)
+        hidden = frozenset({WeatherField.WEATHER_NIGHT, WeatherField.HUMIDITY_MINIMUM})
+
+        assert service.get_client_weather_hidden_items(CLIENT_ID) == frozenset()
+        with pytest.raises(WorkLogError, match="閲覧専用|無効"):
+            service.save_client_weather_hidden_items(INACTIVE_CLIENT_ID, hidden)
+        assert service.get_client_weather_hidden_items(INACTIVE_CLIENT_ID) == frozenset()
+        with pytest.raises(WorkLogError, match="表示設定の項目が不正"):
+            service.save_client_weather_hidden_items(
+                CLIENT_ID,
+                frozenset({"weather_night"}),  # type: ignore[arg-type]
+            )
+        service.save_client_weather_hidden_items(CLIENT_ID, hidden)
+        assert service.get_client_weather_hidden_items(CLIENT_ID) == hidden
+
+        journal = service.create_journal(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+        service.save_client_weather_hidden_items(CLIENT_ID, frozenset())
+        later = service.create_journal(CLIENT_ID, date(2026, 3, 31), STAFF_ID)
+        assert service.get_journal_weather_hidden_items(journal.journal_id) == hidden
+        assert service.get_journal_weather_hidden_items(later.journal_id) == frozenset()
+        with pytest.raises(WorkLogError, match="日誌が見つかりません"):
+            service.get_journal_weather_hidden_items("missing")
+
+        plan = service.prepare_journal_weather_fetch(journal.journal_id)
+        planned = {field for target in plan.targets for field in target.fields}
+        assert planned == set(WeatherField) - hidden
+        with pytest.raises(WorkLogError, match="表示しない天気の項目は取得できません"):
+            service.prepare_journal_weather_fetch(journal.journal_id, (WeatherField.WEATHER_NIGHT,))
+        staged = service.stage_journal_weather(plan, service.fetch_journal_weather(plan))
+        assert {item.item_id for item in staged} == set(WeatherField) - hidden
+        hidden_staged = replace(
+            next(item for item in staged if item.item_id is WeatherField.WEATHER_DAY),
+            item_id=WeatherField.WEATHER_NIGHT,
+        )
+        with pytest.raises(WorkLogError, match="取得結果または保存前の状態が不正"):
+            service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=(hidden_staged,))
+        journal = service.save_journal(journal.journal_id, [], STAFF_ID, fetched_weather=staged)
+        with pytest.raises(WorkLogError, match="表示しない天気の項目は入力できません"):
+            service.save_journal(
+                journal.journal_id,
+                [],
+                STAFF_ID,
+                weather_inputs={WeatherField.HUMIDITY_MINIMUM: "30"},
+            )
+        assert service.get_journal(CLIENT_ID, journal.business_date) == journal
+
+        # 表示設定前に保存された値は削除せず、比較・検索の対象から外す。
+        connection.execute(
+            "INSERT INTO journal_weather_items "
+            "(journal_id, item_id, source, value_json, station_id, station_kind, prec_no, "
+            "block_no, jma_station_name, observed_date, retrieved_at, comparison_hash) "
+            "SELECT journal_id, 'weather_night', source, "
+            '\'{"quality":null,"raw":"雷","status":"value","value":"雷"}\', '
+            "station_id, station_kind, prec_no, block_no, jma_station_name, observed_date, "
+            "retrieved_at, comparison_hash FROM journal_weather_items "
+            "WHERE journal_id = ? AND item_id = 'weather_day'",
+            (journal.journal_id,),
+        )
+        comparison_plan = service.prepare_journal_weather_comparison(journal.journal_id)
+        compared = {field for target in comparison_plan.targets for field in target.fields}
+        assert WeatherField.WEATHER_NIGHT not in compared
+        assert WeatherField.WEATHER_DAY in compared
+        assert not service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "雷"))
+        assert service.search_journals(JournalSearchQuery(CLIENT_ID, None, None, "晴"))
 
 
 def test_weather_recomparison_reviews_and_update_preserve_history(tmp_path: Path) -> None:

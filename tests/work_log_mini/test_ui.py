@@ -105,6 +105,7 @@ class Service:
         )
         self.meter_items: list[JournalMeterItemRecord] = []
         self.weather_items: dict[WeatherField, JournalWeatherItemRecord] = {}
+        self.hidden_weather_items: frozenset[WeatherField] = frozenset()
 
     def business_timezone_name(self) -> str:
         return "Asia/Tokyo"
@@ -112,6 +113,10 @@ class Service:
     def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         del journal_id
         return list(self.weather_items.values())
+
+    def get_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
+        del journal_id
+        return self.hidden_weather_items
 
     def get_journal_weather_context(self, journal_id: str) -> JournalWeatherContext:
         del journal_id
@@ -1748,6 +1753,24 @@ def test_weather_recomparison_runs_after_switching_away_and_reopening_editor(
 
     assert service.weather_comparison_requests == ["journal", "journal"]
     assert service.weather_fetch_requests == [("journal", False), ("journal", False)]
+
+
+def test_weather_tab_hides_rows_hidden_by_journal_snapshot(qtbot) -> None:
+    service = Service()
+    service.hidden_weather_items = frozenset({WeatherField.WEATHER_NIGHT})
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.weather_rows[WeatherField.WEATHER_NIGHT].isHidden()
+    assert not dialog.weather_rows[WeatherField.WEATHER_DAY].isHidden()
+    dialog.close()
 
 
 def test_weather_tab_shows_available_time_in_business_timezone(qtbot) -> None:

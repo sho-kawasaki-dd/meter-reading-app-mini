@@ -569,6 +569,8 @@ class SQLiteJournalRepository:
                 "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
                 "AND (? IS NULL OR j.business_date <= ?) "
                 "AND w.item_id IN ('weather_day', 'weather_night') "
+                "AND NOT EXISTS (SELECT 1 FROM journal_weather_hidden_items AS h "
+                "WHERE h.journal_id = w.journal_id AND h.item_id = w.item_id) "
                 "ORDER BY j.business_date DESC, w.item_id",
                 (client_id, start, start, end, end),
             )
@@ -1017,6 +1019,37 @@ class SQLiteJournalRepository:
             "updated_at = excluded.updated_at",
             (client_id, summary_station_id, measurement_station_id, updated_at),
         )
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
+        rows = self._weather_read(
+            "SELECT item_id FROM client_weather_hidden_items WHERE client_id = ?",
+            (client_id,),
+        )
+        return self._weather_fields(rows)
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None:
+        self._execute_write(
+            "DELETE FROM client_weather_hidden_items WHERE client_id = ?", (client_id,)
+        )
+        self._executemany_write(
+            "INSERT INTO client_weather_hidden_items (client_id, item_id) VALUES (?, ?)",
+            [(client_id, item.value) for item in sorted(hidden_items)],
+        )
+
+    def list_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
+        rows = self._weather_read(
+            "SELECT item_id FROM journal_weather_hidden_items WHERE journal_id = ?",
+            (journal_id,),
+        )
+        return self._weather_fields(rows)
+
+    def _weather_fields(self, rows: sqlite3.Cursor) -> frozenset[WeatherField]:
+        try:
+            return frozenset(WeatherField(self._weather_text(row[0])) for row in rows)
+        except ValueError as error:
+            raise WorkLogError("天気の表示設定の DB 値が不正です。") from error
 
     def set_max_photo_count(self, count: int) -> None:
         self._execute_write(
@@ -1499,6 +1532,7 @@ class SQLiteJournalRepository:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        hidden_weather_items: frozenset[WeatherField],
     ) -> None:
         self._execute_write(
             "INSERT INTO journals "
@@ -1539,6 +1573,10 @@ class SQLiteJournalRepository:
             "content_hash, content_hash_version, reason) "
             "VALUES (?, 1, ?, ?, ?, ?, 1, 'journal_saved')",
             (journal_id, saved_at, staff_id, staff_name, content_hash),
+        )
+        self._executemany_write(
+            "INSERT INTO journal_weather_hidden_items (journal_id, item_id) VALUES (?, ?)",
+            [(journal_id, item.value) for item in sorted(hidden_weather_items)],
         )
 
     def update_journal(

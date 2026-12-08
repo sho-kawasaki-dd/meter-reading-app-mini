@@ -63,6 +63,7 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V1,
     INTERNAL / "work_log_mini" / "db" / "schema_v2.sql",
+    INTERNAL / "work_log_mini" / "db" / "schema_v3.sql",
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -169,6 +170,10 @@ def _validate_distribution(directory: Path) -> None:
     source_work_log_schema_v2 = ROOT / "src" / "work_log_mini" / "db" / "schema_v2.sql"
     if work_log_schema_v2.read_bytes() != source_work_log_schema_v2.read_bytes():
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v2}")
+    work_log_schema_v3 = directory / INTERNAL / "work_log_mini" / "db" / "schema_v3.sql"
+    source_work_log_schema_v3 = ROOT / "src" / "work_log_mini" / "db" / "schema_v3.sql"
+    if work_log_schema_v3.read_bytes() != source_work_log_schema_v3.read_bytes():
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v3}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

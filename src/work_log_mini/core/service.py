@@ -300,7 +300,10 @@ class JournalRepository(WeatherJournalRepository, Protocol):
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        hidden_weather_items: frozenset[WeatherField],
     ) -> None: ...
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
 
     def update_journal(
         self,
@@ -442,6 +445,20 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 measurement_station_id,
                 self._clock().strftime(_UTC_FORMAT),
             )
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
+        self._require_existing_client(client_id)
+        return self._require_weather_repository().get_client_weather_hidden_items(client_id)
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None:
+        self._require_active_client(client_id)
+        if any(type(item) is not WeatherField for item in hidden_items):
+            raise WorkLogError("天気の表示設定の項目が不正です。")
+        repository = self._require_weather_repository()
+        with repository.transaction():
+            repository.save_client_weather_hidden_items(client_id, frozenset(hidden_items))
 
     def preview_weather_station(
         self, url: str, *, cancel_event: Event | None = None
@@ -1935,6 +1952,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 staff_name=staff.display_name,
                 content_hash=content_hash,
                 fields=fields,
+                hidden_weather_items=self._journals.get_client_weather_hidden_items(client_id),
             )
         record = self._journals.get_journal(client_id, business_date)
         if record is None:
@@ -2010,9 +2028,12 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     item.item_id: item
                     for item in self._journals.list_journal_weather_items(journal_id)
                 }
+                hidden_weather = self._journals.list_journal_weather_hidden_items(journal_id)
                 for item_id, text in weather_inputs.items():
                     if type(item_id) is not WeatherField:
                         raise WorkLogError("天気の項目が不正です。")
+                    if item_id in hidden_weather:
+                        raise WorkLogError("この日誌で表示しない天気の項目は入力できません。")
                     previous = previous_weather.get(item_id)
                     if previous is not None and previous.source not in {"manual", "fetched"}:
                         raise WorkLogError("日誌の天気の出所が不正です。")

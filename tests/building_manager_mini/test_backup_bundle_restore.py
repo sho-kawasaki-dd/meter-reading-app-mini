@@ -64,6 +64,7 @@ from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.integrity import _journal_content
+from work_log_mini.db.migrations import SCHEMA_VERSION as WORK_LOG_SCHEMA_VERSION
 from work_log_mini.db.migrations import create_database as create_work_log_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.runtime import register_application as register_work_log_application
@@ -942,7 +943,7 @@ def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path)
             item for item in prepared.preview.databases if item.database_id == "work-log"
         )
         assert preview.source_schema_version == 1
-        assert preview.candidate_schema_version == 3
+        assert preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
         with closing(
             sqlite3.connect(
                 f"{prepared.candidate_paths['work-log'].resolve().as_uri()}?mode=ro",
@@ -950,7 +951,7 @@ def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path)
                 autocommit=True,
             )
         ) as candidate:
-            assert candidate.execute("PRAGMA user_version").fetchone() == (3,)
+            assert candidate.execute("PRAGMA user_version").fetchone() == (WORK_LOG_SCHEMA_VERSION,)
             assert candidate.execute(
                 "SELECT max_photo_count FROM work_log_settings"
             ).fetchone() == (10,)
@@ -1017,7 +1018,7 @@ def test_v1_startup_backup_is_restorable_after_application_migration(tmp_path: P
             paths, recovery_databases, backup_databases, migrations
         ),
     )
-    assert migration.read_schema_version(paths.work_log_db_path) == 3
+    assert migration.read_schema_version(paths.work_log_db_path) == WORK_LOG_SCHEMA_VERSION
     automatic_bundles = list(paths.backup_root.glob("automatic-*.zip"))
     assert len(automatic_bundles) == 1
     work_log_archive = inspect_bundle_archive(automatic_bundles[0]).database("work-log")
@@ -1035,7 +1036,7 @@ def test_v1_startup_backup_is_restorable_after_application_migration(tmp_path: P
             item for item in prepared.preview.databases if item.database_id == "work-log"
         )
         assert work_log_preview.source_schema_version == 1
-        assert work_log_preview.candidate_schema_version == 3
+        assert work_log_preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
         apply_prepared_bundle_restore(
             prepared,
             backup_databases,
@@ -1053,10 +1054,10 @@ def test_v1_startup_backup_is_restorable_after_application_migration(tmp_path: P
             validate_set=validate_set,
         )
 
-    assert migration.read_schema_version(paths.work_log_db_path) == 3
+    assert migration.read_schema_version(paths.work_log_db_path) == WORK_LOG_SCHEMA_VERSION
 
 
-def test_v2_work_log_bundle_is_migrated_and_restored_as_v3(tmp_path: Path) -> None:
+def test_v2_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -> None:
     paths, _ = _environment(tmp_path, with_meter=False)
     _create_work_log_v2(paths.work_log_db_path)
     registration = register_work_log_application()
@@ -1089,7 +1090,7 @@ def test_v2_work_log_bundle_is_migrated_and_restored_as_v3(tmp_path: Path) -> No
             item for item in prepared.preview.databases if item.database_id == "work-log"
         )
         assert work_log_preview.source_schema_version == 2
-        assert work_log_preview.candidate_schema_version == 3
+        assert work_log_preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
         apply_prepared_bundle_restore(
             prepared,
             backup_databases,
@@ -1107,7 +1108,10 @@ def test_v2_work_log_bundle_is_migrated_and_restored_as_v3(tmp_path: Path) -> No
             validate_set=validate_set,
         )
 
-    assert migrations["work-log"].read_schema_version(paths.work_log_db_path) == 3
+    assert (
+        migrations["work-log"].read_schema_version(paths.work_log_db_path)
+        == WORK_LOG_SCHEMA_VERSION
+    )
     with closing(connect_work_log(paths.work_log_db_path)) as connection:
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"

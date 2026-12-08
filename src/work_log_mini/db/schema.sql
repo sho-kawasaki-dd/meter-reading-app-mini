@@ -51,6 +51,17 @@ CREATE TABLE client_weather_stations (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE client_weather_hidden_items (
+    client_id TEXT NOT NULL,
+    item_id TEXT NOT NULL CHECK (
+        item_id IN (
+            'weather_day', 'weather_night', 'temperature_max', 'temperature_min',
+            'humidity_average', 'humidity_minimum'
+        )
+    ),
+    PRIMARY KEY (client_id, item_id)
+);
+
 CREATE TABLE client_template_fields (
     field_id TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
@@ -184,6 +195,17 @@ CREATE TABLE journal_weather_fetch_attempts (
     reason_code TEXT NOT NULL CHECK (length(trim(reason_code)) > 0),
     attempted_at TEXT NOT NULL,
     PRIMARY KEY (journal_id, station_role)
+);
+
+CREATE TABLE journal_weather_hidden_items (
+    journal_id TEXT NOT NULL REFERENCES journals(journal_id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL CHECK (
+        item_id IN (
+            'weather_day', 'weather_night', 'temperature_max', 'temperature_min',
+            'humidity_average', 'humidity_minimum'
+        )
+    ),
+    PRIMARY KEY (journal_id, item_id)
 );
 
 CREATE TABLE incidents (
@@ -380,4 +402,4 @@ CREATE TABLE journal_meter_item_reviews (
 
 CREATE INDEX incidents_client_period ON incidents(client_id, starts_at, ends_at);
 CREATE INDEX handover_notes_visible ON handover_notes(state, due_date, created_at);
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;

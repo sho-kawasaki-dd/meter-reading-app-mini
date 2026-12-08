@@ -210,6 +210,12 @@ class WeatherStationRepository(Protocol):
         updated_at: str,
     ) -> None: ...
 
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
+    ) -> None: ...
+
 
 class WeatherStationSettingsService(Protocol):
     def get_weather_available_time(self) -> str: ...
@@ -227,6 +233,12 @@ class WeatherStationSettingsService(Protocol):
         client_id: str,
         summary_station_id: str | None,
         measurement_station_id: str | None,
+    ) -> None: ...
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]: ...
+
+    def save_client_weather_hidden_items(
+        self, client_id: str, hidden_items: frozenset[WeatherField]
     ) -> None: ...
 
     def preview_weather_station(

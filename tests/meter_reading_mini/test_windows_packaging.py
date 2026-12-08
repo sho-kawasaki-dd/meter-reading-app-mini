@@ -71,6 +71,10 @@ def _populate_distribution(directory: Path) -> None:
     (directory / work_log_schema_v2).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v2.sql").read_bytes()
     )
+    work_log_schema_v3 = build_windows.INTERNAL / "work_log_mini" / "db" / "schema_v3.sql"
+    (directory / work_log_schema_v3).write_bytes(
+        (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v3.sql").read_bytes()
+    )
 
 
 @pytest.mark.parametrize(
@@ -264,7 +268,7 @@ def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, n
         build_windows._validate_distribution(tmp_path)
 
 
-@pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql", "schema_v2.sql"])
+@pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql", "schema_v2.sql", "schema_v3.sql"])
 def test_distribution_rejects_missing_or_changed_work_log_schema(tmp_path: Path, name: str) -> None:
     _populate_distribution(tmp_path)
     schema = tmp_path / build_windows.INTERNAL / "work_log_mini" / "db" / name

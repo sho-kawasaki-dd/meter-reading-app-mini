@@ -803,6 +803,8 @@ def validate_against_common(
             )
         if work_log_version >= 3:
             client_queries += ("SELECT client_id FROM client_weather_stations",)
+        if work_log_version >= 4:
+            client_queries += ("SELECT client_id FROM client_weather_hidden_items",)
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))

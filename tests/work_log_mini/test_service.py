@@ -83,6 +83,14 @@ class Journals:
         del journal_id
         return []
 
+    def list_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
+        del journal_id
+        return frozenset()
+
+    def get_client_weather_hidden_items(self, client_id: str) -> frozenset[WeatherField]:
+        del client_id
+        return frozenset()
+
     def set_manual_weather_item(
         self, journal_id: str, item_id: WeatherField, value_json: str | None
     ) -> None:
@@ -380,9 +388,10 @@ class Journals:
         staff_name: str,
         content_hash: str,
         fields: list[JournalFieldRecord],
+        hidden_weather_items: frozenset[WeatherField],
     ) -> None:
         del journal_id, client_id, business_date, saved_at, staff_id
-        del staff_name, content_hash, fields
+        del staff_name, content_hash, fields, hidden_weather_items
 
     def update_journal(
         self,

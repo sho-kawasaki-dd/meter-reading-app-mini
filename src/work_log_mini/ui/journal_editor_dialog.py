@@ -211,6 +211,7 @@ class JournalEditorDialog(QDialog):
         self._comparison_started = False
         self._close_confirmed = False
         self._weather_items: dict[WeatherField, JournalWeatherItemRecord] = {}
+        self.weather_rows: dict[WeatherField, QWidget] = {}
         self._weather_inputs: dict[WeatherField, str | None] = {}
         self._weather_baseline: dict[WeatherField, str] = {}
         self._weather_context: JournalWeatherContext | None = None
@@ -358,6 +359,7 @@ class JournalEditorDialog(QDialog):
             timezone_label.setWordWrap(True)
             weather_layout.addWidget(timezone_label)
         weather_form = QFormLayout()
+        self._weather_form = weather_form
         for field, label in _WEATHER_LABELS.items():
             row_widget = QWidget(weather_widget)
             row = QVBoxLayout(row_widget)
@@ -384,6 +386,7 @@ class JournalEditorDialog(QDialog):
             review_actions.addStretch(1)
             row.addLayout(review_actions)
             weather_form.addRow(label, row_widget)
+            self.weather_rows[field] = row_widget
             self.weather_edits[field] = edit
             self.weather_status_labels[field] = status
             self.weather_clear_buttons[field] = clear_button
@@ -595,6 +598,7 @@ class JournalEditorDialog(QDialog):
     def _load_journal(self, journal: JournalRecord, *, compare: bool) -> bool:
         meter_items = self._service.get_journal_meter_items(journal.journal_id)
         weather_items = self._service.get_journal_weather_items(journal.journal_id)
+        hidden_weather_items = self._service.get_journal_weather_hidden_items(journal.journal_id)
         self._journal = journal
         self._update_journal_header()
         self.read_only_label.setVisible(not self._client_is_active)
@@ -608,6 +612,8 @@ class JournalEditorDialog(QDialog):
         self._pending_meter_reviews.clear()
         self._meter_comparisons.clear()
         self._weather_items = {item.item_id: item for item in weather_items}
+        for field, row_widget in self.weather_rows.items():
+            self._weather_form.setRowVisible(row_widget, field not in hidden_weather_items)
         self._weather_inputs.clear()
         self._weather_staged.clear()
         self._weather_references.clear()

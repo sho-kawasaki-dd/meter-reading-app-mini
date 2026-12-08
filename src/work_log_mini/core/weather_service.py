@@ -60,6 +60,8 @@ class WeatherJournalRepository(Protocol):
 
     def list_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]: ...
 
+    def list_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]: ...
+
     def set_fetched_weather_item(
         self, journal_id: str, item: JournalWeatherFetchedItem, value_json: str, digest: str
     ) -> None: ...
@@ -119,6 +121,11 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
         if self._journals.get_journal_by_id(journal_id) is None:
             raise WorkLogError("日誌が見つかりません。")
         return self._journals.list_journal_weather_items(journal_id)
+
+    def get_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]:
+        if self._journals.get_journal_by_id(journal_id) is None:
+            raise WorkLogError("日誌が見つかりません。")
+        return self._journals.list_journal_weather_hidden_items(journal_id)
 
     def get_journal_weather_fetch_attempts(
         self, journal_id: str
@@ -182,12 +189,19 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
             or any(type(field) is not WeatherField for field in fields)
         ):
             raise WorkLogError("天気の取得対象が不正です。")
+        hidden = self._journals.list_journal_weather_hidden_items(journal_id)
+        if fields is not None and any(field in hidden for field in fields):
+            raise WorkLogError("この日誌で表示しない天気の項目は取得できません。")
         repository = self._require_weather_repository()
         assignment = repository.get_client_weather_stations(journal.client_id)
         previous = {
             item.item_id: item for item in self._journals.list_journal_weather_items(journal_id)
         }
-        selected = tuple(field for field in WeatherField if fields is None or field in fields)
+        selected = tuple(
+            field
+            for field in WeatherField
+            if (fields is None or field in fields) and field not in hidden
+        )
         grouped: dict[str, list[WeatherField]] = {}
         for field in selected:
             if (
@@ -247,8 +261,9 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
             tuple[str, str, str],
             tuple[WeatherStationRecord, list[JournalWeatherItemRecord]],
         ] = {}
+        hidden = self._journals.list_journal_weather_hidden_items(journal_id)
         for item in self._journals.list_journal_weather_items(journal_id):
-            if item.source != "fetched":
+            if item.source != "fetched" or item.item_id in hidden:
                 continue
             if (
                 item.station_id is None
@@ -728,12 +743,14 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
             item.item_id: item
             for item in self._journals.list_journal_weather_items(journal.journal_id)
         }
+        hidden = self._journals.list_journal_weather_hidden_items(journal.journal_id)
         seen: set[WeatherField] = set()
         for item in items:
             field = item.item_id
             if (
                 type(field) is not WeatherField
                 or field in seen
+                or field in hidden
                 or (manual_inputs is not None and field in manual_inputs)
                 or item.business_date != journal.business_date
                 or previous.get(field) != item.previous_item

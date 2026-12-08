@@ -170,6 +170,23 @@ class WeatherStationSettingsDialog(QDialog):
         action_row.addWidget(self.reconfirm_button)
         action_row.addWidget(self.disable_station_button)
         layout.addLayout(action_row)
+        display_box = QGroupBox("日誌に表示する天気の項目", self)
+        display_layout = QVBoxLayout(display_box)
+        display_note = QLabel(
+            "チェックを外した項目は、日誌の画面と出力に表示せず、取得・入力の対象からも外します。"
+            "変更は今後作成する日誌に適用され、作成済みの日誌には影響しません。",
+            display_box,
+        )
+        display_note.setWordWrap(True)
+        display_layout.addWidget(display_note)
+        self._display_checkboxes: dict[WeatherField, QCheckBox] = {}
+        for field in WeatherField:
+            checkbox = QCheckBox(_FIELD_LABELS[field], display_box)
+            checkbox.setChecked(True)
+            checkbox.setAccessibleName(f"日誌に表示: {_FIELD_LABELS[field]}")
+            self._display_checkboxes[field] = checkbox
+            display_layout.addWidget(checkbox)
+        layout.addWidget(display_box)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
@@ -183,7 +200,26 @@ class WeatherStationSettingsDialog(QDialog):
         self.reconfirm_button.clicked.connect(self._reconfirm_station)
         self.disable_station_button.clicked.connect(self._disable_station)
         self.station_list.currentRowChanged.connect(self._update_action_buttons)
+        self._hidden_items_loaded = False
+        self._load_hidden_items()
         self._load()
+
+    def hidden_items(self) -> frozenset[WeatherField]:
+        return frozenset(
+            field
+            for field, checkbox in self._display_checkboxes.items()
+            if not checkbox.isChecked()
+        )
+
+    def _load_hidden_items(self) -> None:
+        try:
+            hidden_items = self._service.get_client_weather_hidden_items(self._client_id)
+        except WorkLogError as error:
+            QMessageBox.warning(self, "表示項目を読み込めません", error.message)
+            return
+        for field, checkbox in self._display_checkboxes.items():
+            checkbox.setChecked(field not in hidden_items)
+        self._hidden_items_loaded = True
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._cancel_event is not None:
@@ -269,6 +305,8 @@ class WeatherStationSettingsDialog(QDialog):
         self.summary_station_combo.setEnabled(allowed)
         self.measurement_station_combo.setEnabled(allowed)
         self.add_station_button.setEnabled(allowed and self._worker is None)
+        for checkbox in self._display_checkboxes.values():
+            checkbox.setEnabled(allowed and self._hidden_items_loaded)
 
     def _selected_station(self) -> WeatherStationRecord | None:
         item = self.station_list.currentItem()
@@ -455,4 +493,10 @@ class WeatherStationSettingsDialog(QDialog):
         except WorkLogError as error:
             QMessageBox.warning(self, "割当を保存できません", error.message)
             return
+        if self._hidden_items_loaded:
+            try:
+                self._service.save_client_weather_hidden_items(self._client_id, self.hidden_items())
+            except WorkLogError as error:
+                QMessageBox.warning(self, "表示項目を保存できません", error.message)
+                return
         self.accept()

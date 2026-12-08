@@ -880,6 +880,15 @@ def test_cross_database_validation_checks_weather_client_and_review_staff(
 
     with closing(connect(work_log_path)) as connection:
         connection.execute("DELETE FROM client_weather_stations")
+        connection.execute(
+            "INSERT INTO client_weather_hidden_items VALUES (?, ?)",
+            ("missing-client", "humidity_minimum"),
+        )
+    with pytest.raises(ValueError, match="存在しないクライアント"):
+        validate_against_common(work_log_path, common_path)
+
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("DELETE FROM client_weather_hidden_items")
         _insert_fetched_weather(connection)
         connection.execute(
             "INSERT INTO journal_weather_item_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
