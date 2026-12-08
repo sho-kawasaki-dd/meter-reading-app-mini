@@ -259,7 +259,7 @@ def test_monthly_pdf_uses_variable_day_heights_and_continues_long_days() -> None
         "<main>"
         '<article class="monthly-day">'
         '<header class="pdf-page-header">Client M / 2026-04-01 / v2</header>'
-        "<h1>Day One</h1><p>Short content.</p></article>"
+        "<h1>Day One</h1><p>Short content. 日本語</p></article>"
         '<article class="monthly-day">'
         '<header class="pdf-page-header">Client M / 2026-04-02 / v4</header>'
         "<h1>Day Two</h1>" + _long_body() + "</article></main>"
@@ -273,6 +273,12 @@ def test_monthly_pdf_uses_variable_day_heights_and_continues_long_days() -> None
     assert float(reader.pages[0].mediabox.height) < float(reader.pages[1].mediabox.height)
     assert all(float(page.mediabox.height) <= MAX_PAGE_HEIGHT_PT for page in reader.pages)
     assert "Day One" in page_texts[0]
+    assert "日本語" in page_texts[0]
+    embedded_font_names = _embedded_font_names(reader.pages[0])
+    assert any(
+        "+Noto-Sans-JP" in name and not name.endswith("-Bold") for name in embedded_font_names
+    )
+    assert any(name.endswith("Noto-Sans-JP-Bold") for name in embedded_font_names)
     assert "Client M / 2026-04-01 / v2" in page_texts[0]
     assert "Day Two" in page_texts[1]
     for index, text in enumerate(page_texts, start=1):

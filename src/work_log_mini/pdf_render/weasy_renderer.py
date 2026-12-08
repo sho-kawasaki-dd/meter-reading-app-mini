@@ -149,6 +149,9 @@ class WeasyPrintPdfRenderer:
         daily_height_mm: float | None = None,
         monthly_heights_mm: dict[int, float] | None = None,
     ) -> Any:
+        from weasyprint.text.fonts import FontConfiguration
+
+        font_config = FontConfiguration()
         stylesheet = css_type(
             string=_stylesheet_text(
                 document_kind,
@@ -156,9 +159,12 @@ class WeasyPrintPdfRenderer:
                 monthly_heights_mm=monthly_heights_mm,
             ),
             url_fetcher=url_fetcher,
+            font_config=font_config,
         )
         try:
-            return html_type(string=html, url_fetcher=url_fetcher).render(stylesheets=[stylesheet])
+            return html_type(string=html, url_fetcher=url_fetcher).render(
+                stylesheets=[stylesheet], font_config=font_config
+            )
         except OSError as exc:
             raise PdfRenderError("PDF 出力の実行環境がありません") from exc
 

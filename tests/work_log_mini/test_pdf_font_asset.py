@@ -8,6 +8,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject
 from weasyprint import CSS, HTML
+from weasyprint.text.fonts import FontConfiguration
 
 FONT_DIRECTORY = (
     Path(__file__).resolve().parents[2] / "src" / "work_log_mini" / "pdf_render" / "fonts"
@@ -22,6 +23,7 @@ def test_noto_sans_jp_font_matches_pinned_sha256() -> None:
 
 def test_weasyprint_embeds_regular_and_bold_font_subsets() -> None:
     font_uri = "data:font/ttf;base64," + base64.b64encode(FONT_PATH.read_bytes()).decode("ascii")
+    font_config = FontConfiguration()
     stylesheet = CSS(
         string=f"""
             @font-face {{
@@ -36,16 +38,19 @@ def test_weasyprint_embeds_regular_and_bold_font_subsets() -> None:
             }}
             body {{ font-family: "Noto Sans JP"; font-size: 24pt; }}
             .bold {{ font-weight: 700; }}
-        """
+        """,
+        font_config=font_config,
     )
     pdf = HTML(string="<p>Regular 日本語 ABC</p><p class='bold'>Bold 日本語 ABC</p>").write_pdf(
-        stylesheets=[stylesheet]
+        stylesheets=[stylesheet], font_config=font_config
     )
     assert pdf is not None
 
     reader = PdfReader(BytesIO(pdf))
     assert len(reader.pages) == 1
     assert len(pdf) < 1_000_000
+    assert "Regular 日本語 ABC" in reader.pages[0].extract_text()
+    assert "Bold 日本語 ABC" in reader.pages[0].extract_text()
 
     resource_reference = reader.pages[0].get("/Resources")
     assert resource_reference is not None
