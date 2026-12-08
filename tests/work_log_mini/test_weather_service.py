@@ -312,6 +312,37 @@ def test_available_time_is_stored_and_computed_for_next_local_day(weather_enviro
     )
 
 
+def test_invalid_persisted_available_time_is_rejected(weather_environment, monkeypatch) -> None:
+    _connection, repository, _fetcher, service = weather_environment
+    monkeypatch.setattr(repository, "get_weather_available_time", lambda: "6:30")
+
+    with pytest.raises(WorkLogError, match="取得可能時刻設定が不正"):
+        service.get_weather_available_time()
+
+
+def test_weather_available_at_rejects_invalid_business_timezone(weather_environment) -> None:
+    _connection, repository, _fetcher, _service = weather_environment
+    service = WorkLogService(
+        _Common(timezone="Invalid/Timezone"),
+        repository,
+        weather_repository=repository,
+    )
+
+    with pytest.raises(WorkLogError, match="業務タイムゾーンが不正"):
+        service.weather_available_at(datetime(2026, 4, 15).date())
+
+
+def test_weather_queries_reject_unknown_journal(weather_environment) -> None:
+    _connection, _repository, _fetcher, service = weather_environment
+
+    with pytest.raises(WorkLogError, match="日誌が見つかりません"):
+        service.get_journal_weather_items("missing")
+    with pytest.raises(WorkLogError, match="日誌が見つかりません"):
+        service.get_journal_weather_hidden_items("missing")
+    with pytest.raises(WorkLogError, match="日誌が見つかりません"):
+        service.get_journal_weather_fetch_attempts("missing")
+
+
 def test_available_time_uses_gap_and_fold_policy(weather_environment) -> None:
     _connection, repository, _fetcher, service = weather_environment
     new_york_service = WorkLogService(

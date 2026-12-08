@@ -425,6 +425,17 @@ def test_service_requires_a_client_before_listing_journals() -> None:
     assert service.list_journals("a")[0].revision == 2
 
 
+def test_get_max_photo_count_rejects_invalid_persisted_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journals = Journals()
+    monkeypatch.setattr(journals, "get_max_photo_count", lambda: True)
+    service = WorkLogService(CommonSettings(), journals)
+
+    with pytest.raises(WorkLogError, match="上限枚数設定が不正"):
+        service.get_max_photo_count()
+
+
 def test_last_saved_staff_selection_is_validated_and_cleared_when_inactive() -> None:
     common = CommonSettings()
     saved: list[str | None] = []
