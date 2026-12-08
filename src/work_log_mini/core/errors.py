@@ -15,5 +15,9 @@ class WorkLogIntegrityError(WorkLogError):
     pass
 
 
+class PdfRenderError(WorkLogError):
+    """PDF を生成できない。"""
+
+
 class IncidentConfirmationRequired(WorkLogError):
     pass

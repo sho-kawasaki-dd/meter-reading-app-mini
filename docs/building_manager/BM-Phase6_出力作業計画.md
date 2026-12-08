@@ -1,6 +1,6 @@
 # BM-Phase 6 出力 作業計画
 
-- 作成日: 2026-12-08 ／ 状態: 計画 (未着手)
+- 作成日: 2026-12-08 ／ 状態: 進行中 (PR ① A 完了)
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D6・D9・D12・D15・D24・D27・D29・4.2 (版数・出力履歴)・4.4 (写真の出力)・4.5 (申し送りを出力しない)・5.2 (出力直前の再比較)・5.3 (出典・品質記号)・6 章 (出力)・7.1 (Q13) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 4](implemented/BM-Phase4_検針データ取込作業計画.md)・[BM-Phase 5](implemented/BM-Phase5_天気作業計画.md) の完了 (済)。
 - 関連: [BM-Phase 0](implemented/BM-Phase0_文書整理・技術検証計画.md) 4.4・5.1 (PDF 生成手段の試作と未完了の検証)、[試作 README](../../prototypes/bm_phase0/README.md)、[BM-Phase 8 メール送付作業計画](BM-Phase8_メール送付作業計画.md) (本フェーズの出力契約・出力履歴 ID を利用する)
@@ -134,7 +134,7 @@ src/work_log_mini/
 
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
-| ① | `feature/bm-phase6-pdf-runtime` | WeasyPrint の依存・フォントの収録・CI への Pango 導入・`pdf_render` (高さの測定・分割・ヘッダー・メタデータ・リソース制限)・境界テスト | 未着手 |
+| ① | `feature/bm-phase6-pdf-runtime` | WeasyPrint の依存・フォントの収録・CI への Pango 導入・`pdf_render` (高さの測定・分割・ヘッダー・メタデータ・リソース制限)・境界テスト | 進行中 (A・B 実装完了、work-log core カバレッジと必須 CI 待ち) |
 | ② | `feature/bm-phase6-export-db-v6` | 業務日誌 DB v6 (出力履歴)・移行・候補検査・配布物 | 未着手 |
 | ③ | `feature/bm-phase6-pdf-bundle` | Windows exe への Pango DLL・フォント・WeasyPrint のデータの同梱、診断オプション、第三者通知、`verify_windows_exe.ps1` | 未着手 |
 | ④ | `feature/bm-phase6-document` | 組立データ・出力用画像・HTML・PDF の本文 (記入欄・事項・写真・検針・天気・出典)・社内用の項目の除外 | 未着手 |
@@ -147,21 +147,23 @@ src/work_log_mini/
 
 #### A. 依存・フォント・CI
 
-- [ ] `uv add weasyprint` (BM-Phase 0 で検証した 70.0 以上) で依存を追加し、`uv lock` の差分 (推移依存) を確認する。PDF の検査用に `pypdf` を dev 依存に加える (配布物には含めない)。依存追加時点で既存の [test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) が影響を受けないことも確認する。
-- [ ] Noto Sans JP の可変フォント (`NotoSansJP[wght].ttf`) と `OFL.txt` を `pdf_render/fonts/` に収録する。取得元 (google/fonts の固定コミット URL)・取得日・SHA-256 を同じフォルダーの README に記録し、テストでその SHA-256 と一致することを確認する。可変フォントを WeasyPrint に直接渡したときのサブセット後の PDF サイズ・所要時間・Regular/Bold の描き分けを実測確認する。
-- [ ] CI ([ci.yml](../../.github/workflows/ci.yml)) に Pango の導入を加える。Ubuntu は apt で `libpango-1.0-0`・`libpangoft2-1.0-0`・`libharfbuzz-subset0`、Windows は `msys2/setup-msys2` (コミット SHA で固定) で `mingw-w64-ucrt-x86_64-pango` を入れ、`WEASYPRINT_DLL_DIRECTORIES` を設定する。ジョブ名 (`test (windows-latest)`・`test (ubuntu-latest)`) は変えない。Pango がない場合はテストをスキップせず失敗させる。
-- [ ] 開発 PC の手順 (MSYS2 UCRT64 の Pango・`WEASYPRINT_DLL_DIRECTORIES`) を [README](../../README.md) に記載する。
+- [x] `uv add weasyprint` (BM-Phase 0 で検証した 70.0 以上) で依存を追加し、`uv lock` の差分 (推移依存) を確認する。PDF の検査用に `pypdf` を dev 依存に加える (配布物には含めない)。依存追加時点で既存の [test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) が影響を受けないことも確認する。
+- [x] Noto Sans JP の可変フォント (`NotoSansJP[wght].ttf`) と `OFL.txt` を `pdf_render/fonts/` に収録する。取得元 (google/fonts の固定コミット URL)・取得日・SHA-256 を同じフォルダーの README に記録し、テストでその SHA-256 と一致することを確認する。可変フォントを WeasyPrint に直接渡したときのサブセット後の PDF サイズ・所要時間・Regular/Bold の描き分けを実測確認する。
+- [x] CI ([ci.yml](../../.github/workflows/ci.yml)) に Pango の導入を加える。Ubuntu は apt で `libpango-1.0-0`・`libpangoft2-1.0-0`・`libharfbuzz-subset0`、Windows は `msys2/setup-msys2` (コミット SHA で固定) で `mingw-w64-ucrt-x86_64-pango` を入れ、`WEASYPRINT_DLL_DIRECTORIES` を設定する。ジョブ名 (`test (windows-latest)`・`test (ubuntu-latest)`) は変えない。Pango がない場合はテストをスキップせず失敗させる。
+- [x] 開発 PC の手順 (MSYS2 UCRT64 の Pango・`WEASYPRINT_DLL_DIRECTORIES`) を [README](../../README.md) に記載する。
 
 #### B. `pdf_render`
 
-- [ ] `PdfRenderer` Protocol (`core/output_contracts.py`) と WeasyPrint 実装を作る。WeasyPrint の遅延 import と、読込に失敗した場合の業務エラーへの変換をテストする (import の失敗を注入する)。
-- [ ] `url_fetcher` が `data:` と同梱フォントの内部 URL だけを返し、`http(s):`・`file:`・未知のスキームを拒否することをテストする。PDF 用 `@font-face`・`@page` は `stylesheets` 引数で別渡しし、HTML 側の CSP を変更しないこと、ソケット接続を禁止したフィクスチャのもとで組版が成功することを確認する。
-- [ ] 日次: 1 回組版して高さを測り、余白と余裕を加えて再度組版して 1 ページになること、14400pt を超える試料で全ページが 14400pt 以下に分割されることを `pypdf` でテストする。月次: 各日が新しいページから始まり日ごとに可変高さとなること、月次の中に 14400pt を超えて複数ページへ分割される日が含まれる場合の「(前ページからの続き)」と通しページ番号を含めて実現方式を確定しテストする。
-- [ ] 全ページのヘッダー (クライアント名・業務日・版・通し番号 / 総ページ数) と、日の 2 ページ目以降の「(前ページからの続き)」をテストする。月次で日ごとの見出しが正しく引き継がれることを確認する。
-- [ ] 改ページ: 写真が途中で切れないこと (描画矩形がページ内に収まる)、1 ページを超える長さの記入欄・内容のテキストが欠落せずに複数ページへ分割されること (全文を抽出して照合する) をテストする。組版後の WeasyPrint `Document.pages` によるページ寸法検査で違反を検出したときに出力を中止することを、偽の組版結果でテストする。
-- [ ] メタデータ (WeasyPrint の API でタイトル「業務日誌」のみを設定し、作成者・ファイルパス等なし)、JavaScript・添付ファイル・リンク注釈がないこと、フォントがサブセットとして埋め込まれていることを `pypdf` でテストする。
-- [ ] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新する。`weasyprint` の import が `pdf_render/` 以外にないこと、`core`・`db` が `pdf_render` を import しないこと、`pdf_render` が PySide6 と通信モジュールを import しないことを検査する。
-- [ ] `pdf_render/` の CI カバレッジゲートを追加し、ローカル品質ゲート (Ruff・format・Pyright・`uv run pytest --cov`・各ゲート) と必須 CI の成功を確認する。
+- [x] `PdfRenderer` Protocol (`core/output_contracts.py`) と WeasyPrint 実装を作る。WeasyPrint の遅延 import と、読込に失敗した場合の業務エラーへの変換をテストする (import の失敗を注入する)。
+- [x] `url_fetcher` が `data:` と同梱フォントの内部 URL だけを返し、`http(s):`・`file:`・未知のスキームを拒否することをテストする。PDF 用 `@font-face`・`@page` は `stylesheets` 引数で別渡しし、HTML 側の CSP を変更しないこと、ソケット接続を禁止したフィクスチャのもとで組版が成功することを確認する。
+- [x] 日次: 1 回組版して高さを測り、余白と余裕を加えて再度組版して 1 ページになること、14400pt を超える試料で全ページが 14400pt 以下に分割されることを `pypdf` でテストする。月次: 各日が新しいページから始まり日ごとに可変高さとなること、月次の中に 14400pt を超えて複数ページへ分割される日が含まれる場合の「(前ページからの続き)」と通しページ番号を含めて実現方式を確定しテストする。
+- [x] 全ページのヘッダー (クライアント名・業務日・版・通し番号 / 総ページ数) と、日の 2 ページ目以降の「(前ページからの続き)」をテストする。月次で日ごとの見出しが正しく引き継がれることを確認する。
+- [x] 改ページ: 写真が途中で切れないこと (描画矩形がページ内に収まる)、1 ページを超える長さの記入欄・内容のテキストが欠落せずに複数ページへ分割されること (全文を抽出して照合する) をテストする。組版後の WeasyPrint `Document.pages` によるページ寸法検査で違反を検出したときに出力を中止することを、偽の組版結果でテストする。
+- [x] メタデータ (WeasyPrint の API でタイトル「業務日誌」のみを設定し、作成者・ファイルパス等なし)、JavaScript・添付ファイル・リンク注釈がないこと、フォントがサブセットとして埋め込まれていることを `pypdf` でテストする。
+- [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新する。`weasyprint` の import が `pdf_render/` 以外にないこと、`core`・`db` が `pdf_render` を import しないこと、`pdf_render` が PySide6 と通信モジュールを import しないことを検査する。
+- [x] `pdf_render/` の CI カバレッジゲートを追加し、ローカルの Ruff・format・Pyright・`uv run pytest --cov` を確認する。全体カバレッジは 91.36%、PDF renderer は 94.95%。
+- [ ] 既存の `work_log_mini/core` カバレッジゲートを 90% 以上にする。現状は 89.84% (追加した `output_contracts.py` と `PdfRenderError` は各 100%)。
+- [ ] 必須 GitHub CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。
 
 ### PR ② 業務日誌 DB v6
 

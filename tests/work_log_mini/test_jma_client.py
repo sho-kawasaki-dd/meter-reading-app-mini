@@ -92,16 +92,17 @@ def _client(
 
 
 @pytest.fixture
-def deny_socket_connections(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+def deny_network_connections(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     attempted: list[object] = []
 
     def deny_connect(*args: object, **kwargs: object) -> None:
         del kwargs
         attempted.append(args)
-        raise AssertionError("テスト中のソケット接続は禁止されています。")
+        raise AssertionError("テスト中のネットワーク接続は禁止されています。")
 
     monkeypatch.setattr(socket.socket, "connect", deny_connect)
     monkeypatch.setattr(socket.socket, "connect_ex", deny_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_connect)
     return attempted
 
 
@@ -476,7 +477,7 @@ def test_shared_gate_serializes_clients_and_spaces_request_starts() -> None:
 
 
 def test_socket_connections_are_blocked_when_default_opener_is_used(
-    deny_socket_connections: list[object],
+    deny_network_connections: list[object],
 ) -> None:
     fake_time = FakeTime()
     client = JmaDailyClient(
@@ -486,10 +487,10 @@ def test_socket_connections_are_blocked_when_default_opener_is_used(
         request_gate=JmaRequestGate(),
     )
 
-    with pytest.raises(AssertionError, match="ソケット接続は禁止"):
+    with pytest.raises(AssertionError, match="ネットワーク接続は禁止"):
         client.fetch_daily_page(KYOTO, 2026, 11)
 
-    assert deny_socket_connections
+    assert deny_network_connections
 
 
 def test_default_user_agent_uses_installed_application_version() -> None:

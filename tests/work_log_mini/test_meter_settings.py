@@ -1176,6 +1176,77 @@ def test_extreme_display_shows_occurrence_and_excluded_days() -> None:
     assert "除外: 1 日" in shown and "未検針" in shown
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("occurrence_date", 20260401),
+        ("occurrence_date", "2026-2-01"),
+        ("occurrence_date", "2026-02-30"),
+        ("occurrence_at", "2026-04-01T08:00:00"),
+    ],
+)
+def test_meter_snapshot_rejects_invalid_occurrence_date_and_time(
+    field: str, invalid_value: object
+) -> None:
+    content: dict[str, object] = {
+        "status": MeterPublicValueStatus.CONFIRMED.value,
+        "value": None,
+        "unit": "kWh",
+        "decimal_places": 2,
+        "missing_reasons": [],
+        "warnings": [],
+        "occurrence_date": None,
+        "occurrence_at": None,
+        "excluded_day_count": 0,
+        "day_readings": [
+            {
+                "reading_session": "08:00",
+                "scheduled_at": "2026-04-01 08:00:00",
+                "status": MeterPublicReadingStatus.MEASURED.value,
+                "decimal_value": "1.0",
+                "display_value": None,
+                "replacement_role": None,
+            }
+        ],
+    }
+    content[field] = invalid_value
+
+    with pytest.raises(ValueError, match="日付・日時が不正"):
+        validate_meter_value(content, MeterPublicValueKind.DAY_READINGS.value)
+
+
+def test_meter_serialization_rejects_non_finite_values_and_naive_datetimes() -> None:
+    non_finite = MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        DAILY_ID,
+        MeterPublicValueKind.PERIOD_TOTAL,
+        MeterPublicValueStatus.CONFIRMED,
+        Decimal("NaN"),
+        "kWh",
+        2,
+        date(2026, 4, 1),
+        date(2026, 4, 2),
+    )
+    with pytest.raises(ValueError, match="有限の数値"):
+        serialize_meter_value(non_finite)
+
+    naive_occurrence = MeterPublicValue(
+        MeterPublicTargetType.DEFINITION,
+        DAILY_ID,
+        MeterPublicValueKind.PERIOD_MAX,
+        MeterPublicValueStatus.CONFIRMED,
+        Decimal("1.0"),
+        "kWh",
+        2,
+        date(2026, 4, 1),
+        date(2026, 4, 2),
+        occurrence_date=date(2026, 4, 1),
+        occurrence_at=datetime(2026, 4, 1, 8),
+    )
+    with pytest.raises(ValueError, match="タイムゾーンがありません"):
+        serialize_meter_value(naive_occurrence)
+
+
 def test_meter_snapshot_save_rechecks_permissions(
     meter_service, monkeypatch: pytest.MonkeyPatch
 ) -> None:

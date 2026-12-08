@@ -15,6 +15,7 @@ dependencies = [
     "platformdirs>=4.3.0",
     "pydantic>=2.12.5",
     "tzdata>=2025.2",
+    "weasyprint>=70.0",
 ]
 
 [project.entry-points."building_manager_mini.application"]
@@ -25,6 +26,7 @@ work-log = "work_log_mini.app:register_application"
 dev = [
     "playwright>=1.50.0",
     "pyinstaller>=6.12.0",
+    "pypdf>=7.3.0",
     "pyright>=1.1.390",
     "pytest>=9.0.2",
     "pytest-cov>=6.0.0",
