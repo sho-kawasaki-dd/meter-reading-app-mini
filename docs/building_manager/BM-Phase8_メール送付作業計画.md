@@ -169,7 +169,7 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
-| ① | `feature/bm-phase8-thunderbird-spike` | Thunderbird 連携の技術検証 (試作スクリプトと検証記録のみ。製品コードは変更しない) | 未着手 |
+| ① | `feature/bm-phase8-thunderbird-spike` | Thunderbird 連携の技術検証 (試作スクリプトと検証記録のみ。製品コードは変更しない) | 進行中 (隔離環境での実機検証は未実施) |
 | ② | `feature/bm-phase8-mail-db-v7` | 業務日誌 DB v7・移行・Repository・候補検査・配布物 | 未着手 |
 | ③ | `feature/bm-phase8-mail-service` | 差出人の読取・テンプレート・宛先の検証・送付 Service・`MailComposer` Protocol・出力 Service の拡張・outbox の保存先 | 未着手 |
 | ④ | `feature/bm-phase8-thunderbird` | `mail_compose/` (検出・プロファイル・ID の確認・引数の構築・起動)・境界テスト・カバレッジゲート | 未着手 |
@@ -256,7 +256,12 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 
 ## 5. 技術検証の記録
 
-PR ① の結果をここに記録する (Thunderbird・Windows の版、各項目の結果、確定した設計値)。
+### 5.1 事前確認 (2026-12-10)
+
+- Windows 11 Pro、ビルド 26300。既存インストール版は Thunderbird 162.0 (x64 ja)。ポータブル版の入手・起動は未実施であり、この版をポータブル版の検証結果として扱わない。
+- 検出候補の読み取りでは、`HKCU` の App Paths と Mozilla キーは存在せず、`HKLM` の App Paths の既定値と Mozilla キーの `162.0 (x64 ja)\Main\PathToExe` はいずれも `C:\Program Files\Mozilla Thunderbird\thunderbird.exe`。`HKLM` の `CurrentVersion` は `162.0 (x64 ja)`。調べた `WOW6432Node` の Mozilla キーは `HKCU`・`HKLM` とも存在しない。
+- `C:\Program Files\Mozilla Thunderbird\thunderbird.exe` は存在し、`C:\Program Files (x86)\Mozilla Thunderbird\thunderbird.exe` は存在しない。既存インストール版の起動や通常プロファイルの読み取りは行っていない。レジストリの存在確認はこの環境の記録であり、検出実装の動作確認ではない。
+- [隔離検証の試作と手順](../../prototypes/bm_phase8/README.md) を準備した。実際の作成画面、引渡し、`prefs.js` の実ファイル、本文・添付・送信失敗、コマンドライン上限は未検証。待機時間・本文方式・上限・拒否文字は確定していない。PR ① の各チェックは実機検証後に判定する。
 
 ## 6. 完了条件
 
