@@ -183,7 +183,7 @@ src/work_log_mini/
 - [x] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象・[build_distribution.py](../../scripts/build_distribution.py) の `AUDITED_MODULES` に、WeasyPrint と推移依存、Pango 系の DLL (MSYS2 のパッケージ名と版)、Noto Sans JP (OFL 1.1) を加える。配布物の検査 ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新する。LGPL の DLL の対応ソースの入手と保持の方法を記録する (全件の最終確認は BM-Phase 7)。
 - [x] Windows exe を新しい出力先へビルドし、一時保存先で `verify_windows_exe.ps1` の全シナリオが成功することを確認する。
 - [x] 配布サイズを実測する。今回追加した 125 ファイルは合計 24,506,983 bytes (23.37 MiB)、検証済みアプリ一式は 142,849,864 bytes (136.23 MiB)。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ④ 組立データと文書
 
