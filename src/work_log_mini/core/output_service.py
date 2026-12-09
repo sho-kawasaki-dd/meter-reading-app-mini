@@ -383,14 +383,18 @@ class JournalOutputService:
         return OutputConfirmation(work, tuple(warnings), revoked, estimated)
 
     def render(
-        self, confirmation: OutputConfirmation, *, allow_warnings: bool = False
+        self,
+        confirmation: OutputConfirmation,
+        *,
+        allow_warnings: bool = False,
+        exported_at: datetime | None = None,
     ) -> RenderedOutput:
         if confirmation.revoked:
             raise WorkLogError("提出許可が取り消された検針項目があります。日誌から外してください。")
         if confirmation.warnings and not allow_warnings:
             raise WorkLogError("出力前の警告を確認してください。")
         plan = confirmation.work.plan
-        exported_at = self._clock()
+        exported_at = exported_at if exported_at is not None else self._clock()
         if exported_at.utcoffset() is None:
             raise WorkLogError("出力日時にタイムゾーンがありません。")
         exported_at = exported_at.astimezone(UTC).replace(microsecond=0)

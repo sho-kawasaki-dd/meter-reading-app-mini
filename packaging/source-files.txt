@@ -4,6 +4,7 @@
 LICENSE
 README.md
 docs/building_manager/implemented/BM-Phase3_業務日誌基本作業計画.md
+docs/building_manager/implemented/BM-Phase6_出力作業計画.md
 docs/building_manager/BM-Phase8_メール送付作業計画.md
 docs/building_manager/業務日誌アプリ要件定義.md
 docs/meter_reading/archive/オフライン対応・Wi-Fi同期型_検針システム企画書_v4.md
@@ -329,6 +330,7 @@ src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
 src/work_log_mini/ui/incident_dialog.py
 src/work_log_mini/ui/journal_editor_dialog.py
+src/work_log_mini/ui/output_dialog.py
 src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
