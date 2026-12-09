@@ -1,9 +1,9 @@
 # BM-Phase 6 出力 作業計画
 
-- 作成日: 2026-12-08 ／ 状態: 進行中 (PR ① A・B 実装完了・品質ゲート待ち、PR ② 実装完了・必須 CI 待ち、PR ③ 実装・ローカル検証完了・必須 CI 待ち)
-- 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D6・D9・D12・D15・D24・D27・D29・4.2 (版数・出力履歴)・4.4 (写真の出力)・4.5 (申し送りを出力しない)・5.2 (出力直前の再比較)・5.3 (出典・品質記号)・6 章 (出力)・7.1 (Q13) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
-- 着手条件: [BM-Phase 4](implemented/BM-Phase4_検針データ取込作業計画.md)・[BM-Phase 5](implemented/BM-Phase5_天気作業計画.md) の完了 (済)。
-- 関連: [BM-Phase 0](implemented/BM-Phase0_文書整理・技術検証計画.md) 4.4・5.1 (PDF 生成手段の試作と未完了の検証)、[試作 README](../../prototypes/bm_phase0/README.md)、[BM-Phase 8 メール送付作業計画](BM-Phase8_メール送付作業計画.md) (本フェーズの出力契約・出力履歴 ID を利用する)
+- 作成日: 2026-12-08 ／ 完了日: 2026-12-09 ／ 状態: 完了 (凍結)。PR ①〜⑥ の実装・品質ゲート・必須 CI 成功、Windows exe の一時保存先での手動受入を確認した。
+- 正本: [業務日誌開発計画書](../../work_log/業務日誌開発計画書.md) D6・D9・D12・D15・D24・D27・D29・4.2 (版数・出力履歴)・4.4 (写真の出力)・4.5 (申し送りを出力しない)・5.2 (出力直前の再比較)・5.3 (出典・品質記号)・6 章 (出力)・7.1 (Q13) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](../業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
+- 着手条件: [BM-Phase 4](BM-Phase4_検針データ取込作業計画.md)・[BM-Phase 5](BM-Phase5_天気作業計画.md) の完了 (済)。
+- 関連: [BM-Phase 0](BM-Phase0_文書整理・技術検証計画.md) 4.4・5.1 (PDF 生成手段の試作と未完了の検証)、[試作 README](../../../prototypes/bm_phase0/README.md)、[BM-Phase 8 メール送付作業計画](../BM-Phase8_メール送付作業計画.md) (本フェーズの出力契約・出力履歴 ID を利用する)
 
 ## 1. 目的と今回決めた事項
 
@@ -97,14 +97,14 @@ src/work_log_mini/
 └─ ui/                      # 編集ダイアログの出力、一覧の月次出力・出力状況、確認ダイアログ
 ```
 
-- [service.py](../../src/work_log_mini/core/service.py) は大きいため、出力の業務処理は `output_service.py` に分ける。検針の再比較は既存の比較判定を再利用して 3 段分離 (`prepare`・ワーカー読取・`complete`) に対応させ、天気の再比較は [weather_service.py](../../src/work_log_mini/core/weather_service.py) の比較処理、提出許可の判定は保存時の検証と同じ関数を使う (再比較の成否と独立に全 `journal_meter_item_sources` を検証する)。判定を重複して実装しない。
+- [service.py](../../../src/work_log_mini/core/service.py) は大きいため、出力の業務処理は `output_service.py` に分ける。検針の再比較は既存の比較判定を再利用して 3 段分離 (`prepare`・ワーカー読取・`complete`) に対応させ、天気の再比較は [weather_service.py](../../../src/work_log_mini/core/weather_service.py) の比較処理、提出許可の判定は保存時の検証と同じ関数を使う (再比較の成否と独立に全 `journal_meter_item_sources` を検証する)。判定を重複して実装しない。
 - 組立データは日次・月次・HTML・PDF で共通とし、HTML の本文も 1 つの関数で作る。PDF 用の差分 (`@page`・フォント・改ページ) は WeasyPrint の `stylesheets` 引数で別渡しし、HTML の内容と CSP を変えずに記載内容を一致させる。
 - 出力 Service は任意の保存先パスを受け取り、出力履歴 ID (`export_id`)・SHA-256・サイズ・ページ数・対象日誌の版数を返す契約とし、BM-Phase 8 (`work_log/outbox/<送付 ID>/`) から保存先だけ差し替えて利用できる構成にする。
 - `pdf_render/` は WeasyPrint に型情報がないため Pyright の standard とし、公開する関数の引数・戻り値は型付けする。CI に `pdf_render/` の独立した 90% カバレッジゲートを加える。
 
 ### 3.2 業務日誌 DB v6 (出力履歴)
 
-[schema.sql](../../src/work_log_mini/db/schema.sql) を `schema_v5.sql` に凍結する。次の表を追加し、`SCHEMA_VERSION = 6` とする。
+[schema.sql](../../../src/work_log_mini/db/schema.sql) を `schema_v5.sql` に凍結する。次の表を追加し、`SCHEMA_VERSION = 6` とする。
 
 | 表                       | 内容                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -134,23 +134,23 @@ src/work_log_mini/
 
 | PR  | ブランチ (予定)                    | 範囲                                                                                                                                   | 状況                                                           |
 | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| ①   | `feature/bm-phase6-pdf-runtime`    | WeasyPrint の依存・フォントの収録・CI への Pango 導入・`pdf_render` (高さの測定・分割・ヘッダー・メタデータ・リソース制限)・境界テスト | 進行中 (A・B 実装完了、work-log core カバレッジと必須 CI 待ち) |
-| ②   | `feature/bm-phase6-export-db-v6`   | 業務日誌 DB v6 (出力履歴)・移行・候補検査・配布物                                                                                      | 実装・ローカル検証完了、必須 CI 待ち                            |
-| ③   | `feature/bm-phase6-pdf-bundle`     | Windows exe への Pango DLL・フォント・WeasyPrint のデータの同梱、診断オプション、第三者通知、`verify_windows_exe.ps1`                  | 実装・ローカル検証完了、必須 CI 待ち                            |
-| ④   | `feature/bm-phase6-document`       | 組立データ・出力用画像・HTML・PDF の本文 (記入欄・事項・写真・検針・天気・出典)・社内用の項目の除外                                    | 実装・ローカル検証完了、必須 CI 待ち                            |
-| ⑤   | `feature/bm-phase6-export-service` | 出力前の確認 (再比較・提出許可)・ファイルの書込と履歴の記録・出力状況の照会                                                            | 未着手                                                         |
-| ⑥   | `feature/bm-phase6-export-ui`      | 編集ダイアログの日次出力・一覧の月次出力・確認ダイアログ・出力状況の表示・記入欄の提出対象の明示、フェーズ完了の確認                   | 進行中                                                         |
+| ①   | `feature/bm-phase6-pdf-runtime`    | WeasyPrint の依存・フォントの収録・CI への Pango 導入・`pdf_render` (高さの測定・分割・ヘッダー・メタデータ・リソース制限)・境界テスト | 実装・検証完了 |
+| ②   | `feature/bm-phase6-export-db-v6`   | 業務日誌 DB v6 (出力履歴)・移行・候補検査・配布物                                                                                      | 実装・検証完了 |
+| ③   | `feature/bm-phase6-pdf-bundle`     | Windows exe への Pango DLL・フォント・WeasyPrint のデータの同梱、診断オプション、第三者通知、`verify_windows_exe.ps1`                  | 実装・検証完了 |
+| ④   | `feature/bm-phase6-document`       | 組立データ・出力用画像・HTML・PDF の本文 (記入欄・事項・写真・検針・天気・出典)・社内用の項目の除外                                    | 実装・検証完了 |
+| ⑤   | `feature/bm-phase6-export-service` | 出力前の確認 (再比較・提出許可)・ファイルの書込と履歴の記録・出力状況の照会                                                            | 実装・検証完了 |
+| ⑥   | `feature/bm-phase6-export-ui`      | 編集ダイアログの日次出力・一覧の月次出力・確認ダイアログ・出力状況の表示・記入欄の提出対象の明示、フェーズ完了の確認                   | 実装・検証完了 |
 
-① と ② は変更範囲が重ならないため並行できる。③ と ④ は ① の後に並行できる。⑤ は ②・④ の後、⑥ は ③・⑤ の後とする。各タスクは実装と対象テストの成功を確認してからチェックする。画面を変更する PR では UI テストも追加・実行する。CI の全体カバレッジ 90% 以上と、各 `core`・`db`・`weather_fetch`・`pdf_render` の 90% ゲートを維持する。新しいソース・テストモジュール・試料・フォントは [source-files.txt](../../packaging/source-files.txt) に加える。
+① と ② は変更範囲が重ならないため並行できる。③ と ④ は ① の後に並行できる。⑤ は ②・④ の後、⑥ は ③・⑤ の後とする。各タスクは実装と対象テストの成功を確認してからチェックする。画面を変更する PR では UI テストも追加・実行する。CI の全体カバレッジ 90% 以上と、各 `core`・`db`・`weather_fetch`・`pdf_render` の 90% ゲートを維持する。新しいソース・テストモジュール・試料・フォントは [source-files.txt](../../../packaging/source-files.txt) に加える。
 
 ### PR ① PDF の生成基盤
 
 #### A. 依存・フォント・CI
 
-- [x] `uv add weasyprint` (BM-Phase 0 で検証した 70.0 以上) で依存を追加し、`uv lock` の差分 (推移依存) を確認する。PDF の検査用に `pypdf` を dev 依存に加える (配布物には含めない)。依存追加時点で既存の [test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) が影響を受けないことも確認する。
+- [x] `uv add weasyprint` (BM-Phase 0 で検証した 70.0 以上) で依存を追加し、`uv lock` の差分 (推移依存) を確認する。PDF の検査用に `pypdf` を dev 依存に加える (配布物には含めない)。依存追加時点で既存の [test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py) が影響を受けないことも確認する。
 - [x] Noto Sans JP の可変フォント (`NotoSansJP[wght].ttf`) と `OFL.txt` を `pdf_render/fonts/` に収録する。取得元 (google/fonts の固定コミット URL)・取得日・SHA-256 を同じフォルダーの README に記録し、テストでその SHA-256 と一致することを確認する。可変フォントを WeasyPrint に直接渡したときのサブセット後の PDF サイズ・所要時間・Regular/Bold の描き分けを実測確認する。
-- [x] CI ([ci.yml](../../.github/workflows/ci.yml)) に Pango の導入を加える。Ubuntu は apt で `libpango-1.0-0`・`libpangoft2-1.0-0`・`libharfbuzz-subset0`、Windows は `msys2/setup-msys2` (コミット SHA で固定) で `mingw-w64-ucrt-x86_64-pango` を入れ、`WEASYPRINT_DLL_DIRECTORIES` を設定する。ジョブ名 (`test (windows-latest)`・`test (ubuntu-latest)`) は変えない。Pango がない場合はテストをスキップせず失敗させる。
-- [x] 開発 PC の手順 (MSYS2 UCRT64 の Pango・`WEASYPRINT_DLL_DIRECTORIES`) を [README](../../README.md) に記載する。
+- [x] CI ([ci.yml](../../../.github/workflows/ci.yml)) に Pango の導入を加える。Ubuntu は apt で `libpango-1.0-0`・`libpangoft2-1.0-0`・`libharfbuzz-subset0`、Windows は `msys2/setup-msys2` (コミット SHA で固定) で `mingw-w64-ucrt-x86_64-pango` を入れ、`WEASYPRINT_DLL_DIRECTORIES` を設定する。ジョブ名 (`test (windows-latest)`・`test (ubuntu-latest)`) は変えない。Pango がない場合はテストをスキップせず失敗させる。
+- [x] 開発 PC の手順 (MSYS2 UCRT64 の Pango・`WEASYPRINT_DLL_DIRECTORIES`) を [README](../../../README.md) に記載する。
 
 #### B. `pdf_render`
 
@@ -160,7 +160,7 @@ src/work_log_mini/
 - [x] 全ページのヘッダー (クライアント名・業務日・版・通し番号 / 総ページ数) と、日の 2 ページ目以降の「(前ページからの続き)」をテストする。月次で日ごとの見出しが正しく引き継がれることを確認する。
 - [x] 改ページ: 写真が途中で切れないこと (描画矩形がページ内に収まる)、1 ページを超える長さの記入欄・内容のテキストが欠落せずに複数ページへ分割されること (全文を抽出して照合する) をテストする。組版後の WeasyPrint `Document.pages` によるページ寸法検査で違反を検出したときに出力を中止することを、偽の組版結果でテストする。
 - [x] メタデータ (WeasyPrint の API でタイトル「業務日誌」のみを設定し、作成者・ファイルパス等なし)、JavaScript・添付ファイル・リンク注釈がないこと、フォントがサブセットとして埋め込まれていることを `pypdf` でテストする。
-- [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新する。`weasyprint` の import が `pdf_render/` 以外にないこと、`core`・`db` が `pdf_render` を import しないこと、`pdf_render` が PySide6 と通信モジュールを import しないことを検査する。
+- [x] [test_architecture.py](../../../tests/work_log_mini/test_architecture.py) を更新する。`weasyprint` の import が `pdf_render/` 以外にないこと、`core`・`db` が `pdf_render` を import しないこと、`pdf_render` が PySide6 と通信モジュールを import しないことを検査する。
 - [x] `pdf_render/` の CI カバレッジゲートを追加し、ローカルの Ruff・format・Pyright・`uv run pytest --cov` を確認する。全体カバレッジは 91.36%、PDF renderer は 94.95%。
 - [x] 既存の `work_log_mini/core` カバレッジゲートを 90% 以上にする。現状は 89.84% (追加した `output_contracts.py` と `PdfRenderError` は各 100%)。
 - [x] 必須 GitHub CI (`test (windows-latest)`・`test (ubuntu-latest)`) の成功を確認する。
@@ -170,24 +170,24 @@ src/work_log_mini/
 - [x] `schema.sql` を `schema_v5.sql` に凍結し、3.2 節の表を追加して `SCHEMA_VERSION = 6`・版別検査定義・v5 → v6 の移行を更新する。v1 → v6 の段階移行で各段の版別検査が通ること、既存の日誌の版・内容ハッシュが変わらないことをテストする。
 - [x] 移行の各段階・`user_version` の更新・版別検査の途中で失敗した場合に、全体がロールバックされることを `tmp_path` のファイル DB でテストする。起動時の v5 → v6 の移行が登録アプリ DB の版上げ移行の手順で行われ、中断時に v5 へ戻ることをテストする。
 - [x] Repository: 出力履歴 (3 表) を 1 トランザクションで追記する操作 (日付またぎ事項の写真が月次で複数日に含まれるケースを含む)、日誌ごとに最後に PDF で出力した版を求める照会を追加する。低レベルの DB 例外を業務例外に変換する。更新・削除の操作がないことを確認する。
-- [x] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.2 節の検査を加える。不正な種別と期間 (`period_start_date > period_end_date` を含む)・ページ数の組合せ、`exported_at` の UTC 形式、`file_name` のパス区切り文字・制御文字、`byte_count <= 0`、SHA-256 の形式、未知のクライアントと担当者、収録日誌 0 件・期間外、版数と内容ハッシュの不一致、日次で複数の日誌を持つ履歴、`journal_export_photos` の親履歴不在・SHA-256 形式・表示順不連続を拒否することをテストする。BM-Phase 2〜5 の ZIP (業務日誌なし・v1〜v5) の復元が成功することをテストする。
-- [x] 配布物: `schema_v5.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v6 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
+- [x] 候補検査 ([integrity.py](../../../src/work_log_mini/db/integrity.py)) に 3.2 節の検査を加える。不正な種別と期間 (`period_start_date > period_end_date` を含む)・ページ数の組合せ、`exported_at` の UTC 形式、`file_name` のパス区切り文字・制御文字、`byte_count <= 0`、SHA-256 の形式、未知のクライアントと担当者、収録日誌 0 件・期間外、版数と内容ハッシュの不一致、日次で複数の日誌を持つ履歴、`journal_export_photos` の親履歴不在・SHA-256 形式・表示順不連続を拒否することをテストする。BM-Phase 2〜5 の ZIP (業務日誌なし・v1〜v5) の復元が成功することをテストする。
+- [x] 配布物: `schema_v5.sql` を [meter_reading_mini.spec](../../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../../packaging/bundle-files.txt)・[source-files.txt](../../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) の v6 の照合・[test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v5 DB の起動時の移行と BM-Phase 5 相当の ZIP の復元を確認する。
 - [x] 必須 CI の成功を確認する。
 
 ### PR ③ exe への同梱
 
-- [x] ビルドスクリプト ([build_windows.py](../../scripts/build_windows.py)) と spec ([meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)) に、MSYS2 UCRT64 の Pango と依存 DLL の収集を加える。BM-Phase 0 の試作の DLL 一覧を出発点とし、実際に読み込まれる DLL を確認して確定する。WeasyPrint のデータファイル (既定の CSS 等) とフォントを同梱し、`REQUIRED_FILES`・[bundle-files.txt](../../packaging/bundle-files.txt) を更新する。ビルドごとに新しい出力先を作る方針は変えない。
+- [x] ビルドスクリプト ([build_windows.py](../../../scripts/build_windows.py)) と spec ([meter_reading_mini.spec](../../../packaging/meter_reading_mini.spec)) に、MSYS2 UCRT64 の Pango と依存 DLL の収集を加える。BM-Phase 0 の試作の DLL 一覧を出発点とし、実際に読み込まれる DLL を確認して確定する。WeasyPrint のデータファイル (既定の CSS 等) とフォントを同梱し、`REQUIRED_FILES`・[bundle-files.txt](../../../packaging/bundle-files.txt) を更新する。ビルドごとに新しい出力先を作る方針は変えない。
 - [x] 1.2 節の診断オプションを `ApplicationRegistration` の診断フック経由で実装する (`building_manager_mini` から `work_log_mini` への直接 import を増やさない)。保存先の検証・ロック・ログ・DB より前に処理して終了すること、架空の固定データだけを使うこと、`console=False` でも失敗時に 0 以外の終了コードと失敗詳細を確認できることをテストする。
-- [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に、`WEASYPRINT_DLL_DIRECTORIES` 未設定かつ `PATH` から MSYS2 を除いた状態で診断オプションを実行し、生成した PDF (ページ数・寸法・フォントの埋め込み・メタデータ) と依存 DLL の同梱を検査する手順を加える。
-- [x] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象・[build_distribution.py](../../scripts/build_distribution.py) の `AUDITED_MODULES` に、WeasyPrint と推移依存、Pango 系の DLL (MSYS2 のパッケージ名と版)、Noto Sans JP (OFL 1.1) を加える。配布物の検査 ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新する。LGPL の DLL の対応ソースの入手と保持の方法を記録する (全件の最終確認は BM-Phase 7)。
+- [x] [verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) に、`WEASYPRINT_DLL_DIRECTORIES` 未設定かつ `PATH` から MSYS2 を除いた状態で診断オプションを実行し、生成した PDF (ページ数・寸法・フォントの埋め込み・メタデータ) と依存 DLL の同梱を検査する手順を加える。
+- [x] [THIRD_PARTY_NOTICES.txt](../../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象・[build_distribution.py](../../../scripts/build_distribution.py) の `AUDITED_MODULES` に、WeasyPrint と推移依存、Pango 系の DLL (MSYS2 のパッケージ名と版)、Noto Sans JP (OFL 1.1) を加える。配布物の検査 ([test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py)) を更新する。LGPL の DLL の対応ソースの入手と保持の方法を記録する (全件の最終確認は BM-Phase 7)。
 - [x] Windows exe を新しい出力先へビルドし、一時保存先で `verify_windows_exe.ps1` の全シナリオが成功することを確認する。
 - [x] 配布サイズを実測する。今回追加した 125 ファイルは合計 24,506,983 bytes (23.37 MiB)、検証済みアプリ一式は 142,849,864 bytes (136.23 MiB)。
 - [x] 必須 CI の成功を確認する。
 
 ### PR ④ 組立データと文書
 
-- 組立データ・出力用画像・共通 HTML 本文を実装した。Windows で Ruff・format・Pyright、全体テスト (3,243 成功・1 件スキップ) と全カバレッジゲートを確認した。全体テスト後の写真レイアウト修正は対象テストを再実行し、カバレッジを追記して確認した。必須 CI は未確認。
+- 実装時点の検証記録: 組立データ・出力用画像・共通 HTML 本文を実装した。Windows で Ruff・format・Pyright、全体テスト (3,243 成功・1 件スキップ) と全カバレッジゲートを確認した。全体テスト後の写真レイアウト修正は対象テストを再実行し、カバレッジを追記して確認した。この時点の必須 CI の最終確認は 5 章に記録する。
 - [x] `journal_document.py`: 保存済みの日誌 (ヘッダー・記入欄・個別対応事項・提出対象の写真・検針の写し・天気の写しと表示設定) から組立データを作る。1 回の読取トランザクションで一貫して読み取る。論理削除済みクライアントでも `(無効)` を付けずマスタの `display_name` を使うこと、社内用の項目 (1.2 節) を型に持たないことをテストする。
 - [x] 記入欄: 両方が未入力 (`NULL` または空白のみ) の欄を省くこと、片方だけの入力で欄全体を出すこと、`0`・`00:00` を入力ありとして扱うこと、日誌の写しのラベル・入力型・表示順で出力すること (テンプレート変更の後も) をテストする。
 - [x] 個別対応事項: 業務日と重なる事項だけを、開始日時順・登録順で出すこと、日付をまたぐ表示 (前日から継続・翌日へ継続)、翌日 0:00 ちょうどに終わる事項を翌日に出さないこと、担当者の氏名の写しを使うことをテストする。業務タイムゾーンを固定・注入して検証する。
@@ -200,7 +200,7 @@ src/work_log_mini/
 
 ### PR ⑤ 出力 Service
 
-- 途中経過: 出力 Service の 3 段確認・警告・提出許可の独立検証・日次 / 月次生成・履歴とファイルの確定 / 復旧・出力状況を実装した。Windows で全体テスト (3,272 成功・1 件スキップ)、全カバレッジゲート、Ruff、Pyright を確認した。追加した関連テストも個別に成功。必須 CI の確認は未完了。画面への組込みは PR ⑥ で行う。
+- 実装時点の検証記録: 出力 Service の 3 段確認・警告・提出許可の独立検証・日次 / 月次生成・履歴とファイルの確定 / 復旧・出力状況を実装した。Windows で全体テスト (3,272 成功・1 件スキップ)、全カバレッジゲート、Ruff、Pyright を確認した。追加した関連テストも個別に成功した。必須 CI の最終確認は 5 章に記録し、画面への組込みは PR ⑥ で完了した。
 - 実行時テストファイルの単独実行ではプロセスが `0xC0000409` で終了した。対象テストの単独実行および上記の全体テストでは成功しているが、単独実行時の原因は未確認。
 - [x] 出力前の確認: 3 段分離 (`prepare` で UI スレッドから日誌の版数・内容ハッシュ・写し・権限・確認記録を固定 → ワーカーで `work_log.db` に触れずに検針の読取専用再取得と天気再取得・画像作成 → `complete` で照合) を実装・テストする。天気再比較の確認内ローカルキャッシュ共用・取得可能時刻前 (取得済み写しがある場合を含む) の比較保留・地点未割当および観測対象外 (`observes_* = 0`) の未入力警告除外・確認済み (`現状維持`) の検針 `SOURCE_MISSING` の警告除外・表示しない項目と手入力の除外を確認する。再比較が日誌 DB に書き込まないことを確認する。
 - [x] 提出許可の再検証: 検針再比較の成否 (検針 DB 読取失敗・別系統・対象削除を含む) に依存せず、取得時に使った測定定義と集計式の適用版の構成項目 (`journal_meter_item_sources`) について独立に検証すること (最新の式の構成で代用しない)、取消があれば業務日と項目を返して出力を拒否すること、警告への同意で解除されないこと、写しを自動で削除しないことをテストする。論理削除済みクライアントでも出力でき、取消があれば出力できないことをテストする。
@@ -212,20 +212,22 @@ src/work_log_mini/
 
 ### PR ⑥ 画面とフェーズの完了
 
-- 途中経過: 日次・月次の画面接続、確認ダイアログ、出力状況、記入欄の提出対象表示を実装した。Windows で全体テスト 3,284 件成功・1 件スキップ、全体・個別カバレッジゲート、Ruff・Pyright を確認した。最終状態の対象 UI・出力・起動テストは 121 件成功。Linux UI・必須 CI・Windows exe の手動受入は未確認のため、フェーズは未完了。
-- Windows exe を新規の一時出力先へビルドし、固定データの PDF 診断は終了コード 0・12,070 バイトで成功した。これは日次・月次の画面操作や写真・上限超過日の手動受入を代替しない。Q13 は未決のまま BM-Phase 7 へ引き継ぐ。
+- 完了検証記録: 日次・月次の画面接続、確認ダイアログ、出力状況、記入欄の提出対象表示を実装した。Windows で全体テスト 3,284 件成功・1 件スキップ、全体・個別カバレッジゲート、Ruff・Pyright を確認した。最終状態の対象 UI・出力・起動テストは 121 件成功。Linux UI テストと必須 CI の成功は 5 章の完了記録に記載した。
+- 初回の Windows exe 診断は新規の一時出力先で固定データの PDF を生成し、終了コード 0・12,070 バイトを確認した。後続の手動受入記録は下記のとおり。Q13 は未決のまま BM-Phase 7 へ引き継ぐ。
 - [x] 編集ダイアログに「HTML 出力」「PDF 出力」を加える。未保存の変更があれば保存を求めること、取得中・保存中は無効にすること、閲覧専用のクライアントでも出力できることを UI テストで確認する。上部に最後の PDF 出力と「より新しい版あり」の表示を加える。
 - [x] 日誌一覧に「月次 PDF 出力」(対象月の選択、初期値は前月) と、現行 `QListWidget` の各行への出力状況併記 (検索ハイライト表示との両立) を加える。
 - [x] 出力確認ダイアログ: 警告の一覧 (業務日・項目・理由)・未作成日・提出許可の取消 (出力ボタンは無効)・出力者・予想ファイルサイズを表示する。再比較と組版のワーカーの進捗・取消・閉じたときの結果の破棄・古い応答の無視を UI テストで確認する。保存ダイアログの既定のファイル名 (ファイル名に使えない文字の置換) と、起動中に記憶するフォルダーをテストする。
 - [x] 記入欄タブに「値・備考はどちらも提出物に出力されます」と明示する。
 - [x] 失敗時の表示 (PDF 出力の実行環境なし・書込失敗・確認後の版の変更) と、予期しない例外のログ記録・汎用エラーダイアログを確認する。業務情報をログに出さないことを確認する。
-- [x] 正本 ([業務日誌開発計画書](../work_log/業務日誌開発計画書.md) 4.2・4.4・4.5・5.2・5.3・6 章・7.1、[要件定義](業務日誌アプリ要件定義.md) 8 章) と [README](../../README.md) に確定した仕様と手順を反映する。Q13 は未決のまま、BM-Phase 7 への引継ぎを明記する。
+- [x] 正本 ([業務日誌開発計画書](../../work_log/業務日誌開発計画書.md) 4.2・4.4・4.5・5.2・5.3・6 章・7.1、[要件定義](../業務日誌アプリ要件定義.md) 8 章) と [README](../../../README.md) に確定した仕様と手順を反映する。Q13 は未決のまま、BM-Phase 7 への引継ぎを明記する。
 - [x] ローカル品質ゲート (Windows は `QT_QPA_PLATFORM` 未指定で実行、offscreen 検証は Linux / CI で実施)、Linux UI テスト、必須 CI の成功を確認する。Windows の Ruff・format・Pyright と業務日誌の全テスト 577 件は成功した。Linux UI テストと必須 CI も確認。
 - [x] Windows exe を新しい出力先へビルドし、一時保存先で日次の HTML・PDF、月次 PDF (写真あり・上限を超える日を含む) を手動で受け入れる。生成時間・ファイルサイズを記録する。生成物はリポジトリに含めない。
   - 受入記録 (2026-12-09): 新規 exe は `%TEMP%\bm-phase6-output-1afb116065724d38b42b6ab353e69bfa\builds\meter-reading-mini-2be260d56faf497baf3460df6c5b11fa\meter-reading-mini\meter-reading-mini.exe` (10,598,924 バイト)。合成日誌 (写真確認用クライアント、2026-12-09) を使用し、出力先は同一一時領域の `outputs\`。日次 HTML `daily-timed-20261209.html` は 831,338 バイト・7.0 秒、日次 PDF `daily-timed-20261209.pdf` は 116,715 バイト・94.6 秒、月次 PDF `monthly-timed-202612.pdf` は 116,706 バイト・108.2 秒。時間は保存ダイアログでの保存操作前に開始した FileSystemWatcher の監視開始から、生成ファイルの出現・確定までを計測した経過時間 (保存操作への切替時間を含む)。PDF は 13 ページで、写真 2 点を埋め込み、上限超過試料の開始・終了マーカーを確認した。HTML と両 PDF の本文は、独立して生成された出力日時を除き正規化後に一致した。月次出力前の確認では 12 月 1〜8 日が未作成として表示され、既存の日誌を出力した。ビルド・データ・生成物は一時領域に置き、リポジトリには含めていない。
-- [ ] 本書を完了 (凍結) として `implemented/` へ `git mv` し、相対リンクおよび [source-files.txt](../../packaging/source-files.txt) (必要に応じて配布テスト) を更新する。
+- [x] 本書を完了 (凍結) として `implemented/` へ `git mv` し、相対リンクおよび [source-files.txt](../../../packaging/source-files.txt) を更新する。配布ソース構築テストでも本書を含むことを確認する。
 
 ## 5. 完了条件
+
+2026-12-09 完了記録: Windows の Ruff・format・Pyright と業務日誌の全テスト 577 件が成功し、Linux UI テストと Windows / Ubuntu の必須 CI も成功した。新しい出力先へビルドした Windows exe で日次 HTML・PDF と月次 PDF を一時保存先に出力し、写真・上限超過日の内容、HTML / PDF の本文一致、生成時間・ファイルサイズを手動で確認した (詳細は PR ⑥の受入記録)。WeasyPrint は暫定採用のままとし、依存のない環境での確認・Q13 の決定・ライセンスと対応ソースの最終確認は BM-Phase 7 へ引き継ぐ。以上をもって BM-Phase 6 を完了 (凍結) とする。
 
 - 日次の HTML・PDF と月次 PDF を、保存済みの日誌から出力できる。HTML と PDF の記載内容が一致する。
 - PDF は 1 日 1 ページ (上限を超える場合だけ分割) で、全ページにクライアント名・業務日・版・ページ番号を表示する。写真を途中で切らず、テキストを欠落させない。日本語フォントを埋め込み、JavaScript・添付ファイル・外部リンクを含まず、メタデータが最小限である。
