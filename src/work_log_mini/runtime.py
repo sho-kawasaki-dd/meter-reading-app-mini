@@ -53,6 +53,7 @@ from work_log_mini.db.migrations import (
     read_schema_version as read_work_log_schema_version,
 )
 from work_log_mini.db.repositories import SQLiteJournalRepository
+from work_log_mini.pdf_render.diagnostic import handle_pdf_diagnostic
 from work_log_mini.ui.work_log_page import WorkLogPage
 from work_log_mini.weather_fetch.jma_client import JmaDailyClient
 
@@ -335,6 +336,7 @@ def register_application(
         reload_common_settings=reload_runtime_settings,
         prepare_common_settings=prepare_common_settings,
         skip_automatic_backup=lambda _paths, _snapshots: False,
+        diagnostic_handler=handle_pdf_diagnostic,
         database_migrations={
             _APPLICATION_ID: ApplicationDatabaseMigration(
                 current_version=SCHEMA_VERSION,

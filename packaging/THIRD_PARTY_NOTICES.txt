@@ -81,6 +81,32 @@ wit-bindgen-rt の通知は crate 記録の上流コミットの原文を含み�
 crate と上流の Rust ソースを照合しますが、実際のビルド対象、実バイナリとの
 対応および Rust 標準ライブラリを含む監査は未完了です。
 
+WeasyPrint 70.0 と PDF 組版の推移依存
+-------------------------------------
+WeasyPrint 70.0 は BSD-3-Clause、pydyf 0.13.0 は BSD-3-Clause、tinyhtml5 2.1.0 は
+MIT、tinycss2 1.5.1 と cssselect2 0.10.1 は BSD-3-Clause、fonttools 4.69.1 は MIT、
+pyphen 0.19.0 は GPL-2.0-or-later / LGPL-2.1-or-later / MPL-1.1 の選択肢、
+Pillow 13.0.0 は MIT-CMU です。さらに brotli 1.2.1 (MIT)、zopfli 0.4.3
+(Apache-2.0)、cffi 2.1.1 (MIT-0)、pycparser 3.12 (BSD-3-Clause)、
+webencodings 0.6.1 (BSD-3-Clause) を依存ソース一覧に記録します。
+各パッケージのライセンス原文は licenses/<パッケージ名>-* に収録します。
+フォント Noto Sans JP は SIL Open Font License 1.1 で、原文を
+licenses/OFL-1.1.txt に収録します。
+
+MSYS2 UCRT64 Pango 実行 DLL
+--------------------------
+実際の日本語 PDF 組版でロードされた DLL と、`pacman -Qo` で確認した MSYS2
+パッケージ名・版・ライセンスは dependency-sources/manifest.json の
+`native_runtime` に記録します。Pango 1.58.2-1、GLib 2.88.3-1、HarfBuzz 14.4.0-1、
+FreeType 2.14.3-1、fontconfig 2.18.3-1 などが対象です。DLL 一覧は
+packaging/pango-dlls.txt、各 upstream ライセンス原文は licenses/ に収録します。
+
+Pango、GLib、FreeType、FriBidi、Graphite2、libdatrie、libthai、gettext、
+libiconv、GCC runtime などに LGPL または GPL 系ライセンスが含まれます。
+MSYS2 のビルドコミット、DLL ごとの対応ソース、LGPL の再リンク要件はまだ監査中です。
+その取得・保持方法は packaging/PANGO_SOURCES.md に記録します。現時点の一覧は
+法的監査の完了を意味せず、配布前に BM-Phase 7 で確認してください。
+
 インストーラーと起動ランチャー
 --------------------------------
 Inno Setup 6.7.3 の原文は InnoSetup-LICENSE.txt。ランチャーは Windows の

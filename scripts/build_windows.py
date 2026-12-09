@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.machinery
+import os
 import platform
 import re
 import shutil
@@ -35,6 +36,7 @@ WORK_LOG_SCHEMA = Path("db") / "schema.sql"
 WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 WORK_LOG_SCHEMA_V4 = Path("db") / "schema_v4.sql"
 WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
+WORK_LOG_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 APP_RESOURCES = (
     Path("assets") / "meter-reading-mini.ico",
@@ -56,6 +58,12 @@ APP_RESOURCES = (
         for name in ("sheet.html", "sheet.css", "sheet.js")
     ),
 )
+PANGO_DLL_NAMES = tuple(
+    line.strip()
+    for line in (ROOT / "packaging" / "pango-dlls.txt").read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.startswith("#")
+)
+PANGO_REQUIRED_FILES = tuple(INTERNAL / name for name in PANGO_DLL_NAMES)
 REQUIRED_FILES = (
     Path(f"{APP_NAME}.exe"),
     APP_ENTRY_POINTS,
@@ -68,6 +76,10 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / "db" / "schema_v3.sql",
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V4,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V5,
+    INTERNAL / "work_log_mini" / WORK_LOG_PDF_FONT,
+    INTERNAL / "weasyprint" / "css" / "html5_ua.css",
+    INTERNAL / "weasyprint" / "pdf" / "sRGB2014.icc",
+    *PANGO_REQUIRED_FILES,
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
@@ -89,6 +101,13 @@ REQUIRED_BACKUP_MODULES = frozenset(
         "building_manager_mini.db.backup_bundle_restore",
         "building_manager_mini.db.legacy_restore",
         "building_manager_mini.ui.backup_restore_dialog",
+    }
+)
+REQUIRED_PDF_MODULES = frozenset(
+    {
+        "work_log_mini.pdf_render.diagnostic",
+        "weasyprint",
+        "weasyprint.css",
     }
 )
 REMOVED_BACKUP_MODULES = frozenset(
@@ -146,11 +165,19 @@ def _validate_distribution(directory: Path) -> None:
             f"バックアップ・復元モジュールの収録が不正です: "
             f"不足={missing_modules}、廃止済み={removed_modules}"
         )
+    missing_pdf_modules = sorted(REQUIRED_PDF_MODULES - modules)
+    if missing_pdf_modules:
+        raise RuntimeError(f"PDF 診断・組版モジュールが不足しています: {missing_pdf_modules}")
 
     for name in APP_RESOURCES:
         bundled = directory / INTERNAL / "meter_reading_mini" / name
         if bundled.read_bytes() != (PACKAGE / name).read_bytes():
             raise RuntimeError(f"実行時資産が現在のソースと一致しません: {bundled}")
+
+    bundled_font = directory / INTERNAL / "work_log_mini" / WORK_LOG_PDF_FONT
+    source_font = ROOT / "src" / "work_log_mini" / WORK_LOG_PDF_FONT
+    if bundled_font.read_bytes() != source_font.read_bytes():
+        raise RuntimeError(f"PDF 用フォントが現在のソースと一致しません: {bundled_font}")
 
     common_schema = directory / INTERNAL / "building_manager_mini" / "db" / "schema.sql"
     if common_schema.read_bytes() != (COMMON_PACKAGE / "db" / "schema.sql").read_bytes():
@@ -214,8 +241,27 @@ def _require_windows_x64() -> None:
         raise RuntimeError("ビルドには Windows x64 の Python が必要です。")
 
 
+def _find_pango_dll_directory() -> Path:
+    configured = os.environ.get("WEASYPRINT_DLL_DIRECTORIES", "")
+    candidates = [Path(value) for value in configured.split(os.pathsep) if value]
+    candidates.append(Path(r"C:\msys64\ucrt64\bin"))
+    checked: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        if resolved in checked:
+            continue
+        checked.add(resolved)
+        if all((resolved / name).is_file() for name in PANGO_DLL_NAMES):
+            return resolved
+    raise RuntimeError(
+        "MSYS2 UCRT64 の Pango DLL 一式がありません。"
+        " WEASYPRINT_DLL_DIRECTORIES に UCRT64 の bin を指定してください。"
+    )
+
+
 def build(output_root: Path) -> Path:
     _require_windows_x64()
+    pango_directory = _find_pango_dll_directory()
     output_root = output_root.expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     run_directory = output_root / f"{APP_NAME}-{uuid4().hex}"
@@ -225,21 +271,29 @@ def build(output_root: Path) -> Path:
         marker = run_directory / ".build-in-progress"
         marker.touch(exist_ok=False)
         with tempfile.TemporaryDirectory(prefix=".pyinstaller-work-", dir=output_root) as temporary:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "PyInstaller",
-                    "--noconfirm",
-                    "--distpath",
-                    str(run_directory),
-                    "--workpath",
-                    str(Path(temporary) / "work"),
-                    str(SPEC),
-                ],
-                cwd=ROOT,
-                check=True,
-            )
+            previous_pango_directories = os.environ.get("WEASYPRINT_DLL_DIRECTORIES")
+            os.environ["WEASYPRINT_DLL_DIRECTORIES"] = str(pango_directory)
+            try:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "PyInstaller",
+                        "--noconfirm",
+                        "--distpath",
+                        str(run_directory),
+                        "--workpath",
+                        str(Path(temporary) / "work"),
+                        str(SPEC),
+                    ],
+                    cwd=ROOT,
+                    check=True,
+                )
+            finally:
+                if previous_pango_directories is None:
+                    os.environ.pop("WEASYPRINT_DLL_DIRECTORIES", None)
+                else:
+                    os.environ["WEASYPRINT_DLL_DIRECTORIES"] = previous_pango_directories
             distribution = run_directory / APP_NAME
             _validate_distribution(distribution)
         marker.unlink()

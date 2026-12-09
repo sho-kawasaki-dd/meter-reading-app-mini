@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from building_manager_mini.launcher import ApplicationLauncher
 def _registration(
     application_id: str,
     display_name: str | None = None,
+    diagnostic_handler: Callable[[Sequence[str]], int | None] | None = None,
 ) -> ApplicationRegistration:
     class Runtime:
         def open_screen(self) -> object:
@@ -40,6 +42,7 @@ def _registration(
         reload_common_settings=lambda _runtime: None,
         prepare_common_settings=lambda _paths, _legacy: None,
         skip_automatic_backup=lambda _paths, _snapshots: False,
+        diagnostic_handler=diagnostic_handler,
     )
 
 
@@ -80,6 +83,25 @@ def test_module_entry_point_loads_registered_application(monkeypatch: pytest.Mon
 
     assert entrypoint.main() == 23
     assert [registration.application_id for registration in seen] == ["meter-reading"]
+
+
+def test_diagnostic_handler_runs_before_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    registration = _registration(
+        "work-log",
+        diagnostic_handler=lambda arguments: events.append("diagnostic") or 0,
+    )
+    monkeypatch.setattr(entrypoint.sys, "argv", ["building_manager_mini", "--diagnose-pdf"])
+    monkeypatch.setattr(
+        entrypoint,
+        "run_host",
+        lambda *_args, **_kwargs: pytest.fail("診断時に通常起動してはいけません"),
+    )
+
+    assert entrypoint.main([registration]) == 0
+    assert events == ["diagnostic"]
 
 
 def test_module_entry_point_rejects_missing_or_ambiguous_applications(
