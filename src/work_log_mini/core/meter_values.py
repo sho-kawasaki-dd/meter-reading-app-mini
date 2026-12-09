@@ -22,6 +22,13 @@ from work_log_mini.core.content_hash import calculate_meter_comparison_hash
 from work_log_mini.core.contracts import JournalMeterSource
 
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+METER_VALUE_KIND_LABELS = {
+    "period_total": "期間使用量合計",
+    "daily_usage": "当日使用量",
+    "day_readings": "当日の実測値",
+    "period_max": "月初〜対象業務日の最大値",
+    "period_min": "月初〜対象業務日の最小値",
+}
 _VALUE_KEYS = {
     "status",
     "value",
