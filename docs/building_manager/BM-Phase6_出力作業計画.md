@@ -1,6 +1,6 @@
 # BM-Phase 6 出力 作業計画
 
-- 作成日: 2026-12-08 ／ 状態: 進行中 (PR ① A・B 実装完了・品質ゲート待ち、PR ② 実装完了・必須 CI 待ち)
+- 作成日: 2026-12-08 ／ 状態: 進行中 (PR ① A・B 実装完了・品質ゲート待ち、PR ② 実装完了・必須 CI 待ち、PR ③ 実装・ローカル検証完了・必須 CI 待ち)
 - 正本: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D6・D9・D12・D15・D24・D27・D29・4.2 (版数・出力履歴)・4.4 (写真の出力)・4.5 (申し送りを出力しない)・5.2 (出力直前の再比較)・5.3 (出典・品質記号)・6 章 (出力)・7.1 (Q13) は業務要件の正本。[共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3 章・8 章は共通基盤の正本。
 - 着手条件: [BM-Phase 4](implemented/BM-Phase4_検針データ取込作業計画.md)・[BM-Phase 5](implemented/BM-Phase5_天気作業計画.md) の完了 (済)。
 - 関連: [BM-Phase 0](implemented/BM-Phase0_文書整理・技術検証計画.md) 4.4・5.1 (PDF 生成手段の試作と未完了の検証)、[試作 README](../../prototypes/bm_phase0/README.md)、[BM-Phase 8 メール送付作業計画](BM-Phase8_メール送付作業計画.md) (本フェーズの出力契約・出力履歴 ID を利用する)
@@ -136,7 +136,7 @@ src/work_log_mini/
 | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | ①   | `feature/bm-phase6-pdf-runtime`    | WeasyPrint の依存・フォントの収録・CI への Pango 導入・`pdf_render` (高さの測定・分割・ヘッダー・メタデータ・リソース制限)・境界テスト | 進行中 (A・B 実装完了、work-log core カバレッジと必須 CI 待ち) |
 | ②   | `feature/bm-phase6-export-db-v6`   | 業務日誌 DB v6 (出力履歴)・移行・候補検査・配布物                                                                                      | 実装・ローカル検証完了、必須 CI 待ち                            |
-| ③   | `feature/bm-phase6-pdf-bundle`     | Windows exe への Pango DLL・フォント・WeasyPrint のデータの同梱、診断オプション、第三者通知、`verify_windows_exe.ps1`                  | 未着手                                                         |
+| ③   | `feature/bm-phase6-pdf-bundle`     | Windows exe への Pango DLL・フォント・WeasyPrint のデータの同梱、診断オプション、第三者通知、`verify_windows_exe.ps1`                  | 実装・ローカル検証完了、必須 CI 待ち                            |
 | ④   | `feature/bm-phase6-document`       | 組立データ・出力用画像・HTML・PDF の本文 (記入欄・事項・写真・検針・天気・出典)・社内用の項目の除外                                    | 未着手                                                         |
 | ⑤   | `feature/bm-phase6-export-service` | 出力前の確認 (再比較・提出許可)・ファイルの書込と履歴の記録・出力状況の照会                                                            | 未着手                                                         |
 | ⑥   | `feature/bm-phase6-export-ui`      | 編集ダイアログの日次出力・一覧の月次出力・確認ダイアログ・出力状況の表示・記入欄の提出対象の明示、フェーズ完了の確認                   | 未着手                                                         |
@@ -173,15 +173,17 @@ src/work_log_mini/
 - [x] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.2 節の検査を加える。不正な種別と期間 (`period_start_date > period_end_date` を含む)・ページ数の組合せ、`exported_at` の UTC 形式、`file_name` のパス区切り文字・制御文字、`byte_count <= 0`、SHA-256 の形式、未知のクライアントと担当者、収録日誌 0 件・期間外、版数と内容ハッシュの不一致、日次で複数の日誌を持つ履歴、`journal_export_photos` の親履歴不在・SHA-256 形式・表示順不連続を拒否することをテストする。BM-Phase 2〜5 の ZIP (業務日誌なし・v1〜v5) の復元が成功することをテストする。
 - [x] 配布物: `schema_v5.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v6 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v5 DB の起動時の移行と BM-Phase 5 相当の ZIP の復元を確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ③ exe への同梱
 
-- [ ] ビルドスクリプト ([build_windows.py](../../scripts/build_windows.py)) と spec ([meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)) に、MSYS2 UCRT64 の Pango と依存 DLL の収集を加える。BM-Phase 0 の試作の DLL 一覧を出発点とし、実際に読み込まれる DLL を確認して確定する。WeasyPrint のデータファイル (既定の CSS 等) とフォントを同梱し、`REQUIRED_FILES`・[bundle-files.txt](../../packaging/bundle-files.txt) を更新する。ビルドごとに新しい出力先を作る方針は変えない。
-- [ ] 1.2 節の診断オプションを `ApplicationRegistration` の診断フック経由で実装する (`building_manager_mini` から `work_log_mini` への直接 import を増やさない)。保存先の検証・ロック・ログ・DB より前に処理して終了すること、架空の固定データだけを使うこと、`console=False` でも失敗時に 0 以外の終了コードと失敗詳細を確認できることをテストする。
-- [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に、`WEASYPRINT_DLL_DIRECTORIES` 未設定かつ `PATH` から MSYS2 を除いた状態で診断オプションを実行し、生成した PDF (ページ数・寸法・フォントの埋め込み・メタデータ) と依存 DLL の同梱を検査する手順を加える。
-- [ ] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象・[build_distribution.py](../../scripts/build_distribution.py) の `AUDITED_MODULES` に、WeasyPrint と推移依存、Pango 系の DLL (MSYS2 のパッケージ名と版)、Noto Sans JP (OFL 1.1) を加える。配布物の検査 ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新する。LGPL の DLL の対応ソースの入手と保持の方法を記録する (全件の最終確認は BM-Phase 7)。
-- [ ] Windows exe を新しい出力先へビルドし、一時保存先で `verify_windows_exe.ps1` の全シナリオが成功することを確認する。配布一式のサイズの増分を記録する。必須 CI の成功を確認する。
+- [x] ビルドスクリプト ([build_windows.py](../../scripts/build_windows.py)) と spec ([meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)) に、MSYS2 UCRT64 の Pango と依存 DLL の収集を加える。BM-Phase 0 の試作の DLL 一覧を出発点とし、実際に読み込まれる DLL を確認して確定する。WeasyPrint のデータファイル (既定の CSS 等) とフォントを同梱し、`REQUIRED_FILES`・[bundle-files.txt](../../packaging/bundle-files.txt) を更新する。ビルドごとに新しい出力先を作る方針は変えない。
+- [x] 1.2 節の診断オプションを `ApplicationRegistration` の診断フック経由で実装する (`building_manager_mini` から `work_log_mini` への直接 import を増やさない)。保存先の検証・ロック・ログ・DB より前に処理して終了すること、架空の固定データだけを使うこと、`console=False` でも失敗時に 0 以外の終了コードと失敗詳細を確認できることをテストする。
+- [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に、`WEASYPRINT_DLL_DIRECTORIES` 未設定かつ `PATH` から MSYS2 を除いた状態で診断オプションを実行し、生成した PDF (ページ数・寸法・フォントの埋め込み・メタデータ) と依存 DLL の同梱を検査する手順を加える。
+- [x] [THIRD_PARTY_NOTICES.txt](../../packaging/THIRD_PARTY_NOTICES.txt)・ライセンス原文・依存ソース一覧・`manifest.json`・ソースアーカイブの対象・[build_distribution.py](../../scripts/build_distribution.py) の `AUDITED_MODULES` に、WeasyPrint と推移依存、Pango 系の DLL (MSYS2 のパッケージ名と版)、Noto Sans JP (OFL 1.1) を加える。配布物の検査 ([test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py)) を更新する。LGPL の DLL の対応ソースの入手と保持の方法を記録する (全件の最終確認は BM-Phase 7)。
+- [x] Windows exe を新しい出力先へビルドし、一時保存先で `verify_windows_exe.ps1` の全シナリオが成功することを確認する。
+- [x] 配布サイズを実測する。今回追加した 125 ファイルは合計 24,506,983 bytes (23.37 MiB)、検証済みアプリ一式は 142,849,864 bytes (136.23 MiB)。
+- [ ] 必須 CI の成功を確認する。
 
 ### PR ④ 組立データと文書
 

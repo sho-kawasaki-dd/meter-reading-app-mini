@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import binascii
 import math
+import os
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -22,6 +24,7 @@ PAGE_HEIGHT_EXTRA_MM = 2
 FONT_RESOURCE_URL = "work-log-font://noto-sans-jp"
 FONT_PATH = Path(__file__).resolve().parent / "fonts" / "NotoSansJP[wght].ttf"
 _MONTH_PAGE_NAME = "journal-month-{}"
+_FROZEN_DLL_DIRECTORY_HANDLE: object | None = None
 
 UrlFetcher = Callable[[str], Any]
 
@@ -171,11 +174,24 @@ class WeasyPrintPdfRenderer:
 
 def _load_weasyprint() -> tuple[Any, Any, Any]:
     try:
+        _add_frozen_dll_directory()
         from weasyprint import CSS, HTML
         from weasyprint.urls import URLFetcherResponse
     except (ImportError, OSError) as exc:
         raise PdfRenderError("PDF 出力の実行環境がありません") from exc
     return HTML, CSS, URLFetcherResponse
+
+
+def _add_frozen_dll_directory() -> None:
+    global _FROZEN_DLL_DIRECTORY_HANDLE
+    bundle_directory = getattr(sys, "_MEIPASS", None)
+    if (
+        sys.platform == "win32"
+        and getattr(sys, "frozen", False)
+        and _FROZEN_DLL_DIRECTORY_HANDLE is None
+        and isinstance(bundle_directory, str)
+    ):
+        _FROZEN_DLL_DIRECTORY_HANDLE = os.add_dll_directory(bundle_directory)
 
 
 def _create_url_fetcher(font_data: bytes, response_type: Any) -> UrlFetcher:

@@ -871,6 +871,8 @@ $unverifiedProcesses = [System.Collections.Generic.HashSet[int]]::new()
 $environmentNames = @(
     'BUILDING_MANAGER_MINI_DATA_DIR',
     'METER_READING_MINI_DATA_DIR',
+    'WEASYPRINT_DLL_DIRECTORIES',
+    'PATH',
     'PYTHONTZPATH',
     'QT_QPA_PLATFORM',
     'PYTHONUTF8'
@@ -885,6 +887,86 @@ Push-Location $projectRoot
 try {
     $env:PYTHONUTF8 = '1'
     $env:METER_READING_MINI_DATA_DIR = $null
+    $diagnosticDataDirectory = Join-Path $runDirectory 'diagnostic-must-not-start-app'
+    $diagnosticPdfPath = Join-Path $runDirectory 'pdf-runtime-diagnostic.pdf'
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $diagnosticDataDirectory
+    $env:WEASYPRINT_DLL_DIRECTORIES = $null
+    $env:PATH = (($previousEnvironment['PATH'] -split ';') | Where-Object {
+        $_ -notmatch '(?i)(^|\\)msys64(\\|$)'
+    }) -join ';'
+
+    $diagnosticArguments = @('--diagnose-pdf', "`"$diagnosticPdfPath`"")
+    $diagnostic = Start-Process -FilePath $exePath -ArgumentList $diagnosticArguments `
+        -WorkingDirectory $runDirectory -PassThru -Wait
+    if ($diagnostic.ExitCode -ne 0) {
+        $diagnosticErrorPath = "$diagnosticPdfPath.error.txt"
+        $diagnosticDetail = if (Test-Path -LiteralPath $diagnosticErrorPath -PathType Leaf) {
+            Get-Content -LiteralPath $diagnosticErrorPath -Raw -Encoding utf8
+        } else {
+            '診断エラーの詳細ファイルがありません。'
+        }
+        throw "PDF 診断に失敗しました (終了コード $($diagnostic.ExitCode)): $diagnosticDetail"
+    }
+    if (-not (Test-Path -LiteralPath $diagnosticPdfPath -PathType Leaf)) {
+        throw 'PDF 診断が成功コードを返しましたが、PDF がありません。'
+    }
+    if (Test-Path -LiteralPath $diagnosticDataDirectory) {
+        throw "PDF 診断が通常起動して保存先に触れました: $diagnosticDataDirectory"
+    }
+    $pangoDllDirectory = Join-Path (Split-Path -Parent $exePath) '_internal'
+    $pangoDllNames = Get-Content -LiteralPath (Join-Path $projectRoot 'packaging\pango-dlls.txt') `
+        -Encoding utf8 | Where-Object { $_ -and -not $_.StartsWith('#') }
+    foreach ($dllName in $pangoDllNames) {
+        $dllPath = Join-Path $pangoDllDirectory $dllName
+        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+            throw "Pango 実行 DLL が exe に同梱されていません: $dllPath"
+        }
+    }
+    $diagnosticPdfCheck = @'
+import sys
+from pypdf import PdfReader
+
+reader = PdfReader(sys.argv[1])
+if len(reader.pages) != 1:
+    raise RuntimeError(f"診断 PDF のページ数が不正です: {len(reader.pages)}")
+page = reader.pages[0]
+width = float(page.mediabox.width)
+height = float(page.mediabox.height)
+if abs(width - 210 * 72 / 25.4) > 1 or not 0 < height <= 14400:
+    raise RuntimeError(f"診断 PDF の寸法が不正です: {width} x {height} pt")
+
+def has_embedded_font(reference):
+    font = reference.get_object()
+    descendants = font.get("/DescendantFonts")
+    if descendants:
+        font = descendants[0].get_object()
+    descriptor = font.get("/FontDescriptor")
+    if descriptor is None:
+        return False
+    descriptor = descriptor.get_object()
+    return bool(descriptor.get("/FontFile") or descriptor.get("/FontFile2") or descriptor.get("/FontFile3"))
+
+fonts = page["/Resources"].get_object().get("/Font", {}).get_object()
+if not any(has_embedded_font(reference) for reference in fonts.values()):
+    raise RuntimeError("診断 PDF にフォントが埋め込まれていません")
+metadata = reader.metadata
+if metadata.title != "業務日誌":
+    raise RuntimeError(f"診断 PDF のタイトルが不正です: {metadata.title}")
+for key in ("/Author", "/Subject", "/Keywords"):
+    if metadata.get(key) is not None:
+        raise RuntimeError(f"診断 PDF に不要なメタデータがあります: {key}")
+'@
+    Invoke-ProjectPython @('-c', $diagnosticPdfCheck, $diagnosticPdfPath)
+    Write-Output 'MSYS2 DLL なしでの PDF 診断・ページ寸法・フォント・メタデータを確認しました。'
+
+    [Environment]::SetEnvironmentVariable(
+        'BUILDING_MANAGER_MINI_DATA_DIR', $previousEnvironment['BUILDING_MANAGER_MINI_DATA_DIR'], 'Process'
+    )
+    [Environment]::SetEnvironmentVariable(
+        'WEASYPRINT_DLL_DIRECTORIES', $previousEnvironment['WEASYPRINT_DLL_DIRECTORIES'], 'Process'
+    )
+    [Environment]::SetEnvironmentVariable('PATH', $previousEnvironment['PATH'], 'Process')
+
     New-Item -ItemType Directory -Path $emptyTimezoneDirectory | Out-Null
     $env:PYTHONTZPATH = $emptyTimezoneDirectory
     [Environment]::SetEnvironmentVariable('QT_QPA_PLATFORM', $null, 'Process')
@@ -1446,7 +1528,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 9, "work-log": 5}
+versions = {"common": 2, "meter-reading": 9, "work-log": 6}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1724,8 +1806,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
-        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v5 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v6 ではありません。")
     if connection.execute(
         "SELECT singleton, available_time FROM weather_settings"
     ).fetchone() != (1, "06:00"):
@@ -1753,7 +1835,7 @@ with ZipFile(archives[0]) as archive:
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v1 → v5'
+        'work-log: 置換', 'スキーマ: v1 → v6'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
     Invoke-ProjectPython @(
@@ -1787,8 +1869,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
-        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v5 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
+        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v6 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (8,):
         raise RuntimeError("業務日誌 DB v2 の設定が保持されていません。")
     if connection.execute("SELECT singleton, available_time FROM weather_settings").fetchone() != (1, "06:00"):
@@ -1830,7 +1912,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $phase4Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v2 → v5'
+        'work-log: 置換', 'スキーマ: v2 → v6'
     )
     $workLogV2Id = Restore-Bundle $backup $phase4Bundle $workLogV2Directory $phase4Preview
     Invoke-ProjectPython @(
@@ -1849,7 +1931,7 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
 '@
     Invoke-ProjectPython @('-c', $checkPhase4Restore, $workLogV2Directory)
     Close-Host $workLogV2Id
-    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v5 移行・設定の復元を確認しました。'
+    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v6 移行・設定の復元を確認しました。'
 
     $prepareWorkLogV4 = @'
 import sqlite3
@@ -1921,8 +2003,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 5:
-        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v5 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
+        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v6 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (13,):
         raise RuntimeError("業務日誌 DB v4 移行後に既存設定が保持されていません。")
     if connection.execute(
@@ -1953,7 +2035,7 @@ with ZipFile(matching[0]) as archive, TemporaryDirectory(dir=root) as directory:
 '@
     Invoke-ProjectPython @('-c', $workLogV4MigrationCheck, $workLogV1Directory)
     Close-Host $workLogV4Id
-    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v5 移行・新項目の初期値を確認しました。'
+    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v6 移行・新項目の初期値を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
     Write-Output '3 DB 検証用の新規保存先を初期化します。'
@@ -2018,7 +2100,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v5 → v5'
+        'work-log: 置換', 'スキーマ: v6 → v6'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')

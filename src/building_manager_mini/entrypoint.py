@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -281,6 +282,18 @@ def main(
     *,
     dependencies: HostDependencies | None = None,
 ) -> int:
+    application_registrations = (
+        tuple(registrations) if registrations is not None else load_registered_applications()
+    )
+    arguments = sys.argv[1:]
+    for registration in application_registrations:
+        diagnostic_handler = registration.diagnostic_handler
+        if diagnostic_handler is None:
+            continue
+        result = diagnostic_handler(arguments)
+        if result is not None:
+            return result
+
     effective_dependencies = dependencies or HostDependencies()
     if effective_dependencies.backup_restore_service_factory is None:
         effective_dependencies = replace(
@@ -288,6 +301,6 @@ def main(
             backup_restore_service_factory=create_backup_restore_service,
         )
     return run_host(
-        tuple(registrations) if registrations is not None else load_registered_applications(),
+        application_registrations,
         dependencies=effective_dependencies,
     )

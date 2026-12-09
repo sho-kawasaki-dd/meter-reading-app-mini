@@ -19,7 +19,7 @@ spec.loader.exec_module(build_windows)
 
 @pytest.fixture(autouse=True)
 def archive_modules(monkeypatch: pytest.MonkeyPatch) -> set[str]:
-    modules = set(build_windows.REQUIRED_BACKUP_MODULES)
+    modules = set(build_windows.REQUIRED_BACKUP_MODULES | build_windows.REQUIRED_PDF_MODULES)
     archive = SimpleNamespace(open_embedded_archive=lambda _: SimpleNamespace(toc=modules))
     monkeypatch.setattr(build_windows, "CArchiveReader", lambda _: archive)
     return modules
@@ -83,6 +83,23 @@ def _populate_distribution(directory: Path) -> None:
     (directory / work_log_schema_v5).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v5.sql").read_bytes()
     )
+    bundled_font = (
+        directory / build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_PDF_FONT
+    )
+    bundled_font.write_bytes(
+        (
+            build_windows.ROOT / "src" / "work_log_mini" / build_windows.WORK_LOG_PDF_FONT
+        ).read_bytes()
+    )
+
+
+def _use_test_pango_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "pango"
+    directory.mkdir()
+    for name in build_windows.PANGO_DLL_NAMES:
+        (directory / name).write_bytes(b"test DLL")
+    monkeypatch.setattr(build_windows, "_find_pango_dll_directory", lambda: directory)
+    return directory
 
 
 @pytest.mark.parametrize(
@@ -163,6 +180,7 @@ def test_each_build_uses_fresh_paths_and_keeps_previous_outputs(
     sentinel.write_text("unchanged", encoding="utf-8")
     workspaces: list[Path] = []
     monkeypatch.setattr(build_windows, "_require_windows_x64", lambda: None)
+    _use_test_pango_directory(tmp_path, monkeypatch)
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
         assert check and cwd == build_windows.ROOT
@@ -201,6 +219,7 @@ def test_failed_build_does_not_publish_partial_output(
     sentinel = output_root / "previous.txt"
     sentinel.write_text("unchanged", encoding="utf-8")
     monkeypatch.setattr(build_windows, "_require_windows_x64", lambda: None)
+    _use_test_pango_directory(tmp_path, monkeypatch)
 
     def fail(command: list[str], *, cwd: Path, check: bool) -> None:
         dist = Path(command[command.index("--distpath") + 1]) / build_windows.APP_NAME
@@ -224,6 +243,7 @@ def test_existing_destination_is_never_overwritten(
     sentinel = existing / "sentinel.txt"
     sentinel.write_text("unchanged", encoding="utf-8")
     monkeypatch.setattr(build_windows, "_require_windows_x64", lambda: None)
+    _use_test_pango_directory(tmp_path, monkeypatch)
     monkeypatch.setattr(build_windows, "uuid4", lambda: UUID("a" * 32))
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
@@ -265,6 +285,20 @@ def test_frozen_work_log_v5_schema_is_included_in_pyinstaller_spec() -> None:
     assert 'work_log_package / "db" / "schema_v5.sql"' in spec_source
 
 
+def test_pdf_runtime_resources_are_included_in_the_pyinstaller_spec() -> None:
+    spec_source = build_windows.SPEC.read_text(encoding="utf-8")
+    assert 'collect_data_files("weasyprint", include_py_files=False)' in spec_source
+    assert 'collect_submodules("weasyprint")' in spec_source
+    assert 'pdf_render" / "fonts" / "NotoSansJP[wght].ttf' in spec_source
+    assert "pango-dlls.txt" in spec_source
+    assert len(build_windows.PANGO_DLL_NAMES) >= 20
+    assert {
+        "work_log_mini.pdf_render.diagnostic",
+        "weasyprint",
+        "weasyprint.css",
+    } == build_windows.REQUIRED_PDF_MODULES
+
+
 @pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
 def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, name: str) -> None:
     _populate_distribution(tmp_path)
@@ -297,6 +331,27 @@ def test_distribution_rejects_missing_or_changed_work_log_schema(tmp_path: Path,
     schema.write_text("stale", encoding="utf-8")
     with pytest.raises(RuntimeError, match="ソースと一致しません"):
         build_windows._validate_distribution(tmp_path)
+
+
+def test_pango_directory_requires_the_complete_bundled_dll_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "pango"
+    directory.mkdir()
+    monkeypatch.setenv("WEASYPRINT_DLL_DIRECTORIES", str(directory))
+    for name in build_windows.PANGO_DLL_NAMES:
+        (directory / name).write_bytes(b"test DLL")
+
+    assert build_windows._find_pango_dll_directory() == directory.resolve()
+
+    (directory / build_windows.PANGO_DLL_NAMES[0]).unlink()
+    monkeypatch.setattr(
+        build_windows,
+        "PANGO_DLL_NAMES",
+        (*build_windows.PANGO_DLL_NAMES, "missing-required.dll"),
+    )
+    with pytest.raises(RuntimeError, match="Pango DLL 一式"):
+        build_windows._find_pango_dll_directory()
 
 
 def test_installation_guard_keeps_the_legacy_path_across_exe_and_installer() -> None:
@@ -376,6 +431,8 @@ def test_failed_validation_does_not_publish_partial_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(build_windows, "_require_windows_x64", lambda: None)
+    _use_test_pango_directory(tmp_path, monkeypatch)
+    output_root = tmp_path / "output"
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
         dist = Path(command[command.index("--distpath") + 1]) / build_windows.APP_NAME
@@ -384,8 +441,8 @@ def test_failed_validation_does_not_publish_partial_output(
 
     monkeypatch.setattr(build_windows.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="業務データ"):
-        build_windows.build(tmp_path)
-    assert not list(tmp_path.iterdir())
+        build_windows.build(output_root)
+    assert not list(output_root.iterdir())
 
 
 def test_build_cli_reports_failure(

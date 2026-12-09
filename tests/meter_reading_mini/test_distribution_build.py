@@ -124,6 +124,11 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "src/work_log_mini/db/schema_v3.sql" in snapshot
     assert "src/work_log_mini/db/schema_v4.sql" in snapshot
     assert "src/work_log_mini/db/schema_v5.sql" in snapshot
+    assert "src/work_log_mini/pdf_render/diagnostic.py" in snapshot
+    assert "packaging/pango-dlls.txt" in snapshot
+    assert "packaging/PANGO_SOURCES.md" in snapshot
+    assert "packaging/licenses/OFL-1.1.txt" in snapshot
+    assert "packaging/licenses/weasyprint-LICENSE.txt" in snapshot
     assert "_internal/work_log_mini/db/schema.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
@@ -142,6 +147,28 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/work_log_mini/db/schema_v5.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
+    assert {f"_internal/{name}" for name in builder.build_windows.PANGO_DLL_NAMES} <= set(
+        bundle_files
+    )
+    assert {
+        "_internal/weasyprint/css/html5_ua.css",
+        "_internal/weasyprint/pdf/sRGB2014.icc",
+        "_internal/work_log_mini/pdf_render/fonts/NotoSansJP[wght].ttf",
+    } <= set(bundle_files)
+    assert {
+        "weasyprint",
+        "pydyf",
+        "tinyhtml5",
+        "tinycss2",
+        "cssselect2",
+        "fontTools",
+        "pyphen",
+        "brotli",
+        "zopfli",
+        "cffi",
+        "pycparser",
+        "webencodings",
+    } <= builder.AUDITED_MODULES
     assert Path("_internal/work_log_mini/db/schema_v1.sql") in builder.build_windows.REQUIRED_FILES
     assert Path("_internal/work_log_mini/db/schema_v2.sql") in builder.build_windows.REQUIRED_FILES
     assert Path("_internal/work_log_mini/db/schema_v3.sql") in builder.build_windows.REQUIRED_FILES

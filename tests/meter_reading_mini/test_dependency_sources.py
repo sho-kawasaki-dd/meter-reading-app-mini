@@ -58,7 +58,7 @@ def test_project_source_manifest_matches_locked_package_versions() -> None:
     audit, sandbox_validation, entries = sources.read_sources()
     assert audit == "pending"
     assert sandbox_validation == "pending"
-    assert len(entries) == 49
+    assert len(entries) == 61
     assert {entry.component for entry in entries} >= {
         "Qt-qtbase",
         "Qt-qtcharts",
@@ -68,7 +68,40 @@ def test_project_source_manifest_matches_locked_package_versions() -> None:
         "pydantic-core",
         "pyinstaller",
         "soupsieve",
+        "weasyprint",
+        "pydyf",
+        "tinyhtml5",
+        "tinycss2",
+        "cssselect2",
+        "fonttools",
+        "pyphen",
+        "brotli",
+        "zopfli",
+        "cffi",
+        "pycparser",
+        "webencodings",
     }
+    manifest = json.loads(
+        (
+            Path(__file__).resolve().parents[2]
+            / "packaging"
+            / "dependency-sources"
+            / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    dll_names = (
+        (Path(__file__).resolve().parents[2] / "packaging" / "pango-dlls.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    native_dlls = [dll for package in manifest["native_runtime"] for dll in package["dlls"]]
+    assert sorted(native_dlls) == sorted(dll_names)
+    assert any(
+        package["package"] == "mingw-w64-ucrt-x86_64-pango"
+        and package["version"] == "1.58.2-1"
+        and package["license"] == "LGPL-2.1"
+        for package in manifest["native_runtime"]
+    )
 
 
 @pytest.mark.parametrize(

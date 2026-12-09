@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -170,6 +170,7 @@ class RuntimeFactory(Protocol):
 
 
 type ApplicationInitializer = Callable[[AppPaths, object], None]
+type ApplicationDiagnosticHandler = Callable[[Sequence[str]], int | None]
 
 
 class ApplicationShutdown(Protocol):
@@ -195,6 +196,7 @@ class ApplicationRegistration:
     database_migrations: Mapping[str, ApplicationDatabaseMigration] = field(
         default_factory=_empty_database_migrations
     )
+    diagnostic_handler: ApplicationDiagnosticHandler | None = None
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -216,6 +218,8 @@ class ApplicationRegistration:
             )
         ):
             raise TypeError("アプリ登録の処理はすべて呼び出し可能である必要があります。")
+        if self.diagnostic_handler is not None and not callable(self.diagnostic_handler):
+            raise TypeError("アプリ診断処理は呼び出し可能である必要があります。")
         for database_id in self.database_migrations:
             if _BACKUP_IDENTIFIER.fullmatch(database_id) is None:
                 raise ValueError(f"アプリ DB の移行識別名が不正です: {database_id}")

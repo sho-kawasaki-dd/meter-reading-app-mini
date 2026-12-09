@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 
 from PyInstaller.utils.hooks import (
     collect_data_files,
@@ -12,6 +13,18 @@ package = root / "src" / "meter_reading_mini"
 common_package = root / "src" / "building_manager_mini"
 work_log_package = root / "src" / "work_log_mini"
 entry_point = root / "src" / "building_manager_mini" / "__main__.py"
+pango_dll_directory = Path(os.environ["WEASYPRINT_DLL_DIRECTORIES"])
+pango_dll_names = tuple(
+    line.strip()
+    for line in (root / "packaging" / "pango-dlls.txt").read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.startswith("#")
+)
+pango_binaries = []
+for name in pango_dll_names:
+    source = pango_dll_directory / name
+    if not source.is_file():
+        raise RuntimeError(f"MSYS2 UCRT64 の DLL がありません: {source}")
+    pango_binaries.append((name, str(source), "BINARY"))
 
 datas = [
     (
@@ -72,6 +85,13 @@ datas += [
     for name in ("sheet.html", "sheet.css", "sheet.js")
 ]
 datas += collect_data_files("tzdata")
+datas += collect_data_files("weasyprint", include_py_files=False)
+datas += [
+    (
+        str(work_log_package / "pdf_render" / "fonts" / "NotoSansJP[wght].ttf"),
+        str(Path("work_log_mini") / "pdf_render" / "fonts"),
+    )
+]
 application_metadata = copy_metadata("building-manager-mini")
 if len(application_metadata) != 1:
     raise RuntimeError("building-manager-mini の配布メタデータを一つに特定できません。")
@@ -95,6 +115,7 @@ analysis = Analysis(
         "meter_reading_mini.app",
         "work_log_mini.app",
         "work_log_mini.core.photos",
+        *collect_submodules("weasyprint"),
         *collect_submodules("tzdata.zoneinfo"),
     ],
     hookspath=[],
@@ -102,7 +123,7 @@ analysis = Analysis(
     excludes=[],
     noarchive=False,
 )
-analysis.binaries += collect_dynamic_libs("PIL")
+analysis.binaries += collect_dynamic_libs("PIL") + pango_binaries
 
 excluded_names = {
     "qt6pdf.dll",
