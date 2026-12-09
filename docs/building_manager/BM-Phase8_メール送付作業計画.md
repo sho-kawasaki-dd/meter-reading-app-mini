@@ -270,6 +270,11 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 - 試作が生成した隔離 `profile-a/prefs.js` を読取専用で確認し、`sender@example.invalid` と受信・送信サーバー `127.0.0.1:1` を確認した。これは試作プロファイルの内容確認であり、製品側の `prefs.js` 解析機能を検証したものではない。
 - この記録は提供された画面・利用者申告とローカルファイルの読取結果に基づく。ネットワーク遮断の実施、本文ファイルを渡すケース、起動中プロセスへの引渡し、他プロファイルとの競合、製品側の `prefs.js` 解析機能、送信失敗は未確認。PR ① の検証項目は未完了とする。
 
+### 5.3 隔離プロファイルの追確認 (2026-12-10)
+
+- 追加起動せず、初回起動後の隔離 `profile-a/prefs.js` を読取専用で確認した。`mail.accountmanager.accounts` は `account1,account2`、`account1` の identities は `id1,id2` で、それぞれ架空アドレス `sender@example.invalid`・`second@example.invalid` に対応する。`account2` は identities の設定がなく、`server2` は `Local Folders` (`type` は `none`) に対応していた。試作の作成直後は `account1` のみであり、初回起動後にはローカルフォルダーのアカウントが追加されていた。
+- Thunderbird を起動しない試作の自動検査は 3 件成功。ネットワークを切断できないため、今回の追加起動・画面検証は実施していない。製品側の解析機能や他の Thunderbird 環境での挙動を確認したものではない。
+
 ## 6. 完了条件
 
 - [ ] BM-Phase 6 の出力契約を維持したまま、1 クライアントの日次 PDF を安全にメール作成画面へ渡せる。
