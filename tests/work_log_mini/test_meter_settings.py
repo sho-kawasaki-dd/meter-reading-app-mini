@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -773,6 +774,13 @@ def test_meter_recompare_keep_and_update_preserve_revision_rules(
     assert comparison.state is JournalMeterComparisonState.CHANGED
     assert comparison.latest_value_json and '"value":"1.25"' in comparison.latest_value_json
     assert comparison.can_update
+    plan = service.prepare_journal_meter_comparison(journal.journal_id)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        results = executor.submit(service.fetch_journal_meter_comparison, plan).result()
+    assert connection.total_changes == changes
+    assert service.complete_journal_meter_comparison(plan, results) == (comparison,)
+    with pytest.raises(WorkLogError, match="比較結果が要求と一致"):
+        service.complete_journal_meter_comparison(plan, ())
 
     service.keep_journal_meter_item(journal.journal_id, comparison, "staff")
     assert (
@@ -875,14 +883,27 @@ def test_meter_recompare_reports_other_series_and_revoked_permission(
     assert comparison.state is JournalMeterComparisonState.SOURCE_MISSING
     assert comparison.detail == "別系統"
     assert comparison.latest_comparison_hash is None
+    plan = current.prepare_journal_meter_comparison(journal.journal_id)
+    changes = connection.total_changes
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        results = executor.submit(current.fetch_journal_meter_comparison, plan).result()
+    assert connection.total_changes == changes
+    assert current.complete_journal_meter_comparison(plan, results) == (comparison,)
     current.keep_journal_meter_item(journal.journal_id, comparison, "staff")
+    with pytest.raises(WorkLogError, match="確認内容が変更"):
+        current.complete_journal_meter_comparison(plan, results)
     assert current.recompare_journal_meter_items(journal.journal_id)[0].confirmed
 
     connection.execute(
         "UPDATE journal_meter_items SET source_series_id = ? WHERE journal_meter_item_id = ?",
         (SERIES_ID, staged[0].journal_meter_item_id),
     )
+    unavailable = WorkLogService(_Common(), repository, meter_settings_repository=repository)
+    plan = unavailable.prepare_journal_meter_comparison(journal.journal_id)
+    results = unavailable.fetch_journal_meter_comparison(plan)
     current.delete_client_meter_permission(CLIENT_ID, SERIES_ID, DAILY_ID)
+    with pytest.raises(WorkLogError, match="変更されています"):
+        unavailable.complete_journal_meter_comparison(plan, results)
     latest_value = Decimal("2")
 
     class RevokedPermissionReader(Reader):

@@ -293,3 +293,30 @@ def test_export_history_rolls_back_all_rows_and_converts_database_errors(
         connection.close()
         with pytest.raises(WorkLogError):
             repository.record_export(export)
+
+
+def test_export_history_can_participate_in_caller_transaction(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection:
+        digest = _insert_export_journal(connection, "journal", date(2026, 4, 1), 1)
+        repository = SQLiteJournalRepository(connection)
+        export = _export_record(
+            "daily_pdf",
+            "2026-04-02 00:00:00",
+            (JournalExportEntry("journal", date(2026, 4, 1), 1, digest),),
+            date(2026, 4, 1),
+            date(2026, 4, 1),
+        )
+
+        with pytest.raises(WorkLogError, match="トランザクション"):
+            repository.record_export_in_transaction(export)
+        with pytest.raises(RuntimeError, match="失敗"), repository.transaction():
+            repository.record_export_in_transaction(export)
+            assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (1,)
+            raise RuntimeError("失敗")
+        assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM journal_export_entries").fetchone() == (0,)
+        with repository.transaction():
+            repository.record_export_in_transaction(export)
+        assert repository.get_latest_pdf_export("journal") is not None

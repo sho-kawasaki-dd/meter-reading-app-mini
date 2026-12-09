@@ -55,6 +55,7 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterComparisonPlan,
     JournalMeterComparisonState,
     JournalMeterItemComparison,
     JournalMeterItemRecord,
@@ -820,28 +821,49 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
     def recompare_journal_meter_items(
         self, journal_id: str
     ) -> tuple[JournalMeterItemComparison, ...]:
+        plan = self.prepare_journal_meter_comparison(journal_id)
+        return self.complete_journal_meter_comparison(
+            plan, self.fetch_journal_meter_comparison(plan)
+        )
+
+    def prepare_journal_meter_comparison(self, journal_id: str) -> JournalMeterComparisonPlan:
         journal = self._journals.get_journal_by_id(journal_id)
         if journal is None:
             raise WorkLogError("日誌が見つかりません。")
         self._require_existing_client(journal.client_id)
-        items = self._journals.list_journal_meter_items(journal_id)
+        items = tuple(self._journals.list_journal_meter_items(journal_id))
+        permissions: frozenset[tuple[str, str]] = frozenset()
+        if items:
+            repository = self._require_meter_settings_repository()
+            permissions = frozenset(
+                (permission.source_series_id, permission.measurement_definition_id)
+                for permission in repository.list_client_meter_permissions(journal.client_id)
+            )
+        return JournalMeterComparisonPlan(
+            journal,
+            items,
+            permissions,
+            tuple(
+                self._journals.get_latest_journal_meter_item_review(item.journal_meter_item_id)
+                for item in items
+            ),
+            self._business_timezone(),
+        )
+
+    def fetch_journal_meter_comparison(
+        self, plan: JournalMeterComparisonPlan
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        items = plan.items
         if not items:
             return ()
-
-        repository = self._require_meter_settings_repository()
-        permissions = {
-            (permission.source_series_id, permission.measurement_definition_id)
-            for permission in repository.list_client_meter_permissions(journal.client_id)
-        }
         if self._meter_reader_factory is None:
             return tuple(
                 self._failed_meter_comparison(item, "検針読取 API が未設定です。") for item in items
             )
 
-        timezone = self._business_timezone()
         preliminary: dict[str, JournalMeterItemComparison] = {}
         try:
-            reader = self._meter_reader_factory(timezone)
+            reader = self._meter_reader_factory(plan.timezone)
             description = reader.describe()
             catalog = reader.list_catalog()
             definitions = {
@@ -865,7 +887,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             response = (
                 reader.read_values(
                     MeterPublicReadRequest(
-                        journal.business_date,
+                        plan.journal.business_date,
                         tuple(
                             MeterPublicReadItem(
                                 MeterPublicTargetType(item.target_type),
@@ -929,7 +951,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     description,
                     definitions.get(item.target_id),
                     formulas.get(item.target_id),
-                    permissions,
+                    plan.permissions,
                 )
 
         for item in items:
@@ -937,9 +959,20 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 item.journal_meter_item_id,
                 self._failed_meter_comparison(item, "最新値を取得できませんでした。"),
             )
+        return tuple(latest_by_id[item.journal_meter_item_id] for item in items)
+
+    def complete_journal_meter_comparison(
+        self,
+        plan: JournalMeterComparisonPlan,
+        comparisons: tuple[JournalMeterItemComparison, ...],
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        if self.prepare_journal_meter_comparison(plan.journal.journal_id) != plan:
+            raise WorkLogError("検針データまたは確認内容が変更されています。再確認してください。")
+        if tuple(comparison.item for comparison in comparisons) != plan.items:
+            raise WorkLogError("検針の比較結果が要求と一致しません。")
         return tuple(
-            self._apply_latest_meter_review(latest_by_id[item.journal_meter_item_id])
-            for item in items
+            self._apply_latest_meter_review(comparison, review)
+            for comparison, review in zip(comparisons, plan.reviews, strict=True)
         )
 
     @staticmethod
@@ -981,7 +1014,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         description: MeterPublicApiDescription,
         definition: MeterPublicDefinition | None,
         formula: MeterPublicFormula | None,
-        permissions: set[tuple[str, str]],
+        permissions: frozenset[tuple[str, str]],
     ) -> JournalMeterItemComparison:
         if item.target_type == "definition" and definition is None:
             return self._missing_meter_comparison(item)
@@ -1071,14 +1104,12 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             can_update,
         )
 
+    @staticmethod
     def _apply_latest_meter_review(
-        self, comparison: JournalMeterItemComparison
+        comparison: JournalMeterItemComparison, review: JournalMeterItemReviewRecord | None
     ) -> JournalMeterItemComparison:
         if comparison.state is JournalMeterComparisonState.RETRIEVAL_FAILED:
             return comparison
-        review = self._journals.get_latest_journal_meter_item_review(
-            comparison.item.journal_meter_item_id
-        )
         confirmed = (
             review is not None
             and review.selection == "kept"
