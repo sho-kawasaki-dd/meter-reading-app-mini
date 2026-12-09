@@ -114,6 +114,7 @@ analysis = Analysis(
         "building_manager_mini.db.settings_repository",
         "meter_reading_mini.app",
         "work_log_mini.app",
+        "work_log_mini.core.output_photos",
         "work_log_mini.core.photos",
         *collect_submodules("weasyprint"),
         *collect_submodules("tzdata.zoneinfo"),

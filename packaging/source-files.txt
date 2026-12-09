@@ -298,6 +298,7 @@ src/work_log_mini/core/jma_station_url.py
 src/work_log_mini/core/journal_search.py
 src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/output_contracts.py
+src/work_log_mini/core/output_photos.py
 src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
 src/work_log_mini/core/weather_contracts.py
