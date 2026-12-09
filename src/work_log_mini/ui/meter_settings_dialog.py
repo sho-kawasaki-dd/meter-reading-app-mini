@@ -28,6 +28,7 @@ from work_log_mini.core.contracts import (
     MeterSettingsService,
 )
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.meter_values import METER_VALUE_KIND_LABELS
 
 _ITEM_ID_ROLE = Qt.ItemDataRole.UserRole
 _PERMISSION_ROLE = Qt.ItemDataRole.UserRole
@@ -198,13 +199,7 @@ class MeterItemEditorDialog(QDialog):
             else None
         )
         self.value_kind_combo.clear()
-        labels = {
-            "period_total": "期間使用量合計",
-            "daily_usage": "当日使用量",
-            "day_readings": "当日の実測値",
-            "period_max": "月初〜対象業務日の最大値",
-            "period_min": "月初〜対象業務日の最小値",
-        }
+        labels = METER_VALUE_KIND_LABELS
         for kind in kinds:
             self.value_kind_combo.addItem(labels[kind], kind)
         if current_kind is not None:

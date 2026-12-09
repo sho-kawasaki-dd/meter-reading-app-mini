@@ -6,10 +6,11 @@ import struct
 from pathlib import Path
 
 import pytest
-from PIL import Image, ImageCms
+from PIL import Image, ImageCms, JpegImagePlugin
 
 from work_log_mini.core.contracts import ProcessedPhoto
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.output_photos import create_output_photo
 from work_log_mini.core.photos import process_photo, rotate_processed_photo
 
 
@@ -158,6 +159,46 @@ def test_source_metadata_is_removed_from_jpeg(tmp_path: Path) -> None:
         assert "icc_profile" not in result.info
         assert "xmp" not in result.info
         assert "comment" not in result.info
+
+
+@pytest.mark.parametrize(("size", "expected"), [((1600, 800), (800, 400)), ((50, 100), (50, 100))])
+def test_output_photo_resizes_and_removes_metadata(
+    size: tuple[int, int], expected: tuple[int, int]
+) -> None:
+    source = io.BytesIO()
+    exif = Image.Exif()
+    exif[274] = 1
+    Image.new("RGB", size, "red").save(
+        source, format="JPEG", exif=exif, comment=b"private", icc_profile=b"private"
+    )
+    result = create_output_photo(source.getvalue())
+    assert result.sha256 == hashlib.sha256(result.image_data).hexdigest()
+    reference = io.BytesIO()
+    Image.new("RGB", expected, "red").save(reference, format="JPEG", quality=75)
+    with (
+        Image.open(io.BytesIO(result.image_data)) as image,
+        Image.open(reference) as expected_image,
+    ):
+        assert image.format == "JPEG"
+        assert image.size == expected
+        assert not image.getexif()
+        assert not {"icc_profile", "comment", "xmp"} & image.info.keys()
+        assert isinstance(image, JpegImagePlugin.JpegImageFile)
+        assert isinstance(expected_image, JpegImagePlugin.JpegImageFile)
+        assert image.quantization == expected_image.quantization
+
+
+@pytest.mark.parametrize("data", [b"broken", b""])
+def test_output_photo_rejects_corrupt_images(data: bytes) -> None:
+    with pytest.raises(WorkLogError, match="写真"):
+        create_output_photo(data)
+
+
+def test_output_photo_rejects_non_jpeg() -> None:
+    source = io.BytesIO()
+    Image.new("RGB", (20, 20)).save(source, format="PNG")
+    with pytest.raises(WorkLogError, match="写真"):
+        create_output_photo(source.getvalue())
 
 
 @pytest.mark.parametrize(
