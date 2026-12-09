@@ -209,10 +209,12 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
     page = runtime.open_screen()
 
     assert isinstance(page, QWidget)
+    assert runtime.output_service is not None
     assert common_connections[0].execute("PRAGMA query_only").fetchone() == (1,)
     assert paths.work_log_db_path.is_file()
     assert runtime.open_screen() is page
     runtime.shutdown()
+    assert runtime.output_service is None
     with pytest.raises(sqlite3.ProgrammingError):
         common_connections[0].execute("SELECT 1")
     with pytest.raises(sqlite3.ProgrammingError):

@@ -117,6 +117,7 @@ analysis = Analysis(
         "work_log_mini.core.journal_document",
         "work_log_mini.core.output_html",
         "work_log_mini.core.output_photos",
+        "work_log_mini.core.output_service",
         "work_log_mini.core.photos",
         *collect_submodules("weasyprint"),
         *collect_submodules("tzdata.zoneinfo"),

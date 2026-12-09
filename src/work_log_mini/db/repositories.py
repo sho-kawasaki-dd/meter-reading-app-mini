@@ -195,7 +195,7 @@ class SQLiteJournalRepository:
                 "JOIN journal_exports AS exports USING (export_id) "
                 "WHERE entries.journal_id = ? "
                 "AND exports.export_type IN ('daily_pdf', 'monthly_pdf') "
-                "ORDER BY exports.exported_at DESC, exports.export_id DESC LIMIT 1",
+                "ORDER BY exports.exported_at DESC, exports.rowid DESC LIMIT 1",
                 (journal_id,),
             ).fetchone()
         except sqlite3.DatabaseError as error:
