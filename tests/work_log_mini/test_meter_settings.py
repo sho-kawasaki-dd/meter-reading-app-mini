@@ -880,6 +880,7 @@ def test_meter_recompare_reports_other_series_and_revoked_permission(
         meter_settings_repository=repository,
     )
     comparison = current.recompare_journal_meter_items(journal.journal_id)[0]
+    assert current.get_revoked_journal_meter_items(journal.journal_id) == (comparison.item,)
     assert comparison.state is JournalMeterComparisonState.SOURCE_MISSING
     assert comparison.detail == "別系統"
     assert comparison.latest_comparison_hash is None
@@ -904,6 +905,16 @@ def test_meter_recompare_reports_other_series_and_revoked_permission(
     current.delete_client_meter_permission(CLIENT_ID, SERIES_ID, DAILY_ID)
     with pytest.raises(WorkLogError, match="変更されています"):
         unavailable.complete_journal_meter_comparison(plan, results)
+    assert unavailable.get_revoked_journal_meter_items(journal.journal_id) == tuple(staged)
+    assert unavailable.recompare_journal_meter_items(journal.journal_id)[0].state is (
+        JournalMeterComparisonState.RETRIEVAL_FAILED
+    )
+    readonly = WorkLogService(
+        _Common(active=False), repository, meter_settings_repository=repository
+    )
+    changes = connection.total_changes
+    assert readonly.get_revoked_journal_meter_items(journal.journal_id) == tuple(staged)
+    assert connection.total_changes == changes
     latest_value = Decimal("2")
 
     class RevokedPermissionReader(Reader):
@@ -1020,6 +1031,10 @@ def test_meter_recompare_keeps_formula_with_disabled_definition_but_marks_no_act
     )
     staged = service.merge_meter_import(journal.journal_id, [], [initial])
     service.save_journal(journal.journal_id, [], "staff", staged)
+    assert service.get_revoked_journal_meter_items(journal.journal_id) == ()
+    service.delete_client_meter_permission(CLIENT_ID, SERIES_ID, RAW_ID)
+    assert service.get_revoked_journal_meter_items(journal.journal_id) == tuple(staged)
+    service.save_client_meter_settings(CLIENT_ID, SERIES_ID, [DAILY_ID, WEEKLY_ID, RAW_ID], [item])
 
     class FormulaReader(_Reader):
         active = True

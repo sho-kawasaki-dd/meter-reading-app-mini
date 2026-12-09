@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -116,6 +116,15 @@ def _ignore_staff_selection(_staff_id: str | None) -> None:
 
 def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
     return isinstance(value, dict)
+
+
+def _has_meter_submission_permission(
+    item: JournalMeterItemRecord, permissions: Set[tuple[str, str]]
+) -> bool:
+    return bool(item.sources) and all(
+        (item.source_series_id, source.measurement_definition_id) in permissions
+        for source in item.sources
+    )
 
 
 class JournalRepository(WeatherJournalRepository, Protocol):
@@ -848,6 +857,16 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 for item in items
             ),
             self._business_timezone(),
+        )
+
+    def get_revoked_journal_meter_items(
+        self, journal_id: str
+    ) -> tuple[JournalMeterItemRecord, ...]:
+        plan = self.prepare_journal_meter_comparison(journal_id)
+        return tuple(
+            item
+            for item in plan.items
+            if not _has_meter_submission_permission(item, plan.permissions)
         )
 
     def fetch_journal_meter_comparison(
@@ -2262,10 +2281,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 setting.value_kind,
             ) != (item.source_series_id, item.target_type, item.target_id, item.value_kind):
                 raise WorkLogError("検針項目の設定が変更されています。再取込してください。")
-            if not item.sources or any(
-                (item.source_series_id, source.measurement_definition_id) not in permissions
-                for source in item.sources
-            ):
+            if not _has_meter_submission_permission(item, permissions):
                 raise WorkLogError("検針の提出許可が変更されています。再取込してください。")
             source_keys = {
                 (source.measurement_definition_id, source.formula_effective_from_date)

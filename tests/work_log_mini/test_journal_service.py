@@ -561,6 +561,15 @@ def test_weather_recomparison_reviews_and_update_preserve_history(tmp_path: Path
         )
         assert snapshot.comparison_hash is not None
 
+        now = datetime(2026, 4, 1, 1, tzinfo=UTC)
+        deferred = service.prepare_journal_weather_comparison(journal.journal_id)
+        assert deferred.comparison_deferred
+        assert service.fetch_journal_weather_comparisons((deferred,)) == (None,)
+        now = datetime(2026, 4, 2, 1, tzinfo=UTC)
+        assert service.fetch_journal_weather_comparisons((deferred,)) == (None,)
+        with pytest.raises(WorkLogError, match="比較結果が要求と一致"):
+            service.complete_journal_weather_comparison(deferred, ())
+
         jma_name[0] = "京都の新しい地点名"
         same_plan = service.prepare_journal_weather_comparison(journal.journal_id)
         same = next(

@@ -53,6 +53,10 @@ class _WeatherPageCacheEntry:
     reason_code: str | None
 
 
+type _WeatherPageKey = tuple[str, str, str, int, int]
+type _WeatherPageResult = tuple[JmaDailyPage | None, str | None, str | None]
+
+
 class WeatherJournalRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
@@ -255,6 +259,7 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
                 (),
                 False,
                 True,
+                comparison_deferred=True,
             )
 
         grouped: dict[
@@ -315,6 +320,37 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
         cancel_event: Event | None = None,
         force_refresh: bool = True,
     ) -> tuple[JournalWeatherFetchResult, ...]:
+        return self._fetch_journal_weather(plan, cancel_event, force_refresh, None)
+
+    def fetch_journal_weather_comparisons(
+        self,
+        plans: Sequence[JournalWeatherFetchPlan],
+        *,
+        cancel_event: Event | None = None,
+    ) -> tuple[tuple[JournalWeatherFetchResult, ...] | None, ...]:
+        cache: dict[_WeatherPageKey, _WeatherPageResult] = {}
+        results: list[tuple[JournalWeatherFetchResult, ...] | None] = []
+        for plan in plans:
+            if not plan.compare_existing:
+                raise WorkLogError("天気の比較計画が不正です。")
+            if cancel_event is not None and cancel_event.is_set():
+                raise WorkLogError("天気の取得を取り消しました。")
+            if plan.comparison_deferred or self._clock() < plan.available_at:
+                results.append(None)
+                continue
+            if not plan.targets:
+                results.append(())
+                continue
+            results.append(self._fetch_journal_weather(plan, cancel_event, False, cache))
+        return tuple(results)
+
+    def _fetch_journal_weather(
+        self,
+        plan: JournalWeatherFetchPlan,
+        cancel_event: Event | None,
+        force_refresh: bool,
+        confirmation_cache: dict[_WeatherPageKey, _WeatherPageResult] | None,
+    ) -> tuple[JournalWeatherFetchResult, ...]:
         if self._weather_fetcher is None:
             raise WorkLogError("気象庁の日別値取得機能が設定されていません。")
         if self._clock() < plan.available_at:
@@ -329,12 +365,25 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
                 raise WorkLogError("天気の取得を取り消しました。")
             attempted_at = self._clock().astimezone(UTC).strftime(_UTC_FORMAT)
             try:
-                page, cached_error, cached_reason = self._fetch_weather_page(
-                    target,
-                    plan,
-                    cancel_event=cancel_event,
-                    force_refresh=force_refresh,
+                reference = target.station.reference
+                key = (
+                    reference.station_kind.value,
+                    reference.prec_no,
+                    reference.block_no,
+                    plan.business_date.year,
+                    plan.business_date.month,
                 )
+                cached = None if confirmation_cache is None else confirmation_cache.get(key)
+                if cached is None:
+                    cached = self._fetch_weather_page(
+                        target,
+                        plan,
+                        cancel_event=cancel_event,
+                        force_refresh=force_refresh,
+                    )
+                    if confirmation_cache is not None:
+                        confirmation_cache[key] = cached
+                page, cached_error, cached_reason = cached
                 if page is None:
                     if cached_error is None or cached_reason is None:
                         raise WorkLogError("天気の取得結果がありません。")
@@ -460,7 +509,11 @@ class WeatherJournalServiceMixin[RepositoryT: WeatherJournalRepository](ABC):
             raise WorkLogError("天気の取得可能時刻が変更されました。")
         if self._clock() < self.weather_available_at(journal.business_date):
             raise WorkLogError("天気の取得可能時刻前です。")
-        if not plan.compare_existing or tuple(result.target for result in results) != plan.targets:
+        if (
+            not plan.compare_existing
+            or plan.comparison_deferred
+            or tuple(result.target for result in results) != plan.targets
+        ):
             raise WorkLogError("天気の比較結果が要求と一致しません。")
 
         current = {
