@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -126,12 +127,18 @@ class OutputDialog(QDialog):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.details = QListWidget(self)
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setAccessibleName("出力処理の進捗")
+        self.progress_bar.hide()
         self.output_button = QPushButton("出力", self)
         self.output_button.setEnabled(False)
         self.cancel_button = QPushButton("取消", self)
         layout = QVBoxLayout(self)
         layout.addWidget(self.status)
         layout.addWidget(self.details, 1)
+        layout.addWidget(self.progress_bar)
         layout.addWidget(self.output_button)
         layout.addWidget(self.cancel_button)
         self.output_button.clicked.connect(self._start_render)
@@ -173,6 +180,7 @@ class OutputDialog(QDialog):
         )
         self._worker = worker
         worker.signals.finished.connect(self._finished)
+        self.progress_bar.show()
         QThreadPool.globalInstance().start(worker)
 
     @Slot(int, object, object)
@@ -181,6 +189,7 @@ class OutputDialog(QDialog):
             return
         self._cancel = None
         self._worker = None
+        self.progress_bar.hide()
         if error is not None:
             if isinstance(error, WorkLogError):
                 self._show_error(error)
@@ -251,12 +260,14 @@ class OutputDialog(QDialog):
         self._start_worker(confirmation=confirmation, exported_at=exported_at)
 
     def _show_error(self, error: WorkLogError) -> None:
+        self.progress_bar.hide()
         self.output_button.setEnabled(False)
         self.status.setText(error.message)
         QMessageBox.warning(self, "出力できません", error.message)
 
     def _show_unexpected(self, error: object) -> None:
         logger.error("出力処理で予期しないエラーが発生しました (%s)", type(error).__name__)
+        self.progress_bar.hide()
         self.output_button.setEnabled(False)
         self.status.setText("出力処理に失敗しました。")
         QMessageBox.critical(self, "出力できません", "出力処理に失敗しました。")
@@ -269,6 +280,7 @@ class OutputDialog(QDialog):
         self._cancel = None
         self._confirmation = None
         self._destination = None
+        self.progress_bar.hide()
 
     def reject(self) -> None:
         self._cancel_work()

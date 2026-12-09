@@ -15,7 +15,7 @@ from threading import Event
 import pytest
 from PIL import Image
 from pypdf import PdfReader
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QPlainTextEdit
 
 from meter_reading_mini.public_api.contracts import (
@@ -157,6 +157,7 @@ def test_output_dialog_writes_confirmed_output_and_remembers_directory(
     qtbot.addWidget(dialog)
     dialog.show()
     qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    assert not dialog.progress_bar.isVisible()
     selected = tmp_path / "out.html"
     defaults = []
     monkeypatch.setattr(
@@ -176,6 +177,22 @@ def test_output_dialog_writes_confirmed_output_and_remembers_directory(
         "2026-04-05 01:02:03",
     )
     assert output.latest_pdf(journal.journal_id) == (None, False)
+
+    next_dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, directory
+    )
+    qtbot.addWidget(next_dialog)
+    next_dialog.show()
+    qtbot.waitUntil(next_dialog.output_button.isEnabled, timeout=10000)
+    next_defaults = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (next_defaults.append(default) or "", ""),
+    )
+    next_dialog.output_button.click()
+    assert next_defaults[0].startswith(str(tmp_path))
+    next_dialog.reject()
 
 
 def test_output_confirmation_shows_warnings_missing_and_revoked(environment, qtbot, monkeypatch):
@@ -225,8 +242,10 @@ def test_output_cancel_discards_worker_result(environment, qtbot, monkeypatch):
     qtbot.addWidget(dialog)
     dialog.show()
     qtbot.waitUntil(entered.is_set, timeout=10000)
+    assert dialog.progress_bar.isVisible()
     generation = dialog._generation
     dialog.reject()
+    assert not dialog.progress_bar.isVisible()
     release.set()
     qtbot.waitUntil(finished.is_set, timeout=10000)
     dialog._finished(generation, object(), None)
@@ -234,10 +253,46 @@ def test_output_cancel_discards_worker_result(environment, qtbot, monkeypatch):
     assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
 
 
+def test_stale_worker_response_does_not_clear_active_progress(environment, qtbot, monkeypatch):
+    _, _, _, service, output = environment
+    journal = _create(service, 1)
+    entered, release, finished = Event(), Event(), Event()
+    original = output.fetch
+
+    def fetch(plan, *, cancel_event):
+        entered.set()
+        try:
+            assert release.wait(10)
+            return original(plan, cancel_event=cancel_event)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(output, "fetch", fetch)
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(entered.is_set, timeout=10000)
+    generation = dialog._generation
+
+    dialog._finished(generation - 1, object(), None)
+
+    assert dialog.progress_bar.isVisible()
+    assert dialog._cancel is not None
+    release.set()
+    qtbot.waitUntil(finished.is_set, timeout=10000)
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    assert not dialog.progress_bar.isVisible()
+    dialog.reject()
+
+
 def test_output_filename_sanitizes_client_name(environment):
     _, _, _, service, output = environment
     _create(service, 1)
     plan = output.prepare(CLIENT_ID, date(2026, 4, 1), "daily_pdf", STAFF_ID)
+    monthly_plan = output.prepare(CLIENT_ID, date(2026, 4, 1), "monthly_pdf", STAFF_ID)
+    assert _file_name(monthly_plan) == "建物_業務日誌_2026-04.pdf"
     plan = replace(plan, snapshots=(replace(plan.snapshots[0], client_name='A<>:"/\\|?*\n'),))
     assert _file_name(plan) == "A___________業務日誌_2026-04-01_v1.pdf"
     plan = replace(plan, snapshots=(replace(plan.snapshots[0], client_name="CON.txt"),))
@@ -305,6 +360,7 @@ def test_cancel_during_render_does_not_save(environment, tmp_path, qtbot, monkey
     qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
     dialog.output_button.click()
     qtbot.waitUntil(entered.is_set, timeout=10000)
+    assert dialog.progress_bar.isVisible()
     generation = dialog._generation
     dialog.reject()
     release.set()
@@ -418,6 +474,7 @@ def test_editor_and_list_show_output_status(environment, qtbot, tmp_path):
     )
     qtbot.addWidget(dialog)
     assert dialog.html_output_button.isEnabled()
+    assert dialog.pdf_output_button.isEnabled()
     assert "最後の PDF" in dialog.header_label.text()
     assert any(
         "値・備考はどちらも" in label.text()
@@ -430,6 +487,30 @@ def test_editor_and_list_show_output_status(environment, qtbot, tmp_path):
     page._apply_journal_search()
     assert "より新しい" in page.journal_list.item(0).text()
     assert page.journal_list.item(0).data(Qt.ItemDataRole.UserRole + 4) is not None
+
+
+def test_monthly_output_uses_selected_month(environment, qtbot, monkeypatch):
+    _, _, _, service, output = environment
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.set_output_service(output)
+    page.staff_combo.setCurrentIndex(page.staff_combo.findData(STAFF_ID))
+    page.month_edit.setDate(QDate(2026, 3, 17))
+    captured = {}
+
+    class FakeOutputDialog:
+        def __init__(self, *args):
+            captured["args"] = args
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr("work_log_mini.ui.work_log_page.OutputDialog", FakeOutputDialog)
+    page.monthly_output_button.click()
+
+    args = captured["args"]
+    assert args[:5] == (output, CLIENT_ID, date(2026, 3, 1), "monthly_pdf", STAFF_ID)
+    assert args[5] is page._output_directory
 
 
 def test_real_pdf_renderer_produces_recorded_file(environment, tmp_path: Path) -> None:
