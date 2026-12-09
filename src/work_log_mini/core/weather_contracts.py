@@ -119,6 +119,7 @@ class JournalWeatherFetchPlan:
     allow_replacement: bool
     compare_existing: bool = False
     include_manual_references: bool = False
+    comparison_deferred: bool = False
 
 
 @dataclass(frozen=True, slots=True)

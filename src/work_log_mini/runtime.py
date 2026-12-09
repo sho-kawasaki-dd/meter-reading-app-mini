@@ -33,6 +33,7 @@ from work_log_mini.core.contracts import (
     MeterCatalogReader,
     StaffRecord,
 )
+from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.core.weather_contracts import WeatherPageFetcher
 from work_log_mini.db.connection import connect_readonly
@@ -54,6 +55,7 @@ from work_log_mini.db.migrations import (
 )
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.pdf_render.diagnostic import handle_pdf_diagnostic
+from work_log_mini.pdf_render.weasy_renderer import WeasyPrintPdfRenderer
 from work_log_mini.ui.work_log_page import WorkLogPage
 from work_log_mini.weather_fetch.jma_client import JmaDailyClient
 
@@ -194,6 +196,7 @@ class WorkLogRuntime(ApplicationRuntime):
         self.open_backup_restore = open_backup_restore
         self._resources: ExitStack | None = None
         self._page: QWidget | None = None
+        self.output_service: JournalOutputService | None = None
         self._closed = False
 
     def open_screen(self) -> QWidget:
@@ -256,6 +259,9 @@ class WorkLogRuntime(ApplicationRuntime):
             )
             page = self.dependencies.page_factory(service)
             resources.callback(page.close)
+            self.output_service = JournalOutputService(
+                service, journal_repository, WeasyPrintPdfRenderer()
+            )
             self._page = page
             self._resources = resources
             return page
@@ -279,6 +285,7 @@ class WorkLogRuntime(ApplicationRuntime):
         self._closed = True
         resources = self._resources
         self._resources = None
+        self.output_service = None
         if resources is not None:
             resources.close()
 

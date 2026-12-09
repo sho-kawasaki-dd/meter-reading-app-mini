@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from itertools import count
 from pathlib import Path
 from threading import Event
 
@@ -12,6 +14,7 @@ from work_log_mini.core.errors import WeatherFetchError, WorkLogError
 from work_log_mini.core.jma_daily_parser import JmaDailyPage, JmaDailyPageError, WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.weather_contracts import JournalWeatherFetchPlan, JournalWeatherFetchTarget
 from work_log_mini.db.connection import connect
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
@@ -119,6 +122,40 @@ def _register(service: WorkLogService, url: str = STATION_URL):
         "京都",
         confirmation.all_blank_fields,
     )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_comparison_batch_reuses_station_page_even_after_cache_ttl(
+    weather_environment, fail: bool
+) -> None:
+    connection, _repository, fetcher, service = weather_environment
+    station = _register(service)
+    fetcher.calls.clear()
+    fetcher.fail = fail
+    ticks = count(step=1000)
+    service._weather_monotonic_clock = lambda: float(next(ticks))
+    target = JournalWeatherFetchTarget(station, (WeatherField.TEMPERATURE_MAX,), ())
+    first = JournalWeatherFetchPlan(
+        "first", date(2026, 4, 1), datetime(2026, 4, 2, tzinfo=UTC), 0, (target,), False, True
+    )
+    second = replace(first, journal_id="second", business_date=date(2026, 4, 2))
+    pending = replace(first, available_at=datetime(2026, 4, 16, tzinfo=UTC))
+    deferred = replace(first, targets=(), comparison_deferred=True)
+    changes = connection.total_changes
+
+    results = service.fetch_journal_weather_comparisons((first, second, pending, deferred))
+
+    assert len(fetcher.calls) == 1
+    assert results[0] is not None and results[1] is not None
+    assert (results[0][0].error is not None) is fail
+    assert results[1][0].page == results[0][0].page
+    assert results[1][0].error == results[0][0].error
+    assert results[2] is None
+    assert results[3] is None
+    assert connection.total_changes == changes
+
+    service.fetch_journal_weather_comparisons((first,))
+    assert len(fetcher.calls) == 2
 
 
 def test_preview_uses_previous_business_month_and_does_not_register(weather_environment) -> None:

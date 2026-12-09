@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -55,6 +55,7 @@ from work_log_mini.core.contracts import (
     JournalFieldInput,
     JournalFieldRecord,
     JournalListRecord,
+    JournalMeterComparisonPlan,
     JournalMeterComparisonState,
     JournalMeterItemComparison,
     JournalMeterItemRecord,
@@ -115,6 +116,15 @@ def _ignore_staff_selection(_staff_id: str | None) -> None:
 
 def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
     return isinstance(value, dict)
+
+
+def _has_meter_submission_permission(
+    item: JournalMeterItemRecord, permissions: Set[tuple[str, str]]
+) -> bool:
+    return bool(item.sources) and all(
+        (item.source_series_id, source.measurement_definition_id) in permissions
+        for source in item.sources
+    )
 
 
 class JournalRepository(WeatherJournalRepository, Protocol):
@@ -820,28 +830,59 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
     def recompare_journal_meter_items(
         self, journal_id: str
     ) -> tuple[JournalMeterItemComparison, ...]:
+        plan = self.prepare_journal_meter_comparison(journal_id)
+        return self.complete_journal_meter_comparison(
+            plan, self.fetch_journal_meter_comparison(plan)
+        )
+
+    def prepare_journal_meter_comparison(self, journal_id: str) -> JournalMeterComparisonPlan:
         journal = self._journals.get_journal_by_id(journal_id)
         if journal is None:
             raise WorkLogError("日誌が見つかりません。")
         self._require_existing_client(journal.client_id)
-        items = self._journals.list_journal_meter_items(journal_id)
+        items = tuple(self._journals.list_journal_meter_items(journal_id))
+        permissions: frozenset[tuple[str, str]] = frozenset()
+        if items:
+            repository = self._require_meter_settings_repository()
+            permissions = frozenset(
+                (permission.source_series_id, permission.measurement_definition_id)
+                for permission in repository.list_client_meter_permissions(journal.client_id)
+            )
+        return JournalMeterComparisonPlan(
+            journal,
+            items,
+            permissions,
+            tuple(
+                self._journals.get_latest_journal_meter_item_review(item.journal_meter_item_id)
+                for item in items
+            ),
+            self._business_timezone(),
+        )
+
+    def get_revoked_journal_meter_items(
+        self, journal_id: str
+    ) -> tuple[JournalMeterItemRecord, ...]:
+        plan = self.prepare_journal_meter_comparison(journal_id)
+        return tuple(
+            item
+            for item in plan.items
+            if not _has_meter_submission_permission(item, plan.permissions)
+        )
+
+    def fetch_journal_meter_comparison(
+        self, plan: JournalMeterComparisonPlan
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        items = plan.items
         if not items:
             return ()
-
-        repository = self._require_meter_settings_repository()
-        permissions = {
-            (permission.source_series_id, permission.measurement_definition_id)
-            for permission in repository.list_client_meter_permissions(journal.client_id)
-        }
         if self._meter_reader_factory is None:
             return tuple(
                 self._failed_meter_comparison(item, "検針読取 API が未設定です。") for item in items
             )
 
-        timezone = self._business_timezone()
         preliminary: dict[str, JournalMeterItemComparison] = {}
         try:
-            reader = self._meter_reader_factory(timezone)
+            reader = self._meter_reader_factory(plan.timezone)
             description = reader.describe()
             catalog = reader.list_catalog()
             definitions = {
@@ -865,7 +906,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             response = (
                 reader.read_values(
                     MeterPublicReadRequest(
-                        journal.business_date,
+                        plan.journal.business_date,
                         tuple(
                             MeterPublicReadItem(
                                 MeterPublicTargetType(item.target_type),
@@ -929,7 +970,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     description,
                     definitions.get(item.target_id),
                     formulas.get(item.target_id),
-                    permissions,
+                    plan.permissions,
                 )
 
         for item in items:
@@ -937,9 +978,20 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 item.journal_meter_item_id,
                 self._failed_meter_comparison(item, "最新値を取得できませんでした。"),
             )
+        return tuple(latest_by_id[item.journal_meter_item_id] for item in items)
+
+    def complete_journal_meter_comparison(
+        self,
+        plan: JournalMeterComparisonPlan,
+        comparisons: tuple[JournalMeterItemComparison, ...],
+    ) -> tuple[JournalMeterItemComparison, ...]:
+        if self.prepare_journal_meter_comparison(plan.journal.journal_id) != plan:
+            raise WorkLogError("検針データまたは確認内容が変更されています。再確認してください。")
+        if tuple(comparison.item for comparison in comparisons) != plan.items:
+            raise WorkLogError("検針の比較結果が要求と一致しません。")
         return tuple(
-            self._apply_latest_meter_review(latest_by_id[item.journal_meter_item_id])
-            for item in items
+            self._apply_latest_meter_review(comparison, review)
+            for comparison, review in zip(comparisons, plan.reviews, strict=True)
         )
 
     @staticmethod
@@ -981,7 +1033,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         description: MeterPublicApiDescription,
         definition: MeterPublicDefinition | None,
         formula: MeterPublicFormula | None,
-        permissions: set[tuple[str, str]],
+        permissions: frozenset[tuple[str, str]],
     ) -> JournalMeterItemComparison:
         if item.target_type == "definition" and definition is None:
             return self._missing_meter_comparison(item)
@@ -1071,14 +1123,12 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             can_update,
         )
 
+    @staticmethod
     def _apply_latest_meter_review(
-        self, comparison: JournalMeterItemComparison
+        comparison: JournalMeterItemComparison, review: JournalMeterItemReviewRecord | None
     ) -> JournalMeterItemComparison:
         if comparison.state is JournalMeterComparisonState.RETRIEVAL_FAILED:
             return comparison
-        review = self._journals.get_latest_journal_meter_item_review(
-            comparison.item.journal_meter_item_id
-        )
         confirmed = (
             review is not None
             and review.selection == "kept"
@@ -2231,10 +2281,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 setting.value_kind,
             ) != (item.source_series_id, item.target_type, item.target_id, item.value_kind):
                 raise WorkLogError("検針項目の設定が変更されています。再取込してください。")
-            if not item.sources or any(
-                (item.source_series_id, source.measurement_definition_id) not in permissions
-                for source in item.sources
-            ):
+            if not _has_meter_submission_permission(item, permissions):
                 raise WorkLogError("検針の提出許可が変更されています。再取込してください。")
             source_keys = {
                 (source.measurement_definition_id, source.formula_effective_from_date)

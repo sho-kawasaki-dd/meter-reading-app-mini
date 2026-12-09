@@ -6,6 +6,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from threading import Event
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
@@ -225,6 +226,15 @@ class JournalMeterItemReviewRecord:
     staff_id: str
     staff_name: str
     reviewed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalMeterComparisonPlan:
+    journal: JournalRecord
+    items: tuple[JournalMeterItemRecord, ...]
+    permissions: frozenset[tuple[str, str]]
+    reviews: tuple[JournalMeterItemReviewRecord | None, ...]
+    timezone: ZoneInfo
 
 
 @dataclass(frozen=True, slots=True)
