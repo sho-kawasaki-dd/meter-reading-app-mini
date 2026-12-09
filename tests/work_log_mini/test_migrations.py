@@ -179,7 +179,7 @@ def _create_v2_database(path: Path) -> None:
 
 
 def test_v1_migration_preserves_journals_and_reaches_the_fresh_latest_schema(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     legacy = tmp_path / "legacy.db"
     fresh = tmp_path / "fresh.db"
@@ -195,8 +195,17 @@ def test_v1_migration_preserves_journals_and_reaches_the_fresh_latest_schema(
             "SELECT * FROM journal_revisions WHERE journal_id = 'journal-v1'"
         ).fetchone()
 
+    validated_versions: list[int] = []
+    original_validator = migrations.validate_schema_version
+
+    def record_validation(connection: sqlite3.Connection, version: int) -> None:
+        validated_versions.append(version)
+        original_validator(connection, version)
+
+    monkeypatch.setattr(migrations, "validate_schema_version", record_validation)
     migrate_database(legacy)
     validate_database(legacy)
+    assert set(range(1, SCHEMA_VERSION + 1)) <= set(validated_versions)
 
     with closing(connect(legacy)) as migrated, closing(connect(fresh)) as created:
         validate_schema(migrated)
@@ -446,6 +455,109 @@ def _create_v4_database(path: Path) -> None:
             ("journal-v2", "humidity_minimum"),
         )
         connection.execute("COMMIT")
+
+
+def _create_v5_database(path: Path) -> None:
+    schema = files("work_log_mini.db").joinpath("schema_v5.sql").read_text(encoding="utf-8")
+    content_hash = calculate_content_hash(
+        {"business_date": "2026-04-01", "fields": [], "incidents": []}
+    )
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for statement in migrations._statements(schema):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v5",
+                "client",
+                "2026-04-01",
+                1,
+                content_hash,
+                1,
+                "2026-04-01 00:00:00",
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "journal-v5",
+                1,
+                "2026-04-01 00:00:00",
+                "staff",
+                "担当",
+                content_hash,
+                1,
+                "journal_saved",
+            ),
+        )
+
+
+def test_v5_migration_preserves_journal_versions_and_adds_export_history(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy-v5.db"
+    _create_v5_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 5)
+        original_journal = connection.execute("SELECT * FROM journals").fetchone()
+        original_revision = connection.execute("SELECT * FROM journal_revisions").fetchone()
+
+    migrate_database(path)
+    validate_database(path)
+
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (6,)
+        assert connection.execute("SELECT * FROM journals").fetchone() == original_journal
+        assert connection.execute("SELECT * FROM journal_revisions").fetchone() == (
+            original_revision
+        )
+        assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM journal_export_entries").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM journal_export_photos").fetchone() == (0,)
+
+
+def test_v5_migration_rolls_back_schema_and_version_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "legacy-v5.db"
+    _create_v5_database(path)
+    original_migration = migrations._migrate_v5_to_v6
+
+    def fail_after_migration(connection: sqlite3.Connection) -> None:
+        original_migration(connection)
+        raise RuntimeError("v6 移行後検査失敗")
+
+    monkeypatch.setattr(migrations, "_migrate_v5_to_v6", fail_after_migration)
+    with pytest.raises(RuntimeError, match="v6 移行後検査失敗"):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 5)
+        assert connection.execute("PRAGMA user_version").fetchone() == (5,)
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'journal_exports'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_v5_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate-v5.db"
+    _create_v5_database(candidate)
+    backup_database = work_log_backup_databases(tmp_path)["work-log"]
+
+    backup_database.migrate_candidate(candidate)
+    backup_database.validate_candidate(candidate)
+
+    with closing(connect(candidate)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert migrations._schema_objects(connection) == SCHEMA_SPECS[SCHEMA_VERSION]
 
 
 def test_v3_migration_adds_hidden_item_tables_and_keeps_existing_journals_visible(

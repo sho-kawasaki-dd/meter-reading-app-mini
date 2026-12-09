@@ -8,8 +8,8 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 5
-SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4})
+SCHEMA_VERSION = 6
+SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4, 5})
 
 
 class WorkLogSchemaError(ValueError):
@@ -38,6 +38,8 @@ def _schema_sql(version: int = SCHEMA_VERSION) -> str:
         filename = "schema_v3.sql"
     elif version == 4:
         filename = "schema_v4.sql"
+    elif version == 5:
+        filename = "schema_v5.sql"
     elif version == SCHEMA_VERSION:
         filename = "schema.sql"
     else:
@@ -65,7 +67,7 @@ def _expected_schema(version: int) -> list[tuple[str, str, str, str]]:
         connection.close()
 
 
-SCHEMA_SPECS = {version: _expected_schema(version) for version in (1, 2, 3, 4, SCHEMA_VERSION)}
+SCHEMA_SPECS = {version: _expected_schema(version) for version in range(1, SCHEMA_VERSION + 1)}
 SCHEMA_SPEC = SCHEMA_SPECS[SCHEMA_VERSION]
 
 
@@ -234,6 +236,10 @@ def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
         connection.execute(f"DROP TABLE {temporary_name}")
 
 
+def _migrate_v5_to_v6(connection: sqlite3.Connection) -> None:
+    _create_missing_objects(connection, 6)
+
+
 def migrate_database(path: Path) -> None:
     from work_log_mini.db.connection import connect
 
@@ -270,6 +276,11 @@ def migrate_database(path: Path) -> None:
                 version = 4
             if version == 4:
                 _migrate_v4_to_v5(connection)
+                connection.execute("PRAGMA user_version = 5")
+                validate_schema_version(connection, 5)
+                version = 5
+            if version == 5:
+                _migrate_v5_to_v6(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             validate_schema(connection)
             connection.execute("COMMIT")

@@ -79,6 +79,10 @@ def _populate_distribution(directory: Path) -> None:
     (directory / work_log_schema_v4).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v4.sql").read_bytes()
     )
+    work_log_schema_v5 = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V5
+    (directory / work_log_schema_v5).write_bytes(
+        (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v5.sql").read_bytes()
+    )
 
 
 @pytest.mark.parametrize(
@@ -245,7 +249,7 @@ def test_distribution_rejects_missing_or_changed_assets(tmp_path: Path, name: st
         build_windows._validate_distribution(tmp_path)
 
 
-def test_frozen_v4_schema_is_included_in_pyinstaller_spec() -> None:
+def test_frozen_work_log_v5_schema_is_included_in_pyinstaller_spec() -> None:
     spec_source = build_windows.SPEC.read_text(encoding="utf-8")
     assert '"schema_v4.sql"' in spec_source
     assert '"schema_v5.sql"' in spec_source
@@ -258,6 +262,7 @@ def test_frozen_v4_schema_is_included_in_pyinstaller_spec() -> None:
     assert 'common_package / "db" / "schema_v1.sql"' in spec_source
     assert 'work_log_package / "db" / "schema.sql"' in spec_source
     assert 'work_log_package / "db" / "schema_v1.sql"' in spec_source
+    assert 'work_log_package / "db" / "schema_v5.sql"' in spec_source
 
 
 @pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
@@ -273,7 +278,15 @@ def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, n
 
 
 @pytest.mark.parametrize(
-    "name", ["schema.sql", "schema_v1.sql", "schema_v2.sql", "schema_v3.sql", "schema_v4.sql"]
+    "name",
+    [
+        "schema.sql",
+        "schema_v1.sql",
+        "schema_v2.sql",
+        "schema_v3.sql",
+        "schema_v4.sql",
+        "schema_v5.sql",
+    ],
 )
 def test_distribution_rejects_missing_or_changed_work_log_schema(tmp_path: Path, name: str) -> None:
     _populate_distribution(tmp_path)

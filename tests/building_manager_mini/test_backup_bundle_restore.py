@@ -150,6 +150,23 @@ def _create_work_log_v2(path: Path) -> None:
         connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
 
 
+def _create_work_log_v5(path: Path) -> None:
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for statement in work_log_migrations._statements(work_log_migrations._schema_sql(5)):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+
+
+def _create_work_log_version(path: Path, version: int) -> None:
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        for statement in work_log_migrations._statements(work_log_migrations._schema_sql(version)):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        if version >= 3:
+            connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+
+
 def _archive_identity(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -1117,6 +1134,104 @@ def test_v2_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")
         assert connection.execute("SELECT COUNT(*) FROM journal_weather_items").fetchone() == (0,)
+
+
+def test_v5_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -> None:
+    paths, databases = _environment(tmp_path)
+    _create_work_log_v5(paths.work_log_db_path)
+    databases.update(work_log_backup_databases(paths.data_dir))
+    source = tmp_path / "phase-five-v5.zip"
+    _create_bundle(source, databases)
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+    recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
+
+    with _prepare(source, databases, paths.data_dir, dependencies=dependencies) as prepared:
+        preview = next(
+            item for item in prepared.preview.databases if item.database_id == "work-log"
+        )
+        assert preview.source_schema_version == 5
+        assert preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id="a" * 32,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    with closing(connect_work_log(paths.work_log_db_path)) as restored:
+        assert restored.execute("PRAGMA user_version").fetchone() == (WORK_LOG_SCHEMA_VERSION,)
+        assert restored.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("version", range(1, WORK_LOG_SCHEMA_VERSION))
+def test_legacy_work_log_zip_versions_prepare_as_latest_schema(
+    tmp_path: Path, version: int
+) -> None:
+    paths, databases = _environment(tmp_path)
+    _create_work_log_version(paths.work_log_db_path, version)
+    databases.update(work_log_backup_databases(paths.data_dir))
+    source = tmp_path / f"legacy-work-log-v{version}.zip"
+    _create_bundle(source, databases)
+    dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
+
+    with _prepare(source, databases, paths.data_dir, dependencies=dependencies) as prepared:
+        preview = next(
+            item for item in prepared.preview.databases if item.database_id == "work-log"
+        )
+        assert preview.source_schema_version == version
+        assert preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
+
+
+def test_v5_startup_upgrade_uses_registered_application_migration(tmp_path: Path) -> None:
+    paths, _ = _environment(tmp_path)
+    _create_work_log_v5(paths.work_log_db_path)
+    registration = register_work_log_application()
+    migrations = registration.database_migrations
+    recovery_databases = register_recovery_databases(
+        paths,
+        registration.recovery_databases(paths.data_dir),
+        migrations,
+    )
+    backup_databases = register_backup_databases(
+        paths,
+        registration.backup_databases(paths.data_dir),
+    )
+
+    def validate_set() -> None:
+        validate_registered_database_state(
+            paths, (registration,), recovery_databases, backup_databases, migrations
+        )
+
+    migration = migrations["work-log"]
+    assert 5 in migration.supported_legacy_versions
+    assert migrate_registered_application_database(
+        paths,
+        "work-log",
+        migration,
+        recovery_databases,
+        backup_databases,
+        app_version="0.3.0",
+        validate_set=validate_set,
+        validate_rollback_set=lambda: validate_application_migration_rollback(
+            paths, recovery_databases, backup_databases, migrations
+        ),
+    )
+    assert migration.read_schema_version(paths.work_log_db_path) == WORK_LOG_SCHEMA_VERSION
+    automatic_bundles = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_bundles) == 1
+    archive = inspect_bundle_archive(automatic_bundles[0]).database("work-log")
+    assert archive is not None
+    assert archive.schema_version == 5
 
 
 @pytest.mark.parametrize("include_meter", [False, True])

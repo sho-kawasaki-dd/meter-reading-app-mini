@@ -414,4 +414,93 @@ CREATE TABLE journal_meter_item_reviews (
 
 CREATE INDEX incidents_client_period ON incidents(client_id, starts_at, ends_at);
 CREATE INDEX handover_notes_visible ON handover_notes(state, due_date, created_at);
-PRAGMA user_version = 5;
+
+CREATE TABLE journal_exports (
+    export_id TEXT PRIMARY KEY CHECK (
+        length(export_id) = 36
+        AND substr(export_id, 9, 1) = '-'
+        AND substr(export_id, 14, 1) = '-'
+        AND substr(export_id, 19, 1) = '-'
+        AND substr(export_id, 24, 1) = '-'
+        AND length(replace(export_id, '-', '')) = 32
+        AND replace(export_id, '-', '') NOT GLOB '*[^0-9a-f]*'
+    ),
+    client_id TEXT NOT NULL,
+    export_type TEXT NOT NULL CHECK (
+        export_type IN ('daily_html', 'daily_pdf', 'monthly_pdf')
+    ),
+    period_start_date TEXT NOT NULL CHECK (
+        length(period_start_date) = 10
+        AND period_start_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    ),
+    period_end_date TEXT NOT NULL CHECK (
+        length(period_end_date) = 10
+        AND period_end_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        AND period_start_date <= period_end_date
+    ),
+    exported_at TEXT NOT NULL,
+    exported_by_staff_id TEXT NOT NULL,
+    exported_by_name TEXT NOT NULL CHECK (length(trim(exported_by_name)) > 0),
+    file_name TEXT NOT NULL CHECK (
+        length(trim(file_name)) > 0
+        AND instr(file_name, '/') = 0
+        AND instr(file_name, char(92)) = 0
+    ),
+    byte_count INTEGER NOT NULL CHECK (byte_count > 0),
+    sha256 TEXT NOT NULL CHECK (
+        length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    page_count INTEGER,
+    warnings_json TEXT NOT NULL CHECK (
+        json_valid(warnings_json) AND json_type(warnings_json) = 'array'
+    ),
+    CHECK (
+        (export_type = 'daily_html' AND period_start_date = period_end_date
+            AND page_count IS NULL)
+        OR
+        (export_type = 'daily_pdf' AND period_start_date = period_end_date
+            AND page_count IS NOT NULL AND page_count >= 1)
+        OR
+        (export_type = 'monthly_pdf'
+            AND substr(period_start_date, 1, 7) = substr(period_end_date, 1, 7)
+            AND substr(period_start_date, 9, 2) = '01'
+            AND page_count IS NOT NULL AND page_count >= 1)
+    )
+);
+
+CREATE TABLE journal_export_entries (
+    export_id TEXT NOT NULL REFERENCES journal_exports(export_id),
+    journal_id TEXT NOT NULL,
+    business_date TEXT NOT NULL CHECK (
+        length(business_date) = 10
+        AND business_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    ),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    content_hash TEXT NOT NULL CHECK (
+        length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    PRIMARY KEY (export_id, journal_id),
+    FOREIGN KEY (journal_id, revision)
+        REFERENCES journal_revisions(journal_id, revision)
+);
+
+CREATE TABLE journal_export_photos (
+    export_id TEXT NOT NULL,
+    journal_id TEXT NOT NULL,
+    incident_id TEXT NOT NULL,
+    photo_id TEXT NOT NULL,
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    source_sha256 TEXT NOT NULL CHECK (
+        length(source_sha256) = 64 AND source_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    output_sha256 TEXT NOT NULL CHECK (
+        length(output_sha256) = 64 AND output_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    PRIMARY KEY (export_id, journal_id, incident_id, photo_id),
+    FOREIGN KEY (export_id, journal_id)
+        REFERENCES journal_export_entries(export_id, journal_id)
+);
+
+CREATE INDEX journal_export_entries_journal_revision
+    ON journal_export_entries(journal_id, revision);
+PRAGMA user_version = 6;

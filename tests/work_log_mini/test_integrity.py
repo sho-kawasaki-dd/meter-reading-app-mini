@@ -25,6 +25,7 @@ from work_log_mini.db.integrity import (
     _journal_content,
     _parse_utc,
     _validate_date,
+    _validate_export_tables,
     _validate_field_value,
     validate_against_common,
     validate_database,
@@ -133,6 +134,51 @@ def _create_common(path: Path) -> None:
             repository.insert_staff(Staff(STAFF_ID, "担当者", True, "staff@example.com"))
 
 
+def _insert_export(
+    connection: sqlite3.Connection,
+    *,
+    export_type: str = "daily_pdf",
+    start_date: str = JOURNAL_DATE,
+    end_date: str = JOURNAL_DATE,
+    page_count: int | None = 1,
+    client_id: str = CLIENT_ID,
+    staff_id: str = STAFF_ID,
+    warnings_json: str = "[]",
+) -> str:
+    export_id = "00000000-0000-4000-8000-000000000010"
+    connection.execute(
+        "INSERT INTO journal_exports "
+        "(export_id, client_id, export_type, period_start_date, period_end_date, exported_at, "
+        "exported_by_staff_id, exported_by_name, file_name, byte_count, sha256, page_count, "
+        "warnings_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            export_id,
+            client_id,
+            export_type,
+            start_date,
+            end_date,
+            "2026-04-02 00:00:00",
+            staff_id,
+            "担当者",
+            "日誌.pdf" if export_type != "daily_html" else "日誌.html",
+            100,
+            "a" * 64,
+            page_count,
+            warnings_json,
+        ),
+    )
+    if export_type != "monthly_pdf":
+        journal = connection.execute(
+            "SELECT content_hash FROM journals WHERE journal_id = 'journal-1'"
+        ).fetchone()
+        assert journal is not None
+        connection.execute(
+            "INSERT INTO journal_export_entries VALUES (?, ?, ?, 1, ?)",
+            (export_id, "journal-1", JOURNAL_DATE, journal[0]),
+        )
+    return export_id
+
+
 def test_valid_database_passes_single_and_cross_database_validation(tmp_path: Path) -> None:
     work_log_path = tmp_path / "work_log.db"
     common_path = tmp_path / "common.db"
@@ -141,6 +187,207 @@ def test_valid_database_passes_single_and_cross_database_validation(tmp_path: Pa
 
     validate_database(work_log_path)
     validate_against_common(work_log_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
+        ("kind", None),
+        ("period", None),
+        ("pages", None),
+        ("timestamp", "UTC"),
+        ("filename", None),
+        ("control_character", "ファイル名"),
+        ("byte_count", None),
+        ("sha256", None),
+        ("warnings", "警告 JSON"),
+    ],
+)
+def test_export_candidate_rejects_invalid_history_fields(
+    tmp_path: Path, corruption: str, message: str | None
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        export_id = _insert_export(connection)
+        if corruption in {"kind", "period", "pages", "filename", "byte_count", "sha256"}:
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+        if corruption == "kind":
+            connection.execute(
+                "UPDATE journal_exports SET export_type = 'unknown' WHERE export_id = ?",
+                (export_id,),
+            )
+        elif corruption == "period":
+            connection.execute(
+                "UPDATE journal_exports SET period_end_date = '2026-03-31' WHERE export_id = ?",
+                (export_id,),
+            )
+        elif corruption == "pages":
+            connection.execute(
+                "UPDATE journal_exports SET page_count = NULL WHERE export_id = ?",
+                (export_id,),
+            )
+        elif corruption == "timestamp":
+            connection.execute(
+                "UPDATE journal_exports SET exported_at = '2026-4-2 00:00:00' WHERE export_id = ?",
+                (export_id,),
+            )
+        elif corruption == "filename":
+            connection.execute(
+                "UPDATE journal_exports SET file_name = 'dir\\\\report.pdf' WHERE export_id = ?",
+                (export_id,),
+            )
+        elif corruption == "control_character":
+            connection.execute(
+                "UPDATE journal_exports SET file_name = ? WHERE export_id = ?",
+                ("report\n.pdf", export_id),
+            )
+        elif corruption == "byte_count":
+            connection.execute(
+                "UPDATE journal_exports SET byte_count = 0 WHERE export_id = ?", (export_id,)
+            )
+        elif corruption == "sha256":
+            connection.execute(
+                "UPDATE journal_exports SET sha256 = 'bad' WHERE export_id = ?", (export_id,)
+            )
+        elif corruption == "warnings":
+            connection.execute(
+                "UPDATE journal_exports SET warnings_json = '[ ]' WHERE export_id = ?",
+                (export_id,),
+            )
+        with pytest.raises(ValueError) as error:
+            _validate_export_tables(connection)
+    if message is not None:
+        assert message in str(error.value)
+
+
+def test_export_candidate_rejects_empty_entries_and_revision_hash_mismatch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM journal_exports")
+        export_id = _insert_export(connection)
+        connection.execute("DELETE FROM journal_export_entries WHERE export_id = ?", (export_id,))
+    with pytest.raises(ValueError, match="日誌がありません"):
+        validate_database(path)
+
+    with closing(connect(path)) as connection:
+        connection.execute("DELETE FROM journal_exports")
+        export_id = _insert_export(connection)
+        connection.execute(
+            "UPDATE journal_export_entries SET content_hash = ? WHERE export_id = ?",
+            ("b" * 64, export_id),
+        )
+    with pytest.raises(ValueError, match="内容ハッシュ"):
+        validate_database(path)
+
+
+def test_export_candidate_rejects_invalid_photo_order_and_unknown_common_references(
+    tmp_path: Path,
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        export_id = _insert_export(connection)
+        connection.execute(
+            "INSERT INTO journal_export_photos VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (export_id, "journal-1", "incident", "photo", 1, "b" * 64, "c" * 64),
+        )
+    with pytest.raises(ValueError, match="表示順"):
+        validate_database(work_log_path)
+
+    with closing(connect(work_log_path)) as connection:
+        connection.execute("DELETE FROM journal_export_photos")
+        connection.execute(
+            "UPDATE journals SET client_id = 'missing-client' WHERE journal_id = 'journal-1'"
+        )
+        connection.execute(
+            "UPDATE journal_exports SET client_id = 'missing-client', "
+            "exported_by_staff_id = 'missing-staff'"
+        )
+    with pytest.raises(ValueError, match="存在しないクライアント"):
+        validate_against_common(work_log_path, common_path)
+    with closing(connect(work_log_path)) as connection:
+        connection.execute(
+            "UPDATE journals SET client_id = ? WHERE journal_id = 'journal-1'",
+            (CLIENT_ID,),
+        )
+        connection.execute(
+            "UPDATE journal_exports SET client_id = ?, exported_by_staff_id = 'missing-staff'",
+            (CLIENT_ID,),
+        )
+    with pytest.raises(ValueError, match="存在しない担当者"):
+        validate_against_common(work_log_path, common_path)
+
+
+def test_export_candidate_rejects_entries_outside_the_month_period(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        export_id = _insert_export(
+            connection,
+            export_type="monthly_pdf",
+            end_date="2026-04-30",
+        )
+        content = {
+            "business_date": "2026-05-01",
+            "fields": [],
+            "incidents": [],
+        }
+        digest = calculate_content_hash(content)
+        connection.execute(
+            "UPDATE journals SET business_date = '2026-05-01', content_hash = ? "
+            "WHERE journal_id = 'journal-1'",
+            (digest,),
+        )
+        connection.execute(
+            "UPDATE journal_revisions SET content_hash = ? WHERE journal_id = 'journal-1'",
+            (digest,),
+        )
+        connection.execute(
+            "INSERT INTO journal_export_entries VALUES (?, ?, ?, 1, ?)",
+            (export_id, "journal-1", "2026-05-01", digest),
+        )
+    with pytest.raises(ValueError, match="対象期間外"):
+        validate_database(path)
+
+
+@pytest.mark.parametrize("orphan_export", [True, False])
+def test_export_candidate_rejects_missing_photo_parent_and_bad_photo_hash(
+    tmp_path: Path, orphan_export: bool
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        export_id = _insert_export(connection)
+        if orphan_export:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            photo_export_id = "00000000-0000-4000-8000-000000000099"
+            journal_id = "missing-journal"
+            source_hash = "b" * 64
+        else:
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            photo_export_id = export_id
+            journal_id = "journal-1"
+            source_hash = "invalid"
+        connection.execute(
+            "INSERT INTO journal_export_photos VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                photo_export_id,
+                journal_id,
+                "incident",
+                "photo",
+                0,
+                source_hash,
+                "c" * 64,
+            ),
+        )
+        with pytest.raises(ValueError):
+            _validate_export_tables(connection)
 
 
 def test_single_database_validation_rejects_invalid_date_and_hash_history(tmp_path: Path) -> None:
