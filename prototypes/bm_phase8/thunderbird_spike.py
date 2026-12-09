@@ -15,6 +15,12 @@ ADDRESSES = {
     "cc": "cc1@example.invalid,cc2@example.invalid",
     "bcc": "bcc1@example.invalid,bcc2@example.invalid",
 }
+RECIPIENT_LENGTHS = {
+    "recipients-29999": 29999,
+    "recipients-30000": 30000,
+    "recipients-32767": 32767,
+    "recipients-32768": 32768,
+}
 
 
 def prepare(root: Path) -> None:
@@ -62,6 +68,7 @@ def prepare(root: Path) -> None:
     (samples / "body-utf8.txt").write_text("日本語本文\n2行目です。\n", encoding="utf-8")
     (samples / "body-bom.txt").write_text("日本語本文\n2行目です。\n", encoding="utf-8-sig")
     (samples / "body-long.txt").write_text("あ" * 10000, encoding="utf-8")
+    (root / "body-simple.txt").write_text("日本語本文\n2行目です。\n", encoding="utf-8")
 
 
 def compose_argument(root: Path, case: str) -> str:
@@ -81,8 +88,29 @@ def compose_argument(root: Path, case: str) -> str:
         fields["from"] = "second@example.invalid"
     elif case == "subject-250":
         fields["subject"] = "あ" * 250
+    elif case == "subject-250-mixed":
+        fields["subject"] += "あ" * (250 - len(fields["subject"]))
+    elif case == "attachment-pdf":
+        pdf = samples / "添付 日本語,'百分率%#.pdf"
+        if not pdf.is_file():
+            raise FileNotFoundError("試作専用の PDF 添付がありません")
+        fields["attachment"] = pdf.as_uri()
     elif case in ("body-utf8", "body-bom", "body-long"):
         fields["message"] = (samples / f"{case}.txt").as_uri()
+    elif case in ("body-special-path", "body-special-path-text"):
+        fields["message"] = str(samples / "body-utf8.txt")
+        if case.endswith("-text"):
+            fields["format"] = "2"
+    elif case in (
+        "body-simple-url",
+        "body-simple-path",
+        "body-simple-url-text",
+        "body-simple-path-text",
+    ):
+        body = root / "body-simple.txt"
+        fields["message"] = str(body) if "path" in case else body.as_uri()
+        if case.endswith("-text"):
+            fields["format"] = "2"
     elif case == "subject-delimiters":
         fields["subject"] = "先頭' ,cc='extra@example.invalid"
     return ",".join(f"{key}='{value}'" for key, value in fields.items())
@@ -106,6 +134,35 @@ def validate_root(root: Path, profile_name: str, executable: Path) -> Path:
     return profile
 
 
+def command_line_length(args: list[str]) -> int:
+    return len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 + 1
+
+
+def with_long_recipients(args: list[str], target: int) -> tuple[list[str], int]:
+    args = args.copy()
+    original = f"to='{ADDRESSES['to']}'"
+    if args[-1].count(original) != 1:
+        raise ValueError("試作の To 欄を特定できません")
+    args[-1] = args[-1].replace(original, "to=''", 1)
+    remaining = target - command_line_length(args)
+    recipients: list[str] = []
+    while True:
+        address = f"t{len(recipients):04d}@example.invalid"
+        size = len(address) + bool(recipients)
+        if remaining < size:
+            break
+        recipients.append(address)
+        remaining -= size
+    if not recipients:
+        raise ValueError("コマンドライン長が短すぎます")
+    local, domain = recipients[0].split("@", 1)
+    recipients[0] = f"{local}{'x' * remaining}@{domain}"
+    args[-1] = args[-1].replace("to=''", f"to='{','.join(recipients)}'", 1)
+    if command_line_length(args) != target:
+        raise ValueError("コマンドライン長を指定値にできません")
+    return args, len(recipients)
+
+
 def launch(
     root: Path,
     executable: Path,
@@ -123,7 +180,10 @@ def launch(
         args.append("-no-remote")
     args.extend(["-profile", str(profile), "-compose", compose_argument(root, case)])
     print(f"ケース: {case} / プロファイル: {profile_name} / -no-remote: {no_remote}")
-    length = len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 + 1
+    if case in RECIPIENT_LENGTHS:
+        args, count = with_long_recipients(args, RECIPIENT_LENGTHS[case])
+        print(f"架空の To 宛先数: {count}")
+    length = command_line_length(args)
     print(f"Windows コマンドライン長 (UTF-16、終端込み): {length}")
     start = time.monotonic()
     process = subprocess.Popen(args, shell=False)
@@ -153,9 +213,21 @@ def main() -> None:
             "from-missing",
             "from-second",
             "subject-250",
+            "subject-250-mixed",
+            "attachment-pdf",
+            "recipients-29999",
+            "recipients-30000",
+            "recipients-32767",
+            "recipients-32768",
             "body-utf8",
             "body-bom",
             "body-long",
+            "body-simple-url",
+            "body-simple-path",
+            "body-simple-url-text",
+            "body-simple-path-text",
+            "body-special-path",
+            "body-special-path-text",
             "subject-delimiters",
         ),
         default="baseline",
