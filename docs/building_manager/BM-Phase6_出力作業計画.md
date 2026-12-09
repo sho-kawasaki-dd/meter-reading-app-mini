@@ -173,7 +173,7 @@ src/work_log_mini/
 - [x] 候補検査 ([integrity.py](../../src/work_log_mini/db/integrity.py)) に 3.2 節の検査を加える。不正な種別と期間 (`period_start_date > period_end_date` を含む)・ページ数の組合せ、`exported_at` の UTC 形式、`file_name` のパス区切り文字・制御文字、`byte_count <= 0`、SHA-256 の形式、未知のクライアントと担当者、収録日誌 0 件・期間外、版数と内容ハッシュの不一致、日次で複数の日誌を持つ履歴、`journal_export_photos` の親履歴不在・SHA-256 形式・表示順不連続を拒否することをテストする。BM-Phase 2〜5 の ZIP (業務日誌なし・v1〜v5) の復元が成功することをテストする。
 - [x] 配布物: `schema_v5.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・ビルドスクリプトの必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v6 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v5 DB の起動時の移行と BM-Phase 5 相当の ZIP の復元を確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ③ exe への同梱
 
