@@ -431,6 +431,8 @@ def test_failed_validation_does_not_publish_partial_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(build_windows, "_require_windows_x64", lambda: None)
+    _use_test_pango_directory(tmp_path, monkeypatch)
+    output_root = tmp_path / "output"
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
         dist = Path(command[command.index("--distpath") + 1]) / build_windows.APP_NAME
@@ -439,8 +441,8 @@ def test_failed_validation_does_not_publish_partial_output(
 
     monkeypatch.setattr(build_windows.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="業務データ"):
-        build_windows.build(tmp_path)
-    assert not list(tmp_path.iterdir())
+        build_windows.build(output_root)
+    assert not list(output_root.iterdir())
 
 
 def test_build_cli_reports_failure(
