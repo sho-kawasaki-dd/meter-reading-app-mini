@@ -257,11 +257,13 @@ class WorkLogRuntime(ApplicationRuntime):
                     "last_viewed_staff_id", staff_id
                 ),
             )
-            page = self.dependencies.page_factory(service)
-            resources.callback(page.close)
             self.output_service = JournalOutputService(
                 service, journal_repository, WeasyPrintPdfRenderer()
             )
+            page = self.dependencies.page_factory(service)
+            resources.callback(page.close)
+            if isinstance(page, WorkLogPage):
+                page.set_output_service(self.output_service)
             self._page = page
             self._resources = resources
             return page

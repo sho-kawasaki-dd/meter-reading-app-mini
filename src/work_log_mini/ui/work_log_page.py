@@ -36,10 +36,12 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
+from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.weather_contracts import WeatherStationSettingsService
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
+from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 from work_log_mini.ui.weather_settings_dialog import WeatherStationSettingsDialog
@@ -247,6 +249,8 @@ class WorkLogPage(QWidget):
         self._service = service
         self._meter_settings_service = meter_settings_service
         self._weather_settings_service = weather_settings_service
+        self._output_service: JournalOutputService | None = None
+        self._output_directory = OutputDirectory()
         self._previous_client_id: str | None = None
 
         self.setWindowTitle("業務日誌")
@@ -285,6 +289,11 @@ class WorkLogPage(QWidget):
         self.staff_warning_label.setWordWrap(True)
         self.staff_warning_label.setStyleSheet(_ERROR_STYLE)
         self.open_button = QPushButton("表示・作成", self)
+        self.month_edit = QDateEdit(self)
+        self.month_edit.setDisplayFormat("yyyy-MM")
+        self.month_edit.setDate(today.addMonths(-1))
+        self.monthly_output_button = QPushButton("月次 PDF 出力", self)
+        self.monthly_output_button.setEnabled(False)
         self.template_button = QPushButton("クライアント別テンプレート設定", self)
         self.template_button.setToolTip(
             "選択中のクライアントの記入欄を設定します。他のクライアントには影響しません。"
@@ -303,6 +312,7 @@ class WorkLogPage(QWidget):
         self.journal_search_edit.returnPressed.connect(self._apply_journal_search)
         self.all_period_checkbox.toggled.connect(self._all_period_toggled)
         self.open_button.clicked.connect(self._open_selected_date)
+        self.monthly_output_button.clicked.connect(self._output_monthly)
         self.template_button.clicked.connect(self._edit_template)
         self.settings_button.clicked.connect(self._edit_settings)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
@@ -321,6 +331,9 @@ class WorkLogPage(QWidget):
         journal_opener.addWidget(business_date_label)
         journal_opener.addWidget(self.business_date_edit)
         journal_opener.addWidget(self.open_button)
+        journal_opener.addWidget(QLabel("出力対象月", self))
+        journal_opener.addWidget(self.month_edit)
+        journal_opener.addWidget(self.monthly_output_button)
         journal_opener.addStretch(1)
 
         saver_layout = QHBoxLayout()
@@ -366,6 +379,11 @@ class WorkLogPage(QWidget):
         layout.addWidget(self.status_label)
         self.journal_list.setItemDelegate(_JournalSearchDelegate(self.journal_list))
         self.reload()
+
+    def set_output_service(self, service: JournalOutputService) -> None:
+        self._output_service = service
+        self.monthly_output_button.setEnabled(self.client_combo.currentIndex() >= 0)
+        self._refresh_journal_list()
 
     def reload(self) -> None:
         selected_client_id = self.client_combo.currentData()
@@ -416,12 +434,14 @@ class WorkLogPage(QWidget):
             self._update_journal_search_widgets()
             self.template_button.setEnabled(False)
             self.open_button.setEnabled(False)
+            self.monthly_output_button.setEnabled(False)
             self.status_label.setText(
                 "クライアントが登録されていません。共通設定から登録してください。"
             )
             return
         self.client_combo.setEnabled(True)
         self.open_button.setEnabled(True)
+        self.monthly_output_button.setEnabled(self._output_service is not None)
         self._refresh_client_view()
 
     def _refresh_handover_summary(self) -> None:
@@ -559,6 +579,8 @@ class WorkLogPage(QWidget):
             client_is_active=self._selected_client_is_active(),
             staff=self._service.list_staff(),
             selected_staff_id=(selected_staff_id if isinstance(selected_staff_id, str) else None),
+            output_service=self._output_service,
+            output_directory=self._output_directory,
             parent=self,
         )
         try:
@@ -568,6 +590,28 @@ class WorkLogPage(QWidget):
             staff_index = self.staff_combo.findData(staff_id)
             if staff_index >= 0:
                 self.staff_combo.setCurrentIndex(staff_index)
+
+    def _output_monthly(self) -> None:
+        service = self._output_service
+        client_id = self.client_combo.currentData()
+        staff_id = self.staff_combo.currentData()
+        if service is None or not isinstance(client_id, str):
+            return
+        if not isinstance(staff_id, str):
+            QMessageBox.warning(self, "出力できません", "出力担当者を選択してください。")
+            return
+        month = self.month_edit.date()
+        dialog = OutputDialog(
+            service,
+            client_id,
+            date(month.year(), month.month(), 1),
+            "monthly_pdf",
+            staff_id,
+            self._output_directory,
+            self,
+        )
+        dialog.exec()
+        self._refresh_journal_list()
 
     def _edit_template(self) -> None:
         client_id = self.client_combo.currentData()
@@ -793,10 +837,31 @@ class WorkLogPage(QWidget):
 
         selected_item: QListWidgetItem | None = None
         selected_date = select_date if select_date is not None else preserve_date
+        output_error_shown = False
         for journal in journals:
+            output_status = ""
+            if self._output_service is not None:
+                try:
+                    latest, newer = self._output_service.latest_pdf(journal.journal_id)
+                    output_status = (
+                        "未出力"
+                        if latest is None
+                        else f"v{latest.revision} 出力済み"
+                        if not newer
+                        else f"出力済み v{latest.revision} より新しい"
+                    )
+                except WorkLogError as error:
+                    output_status = f"出力状況を確認できません: {error.message}"
+                except Exception:
+                    logger.error("日誌の出力状況を確認できませんでした")
+                    output_status = "出力状況を確認できません"
+                    if not output_error_shown:
+                        QMessageBox.critical(self, "出力状況を確認できません", output_status)
+                        output_error_shown = True
             item = QListWidgetItem(
                 f"{journal.business_date.isoformat()}　版 {journal.revision}　"
                 f"最終変更: {journal.updated_by_name}"
+                + (f"　{output_status}" if output_status else "")
             )
             item.setData(Qt.ItemDataRole.UserRole, journal.journal_id)
             item.setData(_JOURNAL_DATE_ROLE, journal.business_date)

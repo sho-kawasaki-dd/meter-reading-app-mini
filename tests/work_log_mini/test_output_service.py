@@ -6,13 +6,17 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 
 import pytest
 from PIL import Image
 from pypdf import PdfReader
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QPlainTextEdit
 
 from meter_reading_mini.public_api.contracts import (
     MeterPublicApiDescription,
@@ -55,13 +59,16 @@ from work_log_mini.core.jma_daily_parser import (
 )
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.output_contracts import PdfRenderResult
-from work_log_mini.core.output_service import JournalOutputService
+from work_log_mini.core.output_service import JournalOutputService, OutputWarning
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.core.weather_contracts import WeatherStationRecord
 from work_log_mini.db.connection import connect
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.pdf_render.weasy_renderer import WeasyPrintPdfRenderer
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
+from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, _file_name
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 NOW = datetime(2026, 4, 5, 1, 2, 3, 555, tzinfo=UTC)
 
@@ -136,6 +143,293 @@ def test_daily_html_and_pdf_history_and_export_status(environment, tmp_path: Pat
     service.save_journal(journal.journal_id, [JournalFieldInput("field", "変更", None)], STAFF_ID)
     assert output.latest_pdf(journal.journal_id)[1]
     assert result.revisions == ((date(2026, 4, 1), 1),)
+
+
+def test_output_dialog_writes_confirmed_output_and_remembers_directory(
+    environment, tmp_path, qtbot, monkeypatch
+) -> None:
+    connection, _, _, service, output = environment
+    journal = _create(service, 1)
+    directory = OutputDirectory()
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, directory
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    selected = tmp_path / "out.html"
+    defaults = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _title, default, _filter: (defaults.append(default) or str(selected), ""),
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr("work_log_mini.ui.output_dialog.utc_now", lambda: NOW)
+    dialog.output_button.click()
+    qtbot.waitUntil(lambda: selected.exists(), timeout=10000)
+    qtbot.waitUntil(lambda: dialog.result() == dialog.DialogCode.Accepted, timeout=10000)
+    assert directory.path == tmp_path
+    assert defaults[0].endswith("_業務日誌_2026-04-01_v1.html")
+    assert "業務日誌" in selected.read_text(encoding="utf-8")
+    assert connection.execute("SELECT exported_at FROM journal_exports").fetchone() == (
+        "2026-04-05 01:02:03",
+    )
+    assert output.latest_pdf(journal.journal_id) == (None, False)
+
+
+def test_output_confirmation_shows_warnings_missing_and_revoked(environment, qtbot, monkeypatch):
+    _, _, _, service, output = environment
+    _create(service, 1)
+    original = output.complete
+
+    def complete(work):
+        return replace(
+            original(work),
+            warnings=(OutputWarning(date(2026, 4, 1), "天気", "未入力"),),
+            revoked=(OutputWarning(date(2026, 4, 1), "検針", "提出許可の取消"),),
+        )
+
+    monkeypatch.setattr(output, "complete", complete)
+    dialog = OutputDialog(
+        output, CLIENT_ID, date(2026, 4, 1), "monthly_pdf", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.details.count() > 0, timeout=10000)
+    text = "\n".join(dialog.details.item(i).text() for i in range(dialog.details.count()))
+    assert "天気" in text and "未入力" in text and "提出許可の取消" in text
+    assert "未作成日" in text and "2026-04-02" in text
+    assert "担当" in dialog.status.text() and "予想サイズ" in dialog.status.text()
+    assert not dialog.output_button.isEnabled()
+
+
+def test_output_cancel_discards_worker_result(environment, qtbot, monkeypatch):
+    connection, _, _, service, output = environment
+    _create(service, 1)
+    entered, release, finished = Event(), Event(), Event()
+    original = output.fetch
+
+    def fetch(plan, *, cancel_event):
+        entered.set()
+        assert release.wait(10)
+        try:
+            return original(plan, cancel_event=cancel_event)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(output, "fetch", fetch)
+    dialog = OutputDialog(
+        output, CLIENT_ID, date(2026, 4, 1), "daily_html", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(entered.is_set, timeout=10000)
+    generation = dialog._generation
+    dialog.reject()
+    release.set()
+    qtbot.waitUntil(finished.is_set, timeout=10000)
+    dialog._finished(generation, object(), None)
+    assert dialog._confirmation is None
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+
+
+def test_output_filename_sanitizes_client_name(environment):
+    _, _, _, service, output = environment
+    _create(service, 1)
+    plan = output.prepare(CLIENT_ID, date(2026, 4, 1), "daily_pdf", STAFF_ID)
+    plan = replace(plan, snapshots=(replace(plan.snapshots[0], client_name='A<>:"/\\|?*\n'),))
+    assert _file_name(plan) == "A___________業務日誌_2026-04-01_v1.pdf"
+    plan = replace(plan, snapshots=(replace(plan.snapshots[0], client_name="CON.txt"),))
+    assert _file_name(plan) == "_CON.txt_業務日誌_2026-04-01_v1.pdf"
+
+
+def test_output_revalidates_revision_after_render(environment, tmp_path, qtbot, monkeypatch):
+    connection, _, _, service, output = environment
+    journal = _create(service, 1)
+    entered, release, finished = Event(), Event(), Event()
+    original = output.render
+
+    def render(confirmation, *, allow_warnings, exported_at):
+        entered.set()
+        try:
+            assert release.wait(10)
+            return original(confirmation, allow_warnings=allow_warnings, exported_at=exported_at)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(output, "render", render)
+    destination = tmp_path / "out.html"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (str(destination), ""))
+    errors = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: errors.append(text))
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(entered.is_set, timeout=10000)
+    service.save_journal(journal.journal_id, [JournalFieldInput("field", "変更", None)], STAFF_ID)
+    release.set()
+    qtbot.waitUntil(finished.is_set, timeout=10000)
+    qtbot.waitUntil(lambda: bool(errors), timeout=10000)
+    assert "変更" in errors[0]
+    assert not destination.exists()
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+
+
+def test_cancel_during_render_does_not_save(environment, tmp_path, qtbot, monkeypatch):
+    connection, _, _, service, output = environment
+    journal = _create(service, 1)
+    entered, release, finished = Event(), Event(), Event()
+    original = output.render
+
+    def render(confirmation, *, allow_warnings, exported_at):
+        entered.set()
+        try:
+            assert release.wait(10)
+            return original(confirmation, allow_warnings=allow_warnings, exported_at=exported_at)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(output, "render", render)
+    destination = tmp_path / "out.html"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (str(destination), ""))
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(entered.is_set, timeout=10000)
+    generation = dialog._generation
+    dialog.reject()
+    release.set()
+    qtbot.waitUntil(finished.is_set, timeout=10000)
+    dialog._finished(generation, object(), None)
+    assert not destination.exists()
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+
+
+def test_unexpected_error_is_logged_without_business_data(environment, qtbot, monkeypatch, caplog):
+    _, _, _, service, output = environment
+    journal = _create(service, 1)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, text: errors.append(text))
+
+    def fail(*_args):
+        raise RuntimeError("秘密の業務情報")
+
+    monkeypatch.setattr(output, "prepare", fail)
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_html", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(lambda: bool(errors), timeout=10000)
+    assert "秘密の業務情報" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "失敗" in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("method", "message"),
+    [("render", "PDF 出力の実行環境がありません"), ("save", "書き込みに失敗しました")],
+)
+def test_output_failure_shows_message(environment, tmp_path, qtbot, monkeypatch, method, message):
+    _, _, _, service, output = environment
+    journal = _create(service, 1)
+    destination = tmp_path / "out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (str(destination), ""))
+    errors = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: errors.append(text))
+
+    def fail(*_args, **_kwargs):
+        raise WorkLogError(message)
+
+    monkeypatch.setattr(output, method, fail)
+    dialog = OutputDialog(
+        output, CLIENT_ID, journal.business_date, "daily_pdf", STAFF_ID, OutputDirectory()
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(lambda: bool(errors), timeout=10000)
+    assert errors == [message]
+    assert not destination.exists()
+
+
+def test_editor_blocks_unsaved_output_and_disables_during_fetch(environment, qtbot, monkeypatch):
+    _, _, _, service, output = environment
+    journal = _create(service, 1)
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+    )
+    qtbot.addWidget(dialog)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: errors.append(text))
+    edit = dialog._value_edits[journal.fields[0].field_id]
+    assert isinstance(edit, QPlainTextEdit)
+    edit.setPlainText("未保存")
+    dialog.html_output_button.click()
+    assert errors and "先に保存" in errors[0]
+    dialog._weather_cancel_event = Event()
+    dialog._refresh_state()
+    assert not dialog.html_output_button.isEnabled() and not dialog.pdf_output_button.isEnabled()
+    dialog._weather_cancel_event = None
+    edit.setPlainText(journal.fields[0].value or "")
+
+
+def test_editor_and_list_show_output_status(environment, qtbot, tmp_path):
+    _, _, _, service, output = environment
+    journal = _create(service, 1)
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    previous_month = page.business_date_edit.date().addMonths(-1)
+    assert (page.month_edit.date().year(), page.month_edit.date().month()) == (
+        previous_month.year(),
+        previous_month.month(),
+    )
+    page.all_period_checkbox.setChecked(True)
+    page._apply_journal_search()
+    page.set_output_service(output)
+    assert "未出力" in page.journal_list.item(0).text()
+    output.save(_render(output, kind="daily_pdf"), tmp_path / "out.pdf")
+    page._refresh_journal_list()
+    assert "v1 出力済み" in page.journal_list.item(0).text()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.html_output_button.isEnabled()
+    assert "最後の PDF" in dialog.header_label.text()
+    assert any(
+        "値・備考はどちらも" in label.text()
+        for label in dialog.field_container.findChildren(QLabel)
+    )
+    service.save_journal(journal.journal_id, [JournalFieldInput("field", "変更", None)], STAFF_ID)
+    page._refresh_journal_list()
+    assert "より新しい" in page.journal_list.item(0).text()
+    page.journal_search_edit.setText("変更")
+    page._apply_journal_search()
+    assert "より新しい" in page.journal_list.item(0).text()
+    assert page.journal_list.item(0).data(Qt.ItemDataRole.UserRole + 4) is not None
 
 
 def test_real_pdf_renderer_produces_recorded_file(environment, tmp_path: Path) -> None:

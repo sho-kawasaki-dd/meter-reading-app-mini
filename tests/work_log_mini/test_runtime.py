@@ -236,6 +236,7 @@ def test_runtime_persists_saved_and_viewed_staff_separately(
     )
     page = runtime.open_screen()
     assert isinstance(page, WorkLogPage)
+    assert page._output_service is not None
     service = page._service
 
     service.set_last_saved_staff_id(STAFF_ID)
