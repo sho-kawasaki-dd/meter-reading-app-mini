@@ -258,10 +258,17 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 
 ### 5.1 事前確認 (2026-12-10)
 
-- Windows 11 Pro、ビルド 26300。既存インストール版は Thunderbird 162.0 (x64 ja)。ポータブル版の入手・起動は未実施であり、この版をポータブル版の検証結果として扱わない。
+- Windows 11 Pro、ビルド 26300。既存インストール版は Thunderbird 162.0 (x64 ja)。この版をポータブル版の検証結果として扱わない。ポータブル版の取得ファイルと利用者提供画面は 5.2 に記録する。
 - 検出候補の読み取りでは、`HKCU` の App Paths と Mozilla キーは存在せず、`HKLM` の App Paths の既定値と Mozilla キーの `162.0 (x64 ja)\Main\PathToExe` はいずれも `C:\Program Files\Mozilla Thunderbird\thunderbird.exe`。`HKLM` の `CurrentVersion` は `162.0 (x64 ja)`。調べた `WOW6432Node` の Mozilla キーは `HKCU`・`HKLM` とも存在しない。
 - `C:\Program Files\Mozilla Thunderbird\thunderbird.exe` は存在し、`C:\Program Files (x86)\Mozilla Thunderbird\thunderbird.exe` は存在しない。既存インストール版の起動や通常プロファイルの読み取りは行っていない。レジストリの存在確認はこの環境の記録であり、検出実装の動作確認ではない。
-- [隔離検証の試作と手順](../../prototypes/bm_phase8/README.md) を準備した。実際の作成画面、引渡し、`prefs.js` の実ファイル、本文・添付・送信失敗、コマンドライン上限は未検証。待機時間・本文方式・上限・拒否文字は確定していない。PR ① の各チェックは実機検証後に判定する。
+- [隔離検証の試作と手順](../../prototypes/bm_phase8/README.md) を準備した。作成画面の表示確認は 5.2 の利用者提供情報に限る。`prefs.js` の実ファイル、本文の読込、送信失敗、コマンドライン上限は未検証。待機時間・本文方式・上限・拒否文字は確定していない。PR ① の各チェックは実機検証後に判定する。
+
+### 5.2 初回起動・作成画面 (2026-12-10、利用者提供情報)
+
+- PortableApps.com の Thunderbird, Portable Edition (`https://portableapps.com/apps/internet/thunderbird_portable`) から `ThunderbirdPortable_161.0_English.paf` を取得したとの報告。配置された `application.ini` と `thunderbird.exe` のメタデータを読み、Thunderbird 161.0、BuildID `20261120171716` を確認した。
+- 利用者提供画面では `profile-a` の架空アカウント `sender@example.invalid` と、To / Cc / Bcc 各 2 件の `.invalid` 宛先、日本語・記号を含む件名、日本語名のテキスト添付 (Thunderbird 画面表示 38 bytes) が作成画面に表示されている。送信結果は確認しておらず、実際の送信成功を示すものではない。
+- 試作が生成した隔離 `profile-a/prefs.js` を読取専用で確認し、`sender@example.invalid` と受信・送信サーバー `127.0.0.1:1` を確認した。これは試作プロファイルの内容確認であり、製品側の `prefs.js` 解析機能を検証したものではない。
+- この記録は提供された画面・利用者申告とローカルファイルの読取結果に基づく。ネットワーク遮断の実施、本文ファイルを渡すケース、起動中プロセスへの引渡し、他プロファイルとの競合、製品側の `prefs.js` 解析機能、送信失敗は未確認。PR ① の検証項目は未完了とする。
 
 ## 6. 完了条件
 

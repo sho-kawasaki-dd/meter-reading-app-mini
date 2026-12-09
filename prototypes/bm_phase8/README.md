@@ -14,7 +14,11 @@ $root = Join-Path $env:TEMP 'bm-phase8-spike-unique'
 uv run python prototypes\bm_phase8\thunderbird_spike.py prepare $root
 ```
 
+上記で記録した今回の取得情報: 入手元は PortableApps.com の上記ページ、取得ファイル名は `ThunderbirdPortable_161.0_English.paf` (2026-12-10、利用者申告)。配置された `application.ini` と `thunderbird.exe` のメタデータで、Thunderbird 161.0 (BuildID `20261120171716`) を確認しました。
+
 `$root\portable` に展開した後、その内部の `thunderbird.exe` の絶対パスを指定します。`ThunderbirdPortable.exe` ラッパーは指定できません。試作は通常のプロファイルを探したり変更したりしませんが、Thunderbird 自体の既存プロセスへの引渡しを保証するものではありません。最初は `--no-remote` を付け、表示されたプロファイル・アカウントが架空のものだけであることを確認します。通常のプロファイルが開いた場合は操作を中止してください。
+
+次の PowerShell コマンドは、`$root` と `$exe` が設定された同じ PowerShell ウィンドウで続けて実行します。
 
 ```powershell
 $exe = Join-Path $root 'portable\App\Thunderbird64\thunderbird.exe' # 実際の展開先に合わせる
@@ -35,6 +39,8 @@ uv run python prototypes\bm_phase8\thunderbird_spike.py launch $root $exe `
 - 件名や宛先が分割される可能性のある試験も架空アドレスだけに限定し、実際の送信は行いません。送信失敗の確認も実メールの送信に使わず、通信を遮断した隔離環境で行ってください。
 
 結果は作業計画書の 5 章に、Thunderbird・Windows の版、条件と実際の結果を記録します。表示・送信を確認していない場合は未検証と明記し、暫定値を確定扱いにしません。
+
+初回の画面確認 (2026-12-10、利用者提供画面): `profile-a` と架空差出人 `sender@example.invalid`、複数の `.invalid` 宛先、件名、日本語名のテキスト添付 (画面表示 38 bytes) が作成画面に表示されたとの報告があります。画面での表示確認としてのみ扱い、本文の読込と送信結果は未確認です。詳細は作業計画書 5.2 を参照してください。
 
 ## 試作の自動検査
 
