@@ -275,9 +275,25 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 - 追加起動せず、初回起動後の隔離 `profile-a/prefs.js` を読取専用で確認した。`mail.accountmanager.accounts` は `account1,account2`、`account1` の identities は `id1,id2` で、それぞれ架空アドレス `sender@example.invalid`・`second@example.invalid` に対応する。`account2` は identities の設定がなく、`server2` は `Local Folders` (`type` は `none`) に対応していた。試作の作成直後は `account1` のみであり、初回起動後にはローカルフォルダーのアカウントが追加されていた。
 - Thunderbird を起動しない試作の自動検査は 3 件成功。ネットワークを切断できないため、今回の追加起動・画面検証は実施していない。製品側の解析機能や他の Thunderbird 環境での挙動を確認したものではない。
 
-### 5.4 以降の検証環境 (2026-12-10)
+### 5.4 検証環境の変更 (2026-12-10)
 
-- 利用者が Windows Sandbox を有効化したと報告し、以降はネットワーク無効の Windows Sandbox で検証する方針に変更した。Sandbox の起動・通信遮断・ゲスト内の Thunderbird の動作は未確認。5.2・5.3 はホストでの以前の記録であり、Sandbox での実績として扱わない。
+- 利用者が Windows Sandbox を有効化したと報告し、以降はネットワーク無効の Windows Sandbox で検証する方針に変更した。5.2・5.3 はホストでの以前の記録であり、Sandbox での実績として扱わない。
+
+### 5.5 Sandbox での初回検証 (2026-12-10)
+
+- 利用者が Sandbox の起動とネットワーク遮断を確認し、ポータブル版の実体・Python・試作をゲストにコピーしたと報告した。ネットワーク遮断の設定・ゲスト OS の版・ゲスト内実体の版数は独立して確認していない。`profile-a`・`--no-remote` を使用し、利用者が起動コマンドを実行した。各ケースの前に Thunderbird の終了を依頼し、利用者が `Get-Process thunderbird` に出力がないことを確認した。
+- `baseline` は作成画面が開き、架空の第1差出人、To / Cc / Bcc 各 2 件、日本語の件名、テキスト添付の表示を画面で確認した。監視は 4.998 秒でタイムアウトし、ランチャーは実行中だった。表示された添付の内容や送信は確認していない。
+- `body-utf8` は特殊文字・日本語を含むパスの UTF-8 本文ファイルを `message=` の `file:` URL で指定したところ、利用者の報告では「An error occurred while creating a message compose window. Please try again.」となった。初回起動時と `baseline` 後の再試行の両方で発生し、監視はそれぞれ 5.037 秒・5.013 秒でタイムアウトした。原因と他のパス・形式・`format` の挙動は未確定であり、本文方式は確定しない。
+- `from-second` では第2 ID の `second@example.invalid` を指定したが、作成画面の From は第1 ID の `sender@example.invalid` を表示した。利用者がゲストの `prefs.js` を読み取り、同じ `account1` に `id1,id2` があり、それぞれ上記のアドレスが設定されていることを確認した。監視は 5.002 秒でタイムアウトした。後日の利用者申告により、この回は利用者自身の余計な操作が影響したものと判明したため、差出人指定の不具合を示す再現結果とは扱わない。5.6 の操作を統制した再検証結果を参照する。
+- いずれも起動要求後のタイムアウトであり、終了コードや送信結果は未確認。Sandbox 内の他のケース、起動中の引渡し、署名、本文・添付の読込時期は未検証。
+
+### 5.6 Sandbox での差出人の再検証 (2026-12-10)
+
+- 5.5 と同じ Sandbox・`profile-a`・`--no-remote` で、各ケースの前に利用者へ Thunderbird の全画面を閉じ、プロセスが残っていないことの確認を依頼した。作成画面は画面で確認し、所要時間は利用者の端末出力による。
+- `from-second`: `second@example.invalid` を指定し、今回は作成画面に第2 ID `second@example.invalid` が表示された。監視は 5.005 秒でタイムアウトした。5.5 の第1 ID が表示された観測と異なるが、その原因・条件差は未確定であり、以前の観測は取り消さない。
+- `from-missing`: 未登録の `missing@example.invalid` を指定すると、第1 ID `sender@example.invalid` が表示された。一致する一意の ID が見つからず、現在の From 欄と第1 ID の設定を使う旨の警告が表示された。監視は 5.000 秒でタイムアウトした。
+- `from-case`: 第1 ID を大文字の `SENDER@EXAMPLE.INVALID` で指定すると、画面には第1 ID `sender@example.invalid` が表示され、警告はなかった。監視は 5.011 秒でタイムアウトした。
+- 利用者は、5.5 の第1 ID 表示は自身の余計な操作によるものと説明した。したがって 5.5 と今回の結果の食い違いは未解決の製品挙動とは扱わず、操作を統制した今回の結果を採用する。今回は表示だけを確認し、送信していない。起動中の引渡し等は未了であり、アプリは起動前に `prefs.js` の一致を検証し、一致しない場合は作成画面を開かない設計を維持する。
 
 ## 6. 完了条件
 

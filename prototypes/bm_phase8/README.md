@@ -22,6 +22,8 @@
    - Windows 用 Python 3.10 以上の実体と標準ライブラリ一式 → `bm-input\python`。ホストの `uv run python -c "import sys; print(sys.base_prefix)"` で実体の場所を確認できます。コピーする内容に実データが含まれないことを確認し、仮想環境の `python.exe` だけは使いません。Sandbox 内で実行できない場合はオフラインで使える Python を別途準備してください。試作の実行に `uv` や追加パッケージは不要です。
 4. 以下は **Sandbox 内の同じ PowerShell ウィンドウ**で実行します。`prepare` は指定された **まだ存在しない** ディレクトリに架空のプロファイル 2 個と試料を作ります。コマンドが失敗した場合は先に進まず、原因を確認してください。
 
+   以下は `python.exe` が `bm-input\python` の直下にある場合の例です。コピーしたフォルダーが一段深い場合は、`$python` に実際の `python.exe` の絶対パスを指定してください。場所は Sandbox 内で `Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE 'Desktop\bm-input\python') -Filter python.exe -File -Recurse` で確認できます。
+
 ```powershell
 $inputDir = Join-Path $env:USERPROFILE 'Desktop\bm-input'
 $python = Join-Path $inputDir 'python\python.exe'
@@ -63,6 +65,10 @@ Test-Path -LiteralPath $exe
 結果は作業計画書の 5 章に、Thunderbird・Windows の版、Sandbox のネットワーク無効の確認、条件と実際の結果を記録します。Sandbox を閉じるとゲスト内のファイルは消えるため、終了前に架空データだけの結果を控えます。表示・送信を確認していない場合は未検証と明記し、暫定値を確定扱いにしません。
 
 初回の画面確認 (2026-12-10、利用者提供画面): `profile-a` と架空差出人 `sender@example.invalid`、複数の `.invalid` 宛先、件名、日本語名のテキスト添付 (画面表示 38 bytes) が作成画面に表示されたとの報告があります。画面での表示確認としてのみ扱い、本文の読込と送信結果は未確認です。詳細は作業計画書 5.2 を参照してください。
+
+Sandbox での初回検証 (2026-12-10): `baseline` は作成画面を表示しましたが、`body-utf8` は作成画面エラーが 2 回発生しました。最初の `from-second` は第1 ID が表示されたものの、利用者から余計な操作が影響したとの申告があり、差出人指定の再現失敗とは扱いません。再検証の結果は下記と作業計画書 5.6 を参照してください。
+
+差出人の再検証では、`from-second` で第2 ID が表示されました。未登録の差出人は警告付きで第1 ID が表示され、大文字指定では第1 ID が警告なしで表示されました。最初の結果の違いは利用者の余計な操作によるものと確認されています。アプリ側では引き続き、起動前の ID 照合に失敗した場合は作成画面を開きません。条件と結果は作業計画書 5.6 を参照してください。
 
 ## 試作の自動検査
 
