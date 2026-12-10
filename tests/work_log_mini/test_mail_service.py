@@ -287,9 +287,10 @@ def test_default_template_and_dispatch_lifecycle(
     assert preparation.body not in caplog.text
 
 
-def test_manual_copy_omits_body_file(environment, tmp_path: Path) -> None:
+@pytest.mark.parametrize("outbox_name", ["unsafe;outbox", "unsafe'outbox"])
+def test_manual_copy_omits_body_file(environment, tmp_path: Path, outbox_name: str) -> None:
     _connection, _common, service, output, _repository, _composer, mail = _service(
-        environment, tmp_path, outbox_name="unsafe;outbox"
+        environment, tmp_path, outbox_name=outbox_name
     )
     mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
     preparation, rendered = _ready_mail(mail, service, output)
