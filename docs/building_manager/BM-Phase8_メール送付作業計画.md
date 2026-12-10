@@ -237,8 +237,8 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 - [x] 引数の構築: ① で確定した形式に一致すること、選択プロファイルを指定する起動引数、宛先の連結、`file:` URL のエンコード (空白・日本語・`,`・`'`・`%`・`#`)、禁止文字 (`'`・`"`・`,`・`;`・`\`・制御文字)・長さ・コマンドライン全体の上限の再検査、`message=` の有無の切替をテストする。
 - [ ] 起動: `subprocess.Popen` を注入し、`shell=False` の引数配列で選択プロファイルを指定して起動すること、プロセス作成の例外・アプリケーションモーダルの監視時間内の異常終了・正常終了・タイムアウト時の判定をテストする。監視中に閉じる・結果記録・アプリ切替ができず、監視後にだけ状態が確定することを UI テストする。
 - [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) を更新する。`subprocess`・`winreg` の import が `mail_compose/` だけにあること、`core`・`db` が `mail_compose` を import しないこと、`mail_compose` が PySide6 と通信モジュールを import しないこと、`smtplib` を含む通信モジュールが業務日誌のどこにも増えていないことを検査する。
-- [ ] `mail_compose/` の CI カバレッジゲートを追加し、Linux の Pyright でも `winreg` の扱いが通ることを確認する。
-- [ ] ローカル品質ゲートと必須 CI の成功を確認する。
+- [x] `mail_compose/` の CI カバレッジゲートを追加し、Linux の Pyright でも `winreg` の扱いが通ることを確認する。
+- [x] ローカル品質ゲートと必須 CI の成功を確認する。
 
 ④ の部分検証: Thunderbird を実際に起動しない試料テスト、Ruff、Windows の Pyright および Windows 上の `pyright --pythonplatform Linux` を実施。全体テストは 3,420 件成功・1 件スキップ、全体カバレッジ 91%、`mail_compose` 91% で、CI と同じ分野別 90% ゲートも成功した。その実行後の組立処理・試料テストの修正は関連テスト 126 件で再検証した。`test_runtime_can_leave_without_journal_page_confirmation` は単独実行時に Qt のプロセス異常終了が発生したため対象テストから除外したが、全体テストでは成功した。
 
