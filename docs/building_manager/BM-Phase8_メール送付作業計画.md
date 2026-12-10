@@ -205,7 +205,7 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 - [x] 候補検査に 3.2 節の検査を加え、各不正を拒否することをテストする。共通 DB との照合では `client_mail_recipients.client_id`・`client_mail_templates.client_id / updated_by_staff_id`・`mail_dispatches.client_id / dispatched_by_staff_id / confirmed_by_staff_id` を検証する。BM-Phase 2〜6 の ZIP (業務日誌なし・v1〜v6) の復元が成功することをテストする。
 - [x] 配布物: `schema_v6.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[build_windows.py](../../scripts/build_windows.py) の必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v7 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
 - [x] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v6 DB の起動時の移行と BM-Phase 6 相当の ZIP の復元を確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 2026-12-10 Windows ローカル検証: 業務日誌の 640 テストが成功し、v1〜v6 の ZIP は検証用データで復元を確認した。全体テストは 3,357 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可) し、全体 91% および CI と同じ各対象の 90% カバレッジゲートを満たした。Ruff・Pyright も成功した。新規ビルドした exe の自動検証では、一時保存先で業務日誌 v6 → v7 の起動時移行・移行前の自動保全 ZIP・Phase 6 相当 ZIP の復元を確認した。実運用データは使用していない。必須 CI の成功は別途確認する。
 
