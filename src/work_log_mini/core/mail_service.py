@@ -22,6 +22,7 @@ from work_log_mini.core.mail_contracts import (
     MailComposeResult,
     MailDispatch,
     MailDispatchStatus,
+    MailDispatchSummary,
     MailLaunchPending,
     MailRecipient,
     MailRepository,
@@ -84,6 +85,18 @@ class MailService:
     def list_recipients(self, client_id: str) -> tuple[MailRecipient, ...]:
         self._require_client(client_id)
         return self._repository.list_recipients(client_id)
+
+    def list_dispatches(self, *, unconfirmed_only: bool = False) -> tuple[MailDispatchSummary, ...]:
+        return self._repository.list_dispatches(unconfirmed_only=unconfirmed_only)
+
+    def uses_manual_body_copy(self) -> bool:
+        return _unsafe_message_path(
+            self._outbox_dir / "00000000-0000-0000-0000-000000000000" / "body.txt"
+        )
+
+    def is_launching(self) -> bool:
+        with self._launch_lock:
+            return bool(self._launching)
 
     def add_recipient(self, recipient: MailRecipient) -> None:
         self._require_active_client(recipient.client_id)
@@ -171,13 +184,16 @@ class MailService:
             template.subject_template if template is not None else DEFAULT_SUBJECT_TEMPLATE
         )
         body_template = template.body_template if template is not None else DEFAULT_BODY_TEMPLATE
-        rendered = render_template(
-            subject_template,
-            body_template,
-            client_name=client.display_name,
-            business_date=business_date,
-            attachment_name=attachment_name,
-        )
+        try:
+            rendered = render_template(
+                subject_template,
+                body_template,
+                client_name=client.display_name,
+                business_date=business_date,
+                attachment_name=attachment_name,
+            )
+        except ValueError as error:
+            raise WorkLogError(str(error)) from error
         return MailPreparation(
             client,
             staff,
@@ -331,9 +347,17 @@ class MailService:
                 if exit_code is not None and exit_code != 0
                 else MailComposeResult("launch_requested")
             )
-            self._complete_launch(pending.dispatch_id, result)
-            self._launching.remove(pending.dispatch_id)
+            try:
+                self._complete_launch(pending.dispatch_id, result)
+            finally:
+                self._launching.remove(pending.dispatch_id)
             return result
+
+    def abandon_launch(self, pending: MailLaunchPending) -> None:
+        with self._launch_lock:
+            if pending.dispatch_id not in self._launching:
+                raise WorkLogError("監視中の Thunderbird 起動要求がありません。")
+            self._launching.remove(pending.dispatch_id)
 
     def _valid_compose_dispatch(self, dispatch: PreparedMailDispatch) -> bool:
         dispatch_dir = self._outbox_dir / dispatch.dispatch_id
@@ -383,15 +407,18 @@ class MailService:
         state: Literal["sent_confirmed", "not_sent"],
         staff_id: str,
     ) -> None:
-        staff = self._require_active_staff(staff_id)
-        self._repository.transition(
-            dispatch_id,
-            state,
-            self._timestamp(self._clock()),
-            staff_id=staff.staff_id,
-            staff_name=staff.display_name,
-        )
-        self.retry_file_cleanup(dispatch_id)
+        with self._launch_lock:
+            if self._launching:
+                raise WorkLogError("Thunderbird の起動を確認中は結果を記録できません。")
+            staff = self._require_active_staff(staff_id)
+            self._repository.transition(
+                dispatch_id,
+                state,
+                self._timestamp(self._clock()),
+                staff_id=staff.staff_id,
+                staff_name=staff.display_name,
+            )
+            self.retry_file_cleanup(dispatch_id)
 
     def retry_file_cleanup(self, dispatch_id: str) -> None:
         summary = next(

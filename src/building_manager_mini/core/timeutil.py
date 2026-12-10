@@ -7,6 +7,15 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def format_local_utc(value: str, timezone: tzinfo) -> str:
+    return (
+        datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        .replace(tzinfo=UTC)
+        .astimezone(timezone)
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+
 def wall_datetime_to_utc(value: datetime, timezone: tzinfo) -> datetime:
     """タイムゾーンのない壁時計日時を検証し、一意な UTC 日時へ変換する。"""
     if value.tzinfo is not None:

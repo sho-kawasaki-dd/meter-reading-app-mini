@@ -45,6 +45,7 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_contracts import JournalExportKind
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.weather_contracts import (
@@ -58,7 +59,8 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherItemReviewInput,
 )
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
-from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory
+from work_log_mini.ui.mail_output_dialog import MailOutputDialog
+from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, mail_status_text
 
 logger = logging.getLogger(__name__)
 _METER_ITEM_ROLE = Qt.ItemDataRole.UserRole + 5
@@ -202,11 +204,13 @@ class JournalEditorDialog(QDialog):
         selected_staff_id: str | None,
         output_service: JournalOutputService | None = None,
         output_directory: OutputDirectory | None = None,
+        mail_service: MailService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._service = service
         self._output_service = output_service
+        self._mail_service = mail_service
         self._output_directory = output_directory or OutputDirectory()
         self._journal = journal
         self._header_client_name = client_name
@@ -430,12 +434,14 @@ class JournalEditorDialog(QDialog):
         self.save_button = QPushButton("保存", self)
         self.html_output_button = QPushButton("HTML 出力", self)
         self.pdf_output_button = QPushButton("PDF 出力", self)
+        self.mail_output_button = QPushButton("メール送付", self)
         self.close_button = QPushButton("閉じる", self)
         footer = QHBoxLayout()
         footer.addWidget(self.status_label, 1)
         footer.addWidget(self.save_button)
         footer.addWidget(self.html_output_button)
         footer.addWidget(self.pdf_output_button)
+        footer.addWidget(self.mail_output_button)
         footer.addWidget(self.close_button)
 
         layout = QVBoxLayout(self)
@@ -462,6 +468,7 @@ class JournalEditorDialog(QDialog):
         self.save_button.clicked.connect(self.save_changes)
         self.html_output_button.clicked.connect(lambda: self._output("daily_html"))
         self.pdf_output_button.clicked.connect(lambda: self._output("daily_pdf"))
+        self.mail_output_button.clicked.connect(self._mail_output)
         self.weather_fetch_button.clicked.connect(lambda: self._start_weather_fetch())
         self.weather_recompare_button.clicked.connect(
             lambda: self._start_weather_comparison(force_refresh=True)
@@ -657,6 +664,7 @@ class JournalEditorDialog(QDialog):
     def _update_journal_header(self) -> None:
         journal = self._journal
         output_status = ""
+        mail_status = ""
         if self._output_service is not None:
             try:
                 latest, newer = self._output_service.latest_pdf(journal.journal_id)
@@ -677,10 +685,22 @@ class JournalEditorDialog(QDialog):
                 QMessageBox.critical(
                     self, "出力状況を確認できません", "出力状況の確認に失敗しました。"
                 )
+        if self._mail_service is not None:
+            try:
+                status = self._mail_service.dispatch_status(journal.journal_id, journal.revision)
+                mail_status = f"\nメール: {mail_status_text(status)}"
+            except WorkLogError as error:
+                mail_status = f"\n送付状況を確認できません: {error.message}"
+            except Exception:
+                logger.error("日誌の送付状況を確認できませんでした")
+                mail_status = "\n送付状況を確認できません"
+                QMessageBox.critical(
+                    self, "送付状況を確認できません", "送付状況の確認に失敗しました。"
+                )
         self.header_label.setText(
             f"{self.windowTitle()}　{journal.business_date.isoformat()}　版 {journal.revision}\n"
             f"クライアント: {self._header_client_name}　最終変更: {journal.updated_by_name} "
-            f"({journal.updated_at} UTC){output_status}"
+            f"({journal.updated_at} UTC){output_status}{mail_status}"
         )
 
     def _output(self, kind: JournalExportKind) -> None:
@@ -704,6 +724,29 @@ class JournalEditorDialog(QDialog):
         )
         dialog.exec()
         self._update_journal_header()
+
+    def _mail_output(self) -> None:
+        if self._mail_service is None or self._output_service is None:
+            return
+        if self.has_unsaved_changes():
+            QMessageBox.warning(self, "送付できません", "未保存の変更を先に保存してください。")
+            return
+        staff_id = self.selected_staff_id()
+        if staff_id is None:
+            QMessageBox.warning(self, "送付できません", "送付担当者を選択してください。")
+            return
+        try:
+            preparation = self._mail_service.prepare(
+                self._journal.client_id, self._journal.business_date, staff_id
+            )
+            dialog = MailOutputDialog(self._mail_service, self._output_service, preparation, self)
+            dialog.exec()
+            self._update_journal_header()
+        except WorkLogError as error:
+            self._show_work_log_error("送付できません", error)
+        except Exception:
+            logger.error("メール送付の準備に失敗しました")
+            QMessageBox.critical(self, "送付できません", "メール送付の準備に失敗しました。")
 
     def _load_weather_items(self) -> None:
         self._weather_baseline.clear()
@@ -1506,6 +1549,9 @@ class JournalEditorDialog(QDialog):
         can_output = self._output_service is not None and self._weather_cancel_event is None
         self.html_output_button.setEnabled(can_output)
         self.pdf_output_button.setEnabled(can_output)
+        self.mail_output_button.setEnabled(
+            can_output and self._mail_service is not None and self._client_is_active
+        )
         self._update_tab_labels()
         self._refresh_meter_actions()
         self._refresh_incident_actions()

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import html
 import logging
+from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
 from PySide6.QtCore import QDate, QModelIndex, QPersistentModelIndex, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette
@@ -36,14 +38,19 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
+from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.weather_contracts import WeatherStationSettingsService
+from work_log_mini.mail_compose.thunderbird import ThunderbirdComposer
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
+from work_log_mini.ui.mail_history_dialog import MailHistoryDialog
+from work_log_mini.ui.mail_settings_dialog import MailSettingsDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
-from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory
+from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, mail_status_text
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
+from work_log_mini.ui.thunderbird_settings_dialog import ThunderbirdSettingsDialog
 from work_log_mini.ui.weather_settings_dialog import WeatherStationSettingsDialog
 
 logger = logging.getLogger(__name__)
@@ -250,6 +257,10 @@ class WorkLogPage(QWidget):
         self._meter_settings_service = meter_settings_service
         self._weather_settings_service = weather_settings_service
         self._output_service: JournalOutputService | None = None
+        self._mail_service: MailService | None = None
+        self._thunderbird_composer: ThunderbirdComposer | None = None
+        self._read_thunderbird_settings: Callable[[], tuple[Path | None, Path | None]] | None = None
+        self._save_thunderbird_settings: Callable[[Path | None, Path | None], None] | None = None
         self._output_directory = OutputDirectory()
         self._previous_client_id: str | None = None
 
@@ -299,6 +310,8 @@ class WorkLogPage(QWidget):
             "選択中のクライアントの記入欄を設定します。他のクライアントには影響しません。"
         )
         self.settings_button = QPushButton("業務日誌設定", self)
+        self.mail_history_button = QPushButton("メール送付履歴", self)
+        self.mail_history_button.setEnabled(False)
         self.journal_list = QListWidget(self)
         self.handover_viewer_combo = QComboBox(self)
         self.handover_summary_label = QLabel(self)
@@ -315,6 +328,7 @@ class WorkLogPage(QWidget):
         self.monthly_output_button.clicked.connect(self._output_monthly)
         self.template_button.clicked.connect(self._edit_template)
         self.settings_button.clicked.connect(self._edit_settings)
+        self.mail_history_button.clicked.connect(self._open_mail_history)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
         self.handover_viewer_combo.currentIndexChanged.connect(self._handover_viewer_changed)
         self.staff_combo.currentIndexChanged.connect(self._staff_changed)
@@ -340,6 +354,7 @@ class WorkLogPage(QWidget):
         saver_layout.addWidget(QLabel("操作・保存担当者 (値・備考は提出対象)", self))
         saver_layout.addWidget(self.staff_combo)
         saver_layout.addStretch(1)
+        saver_layout.addWidget(self.mail_history_button)
         saver_layout.addWidget(self.settings_button)
 
         handover_notice = QFrame(self)
@@ -385,7 +400,59 @@ class WorkLogPage(QWidget):
         self.monthly_output_button.setEnabled(self.client_combo.currentIndex() >= 0)
         self._refresh_journal_list()
 
+    def set_mail_service(self, service: MailService) -> None:
+        self._mail_service = service
+        self.mail_history_button.setEnabled(True)
+        self._refresh_mail_history_count()
+        self._refresh_journal_list()
+
+    def set_thunderbird_settings(
+        self,
+        composer: ThunderbirdComposer,
+        read: Callable[[], tuple[Path | None, Path | None]],
+        save: Callable[[Path | None, Path | None], None],
+    ) -> None:
+        self._thunderbird_composer = composer
+        self._read_thunderbird_settings = read
+        self._save_thunderbird_settings = save
+
+    def _refresh_mail_history_count(self) -> None:
+        if self._mail_service is None:
+            return
+        try:
+            count = len(self._mail_service.list_dispatches(unconfirmed_only=True))
+            self.mail_history_button.setText(f"メール送付履歴 (未確認 {count})")
+        except WorkLogError as error:
+            self.mail_history_button.setText("メール送付履歴 (件数確認不可)")
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.error("メール送付履歴の件数を確認できませんでした")
+            self.mail_history_button.setText("メール送付履歴 (件数確認不可)")
+            QMessageBox.critical(self, "履歴を確認できません", "未確認件数の確認に失敗しました。")
+
+    def _open_mail_history(self) -> None:
+        if self._mail_service is None or self._mail_service.is_launching():
+            return
+        staff_id = self.staff_combo.currentData()
+        try:
+            dialog = MailHistoryDialog(
+                self._mail_service,
+                self._service,
+                staff_id if isinstance(staff_id, str) else None,
+                self,
+            )
+            dialog.exec()
+        except WorkLogError as error:
+            QMessageBox.warning(self, "履歴を開けません", error.message)
+        except Exception:
+            logger.error("メール送付履歴を開けませんでした")
+            QMessageBox.critical(self, "履歴を開けません", "メール送付履歴を開けませんでした。")
+        finally:
+            self._refresh_mail_history_count()
+            self._refresh_journal_list()
+
     def reload(self) -> None:
+        self._refresh_mail_history_count()
         selected_client_id = self.client_combo.currentData()
         clients = self._service.list_clients()
         self.client_combo.blockSignals(True)
@@ -581,6 +648,7 @@ class WorkLogPage(QWidget):
             selected_staff_id=(selected_staff_id if isinstance(selected_staff_id, str) else None),
             output_service=self._output_service,
             output_directory=self._output_directory,
+            mail_service=self._mail_service,
             parent=self,
         )
         try:
@@ -590,6 +658,7 @@ class WorkLogPage(QWidget):
             staff_index = self.staff_combo.findData(staff_id)
             if staff_index >= 0:
                 self.staff_combo.setCurrentIndex(staff_index)
+            self._refresh_mail_history_count()
 
     def _output_monthly(self) -> None:
         service = self._output_service
@@ -654,8 +723,12 @@ class WorkLogPage(QWidget):
             dialog.weather_settings_button.setEnabled(
                 isinstance(client_id, str) and self._weather_settings_service is not None
             )
+            dialog.mail_settings_button.setEnabled(self._mail_service is not None)
+            dialog.thunderbird_settings_button.setEnabled(self._thunderbird_composer is not None)
             dialog.meter_settings_button.clicked.connect(self._edit_meter_settings)
             dialog.weather_settings_button.clicked.connect(self._edit_weather_settings)
+            dialog.mail_settings_button.clicked.connect(self._edit_mail_settings)
+            dialog.thunderbird_settings_button.clicked.connect(self._edit_thunderbird_settings)
             if dialog.exec() != WorkLogSettingsDialog.DialogCode.Accepted:
                 return
             self._service.set_max_photo_count(dialog.photo_count_limit())
@@ -670,6 +743,49 @@ class WorkLogPage(QWidget):
         except Exception:
             logger.exception("業務日誌の設定を保存できませんでした")
             QMessageBox.critical(self, "設定を保存できません", "設定の保存に失敗しました。")
+
+    def _edit_mail_settings(self) -> None:
+        if self._mail_service is None:
+            return
+        client_id = self.client_combo.currentData()
+        staff_id = self.staff_combo.currentData()
+        try:
+            dialog = MailSettingsDialog(
+                self._mail_service,
+                self._service,
+                client_id if isinstance(client_id, str) else None,
+                staff_id if isinstance(staff_id, str) else None,
+                self,
+            )
+            dialog.exec()
+        except WorkLogError as error:
+            QMessageBox.warning(self, "メール設定を開けません", error.message)
+        except Exception:
+            logger.error("メール設定を開けませんでした")
+            QMessageBox.critical(self, "メール設定を開けません", "メール設定を開けませんでした。")
+
+    def _edit_thunderbird_settings(self) -> None:
+        composer = self._thunderbird_composer
+        read = self._read_thunderbird_settings
+        save = self._save_thunderbird_settings
+        if composer is None or read is None or save is None:
+            return
+        try:
+            executable, profile = read()
+            staff_id = self.staff_combo.currentData()
+            dialog = ThunderbirdSettingsDialog(
+                composer,
+                str(executable) if executable is not None else None,
+                str(profile) if profile is not None else None,
+                self._service.list_staff(),
+                staff_id if isinstance(staff_id, str) else None,
+                save,
+                self,
+            )
+            dialog.exec()
+        except Exception:
+            logger.error("Thunderbird の設定を開けませんでした")
+            QMessageBox.critical(self, "設定を開けません", "Thunderbird の設定を開けませんでした。")
 
     def _edit_weather_settings(self) -> None:
         client_id = self.client_combo.currentData()
@@ -838,6 +954,7 @@ class WorkLogPage(QWidget):
         selected_item: QListWidgetItem | None = None
         selected_date = select_date if select_date is not None else preserve_date
         output_error_shown = False
+        mail_error_shown = False
         for journal in journals:
             output_status = ""
             if self._output_service is not None:
@@ -858,10 +975,26 @@ class WorkLogPage(QWidget):
                     if not output_error_shown:
                         QMessageBox.critical(self, "出力状況を確認できません", output_status)
                         output_error_shown = True
+            mail_status = ""
+            if self._mail_service is not None:
+                try:
+                    status = self._mail_service.dispatch_status(
+                        journal.journal_id, journal.revision
+                    )
+                    mail_status = mail_status_text(status)
+                except WorkLogError as error:
+                    mail_status = f"送付状況を確認できません: {error.message}"
+                except Exception:
+                    logger.error("日誌の送付状況を確認できませんでした")
+                    mail_status = "送付状況を確認できません"
+                    if not mail_error_shown:
+                        QMessageBox.critical(self, "送付状況を確認できません", mail_status)
+                        mail_error_shown = True
             item = QListWidgetItem(
                 f"{journal.business_date.isoformat()}　版 {journal.revision}　"
                 f"最終変更: {journal.updated_by_name}"
                 + (f"　{output_status}" if output_status else "")
+                + (f"　{mail_status}" if mail_status else "")
             )
             item.setData(Qt.ItemDataRole.UserRole, journal.journal_id)
             item.setData(_JOURNAL_DATE_ROLE, journal.business_date)

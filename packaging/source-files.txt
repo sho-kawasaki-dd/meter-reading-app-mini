@@ -339,6 +339,10 @@ src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
 src/work_log_mini/ui/incident_dialog.py
 src/work_log_mini/ui/journal_editor_dialog.py
+src/work_log_mini/ui/mail_history_dialog.py
+src/work_log_mini/ui/mail_output_dialog.py
+src/work_log_mini/ui/mail_settings_dialog.py
+src/work_log_mini/ui/thunderbird_settings_dialog.py
 src/work_log_mini/ui/output_dialog.py
 src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py

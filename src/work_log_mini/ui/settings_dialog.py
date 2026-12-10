@@ -25,6 +25,8 @@ class WorkLogSettingsDialog(QDialog):
         self.max_photo_count_spin.setValue(max_photo_count)
         self.meter_settings_button = QPushButton("検針項目の設定", self)
         self.weather_settings_button = QPushButton("観測地点の設定", self)
+        self.mail_settings_button = QPushButton("メール送付の設定", self)
+        self.thunderbird_settings_button = QPushButton("Thunderbird の設定", self)
         self.weather_available_time_edit = QTimeEdit(self)
         self.weather_available_time_edit.setDisplayFormat("HH:mm")
         self.weather_available_time_edit.setTime(QTime.fromString(weather_available_time, "HH:mm"))
@@ -44,6 +46,8 @@ class WorkLogSettingsDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(self.meter_settings_button)
         layout.addWidget(self.weather_settings_button)
+        layout.addWidget(self.mail_settings_button)
+        layout.addWidget(self.thunderbird_settings_button)
         layout.addWidget(buttons)
 
     def photo_count_limit(self) -> int:

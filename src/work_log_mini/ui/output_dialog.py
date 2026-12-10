@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from building_manager_mini.core.timeutil import utc_now
 from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.mail_contracts import MailDispatchStatus
 from work_log_mini.core.output_contracts import JournalExportKind
 from work_log_mini.core.output_service import (
     JournalOutputService,
@@ -41,6 +42,15 @@ class OutputDirectory:
 
 
 _file_name = output_filename
+
+
+def mail_status_text(status: MailDispatchStatus) -> str:
+    if status.latest_sent_revision is None:
+        return "送付済みの記録なし"
+    text = f"v{status.latest_sent_revision} 送付済み"
+    if status.newer_than_sent:
+        text += f" (送付済み v{status.latest_sent_revision} より新しい)"
+    return text
 
 
 class _Signals(QObject):
