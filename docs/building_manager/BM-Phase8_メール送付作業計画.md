@@ -170,7 +170,7 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase8-thunderbird-spike` | Thunderbird 連携の技術検証 (試作スクリプトと検証記録のみ。製品コードは変更しない) | 完了 (2026-12-10、設計値を利用者が確認。未検証の残りは 5.21) |
-| ② | `feature/bm-phase8-mail-db-v7` | 業務日誌 DB v7・移行・Repository・候補検査・配布物 | 未着手 |
+| ② | `feature/bm-phase8-mail-db-v7` | 業務日誌 DB v7・移行・Repository・候補検査・配布物 | 着手中 (v6 スキーマの凍結・配布対象への追加のみ) |
 | ③ | `feature/bm-phase8-mail-service` | 差出人の読取・テンプレート・宛先の検証・送付 Service・`MailComposer` Protocol・出力 Service の拡張・outbox の保存先 | 未着手 |
 | ④ | `feature/bm-phase8-thunderbird` | `mail_compose/` (検出・プロファイル・ID の確認・引数の構築・起動)・境界テスト・カバレッジゲート | 未着手 |
 | ⑤ | `feature/bm-phase8-mail-ui` | メール送付の設定・Thunderbird の設定・送付の確認・送付履歴・一覧と編集画面の表示 | 未着手 |

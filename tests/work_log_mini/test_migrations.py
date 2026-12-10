@@ -87,6 +87,14 @@ def test_schema_reader_rejects_incomplete_ddl() -> None:
         _statements("CREATE TABLE incomplete (")
 
 
+def test_frozen_v6_schema_matches_version_specification() -> None:
+    schema = files("work_log_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
+        for statement in migrations._statements(schema):
+            connection.execute(statement)
+        validate_schema_version(connection, 6)
+
+
 def test_validate_schema_file_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         validate_schema_file(tmp_path / "missing.db")

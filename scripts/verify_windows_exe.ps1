@@ -800,6 +800,8 @@ $workLogSchemaV4 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_m
 $sourceWorkLogSchemaV4 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v4.sql'
 $workLogSchemaV5 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v5.sql'
 $sourceWorkLogSchemaV5 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v5.sql'
+$workLogSchemaV6 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v6.sql'
+$sourceWorkLogSchemaV6 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v6.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -816,7 +818,7 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5)) {
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5, $workLogSchemaV6)) {
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
         throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
     }
@@ -846,6 +848,10 @@ if ((Get-FileHash -LiteralPath $workLogSchemaV4 -Algorithm SHA256).Hash -ne
 if ((Get-FileHash -LiteralPath $workLogSchemaV5 -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $sourceWorkLogSchemaV5 -Algorithm SHA256).Hash) {
     throw "exe に同梱された業務日誌 DB v5 スキーマがソースと一致しません: $workLogSchemaV5"
+}
+if ((Get-FileHash -LiteralPath $workLogSchemaV6 -Algorithm SHA256).Hash -ne
+    (Get-FileHash -LiteralPath $sourceWorkLogSchemaV6 -Algorithm SHA256).Hash) {
+    throw "exe に同梱された業務日誌 DB v6 スキーマがソースと一致しません: $workLogSchemaV6"
 }
 Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))

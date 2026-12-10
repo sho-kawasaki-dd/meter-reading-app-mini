@@ -60,6 +60,10 @@ datas = [
         str(Path("work_log_mini") / "db"),
     ),
     (
+        str(work_log_package / "db" / "schema_v6.sql"),
+        str(Path("work_log_mini") / "db"),
+    ),
+    (
         str(package / "assets" / "meter-reading-mini.ico"),
         str(Path("meter_reading_mini") / "assets"),
     ),
