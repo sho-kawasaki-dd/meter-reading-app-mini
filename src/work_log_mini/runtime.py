@@ -287,6 +287,7 @@ class WorkLogRuntime(ApplicationRuntime):
             resources.callback(page.close)
             if isinstance(page, WorkLogPage):
                 page.set_output_service(output_service)
+                page.set_mail_service(mail_service)
             self.output_service = output_service
             self.mail_service = mail_service
             self._page = page

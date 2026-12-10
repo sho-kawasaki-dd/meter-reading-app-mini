@@ -45,6 +45,7 @@ from work_log_mini.core.contracts import (
 )
 from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_contracts import JournalExportKind
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.weather_contracts import (
@@ -58,7 +59,7 @@ from work_log_mini.core.weather_contracts import (
     JournalWeatherItemReviewInput,
 )
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
-from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory
+from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, mail_status_text
 
 logger = logging.getLogger(__name__)
 _METER_ITEM_ROLE = Qt.ItemDataRole.UserRole + 5
@@ -202,11 +203,13 @@ class JournalEditorDialog(QDialog):
         selected_staff_id: str | None,
         output_service: JournalOutputService | None = None,
         output_directory: OutputDirectory | None = None,
+        mail_service: MailService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._service = service
         self._output_service = output_service
+        self._mail_service = mail_service
         self._output_directory = output_directory or OutputDirectory()
         self._journal = journal
         self._header_client_name = client_name
@@ -657,6 +660,7 @@ class JournalEditorDialog(QDialog):
     def _update_journal_header(self) -> None:
         journal = self._journal
         output_status = ""
+        mail_status = ""
         if self._output_service is not None:
             try:
                 latest, newer = self._output_service.latest_pdf(journal.journal_id)
@@ -677,10 +681,22 @@ class JournalEditorDialog(QDialog):
                 QMessageBox.critical(
                     self, "出力状況を確認できません", "出力状況の確認に失敗しました。"
                 )
+        if self._mail_service is not None:
+            try:
+                status = self._mail_service.dispatch_status(journal.journal_id, journal.revision)
+                mail_status = f"\nメール: {mail_status_text(status)}"
+            except WorkLogError as error:
+                mail_status = f"\n送付状況を確認できません: {error.message}"
+            except Exception:
+                logger.error("日誌の送付状況を確認できませんでした")
+                mail_status = "\n送付状況を確認できません"
+                QMessageBox.critical(
+                    self, "送付状況を確認できません", "送付状況の確認に失敗しました。"
+                )
         self.header_label.setText(
             f"{self.windowTitle()}　{journal.business_date.isoformat()}　版 {journal.revision}\n"
             f"クライアント: {self._header_client_name}　最終変更: {journal.updated_by_name} "
-            f"({journal.updated_at} UTC){output_status}"
+            f"({journal.updated_at} UTC){output_status}{mail_status}"
         )
 
     def _output(self, kind: JournalExportKind) -> None:

@@ -349,3 +349,46 @@ def test_automatic_profile_is_revalidated_and_used(paths, tmp_path: Path) -> Non
     )
     assert composer.request_compose(request(paths)).process is not None
     assert arguments[0][2] == str(profile)
+
+
+def test_changed_automatic_profile_is_verified_before_launch(paths, tmp_path: Path) -> None:
+    exe, profile, _, _ = paths
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "prefs.js").write_text(
+        PREFS.replace("Sender@example.invalid", "other@example.invalid"), encoding="utf-8"
+    )
+    root = tmp_path / "Thunderbird"
+    root.mkdir()
+    ini = root / "profiles.ini"
+
+    def select(path: Path) -> None:
+        ini.write_text(f"[Profile0]\nDefault=1\nIsRelative=0\nPath={path}\n", encoding="utf-8")
+
+    calls = []
+
+    class Process:
+        def poll(self):
+            return None
+
+    def popen(args, *, shell):
+        calls.append((args, shell))
+        return Process()
+
+    select(profile)
+    composer = ThunderbirdComposer(
+        platform="win32",
+        environment={"APPDATA": str(tmp_path)},
+        registry_candidates=lambda: [str(exe)],
+        popen=popen,
+    )
+    assert composer.verify_sender("sender@example.invalid").identity_address == (
+        "Sender@example.invalid"
+    )
+    select(other)
+    assert composer.request_compose(request(paths)).failure == "identity_mismatch"
+    assert not calls
+    (other / "prefs.js").write_text(PREFS, encoding="utf-8")
+    assert composer.request_compose(request(paths)).process is not None
+    assert calls[0][0][:3] == [str(exe), "-profile", str(other)]
+    assert calls[0][1] is False

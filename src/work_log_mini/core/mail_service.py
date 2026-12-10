@@ -22,6 +22,7 @@ from work_log_mini.core.mail_contracts import (
     MailComposeResult,
     MailDispatch,
     MailDispatchStatus,
+    MailDispatchSummary,
     MailLaunchPending,
     MailRecipient,
     MailRepository,
@@ -84,6 +85,9 @@ class MailService:
     def list_recipients(self, client_id: str) -> tuple[MailRecipient, ...]:
         self._require_client(client_id)
         return self._repository.list_recipients(client_id)
+
+    def list_dispatches(self, *, unconfirmed_only: bool = False) -> tuple[MailDispatchSummary, ...]:
+        return self._repository.list_dispatches(unconfirmed_only=unconfirmed_only)
 
     def add_recipient(self, recipient: MailRecipient) -> None:
         self._require_active_client(recipient.client_id)

@@ -10,6 +10,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
+from PySide6.QtWidgets import QMessageBox
 
 import work_log_mini.core.mail_service as mail_service_module
 from building_manager_mini.core.settings_contracts import Staff
@@ -30,7 +31,7 @@ from tests.work_log_mini.test_output_service import (
     Renderer,
     _create,
 )
-from work_log_mini.core.contracts import TemplateFieldRecord
+from work_log_mini.core.contracts import JournalFieldInput, TemplateFieldRecord
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.mail_contracts import (
     MailComposeRequest,
@@ -56,6 +57,9 @@ from work_log_mini.db.mail_repository import SQLiteMailRepository
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.runtime import _CommonSettingsAdapter
+from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
+from work_log_mini.ui.mail_history_dialog import MailHistoryDialog
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 TIMESTAMP = "2026-04-05 01:02:03"
 
@@ -316,6 +320,158 @@ def test_launch_failure_and_result_cleanup(environment, tmp_path: Path) -> None:
     assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
     with pytest.raises(WorkLogError):
         mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+
+
+def test_sent_and_output_status_in_list_and_editor(environment, tmp_path: Path, qtbot) -> None:
+    _connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    journal = preparation.output_plan.snapshots[0].journal
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.all_period_checkbox.setChecked(True)
+    page._apply_journal_search()
+    page.set_output_service(output)
+    page.set_mail_service(mail)
+
+    def list_text() -> str:
+        page._refresh_journal_list()
+        return page.journal_list.item(0).text()
+
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    assert "v1 出力済み" in list_text()
+    assert "送付済みの記録なし" in list_text()
+    composer.result = MailComposeStartResult(None, "process_error")
+    mail.request_compose(dispatch)
+    assert "未出力" in list_text()
+    assert "送付済みの記録なし" in list_text()
+
+    composer.result = MailComposeStartResult(FakeProcess())
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    mail.complete_launch(pending, 0)
+    mail.record_result(dispatch.dispatch_id, "sent_confirmed", STAFF_ID)
+    assert "v1 出力済み" in list_text()
+    assert "v1 送付済み" in list_text()
+
+    journal = service.save_journal(
+        journal.journal_id, [JournalFieldInput("field", "変更", None)], STAFF_ID
+    )
+    assert "送付済み v1 より新しい" in list_text()
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+        mail_service=mail,
+    )
+    qtbot.addWidget(dialog)
+    assert "v1 送付済み" in dialog.header_label.text()
+    assert "送付済み v1 より新しい" in dialog.header_label.text()
+
+
+def test_history_records_result_and_reconciles_outbox(environment, tmp_path, qtbot, monkeypatch):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    orphan = dispatch.attachment_path.parent.parent / "orphan"
+    orphan.mkdir()
+    (orphan / "old.pdf").write_bytes(b"old")
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, _title, text: prompts.append(text) or QMessageBox.StandardButton.Yes,
+    )
+    dialog = MailHistoryDialog(mail, service, STAFF_ID)
+    qtbot.addWidget(dialog)
+    assert dialog.dispatches.count() == 1
+    assert "2026-04-01" in dialog.dispatches.item(0).text()
+    assert "建物" in dialog.dispatches.item(0).text()
+    assert "2026-04-05 10:02:03" in dialog.dispatches.item(0).text()
+    assert "起動結果不明" in dialog.dispatches.item(0).text()
+    assert dialog.orphans.count() == 1
+    dialog.dispatches.setCurrentRow(0)
+    dialog.sent_button.click()
+    assert "送信済みフォルダー" in prompts[0]
+    assert not dispatch.attachment_path.parent.exists()
+    assert "送信済み (利用者確認)" in dialog.dispatches.item(0).text()
+    dialog.unconfirmed_only.setChecked(True)
+    assert dialog.dispatches.count() == 0
+    dialog.orphans.setCurrentRow(0)
+    dialog.delete_orphan_button.click()
+    assert not orphan.exists()
+
+
+def test_history_requires_staff_and_retries_failed_cleanup(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    messages = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: messages.append(text))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    dialog = MailHistoryDialog(mail, service, None)
+    qtbot.addWidget(dialog)
+    dialog.dispatches.setCurrentRow(0)
+    dialog.sent_button.click()
+    assert "記録担当者" in messages[-1]
+    assert mail.list_dispatches()[0].state == "composing"
+
+    original_cleanup = mail._remove_dispatch_directory
+
+    def fail_cleanup(_dispatch_id):
+        raise WorkLogError("削除に失敗しました。")
+
+    monkeypatch.setattr(mail, "_remove_dispatch_directory", fail_cleanup)
+    dialog.staff.setCurrentIndex(dialog.staff.findData(STAFF_ID))
+    dialog.not_sent_button.click()
+    assert "削除に失敗" in messages[-1]
+    assert mail.list_dispatches()[0].state == "not_sent"
+    assert dispatch.attachment_path.exists()
+    assert "削除未完了" in dialog.dispatches.item(0).text()
+    monkeypatch.setattr(mail, "_remove_dispatch_directory", original_cleanup)
+    dialog.dispatches.setCurrentRow(0)
+    dialog.retry_button.click()
+    assert not dispatch.attachment_path.parent.exists()
+    assert mail.list_dispatches()[0].files_deleted_at is not None
+
+
+def test_history_reports_missing_files_and_page_unconfirmed_count(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    shutil.rmtree(dispatch.attachment_path.parent)
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.set_mail_service(mail)
+    assert "未確認 1" in page.mail_history_button.text()
+    dialog = MailHistoryDialog(mail, service, STAFF_ID)
+    qtbot.addWidget(dialog)
+    assert "一時ファイルなし (復元等)" in dialog.dispatches.item(0).text()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    dialog.dispatches.setCurrentRow(0)
+    dialog.not_sent_button.click()
+    page._refresh_mail_history_count()
+    assert "未確認 0" in page.mail_history_button.text()
 
 
 @pytest.mark.parametrize(
