@@ -275,7 +275,12 @@ def test_verify_recheck_and_popen(paths) -> None:
         return Process()
 
     composer = ThunderbirdComposer(
-        executable=exe, profile=profile, platform="win32", environment={}, popen=popen
+        executable=exe,
+        profile=profile,
+        platform="win32",
+        environment={},
+        popen=popen,
+        process_check=lambda: False,
     )
     assert (
         composer.verify_sender("sender@EXAMPLE.invalid").identity_address
@@ -312,7 +317,12 @@ def test_launch_failure_classification(paths) -> None:
         raise OSError("起動失敗")
 
     composer = ThunderbirdComposer(
-        executable=exe, profile=profile, platform="win32", environment={}, popen=fail
+        executable=exe,
+        profile=profile,
+        platform="win32",
+        environment={},
+        popen=fail,
+        process_check=lambda: False,
     )
     assert (
         composer.request_compose(replace(request(paths), subject="bad;")).failure
@@ -344,6 +354,7 @@ def test_automatic_profile_is_revalidated_and_used(paths, tmp_path: Path) -> Non
         environment={"APPDATA": str(tmp_path)},
         registry_candidates=lambda: [str(exe)],
         popen=popen,
+        process_check=lambda: False,
     )
     assert (
         composer.verify_sender("sender@example.invalid").identity_address
@@ -383,6 +394,7 @@ def test_changed_automatic_profile_is_verified_before_launch(paths, tmp_path: Pa
         environment={"APPDATA": str(tmp_path)},
         registry_candidates=lambda: [str(exe)],
         popen=popen,
+        process_check=lambda: False,
     )
     assert composer.verify_sender("sender@example.invalid").identity_address == (
         "Sender@example.invalid"
@@ -394,6 +406,78 @@ def test_changed_automatic_profile_is_verified_before_launch(paths, tmp_path: Pa
     assert composer.request_compose(request(paths)).process is not None
     assert calls[0][0][:3] == [str(exe), "-profile", str(other)]
     assert calls[0][1] is False
+
+
+@pytest.mark.parametrize(
+    ("check", "failure"),
+    [
+        (lambda: True, "thunderbird_running"),
+        (MagicMock(side_effect=OSError("snapshot error")), "process_check_failed"),
+    ],
+)
+def test_existing_process_or_check_failure_prevents_launch(paths, check, failure) -> None:
+    exe, profile, _, _ = paths
+    popen = MagicMock()
+    composer = ThunderbirdComposer(
+        executable=exe,
+        profile=profile,
+        platform="win32",
+        popen=popen,
+        process_check=check,
+    )
+    assert composer.configured(exe, profile).request_compose(request(paths)).failure == failure
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["other.exe", "THUNDERBIRD.EXE"], True),
+        (["ThunderbirdPortable.exe"], True),
+        (["other.exe"], False),
+        ([], False),
+    ],
+)
+def test_process_snapshot_detects_thunderbird(monkeypatch, names, expected) -> None:
+    kernel = MagicMock()
+    kernel.CreateToolhelp32Snapshot.return_value = 123
+    remaining = iter(names)
+
+    def next_process(_handle, pointer):
+        name = next(remaining, None)
+        if name is None:
+            return 0
+        pointer._obj.szExeFile = name
+        return 1
+
+    kernel.Process32FirstW.side_effect = next_process
+    kernel.Process32NextW.side_effect = next_process
+    monkeypatch.setattr(thunderbird.ctypes, "WinDLL", lambda *a, **k: kernel, raising=False)
+    monkeypatch.setattr(thunderbird.ctypes, "get_last_error", lambda: 18, raising=False)
+    assert thunderbird._thunderbird_running() is expected
+    kernel.CloseHandle.assert_called_once_with(123)
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "enumeration", "next", "close"])
+def test_process_snapshot_errors_are_not_treated_as_not_running(monkeypatch, stage) -> None:
+    kernel = MagicMock()
+    kernel.CreateToolhelp32Snapshot.return_value = (
+        thunderbird._INVALID_HANDLE if stage == "snapshot" else 123
+    )
+    kernel.Process32FirstW.return_value = stage == "next"
+    kernel.Process32NextW.return_value = 0
+    kernel.CloseHandle.return_value = stage != "close"
+    monkeypatch.setattr(thunderbird.ctypes, "WinDLL", lambda *a, **k: kernel, raising=False)
+    monkeypatch.setattr(
+        thunderbird.ctypes, "get_last_error", lambda: 5 if stage != "close" else 18, raising=False
+    )
+    monkeypatch.setattr(
+        thunderbird.ctypes, "WinError", lambda code: OSError(code, "test"), raising=False
+    )
+    with pytest.raises(OSError):
+        thunderbird._thunderbird_running()
+    if stage != "snapshot":
+        kernel.CloseHandle.assert_called_once_with(123)
 
 
 def test_settings_display_verify_and_save_manual_or_automatic(paths, qtbot, monkeypatch) -> None:

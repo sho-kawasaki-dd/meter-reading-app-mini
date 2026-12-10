@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
+from ctypes import wintypes
 from pathlib import Path
 
 from work_log_mini.core.mail_contracts import (
@@ -22,6 +24,59 @@ from work_log_mini.mail_compose.thunderbird_profile import (
 
 if sys.platform == "win32":
     import winreg
+
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_ERROR_NO_MORE_FILES = 18
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def _thunderbird_running() -> bool:
+    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot.restype = wintypes.HANDLE
+    first = kernel.Process32FirstW
+    first.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ProcessEntry))
+    first.restype = wintypes.BOOL
+    next_process = kernel.Process32NextW
+    next_process.argtypes = first.argtypes
+    next_process.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    handle = snapshot(0x00000002, 0)
+    if handle is None or handle == _INVALID_HANDLE:
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+    try:
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        has_process = first(handle, ctypes.byref(entry))
+        found = False
+        while has_process:
+            if entry.szExeFile.casefold() in {"thunderbird.exe", "thunderbirdportable.exe"}:
+                found = True
+                break
+            has_process = next_process(handle, ctypes.byref(entry))
+        if not found and getattr(ctypes, "get_last_error")() != _ERROR_NO_MORE_FILES:  # noqa: B009
+            raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+        return found
+    finally:
+        if not close(handle):
+            raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
 
 
 def _registry_candidates() -> Iterable[str]:
@@ -145,6 +200,7 @@ class ThunderbirdComposer:
         environment: Mapping[str, str] | None = None,
         registry_candidates: Callable[[], Iterable[str]] = _registry_candidates,
         popen: Callable[..., MailLaunchProcess] = subprocess.Popen,
+        process_check: Callable[[], bool] = _thunderbird_running,
     ) -> None:
         self._executable = executable
         self._profile = profile
@@ -152,6 +208,7 @@ class ThunderbirdComposer:
         self._environment = os.environ if environment is None else environment
         self._registry_candidates = registry_candidates
         self._popen = popen
+        self._process_check = process_check
 
     def configured(self, executable: Path | None, profile: Path | None) -> ThunderbirdComposer:
         return ThunderbirdComposer(
@@ -161,6 +218,7 @@ class ThunderbirdComposer:
             environment=self._environment,
             registry_candidates=self._registry_candidates,
             popen=self._popen,
+            process_check=self._process_check,
         )
 
     def set_configuration(self, executable: Path | None, profile: Path | None) -> None:
@@ -226,6 +284,11 @@ class ThunderbirdComposer:
             args = build_command(executable, profile, request)
         except (ValueError, UnicodeError):
             return MailComposeStartResult(None, "invalid_arguments")
+        try:
+            if self._process_check():
+                return MailComposeStartResult(None, "thunderbird_running")
+        except OSError:
+            return MailComposeStartResult(None, "process_check_failed")
         try:
             process = self._popen(args, shell=False)
         except (OSError, ValueError):

@@ -114,6 +114,8 @@ MailComposeFailure = Literal[
     "identity_mismatch",
     "invalid_arguments",
     "process_error",
+    "thunderbird_running",
+    "process_check_failed",
     "abnormal_exit",
 ]
 
