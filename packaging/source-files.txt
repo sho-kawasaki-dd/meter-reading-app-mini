@@ -299,6 +299,8 @@ src/work_log_mini/core/jma_station_url.py
 src/work_log_mini/core/journal_document.py
 src/work_log_mini/core/journal_search.py
 src/work_log_mini/core/mail_contracts.py
+src/work_log_mini/core/mail_service.py
+src/work_log_mini/core/mail_template.py
 src/work_log_mini/core/mail_validation.py
 src/work_log_mini/core/meter_values.py
 src/work_log_mini/core/output_contracts.py
@@ -475,6 +477,7 @@ tests/work_log_mini/test_journal_service.py
 tests/work_log_mini/test_manual_photo_data.py
 tests/work_log_mini/test_output_document.py
 tests/work_log_mini/test_output_service.py
+tests/work_log_mini/test_mail_service.py
 tests/work_log_mini/test_photos.py
 tests/work_log_mini/test_pdf_font_asset.py
 tests/work_log_mini/test_pdf_diagnostic.py

@@ -13,11 +13,11 @@ from work_log_mini.core.mail_contracts import (
     RecipientState,
     RecipientType,
 )
+from work_log_mini.core.mail_template import normalize_template
 from work_log_mini.core.mail_validation import (
     validate_address,
     validate_display_name,
     validate_message,
-    validate_template,
     validate_utc,
 )
 from work_log_mini.db.connection import transaction
@@ -84,6 +84,30 @@ class SQLiteMailRepository:
                     str(row[8]),
                 )
                 for row in rows
+            )
+        except sqlite3.DatabaseError as error:
+            raise WorkLogError("メール宛先の読み込みに失敗しました。") from error
+
+    def get_recipient(self, recipient_id: str) -> MailRecipient | None:
+        try:
+            row = self._connection.execute(
+                "SELECT recipient_id, client_id, recipient_type, address, display_name, "
+                "display_order, state, created_at, updated_at FROM client_mail_recipients "
+                "WHERE recipient_id = ?",
+                (recipient_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return MailRecipient(
+                str(row[0]),
+                str(row[1]),
+                _recipient_type(row[2]),
+                str(row[3]),
+                str(row[4]),
+                int(row[5]),
+                _recipient_state(row[6]),
+                str(row[7]),
+                str(row[8]),
             )
         except sqlite3.DatabaseError as error:
             raise WorkLogError("メール宛先の読み込みに失敗しました。") from error
@@ -207,8 +231,8 @@ class SQLiteMailRepository:
 
     def save_template(self, template: MailTemplate) -> None:
         try:
-            validate_template(template.subject_template, subject=True)
-            validate_template(template.body_template, subject=False)
+            subject_template, _ = normalize_template(template.subject_template, subject=True)
+            body_template, _ = normalize_template(template.body_template, subject=False)
             validate_utc(template.updated_at)
             with transaction(self._connection):
                 self._connection.execute(
@@ -220,8 +244,8 @@ class SQLiteMailRepository:
                     "updated_by_name = excluded.updated_by_name",
                     (
                         template.client_id,
-                        template.subject_template,
-                        template.body_template,
+                        subject_template,
+                        body_template,
                         template.updated_at,
                         template.updated_by_staff_id,
                         template.updated_by_name,
@@ -379,6 +403,15 @@ class SQLiteMailRepository:
                     raise WorkLogError("送付記録の状態を変更できません。")
         except (sqlite3.DatabaseError, ValueError) as error:
             raise WorkLogError("送付記録の状態を変更できません。") from error
+
+    def get_dispatch_state(self, dispatch_id: str) -> DispatchState | None:
+        try:
+            row = self._connection.execute(
+                "SELECT state FROM mail_dispatches WHERE dispatch_id = ?", (dispatch_id,)
+            ).fetchone()
+            return None if row is None else _dispatch_state(row[0])
+        except sqlite3.DatabaseError as error:
+            raise WorkLogError("メール送付記録の状態を読み込めません。") from error
 
     def mark_files_deleted(self, dispatch_id: str, timestamp: str) -> None:
         try:

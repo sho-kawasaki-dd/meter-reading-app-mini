@@ -1,0 +1,711 @@
+from __future__ import annotations
+
+import shutil
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+from typing import Literal
+from uuid import UUID, uuid4
+
+import pytest
+
+import work_log_mini.core.mail_service as mail_service_module
+from building_manager_mini.core.settings_contracts import Staff
+from building_manager_mini.db.migrations import (
+    create_database as create_common_database,
+)
+from building_manager_mini.db.migrations import (
+    open_database,
+    open_database_readonly,
+)
+from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
+from building_manager_mini.paths import AppPaths
+from tests.work_log_mini.test_output_service import (
+    CLIENT_ID,
+    NOW,
+    STAFF_ID,
+    CommonSettings,
+    Renderer,
+    _create,
+)
+from work_log_mini.core.contracts import TemplateFieldRecord
+from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.mail_contracts import (
+    MailComposeRequest,
+    MailComposeResult,
+    MailComposerVerification,
+    MailComposeStartResult,
+    MailLaunchPending,
+    MailRecipient,
+    MailTemplate,
+    RecipientType,
+)
+from work_log_mini.core.mail_service import MailService
+from work_log_mini.core.mail_template import (
+    DEFAULT_BODY_TEMPLATE,
+    DEFAULT_SUBJECT_TEMPLATE,
+    normalize_template,
+    render_template,
+)
+from work_log_mini.core.output_service import JournalOutputService, OutputWarning
+from work_log_mini.core.service import WorkLogService
+from work_log_mini.db.connection import connect
+from work_log_mini.db.mail_repository import SQLiteMailRepository
+from work_log_mini.db.migrations import create_database
+from work_log_mini.db.repositories import SQLiteJournalRepository
+from work_log_mini.runtime import _CommonSettingsAdapter
+
+TIMESTAMP = "2026-04-05 01:02:03"
+
+
+class FakeProcess:
+    def poll(self) -> int | None:
+        return None
+
+
+@pytest.fixture
+def environment(tmp_path: Path):
+    database_path = tmp_path / "work_log.db"
+    create_database(database_path)
+    with closing(connect(database_path)) as connection:
+        repository = SQLiteJournalRepository(connection)
+        common = CommonSettings()
+        service = WorkLogService(
+            common, repository, weather_repository=repository, clock=lambda: NOW
+        )
+        service.replace_template_fields(
+            CLIENT_ID, [TemplateFieldRecord("field", "内容", "text", 0)]
+        )
+        output = JournalOutputService(service, repository, Renderer(), clock=lambda: NOW)
+        yield connection, repository, common, service, output
+
+
+class FakeComposer:
+    def __init__(self) -> None:
+        self.identity_address = "sender@example.com"
+        self.failure: (
+            Literal["executable_missing", "profile_unavailable", "identity_mismatch"] | None
+        ) = None
+        self.result = MailComposeStartResult(FakeProcess())
+        self.requests: list[MailComposeRequest] = []
+
+    def verify_sender(self, sender_address: str) -> MailComposerVerification:
+        if self.failure is not None:
+            return MailComposerVerification(None, self.failure)
+        return MailComposerVerification(self.identity_address)
+
+    def request_compose(self, request: MailComposeRequest) -> MailComposeStartResult:
+        self.requests.append(request)
+        return self.result
+
+
+def _service(environment, tmp_path: Path, *, outbox_name: str = "outbox"):
+    connection, _repository, common, service, output = environment
+    common.staff[0] = replace(common.staff[0], sender_address="sender@example.com")
+    mail_repository = SQLiteMailRepository(connection)
+    paths = AppPaths.from_root(tmp_path / "data")
+    composer = FakeComposer()
+    mail = MailService(
+        service,
+        output,
+        mail_repository,
+        paths.data_dir / "work_log" / outbox_name,
+        composer,
+        clock=lambda: NOW,
+    )
+    return connection, common, service, output, mail_repository, composer, mail
+
+
+def _recipient(client_id: str, kind: RecipientType, address: str, order: int) -> MailRecipient:
+    return MailRecipient(
+        str(uuid4()),
+        client_id,
+        kind,
+        address,
+        "",
+        order,
+        "active",
+        TIMESTAMP,
+        TIMESTAMP,
+    )
+
+
+def _ready_mail(mail: MailService, service, output):
+    _create(service, 1)
+    preparation = mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+    work = output.fetch(preparation.output_plan)
+    confirmation = output.complete(work)
+    rendered = output.render(confirmation, allow_warnings=True)
+    return preparation, rendered
+
+
+def test_template_validation_normalization_and_safe_substitution() -> None:
+    normalized, changed = normalize_template("【報告】{クライアント名}, {業務日}", subject=True)
+    assert changed
+    assert normalized == "【報告】{クライアント名}， {業務日}"
+    body, body_changed = normalize_template("一行目\r\n二行目", subject=False)
+    assert body == "一行目\n二行目"
+    assert not body_changed
+    result = render_template(
+        DEFAULT_SUBJECT_TEMPLATE,
+        DEFAULT_BODY_TEMPLATE,
+        client_name="A',B",
+        business_date=date(2026, 4, 1),
+        attachment_name="日誌.pdf",
+    )
+    assert result.subject == "【業務日誌】A’，B 2026年04月01日"
+    assert result.subject_replaced
+    assert result.body == "A',B 御中\n\n2026年04月01日の業務日誌を添付いたします。"
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["{0}", "{client_name.__class__}", "{未知}", "{業務日", "末尾}", "{クライアント名}}"],
+)
+def test_template_rejects_malformed_and_nonliteral_placeholders(template: str) -> None:
+    with pytest.raises(ValueError):
+        render_template(
+            template,
+            "",
+            client_name="顧客",
+            business_date=date(2026, 4, 1),
+            attachment_name="日誌.pdf",
+        )
+
+
+def test_template_limits_and_d38_value_sanitization() -> None:
+    with pytest.raises(ValueError, match="長すぎ"):
+        normalize_template("件名" * 101, subject=True)
+    with pytest.raises(ValueError, match="長すぎ"):
+        normalize_template("本文" * 5001, subject=False)
+    with pytest.raises(ValueError, match="使用できない"):
+        normalize_template("subject'quote", subject=True)
+    assert (
+        len(
+            render_template(
+                "{クライアント名}",
+                "",
+                client_name="a" * 250,
+                business_date=date(2026, 4, 1),
+                attachment_name="日誌.pdf",
+            ).subject
+        )
+        == 250
+    )
+    with pytest.raises(ValueError, match="差込後"):
+        render_template(
+            "{クライアント名}",
+            "",
+            client_name="a" * 251,
+            business_date=date(2026, 4, 1),
+            attachment_name="日誌.pdf",
+        )
+    sanitized = render_template(
+        "{クライアント名}",
+        "{クライアント名}",
+        client_name="A\nB",
+        business_date=date(2026, 4, 1),
+        attachment_name="日誌.pdf",
+    )
+    assert sanitized.subject == "A B"
+    assert sanitized.body == "A B"
+    assert sanitized.subject_replaced
+
+
+def test_composer_results_reject_conflicting_states() -> None:
+    with pytest.raises(ValueError):
+        MailComposeStartResult(None)
+    with pytest.raises(ValueError):
+        MailComposeStartResult(FakeProcess(), "process_error")
+    with pytest.raises(ValueError):
+        MailComposeResult("launch_requested", "process_error")
+
+
+def test_default_template_and_dispatch_lifecycle(
+    environment, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    connection, _common, service, output, repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    mail.add_recipient(_recipient(CLIENT_ID, "cc", "cc@example.com", 1))
+    composer.identity_address = "SENDER@EXAMPLE.COM"
+    preparation, rendered = _ready_mail(mail, service, output)
+
+    assert preparation.subject == "【業務日誌】建物 2026年04月01日"
+    assert mail.get_template(CLIENT_ID) == (None, True)
+    dispatch = mail.save_dispatch(
+        preparation,
+        rendered,
+        (preparation.recipients[0].recipient_id, preparation.recipients[1].recipient_id),
+    )
+
+    assert dispatch.body_method == "message_file"
+    assert dispatch.attachment_path.is_file()
+    assert dispatch.body_path is not None and dispatch.body_path.is_file()
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (1,)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (1,)
+    assert connection.execute("SELECT sender_address FROM mail_dispatches").fetchone() == (
+        "SENDER@EXAMPLE.COM",
+    )
+
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("composing",)
+    with pytest.raises(WorkLogError, match="未処理記録"):
+        mail.request_compose(dispatch)
+    outcome = mail.complete_launch(pending, 0)
+    assert outcome == MailComposeResult("launch_requested")
+    assert composer.requests[0].to == ("to@example.com",)
+    assert composer.requests[0].cc == ("cc@example.com",)
+    assert composer.requests[0].bcc == ()
+    assert composer.requests[0].sender_address == "SENDER@EXAMPLE.COM"
+    assert mail.dispatch_status(
+        preparation.output_plan.snapshots[0].journal.journal_id, 1
+    ).has_unconfirmed_dispatch
+
+    mail.record_result(dispatch.dispatch_id, "sent_confirmed", STAFF_ID)
+    assert not dispatch.attachment_path.parent.exists()
+    assert connection.execute("SELECT state, files_deleted_at FROM mail_dispatches").fetchone() == (
+        "sent_confirmed",
+        TIMESTAMP,
+    )
+    status = mail.dispatch_status(preparation.output_plan.snapshots[0].journal.journal_id, 1)
+    assert status.same_revision_sent
+    assert not status.newer_than_sent
+    assert not status.has_unconfirmed_dispatch
+    assert mail.dispatch_status(
+        preparation.output_plan.snapshots[0].journal.journal_id, 2
+    ).newer_than_sent
+    with pytest.raises(WorkLogError):
+        mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+    assert "to@example.com" not in caplog.text
+    assert "sender@example.com" not in caplog.text
+    assert preparation.subject not in caplog.text
+    assert preparation.body not in caplog.text
+
+
+def test_manual_copy_omits_body_file(environment, tmp_path: Path) -> None:
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path, outbox_name="unsafe;outbox"
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+
+    assert dispatch.body_method == "manual_copy"
+    assert dispatch.body_path is None
+    assert dispatch.body_for_manual_copy == preparation.body
+    assert not (dispatch.attachment_path.parent / "body.txt").exists()
+
+
+def test_launch_failure_and_result_cleanup(environment, tmp_path: Path) -> None:
+    connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    composer.result = MailComposeStartResult(None, "process_error")
+
+    assert mail.request_compose(dispatch) == MailComposeResult("launch_failed", "process_error")
+    assert not dispatch.attachment_path.parent.exists()
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
+    with pytest.raises(WorkLogError):
+        mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected"),
+    [
+        (None, MailComposeResult("launch_requested")),
+        (9, MailComposeResult("launch_failed", "abnormal_exit")),
+    ],
+)
+def test_process_monitor_completion_distinguishes_timeout_and_abnormal_exit(
+    environment, tmp_path: Path, exit_code: int | None, expected: MailComposeResult
+) -> None:
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+
+    assert mail.complete_launch(pending, exit_code) == expected
+    if exit_code is None:
+        assert dispatch.attachment_path.parent.is_dir()
+        mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+    else:
+        assert not dispatch.attachment_path.parent.exists()
+
+
+def test_dispatch_rolls_back_database_and_outbox_on_record_failure(
+    environment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, _common, service, output, repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+
+    def fail_record(*_args, **_kwargs) -> None:
+        raise WorkLogError("record failed")
+
+    monkeypatch.setattr(repository, "record_dispatch_in_transaction", fail_record)
+    with pytest.raises(WorkLogError, match="record failed"):
+        mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (0,)
+    outbox = tmp_path / "data" / "work_log" / "outbox"
+    assert outbox.is_dir() and not tuple(outbox.iterdir())
+
+
+def test_dispatch_commit_failure_rolls_back_and_removes_outbox(environment, tmp_path: Path) -> None:
+    connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+
+    def deny_commit(action, first_argument, _second_argument, _database, _trigger):
+        if action == sqlite3.SQLITE_TRANSACTION and first_argument == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(deny_commit)
+    with pytest.raises(sqlite3.DatabaseError):
+        mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    connection.set_authorizer(None)
+
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (0,)
+    outbox = tmp_path / "data" / "work_log" / "outbox"
+    assert outbox.is_dir() and not tuple(outbox.iterdir())
+
+
+def test_dispatch_id_collision_preserves_existing_outbox(
+    environment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch_id = str(uuid4())
+    existing = tmp_path / "data" / "work_log" / "outbox" / dispatch_id
+    existing.mkdir(parents=True)
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("untouched", encoding="utf-8")
+    monkeypatch.setattr(mail_service_module, "uuid4", lambda: UUID(dispatch_id))
+
+    with pytest.raises(WorkLogError, match="既に存在"):
+        mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (0,)
+
+
+def test_prepare_requires_matching_sender_and_active_to(environment, tmp_path: Path) -> None:
+    _connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    with pytest.raises(WorkLogError, match="To"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    composer.identity_address = "other@example.com"
+    with pytest.raises(WorkLogError, match="一致"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+
+def test_sender_address_is_required_and_templates_are_normalized(
+    environment, tmp_path: Path
+) -> None:
+    _connection, common, _service_instance, _output, repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    common.staff[0] = replace(common.staff[0], sender_address="")
+    with pytest.raises(WorkLogError, match="差出人アドレス"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+    template = MailTemplate(
+        CLIENT_ID,
+        "【日誌】{クライアント名}, {業務日}",
+        "本文\r\n2行目",
+        TIMESTAMP,
+        STAFF_ID,
+        "担当",
+    )
+    assert mail.save_template(template)
+    saved = repository.get_template(CLIENT_ID)
+    assert saved is not None
+    assert saved.subject_template == "【日誌】{クライアント名}， {業務日}"
+    assert saved.body_template == "本文\n2行目"
+
+
+def test_common_settings_adapter_reads_sender_address_read_only(tmp_path: Path) -> None:
+    database_path = tmp_path / "common.db"
+    create_common_database(database_path)
+    with closing(open_database(database_path)) as writable:
+        SQLiteSettingsRepository(writable).insert_staff(
+            Staff(STAFF_ID, "担当", True, "sender@example.com")
+        )
+    with closing(open_database_readonly(database_path)) as readonly:
+        assert readonly.execute("PRAGMA query_only").fetchone() == (1,)
+        staff = _CommonSettingsAdapter(SQLiteSettingsRepository(readonly)).list_staff()
+        assert staff[0].sender_address == "sender@example.com"
+        with pytest.raises(sqlite3.OperationalError):
+            readonly.execute("UPDATE staff SET sender_address = ''")
+
+
+def test_recipient_change_after_confirmation_is_rejected(environment, tmp_path: Path) -> None:
+    _connection, _common, service, output, repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    recipient = preparation.recipients[0]
+    repository.update_recipient(
+        recipient.recipient_id,
+        recipient_type="to",
+        display_name="",
+        state="inactive",
+        updated_at=TIMESTAMP,
+    )
+
+    with pytest.raises(WorkLogError, match="変更または無効化"):
+        mail.save_dispatch(preparation, rendered, (recipient.recipient_id,))
+    assert not (tmp_path / "data" / "work_log" / "outbox").exists()
+
+
+def test_staff_change_after_confirmation_blocks_dispatch(environment, tmp_path: Path) -> None:
+    _connection, common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    original_staff = common.staff[0]
+    common.staff[0] = replace(original_staff, sender_address="changed@example.com")
+    with pytest.raises(WorkLogError, match="変更されています"):
+        mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    common.staff[0] = replace(original_staff, is_active=False)
+    with pytest.raises(WorkLogError, match="有効な送付担当者"):
+        mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+
+
+def test_outbox_reconciliation_does_not_treat_files_as_resendable(
+    environment, tmp_path: Path
+) -> None:
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    reconciliation = mail.reconcile_outbox()
+    assert reconciliation.missing_dispatch_ids == ()
+    assert reconciliation.orphan_directories == ()
+
+    orphan = tmp_path / "data" / "work_log" / "outbox" / str(uuid4())
+    orphan.mkdir(parents=True)
+    (orphan / "draft.pdf").write_bytes(b"not a resend source")
+    reconciliation = mail.reconcile_outbox()
+    assert reconciliation.orphan_directories == (orphan,)
+    mail.delete_orphan_directory(orphan)
+    assert not orphan.exists()
+
+
+def test_recipient_management_and_inactive_client_is_read_only(environment, tmp_path: Path) -> None:
+    _connection, common, _work_log_service, _output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    to_recipient = _recipient(CLIENT_ID, "to", "to@example.com", 0)
+    cc_recipient = _recipient(CLIENT_ID, "cc", "cc@example.com", 1)
+    mail.add_recipient(to_recipient)
+    mail.add_recipient(cc_recipient)
+    with pytest.raises(WorkLogError, match="メールアドレス"):
+        mail.add_recipient(_recipient(CLIENT_ID, "to", "not-an-address", 2))
+    assert len(mail.list_recipients(CLIENT_ID)) == 2
+
+    mail.update_recipient(
+        to_recipient.recipient_id,
+        recipient_type="cc",
+        display_name="表示名",
+        state="inactive",
+        updated_at=TIMESTAMP,
+    )
+    mail.reorder_recipients(
+        CLIENT_ID, (cc_recipient.recipient_id, to_recipient.recipient_id), TIMESTAMP
+    )
+    mail.delete_recipient(cc_recipient.recipient_id, TIMESTAMP)
+    assert [item.recipient_id for item in mail.list_recipients(CLIENT_ID)] == [
+        to_recipient.recipient_id
+    ]
+
+    common.clients[0] = replace(common.clients[0], is_active=False)
+    assert len(mail.list_recipients(CLIENT_ID)) == 1
+    assert mail.get_template(CLIENT_ID) == (None, True)
+    with pytest.raises(WorkLogError, match="閲覧のみ"):
+        mail.add_recipient(_recipient(CLIENT_ID, "to", "next@example.com", 1))
+    with pytest.raises(WorkLogError, match="閲覧のみ"):
+        mail.update_recipient(
+            to_recipient.recipient_id,
+            recipient_type="to",
+            display_name="",
+            state="active",
+            updated_at=TIMESTAMP,
+        )
+    with pytest.raises(WorkLogError, match="閲覧のみ"):
+        mail.save_template(MailTemplate(CLIENT_ID, "", "", TIMESTAMP, STAFF_ID, "担当"))
+
+
+def test_prepare_rejects_missing_client_staff_address_and_composer(
+    environment, tmp_path: Path
+) -> None:
+    _connection, common, _work_log_service, _output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    with pytest.raises(WorkLogError, match="クライアント"):
+        mail.prepare("missing", date(2026, 4, 1), STAFF_ID)
+    with pytest.raises(WorkLogError, match="担当者"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), "missing")
+
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    common.staff[0] = replace(common.staff[0], sender_address="invalid")
+    with pytest.raises(WorkLogError, match="差出人アドレス"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+    common.staff[0] = replace(common.staff[0], sender_address="sender@example.com")
+    composer.failure = "profile_unavailable"
+    with pytest.raises(WorkLogError, match="プロファイル"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+
+def test_dispatch_requires_selected_to_and_rejects_changed_client(
+    environment, tmp_path: Path
+) -> None:
+    _connection, common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    mail.add_recipient(_recipient(CLIENT_ID, "cc", "cc@example.com", 1))
+    preparation, rendered = _ready_mail(mail, service, output)
+    to_id, cc_id = (item.recipient_id for item in preparation.recipients)
+    with pytest.raises(WorkLogError, match="指定"):
+        mail.save_dispatch(preparation, rendered, ())
+    with pytest.raises(WorkLogError, match="To"):
+        mail.save_dispatch(preparation, rendered, (cc_id,))
+    with pytest.raises(WorkLogError, match="登録済み"):
+        mail.save_dispatch(preparation, rendered, (str(uuid4()),))
+
+    common.clients[0] = replace(common.clients[0], is_active=False)
+    with pytest.raises(WorkLogError, match="無効化済み"):
+        mail.save_dispatch(preparation, rendered, (to_id,))
+
+
+def test_output_warnings_require_explicit_confirmation(environment, tmp_path: Path) -> None:
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    warning_output = replace(
+        rendered,
+        confirmation=replace(
+            rendered.confirmation,
+            warnings=(OutputWarning(date(2026, 4, 1), "項目", "差分"),),
+        ),
+    )
+    recipient_id = preparation.recipients[0].recipient_id
+    with pytest.raises(WorkLogError, match="警告"):
+        mail.save_dispatch(preparation, warning_output, (recipient_id,))
+
+    dispatch = mail.save_dispatch(
+        preparation,
+        warning_output,
+        (recipient_id,),
+        warnings_confirmed=True,
+    )
+    mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+
+
+def test_launch_rechecks_identity_and_never_reuses_existing_dispatch(
+    environment, tmp_path: Path
+) -> None:
+    connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    composer.identity_address = "other@example.com"
+
+    result = mail.request_compose(dispatch)
+    assert result == MailComposeResult("launch_failed", "identity_mismatch")
+    assert not composer.requests
+    assert not dispatch.attachment_path.parent.exists()
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
+    with pytest.raises(WorkLogError, match="未処理記録"):
+        pending = mail.request_compose(dispatch)
+        assert isinstance(pending, MailLaunchPending)
+        mail.complete_launch(pending, 0)
+
+
+def test_cleanup_failure_can_be_retried(environment, tmp_path: Path, monkeypatch) -> None:
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    mail.request_compose(dispatch)
+    original_rmtree = mail_service_module.shutil.rmtree
+
+    def fail_remove(_path):
+        raise PermissionError("test")
+
+    monkeypatch.setattr(mail_service_module.shutil, "rmtree", fail_remove)
+    with pytest.raises(WorkLogError, match="削除"):
+        mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+    assert dispatch.attachment_path.parent.exists()
+
+    monkeypatch.setattr(mail_service_module.shutil, "rmtree", original_rmtree)
+    mail.retry_file_cleanup(dispatch.dispatch_id)
+    mail.retry_file_cleanup(dispatch.dispatch_id)
+    assert not dispatch.attachment_path.parent.exists()
+
+
+def test_missing_pending_outbox_is_reported_and_not_opened(environment, tmp_path: Path) -> None:
+    _connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    shutil.rmtree(dispatch.attachment_path.parent)
+    assert mail.reconcile_outbox().missing_dispatch_ids == (dispatch.dispatch_id,)
+    result = mail.request_compose(dispatch)
+    assert result == MailComposeResult("launch_failed", "invalid_arguments")
+    assert not composer.requests
+
+
+@pytest.mark.parametrize("file_kind", ["attachment", "body"])
+def test_modified_outbox_file_is_never_passed_to_composer(
+    environment, tmp_path: Path, file_kind: str
+) -> None:
+    _connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    path = dispatch.attachment_path if file_kind == "attachment" else dispatch.body_path
+    assert path is not None
+    path.write_bytes(b"modified")
+
+    assert mail.request_compose(dispatch) == MailComposeResult("launch_failed", "invalid_arguments")
+    assert not composer.requests
+    assert not dispatch.attachment_path.parent.exists()

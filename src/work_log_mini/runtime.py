@@ -87,7 +87,12 @@ class _CommonSettingsAdapter(CommonSettingsReader):
 
     def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
         return [
-            StaffRecord(item.staff_id, item.display_name, item.is_active)
+            StaffRecord(
+                item.staff_id,
+                item.display_name,
+                item.is_active,
+                item.sender_address,
+            )
             for item in self._repository.list_staff(include_inactive=include_inactive)
         ]
 

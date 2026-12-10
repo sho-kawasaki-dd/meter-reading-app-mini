@@ -101,6 +101,7 @@ class StaffRecord:
     staff_id: str
     display_name: str
     is_active: bool
+    sender_address: str = ""
 
 
 @dataclass(frozen=True, slots=True)
