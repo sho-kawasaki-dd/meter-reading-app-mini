@@ -51,24 +51,32 @@ from meter_reading_mini.runtime import (
     read_meter_series_id,
     validate_meter_backup_against_common,
 )
+from tests.work_log_mini.test_integrity import _create_common
+from tests.work_log_mini.test_mail_service import FakeComposer, _ready_mail, _recipient
+from tests.work_log_mini.test_output_service import CLIENT_ID, STAFF_ID, CommonSettings, Renderer
 from work_log_mini.core.content_hash import (
     calculate_content_hash,
     calculate_meter_comparison_hash,
     calculate_weather_comparison_hash,
 )
-from work_log_mini.core.contracts import ClientRecord, StaffRecord
+from work_log_mini.core.contracts import ClientRecord, StaffRecord, TemplateFieldRecord
 from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.mail_contracts import MailLaunchPending
+from work_log_mini.core.mail_service import MailService
+from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.integrity import _journal_content
+from work_log_mini.db.mail_repository import SQLiteMailRepository
 from work_log_mini.db.migrations import SCHEMA_VERSION as WORK_LOG_SCHEMA_VERSION
 from work_log_mini.db.migrations import create_database as create_work_log_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.runtime import register_application as register_work_log_application
 from work_log_mini.runtime import work_log_backup_databases
+from work_log_mini.ui.work_log_page import WorkLogPage
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -450,6 +458,92 @@ def _work_log_restore_databases(paths: AppPaths, databases):
         )
 
     return recovery_databases, validate_set
+
+
+def test_mail_backup_restore_keeps_sent_status_and_reconciles_outbox(tmp_path: Path, qtbot) -> None:
+    paths, databases = _environment(tmp_path, with_meter=False, with_work_log=True)
+    del databases["meter-reading"]
+    _create_common(paths.common_db_path)
+    common = CommonSettings()
+    common.staff[0] = replace(common.staff[0], sender_address="sender@example.invalid")
+
+    def services(connection):
+        repository = SQLiteJournalRepository(connection)
+        service = WorkLogService(
+            common, repository, weather_repository=repository, clock=lambda: NOW
+        )
+        output = JournalOutputService(service, repository, Renderer(), clock=lambda: NOW)
+        composer = FakeComposer()
+        composer.identity_address = "sender@example.invalid"
+        mail = MailService(
+            service,
+            output,
+            SQLiteMailRepository(connection),
+            paths.work_log_outbox_dir,
+            composer,
+            clock=lambda: NOW,
+        )
+        return service, output, mail
+
+    with closing(connect_work_log(paths.work_log_db_path)) as connection:
+        service, output, mail = services(connection)
+        service.replace_template_fields(
+            CLIENT_ID, [TemplateFieldRecord("field", "内容", "text", 0)]
+        )
+        mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.invalid", 0))
+        preparation, rendered = _ready_mail(mail, service, output)
+        selected = (preparation.recipients[0].recipient_id,)
+        sent = mail.save_dispatch(preparation, rendered, selected)
+        launch = mail.request_compose(sent)
+        assert isinstance(launch, MailLaunchPending)
+        mail.complete_launch(launch, 0)
+        mail.record_result(sent.dispatch_id, "sent_confirmed", STAFF_ID)
+        pending = mail.save_dispatch(preparation, rendered, selected)
+        archive_path = tmp_path / "mail-backup.zip"
+        _create_bundle(archive_path, databases)
+        with zipfile.ZipFile(archive_path) as archive:
+            assert set(archive.namelist()) == {"manifest.json", "common.db", "work-log.db"}
+        mail.record_result(pending.dispatch_id, "not_sent", STAFF_ID)
+
+    orphan = paths.work_log_outbox_dir / str(uuid4())
+    orphan.mkdir()
+    (orphan / "draft.pdf").write_bytes(b"synthetic")
+    dependencies = {"work-log": lambda: False}
+    recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
+    with _prepare(archive_path, databases, paths.data_dir, dependencies=dependencies) as prepared:
+        apply_prepared_bundle_restore(
+            prepared,
+            databases,
+            recovery_databases,
+            paths.recovery_pending_path,
+            paths.safety_backup_root,
+            paths.backup_root,
+            paths.data_dir,
+            operation_id=uuid4().hex,
+            app_version="0.3.0",
+            now=lambda: NOW,
+            business_date_dependencies=dependencies,
+            skip_automatic_backup=lambda _snapshots: False,
+            copy_database=_copy_database,
+            validate_set=validate_set,
+        )
+
+    with closing(connect_work_log(paths.work_log_db_path)) as connection:
+        service, output, mail = services(connection)
+        page = WorkLogPage(service)
+        qtbot.addWidget(page)
+        page.all_period_checkbox.setChecked(True)
+        page._apply_journal_search()
+        page.set_output_service(output)
+        page.set_mail_service(mail)
+        page._refresh_journal_list()
+        assert "v1 送付済み" in page.journal_list.item(0).text()
+        journal_id = preparation.output_plan.snapshots[0].journal.journal_id
+        assert mail.dispatch_status(journal_id, 1).has_unconfirmed_dispatch
+        reconciliation = mail.reconcile_outbox()
+        assert reconciliation.missing_dispatch_ids == (pending.dispatch_id,)
+        assert reconciliation.orphan_directories == (orphan,)
+        assert (orphan / "draft.pdf").read_bytes() == b"synthetic"
 
 
 def test_prepares_verified_candidates_and_preview_without_changing_current_databases(
