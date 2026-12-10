@@ -33,6 +33,7 @@ from work_log_mini.core.contracts import (
     MeterCatalogReader,
     StaffRecord,
 )
+from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.core.weather_contracts import WeatherPageFetcher
@@ -42,6 +43,7 @@ from work_log_mini.db.integrity import (
     validate_database,
     validate_database_version,
 )
+from work_log_mini.db.mail_repository import SQLiteMailRepository
 from work_log_mini.db.migrations import (
     SCHEMA_VERSION,
     SUPPORTED_LEGACY_VERSIONS,
@@ -54,6 +56,7 @@ from work_log_mini.db.migrations import (
     read_schema_version as read_work_log_schema_version,
 )
 from work_log_mini.db.repositories import SQLiteJournalRepository
+from work_log_mini.mail_compose.thunderbird import ThunderbirdComposer
 from work_log_mini.pdf_render.diagnostic import handle_pdf_diagnostic
 from work_log_mini.pdf_render.weasy_renderer import WeasyPrintPdfRenderer
 from work_log_mini.ui.work_log_page import WorkLogPage
@@ -202,6 +205,7 @@ class WorkLogRuntime(ApplicationRuntime):
         self._resources: ExitStack | None = None
         self._page: QWidget | None = None
         self.output_service: JournalOutputService | None = None
+        self.mail_service: MailService | None = None
         self._closed = False
 
     def open_screen(self) -> QWidget:
@@ -262,13 +266,29 @@ class WorkLogRuntime(ApplicationRuntime):
                     "last_viewed_staff_id", staff_id
                 ),
             )
-            self.output_service = JournalOutputService(
+            output_service = JournalOutputService(
                 service, journal_repository, WeasyPrintPdfRenderer()
+            )
+            executable = application_settings.get("thunderbird_executable")
+            profile = application_settings.get("thunderbird_profile")
+            mail_service = MailService(
+                service,
+                output_service,
+                SQLiteMailRepository(work_log),
+                self.paths.work_log_outbox_dir,
+                ThunderbirdComposer(
+                    executable=Path(executable)
+                    if isinstance(executable, str) and executable
+                    else None,
+                    profile=Path(profile) if isinstance(profile, str) and profile else None,
+                ),
             )
             page = self.dependencies.page_factory(service)
             resources.callback(page.close)
             if isinstance(page, WorkLogPage):
-                page.set_output_service(self.output_service)
+                page.set_output_service(output_service)
+            self.output_service = output_service
+            self.mail_service = mail_service
             self._page = page
             self._resources = resources
             return page
@@ -293,6 +313,7 @@ class WorkLogRuntime(ApplicationRuntime):
         resources = self._resources
         self._resources = None
         self.output_service = None
+        self.mail_service = None
         if resources is not None:
             resources.close()
 

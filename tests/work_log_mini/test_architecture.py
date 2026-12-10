@@ -196,6 +196,22 @@ def test_pdf_renderer_import_boundaries() -> None:
             )
 
 
+def test_mail_compose_import_boundaries() -> None:
+    compose = WORK_LOG / "mail_compose"
+    for path in _python_files(WORK_LOG):
+        imports = _expanded_imports(path)
+        if not path.is_relative_to(compose):
+            assert not imports.intersection({"subprocess", "winreg"}), path
+        else:
+            assert not any(name == "PySide6" or name.startswith("PySide6.") for name in imports)
+        if path.is_relative_to(WORK_LOG / "core") or path.is_relative_to(WORK_LOG / "db"):
+            assert not any(
+                name == "work_log_mini.mail_compose"
+                or name.startswith("work_log_mini.mail_compose.")
+                for name in imports
+            )
+
+
 def test_weather_fetch_is_only_imported_by_the_work_log_runtime_assembly() -> None:
     runtime = WORK_LOG / "runtime.py"
     for path in _python_files(ROOT / "src"):

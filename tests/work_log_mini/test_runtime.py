@@ -214,10 +214,12 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
 
     assert isinstance(page, QWidget)
     assert runtime.output_service is not None
+    assert runtime.mail_service is not None
     assert common_connections[0].execute("PRAGMA query_only").fetchone() == (1,)
     assert paths.work_log_db_path.is_file()
     assert runtime.open_screen() is page
     runtime.shutdown()
+    assert runtime.mail_service is None
     assert runtime.output_service is None
     with pytest.raises(sqlite3.ProgrammingError):
         common_connections[0].execute("SELECT 1")
@@ -279,6 +281,26 @@ def test_runtime_closes_common_connection_if_work_log_setup_fails(
         runtime.open_screen()
     with pytest.raises(sqlite3.ProgrammingError):
         opened[0].execute("SELECT 1")
+    runtime.shutdown()
+
+
+def test_runtime_does_not_expose_mail_service_if_page_creation_fails(tmp_path: Path) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+
+    def fail(_service: WorkLogService) -> QWidget:
+        raise RuntimeError("画面の作成に失敗")
+
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(page_factory=fail),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="画面の作成に失敗"):
+        runtime.open_screen()
+    assert runtime.output_service is None
+    assert runtime.mail_service is None
     runtime.shutdown()
 
 

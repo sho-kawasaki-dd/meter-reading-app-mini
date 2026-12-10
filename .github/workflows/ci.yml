@@ -110,6 +110,9 @@ jobs:
       - name: Check work-log PDF render coverage threshold
         run: uv run coverage report --include="*/work_log_mini/pdf_render/*" --fail-under=90
 
+      - name: Check work-log mail compose coverage threshold
+        run: uv run coverage report --include="*/work_log_mini/mail_compose/*" --fail-under=90
+
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90
 

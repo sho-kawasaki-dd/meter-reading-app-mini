@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import sys
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -564,10 +565,12 @@ class MailService:
 
 def _unsafe_message_path(path: Path) -> bool:
     value = str(path)
-    return any(char in '";' or unicodedata.category(char) == "Cc" for char in value)
+    return any(char in "'\";\u2028\u2029" or unicodedata.category(char) == "Cc" for char in value)
 
 
 def _verification_error(failure: str) -> str:
+    if failure == "executable_missing" and sys.platform != "win32":
+        return "Thunderbird 連携は Windows 以外に対応していません。"
     messages = {
         "executable_missing": "Thunderbird を検出できません。設定を確認してください。",
         "profile_unavailable": "Thunderbird のプロファイルを特定できません。",

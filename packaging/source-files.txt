@@ -325,6 +325,9 @@ src/work_log_mini/db/schema_v3.sql
 src/work_log_mini/db/schema_v4.sql
 src/work_log_mini/db/schema_v5.sql
 src/work_log_mini/db/schema_v6.sql
+src/work_log_mini/mail_compose/__init__.py
+src/work_log_mini/mail_compose/thunderbird.py
+src/work_log_mini/mail_compose/thunderbird_profile.py
 src/work_log_mini/pdf_render/__init__.py
 src/work_log_mini/pdf_render/diagnostic.py
 src/work_log_mini/pdf_render/weasy_renderer.py
@@ -478,6 +481,7 @@ tests/work_log_mini/test_manual_photo_data.py
 tests/work_log_mini/test_output_document.py
 tests/work_log_mini/test_output_service.py
 tests/work_log_mini/test_mail_service.py
+tests/work_log_mini/test_thunderbird.py
 tests/work_log_mini/test_photos.py
 tests/work_log_mini/test_pdf_font_asset.py
 tests/work_log_mini/test_pdf_diagnostic.py
