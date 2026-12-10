@@ -123,6 +123,7 @@ analysis = Analysis(
         "work_log_mini.core.output_photos",
         "work_log_mini.core.output_service",
         "work_log_mini.core.photos",
+        "work_log_mini.db.mail_repository",
         *collect_submodules("weasyprint"),
         *collect_submodules("tzdata.zoneinfo"),
     ],

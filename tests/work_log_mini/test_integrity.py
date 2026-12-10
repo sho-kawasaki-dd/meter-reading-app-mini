@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,7 +21,10 @@ from work_log_mini.core.content_hash import (
     calculate_meter_comparison_hash,
     calculate_weather_comparison_hash,
 )
+from work_log_mini.core.errors import WorkLogError
+from work_log_mini.core.mail_contracts import MailDispatch, MailRecipient, MailTemplate
 from work_log_mini.db.connection import connect
+from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.integrity import (
     _journal_content,
     _parse_utc,
@@ -30,7 +34,9 @@ from work_log_mini.db.integrity import (
     validate_against_common,
     validate_database,
 )
+from work_log_mini.db.mail_repository import SQLiteMailRepository
 from work_log_mini.db.migrations import create_database
+from work_log_mini.db.repositories import SQLiteJournalRepository
 
 JOURNAL_DATE = "2026-04-01"
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
@@ -177,6 +183,607 @@ def _insert_export(
             (export_id, "journal-1", JOURNAL_DATE, journal[0]),
         )
     return export_id
+
+
+def _insert_mail(connection: sqlite3.Connection) -> tuple[SQLiteMailRepository, str, str]:
+    recipient_id = "00000000-0000-4000-8000-000000000020"
+    dispatch_id = "00000000-0000-4000-8000-000000000021"
+    timestamp = "2026-04-02 00:00:00"
+    repo = SQLiteMailRepository(connection)
+    repo.add_recipient(
+        MailRecipient(
+            recipient_id,
+            CLIENT_ID,
+            "to",
+            "to@example.invalid",
+            "宛先",
+            0,
+            "active",
+            timestamp,
+            timestamp,
+        )
+    )
+    export_id = _insert_export(connection)
+    content_hash = connection.execute(
+        "SELECT content_hash FROM journals WHERE journal_id = 'journal-1'"
+    ).fetchone()[0]
+    dispatch = MailDispatch(
+        dispatch_id,
+        CLIENT_ID,
+        "journal-1",
+        1,
+        content_hash,
+        export_id,
+        "a" * 64,
+        100,
+        "日誌.pdf",
+        STAFF_ID,
+        "担当者",
+        "sender@example.invalid",
+        "日誌",
+        "本文",
+        False,
+        "manual_copy",
+        timestamp,
+    )
+    with work_log_transaction(connection):
+        repo.record_dispatch_in_transaction(dispatch, (recipient_id,))
+    return repo, recipient_id, dispatch_id
+
+
+def test_mail_repository_transitions_and_logical_deletion(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, recipient_id, dispatch_id = _insert_mail(connection)
+        assert len(repo.list_dispatches(unconfirmed_only=True)) == 1
+        assert SQLiteJournalRepository(connection).get_latest_pdf_export("journal-1") is not None
+        repo.transition(dispatch_id, "launch_requested", "2026-04-02 00:01:00")
+        repo.transition(
+            dispatch_id,
+            "not_sent",
+            "2026-04-02 00:02:00",
+            staff_id=STAFF_ID,
+            staff_name="担当者",
+        )
+        assert not repo.list_dispatches(unconfirmed_only=True)
+        assert SQLiteJournalRepository(connection).get_latest_pdf_export("journal-1") is None
+        with pytest.raises(WorkLogError):
+            repo.transition(
+                dispatch_id,
+                "sent_confirmed",
+                "2026-04-02 00:03:00",
+                staff_id=STAFF_ID,
+                staff_name="担当者",
+            )
+        repo.mark_files_deleted(dispatch_id, "2026-04-02 00:04:00")
+        repo.delete_recipient(recipient_id, "2026-04-02 00:05:00")
+        assert not repo.list_recipients(CLIENT_ID)
+        repo.add_recipient(
+            MailRecipient(
+                "00000000-0000-4000-8000-000000000022",
+                CLIENT_ID,
+                "to",
+                "TO@example.invalid",
+                "",
+                0,
+                "active",
+                "2026-04-02 00:05:00",
+                "2026-04-02 00:05:00",
+            )
+        )
+    validate_database(path)
+
+
+def test_mail_recipients_and_template_validation(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, recipient_id, _ = _insert_mail(connection)
+        timestamp = "2026-04-02 00:00:00"
+        with pytest.raises(WorkLogError):
+            repo.add_recipient(
+                MailRecipient(
+                    "00000000-0000-4000-8000-000000000023",
+                    CLIENT_ID,
+                    "cc",
+                    "TO@example.invalid",
+                    "",
+                    1,
+                    "active",
+                    timestamp,
+                    timestamp,
+                )
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO client_mail_recipients VALUES (?, ?, 'cc', 'cc@example.invalid', "
+                "'', 0, 'active', ?, ?)",
+                ("00000000-0000-4000-8000-000000000023", CLIENT_ID, timestamp, timestamp),
+            )
+        second = MailRecipient(
+            "00000000-0000-4000-8000-000000000023",
+            CLIENT_ID,
+            "cc",
+            "cc@example.invalid",
+            "",
+            1,
+            "active",
+            timestamp,
+            timestamp,
+        )
+        repo.add_recipient(second)
+        connection.execute(
+            "UPDATE client_mail_recipients SET display_order = ? WHERE recipient_id = ?",
+            (2**63 - 1, second.recipient_id),
+        )
+        repo.reorder_recipients(CLIENT_ID, (second.recipient_id, recipient_id), timestamp)
+        assert [item.recipient_id for item in repo.list_recipients(CLIENT_ID)] == [
+            second.recipient_id,
+            recipient_id,
+        ]
+        repo.delete_recipient(second.recipient_id, timestamp)
+        assert (
+            connection.execute(
+                "SELECT 1 FROM client_mail_recipients WHERE recipient_id = ?",
+                (second.recipient_id,),
+            ).fetchone()
+            is None
+        )
+        repo.update_recipient(
+            recipient_id,
+            recipient_type="bcc",
+            display_name="変更後",
+            state="inactive",
+            updated_at=timestamp,
+        )
+        assert connection.execute(
+            "SELECT recipient_type, display_name FROM mail_dispatch_recipients "
+            "WHERE recipient_id = ?",
+            (recipient_id,),
+        ).fetchone() == ("to", "宛先")
+        template = MailTemplate(
+            CLIENT_ID, "{クライアント名}", "本文\n{業務日}", timestamp, STAFF_ID, "担当者"
+        )
+        repo.save_template(template)
+        assert repo.get_template(CLIENT_ID) == template
+        with pytest.raises(WorkLogError):
+            repo.save_template(
+                MailTemplate(CLIENT_ID, "{unknown}", "", timestamp, STAFF_ID, "担当")
+            )
+    validate_database(path)
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing_to",
+        "pdf_hash",
+        "pdf_size",
+        "filename",
+        "content_hash",
+        "revision",
+        "sender",
+        "body",
+        "template",
+        "timestamp",
+        "recipient_timestamp",
+        "snapshot",
+    ],
+)
+def test_mail_candidate_rejects_corruption(tmp_path: Path, corruption: str) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _, recipient_id, dispatch_id = _insert_mail(connection)
+        if corruption == "missing_to":
+            connection.execute(
+                "DELETE FROM mail_dispatch_recipients WHERE dispatch_id = ?", (dispatch_id,)
+            )
+        elif corruption == "pdf_hash":
+            connection.execute("UPDATE mail_dispatches SET pdf_sha256 = ?", ("b" * 64,))
+        elif corruption == "pdf_size":
+            connection.execute("UPDATE mail_dispatches SET pdf_byte_count = 101")
+        elif corruption == "filename":
+            connection.execute("UPDATE mail_dispatches SET attachment_name = 'other.pdf'")
+        elif corruption == "content_hash":
+            connection.execute("UPDATE mail_dispatches SET content_hash = ?", ("b" * 64,))
+        elif corruption == "revision":
+            connection.execute(
+                "INSERT INTO journal_revisions SELECT journal_id, 2, saved_at, saved_by_staff_id, "
+                "saved_by_name, content_hash, content_hash_version, reason FROM journal_revisions "
+                "WHERE revision = 1"
+            )
+            connection.execute("UPDATE journals SET revision = 2")
+            connection.execute("UPDATE mail_dispatches SET revision = 2")
+        elif corruption == "sender":
+            connection.execute("UPDATE mail_dispatches SET sender_address = 'bad'")
+        elif corruption == "body":
+            connection.execute("UPDATE mail_dispatches SET body = ?", ("本文\r改行",))
+        elif corruption == "template":
+            connection.execute(
+                "INSERT INTO client_mail_templates VALUES (?, '{bad}', '', ?, ?, '担当')",
+                (CLIENT_ID, "2026-04-02 00:00:00", STAFF_ID),
+            )
+        elif corruption == "timestamp":
+            connection.execute("UPDATE mail_dispatches SET created_at = 'bad'")
+        elif corruption == "recipient_timestamp":
+            connection.execute("UPDATE client_mail_recipients SET updated_at = 'bad'")
+        else:
+            connection.execute(
+                "UPDATE mail_dispatch_recipients SET address = 'other@example.invalid' "
+                "WHERE recipient_id = ?",
+                (recipient_id,),
+            )
+    with pytest.raises(ValueError):
+        validate_database(path)
+
+
+@pytest.mark.parametrize(
+    "unknown_reference",
+    ["recipient_client", "template_client", "template_staff", "dispatch_staff", "confirmed_staff"],
+)
+def test_mail_candidate_checks_common_references(tmp_path: Path, unknown_reference: str) -> None:
+    path = tmp_path / "work_log.db"
+    common = tmp_path / "common.db"
+    _create_journal(path)
+    _create_common(common)
+    with closing(connect(path)) as connection:
+        _insert_mail(connection)
+    validate_against_common(path, common)
+    with closing(connect(path)) as connection:
+        if unknown_reference == "recipient_client":
+            connection.execute(
+                "INSERT INTO client_mail_recipients VALUES (?, 'unknown', 'to', "
+                "'unknown@example.invalid', '', 0, 'active', ?, ?)",
+                (
+                    "00000000-0000-4000-8000-000000000027",
+                    "2026-04-02 00:00:00",
+                    "2026-04-02 00:00:00",
+                ),
+            )
+        elif unknown_reference == "template_client":
+            connection.execute(
+                "INSERT INTO client_mail_templates VALUES ('unknown', '', '', ?, ?, '担当')",
+                ("2026-04-02 00:00:00", STAFF_ID),
+            )
+        elif unknown_reference == "template_staff":
+            connection.execute(
+                "INSERT INTO client_mail_templates VALUES (?, '', '', ?, 'unknown', '担当')",
+                (CLIENT_ID, "2026-04-02 00:00:00"),
+            )
+        elif unknown_reference == "dispatch_staff":
+            connection.execute("UPDATE mail_dispatches SET dispatched_by_staff_id = 'unknown'")
+        else:
+            connection.execute(
+                "UPDATE mail_dispatches SET state = 'sent_confirmed', "
+                "confirmed_by_staff_id = 'unknown', confirmed_by_name = '担当', "
+                "confirmed_at = '2026-04-02 00:01:00'"
+            )
+    expected = "クライアント" if unknown_reference.endswith("client") else "担当者"
+    with pytest.raises(ValueError, match=expected):
+        validate_against_common(path, common)
+
+
+@pytest.mark.parametrize(
+    ("address", "name"),
+    [
+        ("bad", ""),
+        ("x@日本.example", ""),
+        ("x,y@example.invalid", ""),
+        ("x@example.invalid", "氏名\n改行"),
+        ("x@example.invalid", "氏名\x85"),
+        ("x@example.invalid", "氏名\u2028改行"),
+        ("x@example.invalid", "氏名\u2029改行"),
+        ("x@example.invalid\0suffix", ""),
+    ],
+)
+def test_mail_recipient_database_rejects_invalid_values(
+    tmp_path: Path, address: str, name: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    with closing(connect(path)) as connection, pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO client_mail_recipients VALUES (?, ?, 'to', ?, ?, 0, 'active', ?, ?)",
+            (
+                "00000000-0000-4000-8000-000000000022",
+                CLIENT_ID,
+                address,
+                name,
+                "2026-04-02 00:00:00",
+                "2026-04-02 00:00:00",
+            ),
+        )
+
+
+def test_mail_database_rejects_cross_client_and_invalid_state(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _, recipient_id, dispatch_id = _insert_mail(connection)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET client_id = 'other' WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatch_recipients SET client_id = 'other' WHERE recipient_id = ?",
+                (recipient_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET export_type = 'daily_html' WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET state = 'sent_confirmed' WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET state = 'launch_failed' WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+        connection.execute(
+            "INSERT INTO client_mail_recipients VALUES (?, 'other', 'to', "
+            "'other@example.invalid', '', 0, 'active', ?, ?)",
+            ("00000000-0000-4000-8000-000000000025", "2026-04-02 00:00:00", "2026-04-02 00:00:00"),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO mail_dispatch_recipients VALUES (?, ?, ?, 'to', "
+                "'other@example.invalid', '', 0)",
+                (dispatch_id, "00000000-0000-4000-8000-000000000025", CLIENT_ID),
+            )
+        other_export = "00000000-0000-4000-8000-000000000026"
+        connection.execute(
+            "INSERT INTO journal_exports "
+            "SELECT ?, client_id, 'daily_html', period_start_date, period_end_date, exported_at, "
+            "exported_by_staff_id, exported_by_name, '日誌.html', byte_count, sha256, NULL, "
+            "warnings_json FROM journal_exports WHERE export_id = ?",
+            (other_export, "00000000-0000-4000-8000-000000000010"),
+        )
+        connection.execute(
+            "INSERT INTO journal_export_entries "
+            "SELECT ?, journal_id, business_date, revision, content_hash "
+            "FROM journal_export_entries WHERE export_id = ?",
+            (other_export, "00000000-0000-4000-8000-000000000010"),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET export_id = ? WHERE dispatch_id = ?",
+                (other_export, dispatch_id),
+            )
+        connection.execute(
+            "INSERT INTO journals SELECT 'journal-2', client_id, '2026-04-02', revision, "
+            "content_hash, content_hash_version, created_at, updated_at, updated_by_staff_id, "
+            "updated_by_name FROM journals WHERE journal_id = 'journal-1'"
+        )
+        connection.execute(
+            "INSERT INTO journal_revisions SELECT 'journal-2', revision, saved_at, "
+            "saved_by_staff_id, saved_by_name, content_hash, content_hash_version, reason "
+            "FROM journal_revisions WHERE journal_id = 'journal-1'"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE mail_dispatches SET journal_id = 'journal-2' WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+
+
+def test_sent_confirmed_revision_and_failed_launch(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, _, dispatch_id = _insert_mail(connection)
+        repo.transition(
+            dispatch_id,
+            "sent_confirmed",
+            "2026-04-02 00:01:00",
+            staff_id=STAFF_ID,
+            staff_name="担当者",
+        )
+        assert repo.latest_sent_revision("journal-1") == 1
+        assert SQLiteJournalRepository(connection).get_latest_pdf_export("journal-1") is not None
+    validate_database(path)
+
+
+def test_failed_launch_is_final_and_excluded_from_export_status(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, _, dispatch_id = _insert_mail(connection)
+        repo.transition(
+            dispatch_id, "launch_failed", "2026-04-02 00:01:00", failure="process_error"
+        )
+        assert SQLiteJournalRepository(connection).get_latest_pdf_export("journal-1") is None
+        assert repo.latest_sent_revision("journal-1") is None
+        with pytest.raises(WorkLogError):
+            repo.transition(dispatch_id, "launch_requested", "2026-04-02 00:02:00")
+        repo.mark_files_deleted(dispatch_id, "2026-04-02 00:03:00")
+    validate_database(path)
+
+
+def test_dispatch_repository_rejects_mismatched_history_and_missing_to(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    timestamp = "2026-04-02 00:00:00"
+    with closing(connect(path)) as connection:
+        repo, recipient_id, _ = _insert_mail(connection)
+        content_hash = connection.execute("SELECT content_hash FROM journals").fetchone()[0]
+        export_id = "00000000-0000-4000-8000-000000000010"
+        dispatch = MailDispatch(
+            "00000000-0000-4000-8000-000000000024",
+            CLIENT_ID,
+            "journal-1",
+            1,
+            content_hash,
+            export_id,
+            "b" * 64,
+            100,
+            "日誌.pdf",
+            STAFF_ID,
+            "担当者",
+            "sender@example.invalid",
+            "日誌",
+            "本文",
+            False,
+            "manual_copy",
+            timestamp,
+        )
+        with work_log_transaction(connection), pytest.raises(WorkLogError, match="一致"):
+            repo.record_dispatch_in_transaction(dispatch, (recipient_id,))
+        with work_log_transaction(connection), pytest.raises(WorkLogError, match="送付先"):
+            repo.record_dispatch_in_transaction(dispatch, ())
+        with work_log_transaction(connection), pytest.raises(WorkLogError, match="宛先"):
+            repo.record_dispatch_in_transaction(dispatch, ("00000000-0000-4000-8000-000000000099",))
+        repo.update_recipient(
+            recipient_id,
+            recipient_type="cc",
+            display_name="宛先",
+            state="active",
+            updated_at=timestamp,
+        )
+        with work_log_transaction(connection), pytest.raises(WorkLogError, match="To"):
+            repo.record_dispatch_in_transaction(dispatch, (recipient_id,))
+        repo.update_recipient(
+            recipient_id,
+            recipient_type="to",
+            display_name="宛先",
+            state="active",
+            updated_at=timestamp,
+        )
+        connection.execute("UPDATE journal_export_entries SET content_hash = ?", ("b" * 64,))
+        with work_log_transaction(connection), pytest.raises(WorkLogError, match="一致"):
+            repo.record_dispatch_in_transaction(
+                replace(dispatch, pdf_sha256="a" * 64, content_hash="b" * 64),
+                (recipient_id,),
+            )
+        assert connection.execute("SELECT count(*) FROM mail_dispatches").fetchone() == (1,)
+
+
+def test_dispatch_and_export_roll_back_when_snapshot_insert_fails(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, recipient_id, _ = _insert_mail(connection)
+        digest = connection.execute("SELECT content_hash FROM journals").fetchone()[0]
+        old_export = "00000000-0000-4000-8000-000000000010"
+        new_export = "00000000-0000-4000-8000-000000000030"
+        dispatch = MailDispatch(
+            "00000000-0000-4000-8000-000000000031",
+            CLIENT_ID,
+            "journal-1",
+            1,
+            digest,
+            new_export,
+            "a" * 64,
+            100,
+            "日誌.pdf",
+            STAFF_ID,
+            "担当者",
+            "sender@example.invalid",
+            "日誌",
+            "本文",
+            False,
+            "manual_copy",
+            "2026-04-02 00:00:00",
+        )
+
+        def authorize(
+            action: int,
+            first: str | None,
+            _second: str | None,
+            _db: str | None,
+            _source: str | None,
+        ) -> int:
+            if action == sqlite3.SQLITE_INSERT and first == "mail_dispatch_recipients":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        try:
+            with pytest.raises(WorkLogError), work_log_transaction(connection):
+                connection.execute(
+                    "INSERT INTO journal_exports SELECT ?, client_id, export_type, "
+                    "period_start_date, period_end_date, exported_at, exported_by_staff_id, "
+                    "exported_by_name, file_name, byte_count, sha256, page_count, warnings_json "
+                    "FROM journal_exports WHERE export_id = ?",
+                    (new_export, old_export),
+                )
+                connection.execute(
+                    "INSERT INTO journal_export_entries SELECT ?, journal_id, business_date, "
+                    "revision, content_hash FROM journal_export_entries WHERE export_id = ?",
+                    (new_export, old_export),
+                )
+                repo.record_dispatch_in_transaction(dispatch, (recipient_id,))
+        finally:
+            connection.set_authorizer(None)
+        assert connection.execute("SELECT count(*) FROM mail_dispatches").fetchone() == (1,)
+        assert connection.execute("SELECT count(*) FROM journal_exports").fetchone() == (1,)
+    validate_database(path)
+
+
+def test_mail_repository_rejects_invalid_transitions_and_missing_records(tmp_path: Path) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        repo, recipient_id, dispatch_id = _insert_mail(connection)
+        timestamp = "2026-04-02 00:01:00"
+        with pytest.raises(WorkLogError):
+            repo.mark_files_deleted(dispatch_id, timestamp)
+        with pytest.raises(WorkLogError):
+            repo.transition(dispatch_id, "launch_requested", "invalid")
+        with pytest.raises(WorkLogError):
+            repo.transition(dispatch_id, "sent_confirmed", timestamp)
+        with pytest.raises(WorkLogError):
+            repo.transition(dispatch_id, "launch_failed", timestamp, failure="unknown")
+        with pytest.raises(WorkLogError):
+            repo.transition("unknown", "launch_requested", timestamp)
+        with pytest.raises(WorkLogError):
+            repo.reorder_recipients(CLIENT_ID, (), timestamp)
+        with pytest.raises(WorkLogError):
+            repo.delete_recipient("unknown", timestamp)
+        with pytest.raises(WorkLogError):
+            repo.update_recipient(
+                "unknown",
+                recipient_type="to",
+                display_name="",
+                state="active",
+                updated_at=timestamp,
+            )
+        repo.update_recipient(
+            recipient_id,
+            recipient_type="to",
+            display_name="宛先",
+            state="inactive",
+            updated_at=timestamp,
+        )
+        assert repo.list_recipients(CLIENT_ID)[0].state == "inactive"
+        assert repo.list_dispatches()[0].state == "composing"
+        assert repo.latest_sent_revision("journal-1") is None
+    validate_database(path)
+
+
+@pytest.mark.parametrize("operation", ["recipients", "template", "dispatches", "latest"])
+def test_mail_repository_converts_database_read_errors(tmp_path: Path, operation: str) -> None:
+    path = tmp_path / "work_log.db"
+    create_database(path)
+    connection = connect(path)
+    repo = SQLiteMailRepository(connection)
+    connection.close()
+    with pytest.raises(WorkLogError):
+        if operation == "recipients":
+            repo.list_recipients(CLIENT_ID)
+        elif operation == "template":
+            repo.get_template(CLIENT_ID)
+        elif operation == "dispatches":
+            repo.list_dispatches()
+        else:
+            repo.latest_sent_revision("journal-1")
 
 
 def test_valid_database_passes_single_and_cross_database_validation(tmp_path: Path) -> None:

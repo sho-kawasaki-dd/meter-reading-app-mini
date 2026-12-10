@@ -193,8 +193,11 @@ class SQLiteJournalRepository:
                 "SELECT exports.export_id, exports.export_type, entries.revision, "
                 "exports.exported_at FROM journal_export_entries AS entries "
                 "JOIN journal_exports AS exports USING (export_id) "
+                "LEFT JOIN mail_dispatches AS dispatch ON dispatch.export_id = exports.export_id "
                 "WHERE entries.journal_id = ? "
                 "AND exports.export_type IN ('daily_pdf', 'monthly_pdf') "
+                "AND (dispatch.state IS NULL "
+                "OR dispatch.state NOT IN ('launch_failed', 'not_sent')) "
                 "ORDER BY exports.exported_at DESC, exports.rowid DESC LIMIT 1",
                 (journal_id,),
             ).fetchone()

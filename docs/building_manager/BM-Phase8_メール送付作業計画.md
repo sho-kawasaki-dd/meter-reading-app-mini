@@ -170,7 +170,7 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 | PR | ブランチ (予定) | 範囲 | 状況 |
 | --- | --- | --- | --- |
 | ① | `feature/bm-phase8-thunderbird-spike` | Thunderbird 連携の技術検証 (試作スクリプトと検証記録のみ。製品コードは変更しない) | 完了 (2026-12-10、設計値を利用者が確認。未検証の残りは 5.21) |
-| ② | `feature/bm-phase8-mail-db-v7` | 業務日誌 DB v7・移行・Repository・候補検査・配布物 | 着手中 (v6 スキーマの凍結・配布対象への追加のみ) |
+| ② | `feature/bm-phase8-mail-db-v7` | 業務日誌 DB v7・移行・Repository・候補検査・配布物 | 着手中 (実装・ローカル品質ゲート・exe 自動検証済み、必須 CI は未完了) |
 | ③ | `feature/bm-phase8-mail-service` | 差出人の読取・テンプレート・宛先の検証・送付 Service・`MailComposer` Protocol・出力 Service の拡張・outbox の保存先 | 未着手 |
 | ④ | `feature/bm-phase8-thunderbird` | `mail_compose/` (検出・プロファイル・ID の確認・引数の構築・起動)・境界テスト・カバレッジゲート | 未着手 |
 | ⑤ | `feature/bm-phase8-mail-ui` | メール送付の設定・Thunderbird の設定・送付の確認・送付履歴・一覧と編集画面の表示 | 未着手 |
@@ -198,14 +198,16 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 
 ### PR ② 業務日誌 DB v7
 
-- [ ] `schema.sql` を `schema_v6.sql` に凍結し、3.2 節の表と `journals(journal_id, client_id)`・`journal_exports(export_id, export_type)` の UNIQUE 索引を追加して `SCHEMA_VERSION = 7`・版別検査定義・v6 → v7 の移行を更新する。アドレス・表示順の部分一意索引は `deleted` 以外を対象とする。`mail_dispatches` の出力履歴 FK は `export_type = 'daily_pdf'` を複合参照する。v1 → v7 の段階移行で各段の版別検査が通ること、既存の日誌の版・内容ハッシュ・出力履歴が変わらないことをテストする。
-- [ ] 移行の各段階・`user_version` の更新・版別検査の途中で失敗した場合に全体がロールバックされることを `tmp_path` のファイル DB でテストする。起動時の v6 → v7 の移行が登録アプリ DB の版上げ移行の手順で行われ、中断時に v6 へ戻ることをテストする。
-- [ ] DB の制約: 別クライアントの宛先・日誌を持つ送付記録、複合外部キーによる `daily_pdf` 以外や別の日誌の出力履歴参照、状態と列の不整合、同じクライアント内の `deleted` 以外の宛先アドレス・表示順の重複を拒否すること、および `deleted` のアドレスを新しい UUID で再登録できることをテストする。不正なアドレス・表示名も拒否する。
-- [ ] Repository: 宛先の登録・変更・状態変更 (参照のある宛先の論理削除と参照のない宛先の物理削除)、テンプレートの保存、送付記録と宛先の写しを既存のトランザクション内で追記する操作、許可された状態遷移だけの更新、未確認の一覧、日誌ごとの最後の `sent_confirmed` の版の照会、`launch_failed` / `not_sent` の送付に紐づく出力履歴を除外した通常の出力状況照会を追加する。低レベルの DB 例外を業務例外に変換すること、送付記録の削除操作がないことを確認する。
-- [ ] 候補検査に 3.2 節の検査を加え、各不正を拒否することをテストする。共通 DB との照合では `client_mail_recipients.client_id`・`client_mail_templates.client_id / updated_by_staff_id`・`mail_dispatches.client_id / dispatched_by_staff_id / confirmed_by_staff_id` を検証する。BM-Phase 2〜6 の ZIP (業務日誌なし・v1〜v6) の復元が成功することをテストする。
-- [ ] 配布物: `schema_v6.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[build_windows.py](../../scripts/build_windows.py) の必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v7 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
-- [ ] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v6 DB の起動時の移行と BM-Phase 6 相当の ZIP の復元を確認する。
+- [x] `schema.sql` を `schema_v6.sql` に凍結し、3.2 節の表と `journals(journal_id, client_id)`・`journal_exports(export_id, export_type)` の UNIQUE 索引を追加して `SCHEMA_VERSION = 7`・版別検査定義・v6 → v7 の移行を更新する。アドレス・表示順の部分一意索引は `deleted` 以外を対象とする。`mail_dispatches` の出力履歴 FK は `export_type = 'daily_pdf'` を複合参照する。v1 → v7 の段階移行で各段の版別検査が通ること、既存の日誌の版・内容ハッシュ・出力履歴が変わらないことをテストする。
+- [x] 移行の各段階・`user_version` の更新・版別検査の途中で失敗した場合に全体がロールバックされることを `tmp_path` のファイル DB でテストする。起動時の v6 → v7 の移行が登録アプリ DB の版上げ移行の手順で行われ、中断時に v6 へ戻ることをテストする。
+- [x] DB の制約: 別クライアントの宛先・日誌を持つ送付記録、複合外部キーによる `daily_pdf` 以外や別の日誌の出力履歴参照、状態と列の不整合、同じクライアント内の `deleted` 以外の宛先アドレス・表示順の重複を拒否すること、および `deleted` のアドレスを新しい UUID で再登録できることをテストする。不正なアドレス・表示名も拒否する。
+- [x] Repository: 宛先の登録・変更・状態変更 (参照のある宛先の論理削除と参照のない宛先の物理削除)、テンプレートの保存、送付記録と宛先の写しを既存のトランザクション内で追記する操作、許可された状態遷移だけの更新、未確認の一覧、日誌ごとの最後の `sent_confirmed` の版の照会、`launch_failed` / `not_sent` の送付に紐づく出力履歴を除外した通常の出力状況照会を追加する。低レベルの DB 例外を業務例外に変換すること、送付記録の削除操作がないことを確認する。
+- [x] 候補検査に 3.2 節の検査を加え、各不正を拒否することをテストする。共通 DB との照合では `client_mail_recipients.client_id`・`client_mail_templates.client_id / updated_by_staff_id`・`mail_dispatches.client_id / dispatched_by_staff_id / confirmed_by_staff_id` を検証する。BM-Phase 2〜6 の ZIP (業務日誌なし・v1〜v6) の復元が成功することをテストする。
+- [x] 配布物: `schema_v6.sql` を [meter_reading_mini.spec](../../packaging/meter_reading_mini.spec)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[build_windows.py](../../scripts/build_windows.py) の必須ファイル・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の v7 の照合・[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に追加する。
+- [x] ローカル品質ゲートを確認する。Windows exe を新しい出力先へビルドし、一時保存先で業務日誌 v6 DB の起動時の移行と BM-Phase 6 相当の ZIP の復元を確認する。
 - [ ] 必須 CI の成功を確認する。
+
+2026-12-10 Windows ローカル検証: 業務日誌の 640 テストが成功し、v1〜v6 の ZIP は検証用データで復元を確認した。全体テストは 3,357 件成功・1 件スキップ (Windows で `time.tzset()` が利用不可) し、全体 91% および CI と同じ各対象の 90% カバレッジゲートを満たした。Ruff・Pyright も成功した。新規ビルドした exe の自動検証では、一時保存先で業務日誌 v6 → v7 の起動時移行・移行前の自動保全 ZIP・Phase 6 相当 ZIP の復元を確認した。実運用データは使用していない。必須 CI の成功は別途確認する。
 
 ### PR ③ 送付 Service
 

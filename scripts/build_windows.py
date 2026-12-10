@@ -112,6 +112,13 @@ REQUIRED_PDF_MODULES = frozenset(
         "weasyprint.css",
     }
 )
+REQUIRED_MAIL_MODULES = frozenset(
+    {
+        "work_log_mini.core.mail_contracts",
+        "work_log_mini.core.mail_validation",
+        "work_log_mini.db.mail_repository",
+    }
+)
 REMOVED_BACKUP_MODULES = frozenset(
     {
         "meter_reading_mini.core.backup_restore_contracts",
@@ -170,6 +177,9 @@ def _validate_distribution(directory: Path) -> None:
     missing_pdf_modules = sorted(REQUIRED_PDF_MODULES - modules)
     if missing_pdf_modules:
         raise RuntimeError(f"PDF 診断・組版モジュールが不足しています: {missing_pdf_modules}")
+    missing_mail_modules = sorted(REQUIRED_MAIL_MODULES - modules)
+    if missing_mail_modules:
+        raise RuntimeError(f"メール送付 DB モジュールが不足しています: {missing_mail_modules}")
 
     for name in APP_RESOURCES:
         bundled = directory / INTERNAL / "meter_reading_mini" / name

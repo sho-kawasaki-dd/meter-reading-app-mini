@@ -503,4 +503,152 @@ CREATE TABLE journal_export_photos (
 
 CREATE INDEX journal_export_entries_journal_revision
     ON journal_export_entries(journal_id, revision);
-PRAGMA user_version = 6;
+
+CREATE UNIQUE INDEX journals_journal_client ON journals(journal_id, client_id);
+CREATE UNIQUE INDEX journal_exports_export_type ON journal_exports(export_id, export_type);
+
+CREATE TABLE client_mail_recipients (
+    recipient_id TEXT PRIMARY KEY CHECK (
+        length(recipient_id) = 36
+        AND substr(recipient_id, 9, 1) = '-'
+        AND substr(recipient_id, 14, 1) = '-'
+        AND substr(recipient_id, 19, 1) = '-'
+        AND substr(recipient_id, 24, 1) = '-'
+        AND length(replace(recipient_id, '-', '')) = 32
+        AND replace(recipient_id, '-', '') NOT GLOB '*[^0-9a-f]*'
+    ),
+    client_id TEXT NOT NULL,
+    recipient_type TEXT NOT NULL CHECK (recipient_type IN ('to', 'cc', 'bcc')),
+    address TEXT NOT NULL CHECK (
+        length(address) BETWEEN 3 AND 254
+        AND instr(address, char(0)) = 0
+        AND address NOT GLOB '*[^!-~]*'
+        AND length(address) - length(replace(address, '@', '')) = 1
+        AND instr(address, '@') BETWEEN 2 AND 65
+        AND instr(substr(address, instr(address, '@') + 1), '.') > 0
+        AND substr(address, -1) != '.'
+        AND substr(address, 1, 1) != '.'
+        AND substr(address, instr(address, '@') - 1, 1) != '.'
+        AND substr(address, instr(address, '@') + 1, 1) != '.'
+        AND instr(address, '..') = 0
+        AND instr(address, ',') = 0 AND instr(address, ';') = 0
+        AND instr(address, '<') = 0 AND instr(address, '>') = 0
+        AND instr(address, '"') = 0 AND instr(address, char(39)) = 0
+        AND instr(address, '(') = 0 AND instr(address, ')') = 0
+        AND instr(address, '[') = 0 AND instr(address, ']') = 0
+        AND instr(address, char(92)) = 0
+    ),
+    display_name TEXT NOT NULL DEFAULT '' CHECK (
+        length(display_name) <= 100
+        AND instr(display_name, char(0)) = 0
+        AND instr(display_name, char(8232)) = 0 AND instr(display_name, char(8233)) = 0
+        AND display_name NOT GLOB '*[' || char(1) || '-' || char(31)
+            || char(127) || '-' || char(159) || ']*'
+    ),
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    state TEXT NOT NULL CHECK (state IN ('active', 'inactive', 'deleted')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (recipient_id, client_id)
+);
+
+CREATE UNIQUE INDEX client_mail_recipients_address
+    ON client_mail_recipients(client_id, lower(address)) WHERE state != 'deleted';
+CREATE UNIQUE INDEX client_mail_recipients_order
+    ON client_mail_recipients(client_id, display_order) WHERE state != 'deleted';
+
+CREATE TABLE client_mail_templates (
+    client_id TEXT PRIMARY KEY,
+    subject_template TEXT NOT NULL,
+    body_template TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by_staff_id TEXT NOT NULL,
+    updated_by_name TEXT NOT NULL CHECK (length(trim(updated_by_name)) > 0)
+);
+
+CREATE TABLE mail_dispatches (
+    dispatch_id TEXT PRIMARY KEY CHECK (
+        length(dispatch_id) = 36
+        AND substr(dispatch_id, 9, 1) = '-'
+        AND substr(dispatch_id, 14, 1) = '-'
+        AND substr(dispatch_id, 19, 1) = '-'
+        AND substr(dispatch_id, 24, 1) = '-'
+        AND length(replace(dispatch_id, '-', '')) = 32
+        AND replace(dispatch_id, '-', '') NOT GLOB '*[^0-9a-f]*'
+    ),
+    client_id TEXT NOT NULL,
+    journal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    content_hash TEXT NOT NULL CHECK (
+        length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    export_id TEXT NOT NULL UNIQUE,
+    export_type TEXT NOT NULL CHECK (export_type = 'daily_pdf'),
+    pdf_sha256 TEXT NOT NULL CHECK (
+        length(pdf_sha256) = 64 AND pdf_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    pdf_byte_count INTEGER NOT NULL CHECK (pdf_byte_count > 0),
+    attachment_name TEXT NOT NULL CHECK (
+        length(trim(attachment_name)) > 0
+        AND instr(attachment_name, '/') = 0 AND instr(attachment_name, char(92)) = 0
+    ),
+    dispatched_by_staff_id TEXT NOT NULL,
+    dispatched_by_name TEXT NOT NULL CHECK (length(trim(dispatched_by_name)) > 0),
+    sender_address TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    subject_replaced INTEGER NOT NULL CHECK (subject_replaced IN (0, 1)),
+    body_method TEXT NOT NULL CHECK (body_method IN ('message_file', 'manual_copy')),
+    transport TEXT NOT NULL CHECK (transport = 'thunderbird'),
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (
+        state IN ('composing', 'launch_requested', 'launch_failed', 'sent_confirmed', 'not_sent')
+    ),
+    launch_requested_at TEXT,
+    launch_failure TEXT,
+    confirmed_by_staff_id TEXT,
+    confirmed_by_name TEXT,
+    confirmed_at TEXT,
+    files_deleted_at TEXT,
+    CHECK (
+        (state = 'composing' AND launch_requested_at IS NULL AND launch_failure IS NULL
+            AND confirmed_by_staff_id IS NULL AND confirmed_by_name IS NULL
+            AND confirmed_at IS NULL AND files_deleted_at IS NULL)
+        OR
+        (state = 'launch_requested' AND launch_requested_at IS NOT NULL AND launch_failure IS NULL
+            AND confirmed_by_staff_id IS NULL AND confirmed_by_name IS NULL
+            AND confirmed_at IS NULL AND files_deleted_at IS NULL)
+        OR
+        (state = 'launch_failed' AND launch_requested_at IS NULL AND launch_failure IS NOT NULL
+            AND launch_failure IN (
+            'executable_missing', 'profile_unavailable', 'identity_mismatch',
+            'invalid_arguments', 'process_error', 'abnormal_exit'
+        ) AND confirmed_by_staff_id IS NULL
+            AND confirmed_by_name IS NULL AND confirmed_at IS NULL)
+        OR
+        (state IN ('sent_confirmed', 'not_sent') AND launch_failure IS NULL
+            AND confirmed_by_staff_id IS NOT NULL AND confirmed_by_name IS NOT NULL
+            AND length(trim(confirmed_by_name)) > 0 AND confirmed_at IS NOT NULL)
+    ),
+    UNIQUE (dispatch_id, client_id),
+    FOREIGN KEY (journal_id, client_id) REFERENCES journals(journal_id, client_id),
+    FOREIGN KEY (journal_id, revision) REFERENCES journal_revisions(journal_id, revision),
+    FOREIGN KEY (export_id, export_type) REFERENCES journal_exports(export_id, export_type),
+    FOREIGN KEY (export_id, journal_id) REFERENCES journal_export_entries(export_id, journal_id)
+);
+
+CREATE TABLE mail_dispatch_recipients (
+    dispatch_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    recipient_type TEXT NOT NULL CHECK (recipient_type IN ('to', 'cc', 'bcc')),
+    address TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    PRIMARY KEY (dispatch_id, recipient_id),
+    FOREIGN KEY (dispatch_id, client_id) REFERENCES mail_dispatches(dispatch_id, client_id),
+    FOREIGN KEY (recipient_id, client_id)
+        REFERENCES client_mail_recipients(recipient_id, client_id)
+);
+
+PRAGMA user_version = 7;
