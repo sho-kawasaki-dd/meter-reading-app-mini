@@ -92,6 +92,10 @@ def test_registration_is_lazy_and_exposes_work_log_backup_and_recovery() -> None
     assert registration.legacy_restore_database is None
     assert set(registration.recovery_databases(Path("data"))) == {"work-log"}
     assert set(registration.backup_databases(Path("data"))) == {"work-log"}
+    backup_database = registration.backup_databases(Path("data"))["work-log"]
+    expected_paths = AppPaths.from_root(Path("data"))
+    assert backup_database.path == expected_paths.work_log_db_path
+    assert backup_database.path != expected_paths.work_log_outbox_dir
     assert opened == []
 
 

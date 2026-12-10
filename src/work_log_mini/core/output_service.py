@@ -4,6 +4,7 @@ import calendar
 import hashlib
 import json
 import os
+import re
 import tempfile
 import unicodedata
 from collections.abc import Callable
@@ -116,6 +117,22 @@ class OutputResult:
     byte_count: int
     page_count: int | None
     revisions: tuple[tuple[date, int], ...]
+
+
+def output_filename(plan: OutputPlan) -> str:
+    name = "".join(
+        "_" if char in '<>:"/\\|?*' or unicodedata.category(char) == "Cc" else char
+        for char in plan.snapshots[0].client_name
+    ).rstrip(" .")
+    if not name or re.fullmatch(
+        r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", name.split(".", 1)[0].rstrip(" ")
+    ):
+        name = f"_{name or 'クライアント'}"
+    if plan.kind == "monthly_pdf":
+        return f"{name}_業務日誌_{plan.period_start:%Y-%m}.pdf"
+    suffix = "html" if plan.kind == "daily_html" else "pdf"
+    revision = plan.snapshots[0].journal.revision
+    return f"{name}_業務日誌_{plan.period_start.isoformat()}_v{revision}.{suffix}"
 
 
 class JournalOutputService:
@@ -413,7 +430,15 @@ class JournalOutputService:
             raise WorkLogError("PDF の生成結果が不正です。")
         return RenderedOutput(confirmation, exported_at, pdf.pdf_bytes, pdf.page_count)
 
-    def save(self, output: RenderedOutput, destination: Path) -> OutputResult:
+    def save(
+        self,
+        output: RenderedOutput,
+        destination: Path,
+        *,
+        record_in_transaction: Callable[[JournalExportRecord], None] | None = None,
+        additional_file_paths: tuple[Path, ...] = (),
+        create_destination_parent: bool = False,
+    ) -> OutputResult:
         plan = output.confirmation.work.plan
         if output.confirmation.revoked:
             raise WorkLogError("提出許可が取り消された検針項目があります。")
@@ -477,7 +502,21 @@ class JournalOutputService:
         backup_path: Path | None = None
         backed_up = False
         installed = False
+        parent_created = False
+        if additional_file_paths and not create_destination_parent:
+            raise WorkLogError("追加ファイルには専用の保存先が必要です。")
+        if create_destination_parent and any(
+            path.parent != destination.parent or path == destination
+            for path in additional_file_paths
+        ):
+            raise WorkLogError("追加ファイルの保存先が不正です。")
         try:
+            if create_destination_parent:
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=False)
+                except FileExistsError as error:
+                    raise WorkLogError("送付 ID の一時フォルダーが既に存在します。") from error
+                parent_created = True
             with tempfile.NamedTemporaryFile(
                 dir=destination.parent, prefix=".work-log-", delete=False
             ) as temp:
@@ -487,6 +526,8 @@ class JournalOutputService:
                 if self._validate_plan(plan):
                     raise WorkLogError("提出許可が取り消された検針項目があります。")
                 self._repository.record_export_in_transaction(record)
+                if record_in_transaction is not None:
+                    record_in_transaction(record)
                 if destination.exists():
                     with tempfile.NamedTemporaryFile(
                         dir=destination.parent, prefix=".work-log-backup-", delete=False
@@ -517,6 +558,17 @@ class JournalOutputService:
             if temp_path is not None and temp_path.exists():
                 try:
                     temp_path.unlink()
+                except OSError as cleanup_error:
+                    failures.append(cleanup_error)
+            if parent_created:
+                for path in additional_file_paths:
+                    if path.exists():
+                        try:
+                            path.unlink()
+                        except OSError as cleanup_error:
+                            failures.append(cleanup_error)
+                try:
+                    destination.parent.rmdir()
                 except OSError as cleanup_error:
                     failures.append(cleanup_error)
             if failures:

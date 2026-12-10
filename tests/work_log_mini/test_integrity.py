@@ -366,6 +366,7 @@ def test_mail_recipients_and_template_validation(tmp_path: Path) -> None:
         "sender",
         "body",
         "template",
+        "unnormalized_template",
         "timestamp",
         "recipient_timestamp",
         "snapshot",
@@ -403,6 +404,12 @@ def test_mail_candidate_rejects_corruption(tmp_path: Path, corruption: str) -> N
         elif corruption == "template":
             connection.execute(
                 "INSERT INTO client_mail_templates VALUES (?, '{bad}', '', ?, ?, '担当')",
+                (CLIENT_ID, "2026-04-02 00:00:00", STAFF_ID),
+            )
+        elif corruption == "unnormalized_template":
+            connection.execute(
+                "INSERT INTO client_mail_templates VALUES "
+                "(?, '{クライアント名},', '', ?, ?, '担当')",
                 (CLIENT_ID, "2026-04-02 00:00:00", STAFF_ID),
             )
         elif corruption == "timestamp":

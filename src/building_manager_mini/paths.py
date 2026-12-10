@@ -27,6 +27,7 @@ class AppPaths:
     db_path: Path
     work_log_db_path: Path
     work_log_dir: Path
+    work_log_outbox_dir: Path
     backup_root: Path
     backup_dir: Path
     safety_backup_root: Path
@@ -48,6 +49,7 @@ class AppPaths:
             db_path=root / "meter_reading" / "meter_reading.db",
             work_log_db_path=root / "work_log" / "work_log.db",
             work_log_dir=root / "work_log",
+            work_log_outbox_dir=root / "work_log" / "outbox",
             backup_root=backup_root,
             backup_dir=backup_root / "meter_reading",
             safety_backup_root=backup_root / "safety",

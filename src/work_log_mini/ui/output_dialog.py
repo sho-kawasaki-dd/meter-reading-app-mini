@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -31,6 +29,7 @@ from work_log_mini.core.output_service import (
     OutputPlan,
     OutputWork,
     RenderedOutput,
+    output_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,20 +40,7 @@ class OutputDirectory:
     path: Path | None = None
 
 
-def _file_name(plan: OutputPlan) -> str:
-    name = "".join(
-        "_" if char in '<>:"/\\|?*' or unicodedata.category(char) == "Cc" else char
-        for char in plan.snapshots[0].client_name
-    ).rstrip(" .")
-    if not name or re.fullmatch(
-        r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", name.split(".", 1)[0].rstrip(" ")
-    ):
-        name = f"_{name or 'クライアント'}"
-    if plan.kind == "monthly_pdf":
-        return f"{name}_業務日誌_{plan.period_start:%Y-%m}.pdf"
-    suffix = "html" if plan.kind == "daily_html" else "pdf"
-    revision = plan.snapshots[0].journal.revision
-    return f"{name}_業務日誌_{plan.period_start.isoformat()}_v{revision}.{suffix}"
+_file_name = output_filename
 
 
 class _Signals(QObject):

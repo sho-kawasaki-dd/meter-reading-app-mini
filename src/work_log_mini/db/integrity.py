@@ -33,11 +33,11 @@ from work_log_mini.core.jma_daily_parser import (
     WeatherValueStatus,
     normalize_weather_value,
 )
+from work_log_mini.core.mail_template import normalize_template
 from work_log_mini.core.mail_validation import (
     validate_address,
     validate_display_name,
     validate_message,
-    validate_template,
 )
 from work_log_mini.core.meter_values import validate_meter_value
 from work_log_mini.db.connection import connect_readonly
@@ -712,8 +712,10 @@ def _validate_mail_tables(connection: sqlite3.Connection) -> None:
         "SELECT client_id, subject_template, body_template, updated_at FROM client_mail_templates"
     ):
         try:
-            validate_template(subject, subject=True)
-            validate_template(body, subject=False)
+            normalized_subject, _ = normalize_template(subject, subject=True)
+            normalized_body, _ = normalize_template(body, subject=False)
+            if normalized_subject != subject or normalized_body != body:
+                raise ValueError("テンプレートが正規化されていません。")
             _parse_utc(updated_at, "テンプレートの更新日時")
         except (TypeError, ValueError) as error:
             raise ValueError(f"メールテンプレートが不正です: {client_id}") from error

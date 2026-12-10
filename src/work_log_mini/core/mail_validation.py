@@ -46,7 +46,7 @@ def validate_template(value: str, *, subject: bool) -> None:
         if (
             char in "\u2028\u2029"
             or (unicodedata.category(char) == "Cc" and (subject or char != "\n"))
-            or (subject and char in "'\",")
+            or (subject and char in "'\"")
         ):
             raise ValueError("メールテンプレートに使用できない文字があります。")
     index = 0
