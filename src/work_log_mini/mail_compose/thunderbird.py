@@ -153,6 +153,32 @@ class ThunderbirdComposer:
         self._registry_candidates = registry_candidates
         self._popen = popen
 
+    def configured(self, executable: Path | None, profile: Path | None) -> ThunderbirdComposer:
+        return ThunderbirdComposer(
+            executable=executable,
+            profile=profile,
+            platform=self._platform,
+            environment=self._environment,
+            registry_candidates=self._registry_candidates,
+            popen=self._popen,
+        )
+
+    def set_configuration(self, executable: Path | None, profile: Path | None) -> None:
+        self._executable = executable
+        self._profile = profile
+
+    def executable_path(self) -> Path | None:
+        return self._executable_path()
+
+    def is_supported(self) -> bool:
+        return self._platform == "win32"
+
+    def profile_path(self) -> Path:
+        return self._profile_path()
+
+    def identity_addresses(self) -> tuple[str, ...]:
+        return read_identity_addresses(self._profile_path())
+
     def _executable_path(self) -> Path | None:
         return detect_executable(
             self._executable,

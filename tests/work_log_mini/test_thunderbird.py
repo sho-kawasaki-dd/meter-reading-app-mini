@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from work_log_mini.core.contracts import StaffRecord
 from work_log_mini.core.mail_contracts import MailComposeRequest
 from work_log_mini.core.mail_service import _verification_error
 from work_log_mini.mail_compose import thunderbird
@@ -16,6 +17,7 @@ from work_log_mini.mail_compose.thunderbird_profile import (
     read_identity_addresses,
     resolve_profile,
 )
+from work_log_mini.ui.thunderbird_settings_dialog import ThunderbirdSettingsDialog
 
 PREFS = """\
 user_pref("mail.accountmanager.accounts", "account1,account2");
@@ -392,3 +394,39 @@ def test_changed_automatic_profile_is_verified_before_launch(paths, tmp_path: Pa
     assert composer.request_compose(request(paths)).process is not None
     assert calls[0][0][:3] == [str(exe), "-profile", str(other)]
     assert calls[0][1] is False
+
+
+def test_settings_display_verify_and_save_manual_or_automatic(paths, qtbot, monkeypatch) -> None:
+    exe, profile, _, _ = paths
+    composer = ThunderbirdComposer(
+        platform="win32", environment={}, registry_candidates=lambda: [str(exe)]
+    )
+    saved = []
+    staff = [StaffRecord("staff", "担当", True, "sender@example.invalid")]
+    dialog = ThunderbirdSettingsDialog(
+        composer, str(exe), str(profile), staff, "staff", lambda a, b: saved.append((a, b))
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.identities.count() == 2
+    assert "一致する ID があります" in dialog.sender_status.text()
+    dialog.save_button.click()
+    assert saved == [(exe, profile)]
+
+    dialog = ThunderbirdSettingsDialog(
+        composer, str(exe), str(profile), staff, "staff", lambda a, b: saved.append((a, b))
+    )
+    qtbot.addWidget(dialog)
+    dialog.profile.clear()
+    assert dialog.identities.count() == 0
+    dialog._refresh()
+    assert "一致する ID を確認できません" in dialog.sender_status.text()
+    dialog.executable.clear()
+    dialog.save_button.click()
+    assert saved[-1] == (None, None)
+
+    unsupported = ThunderbirdComposer(platform="linux", environment={})
+    dialog = ThunderbirdSettingsDialog(
+        unsupported, None, None, staff, "staff", lambda a, b: saved.append((a, b))
+    )
+    qtbot.addWidget(dialog)
+    assert "Windows 以外に対応していません" in dialog.executable_status.text()

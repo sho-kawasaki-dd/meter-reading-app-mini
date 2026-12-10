@@ -27,7 +27,7 @@ from building_manager_mini.db.migrations import (
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository, transaction
 from building_manager_mini.entrypoint import load_registered_applications
 from building_manager_mini.paths import AppPaths
-from building_manager_mini.settings import load_ui_settings
+from building_manager_mini.settings import load_ui_settings, set_application_settings
 from building_manager_mini.settings_context import open_settings_service
 from building_manager_mini.startup import (
     StartupDatabaseError,
@@ -130,6 +130,54 @@ def test_runtime_can_leave_without_journal_page_confirmation(tmp_path: Path) -> 
     assert runtime.can_leave(QWidget())
 
     runtime.shutdown()
+
+
+def test_thunderbird_settings_persist_and_update_runtime(
+    tmp_path: Path, qapp: QApplication
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    set_application_settings(paths.ui_settings_path, "work-log", {"last_saved_staff_id": STAFF_ID})
+    exe = tmp_path / "thunderbird.exe"
+    exe.touch()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = runtime.open_screen()
+    assert isinstance(page, WorkLogPage)
+    assert page._save_thunderbird_settings is not None
+    assert page._read_thunderbird_settings is not None
+    page._save_thunderbird_settings(exe, profile)
+    assert page._read_thunderbird_settings() == (exe, profile)
+    assert page._thunderbird_composer is not None
+    assert page._thunderbird_composer.profile_path() == profile
+    values = load_ui_settings(paths.ui_settings_path).applications["work-log"]
+    assert values["last_saved_staff_id"] == STAFF_ID
+    assert values["thunderbird_executable"] == str(exe)
+    assert values["thunderbird_profile"] == str(profile)
+    runtime.shutdown()
+
+    restarted = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = restarted.open_screen()
+    assert isinstance(page, WorkLogPage)
+    assert page._read_thunderbird_settings is not None
+    assert page._save_thunderbird_settings is not None
+    assert page._read_thunderbird_settings() == (exe, profile)
+    page._save_thunderbird_settings(None, None)
+    values = load_ui_settings(paths.ui_settings_path).applications["work-log"]
+    assert "thunderbird_executable" not in values and "thunderbird_profile" not in values
+    assert values["last_saved_staff_id"] == STAFF_ID
+    restarted.shutdown()
 
 
 def test_runtime_injects_read_only_meter_reader_for_configured_database(

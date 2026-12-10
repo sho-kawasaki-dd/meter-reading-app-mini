@@ -6,11 +6,21 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from threading import Event
 from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QElapsedTimer, Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+)
 
 import work_log_mini.core.mail_service as mail_service_module
 from building_manager_mini.core.settings_contracts import Staff
@@ -56,9 +66,24 @@ from work_log_mini.db.connection import connect
 from work_log_mini.db.mail_repository import SQLiteMailRepository
 from work_log_mini.db.migrations import create_database
 from work_log_mini.db.repositories import SQLiteJournalRepository
-from work_log_mini.runtime import _CommonSettingsAdapter
+from work_log_mini.runtime import (
+    WorkLogRuntime,
+    WorkLogRuntimeDependencies,
+    _CommonSettingsAdapter,
+)
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.mail_history_dialog import MailHistoryDialog
+from work_log_mini.ui.mail_output_dialog import (
+    MailConfirmationDialog,
+    MailLaunchMonitor,
+    MailOutputDialog,
+    ManualBodyDialog,
+)
+from work_log_mini.ui.mail_settings_dialog import (
+    MailSettingsDialog,
+    RecipientDialog,
+    TemplatePreviewDialog,
+)
 from work_log_mini.ui.work_log_page import WorkLogPage
 
 TIMESTAMP = "2026-04-05 01:02:03"
@@ -474,6 +499,543 @@ def test_history_reports_missing_files_and_page_unconfirmed_count(
     assert "未確認 0" in page.mail_history_button.text()
 
 
+def test_mail_confirmation_requires_to_and_resend_confirmation(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    mail.complete_launch(pending, 0)
+    mail.record_result(dispatch.dispatch_id, "sent_confirmed", STAFF_ID)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    dialog = MailConfirmationDialog(mail, preparation, rendered)
+    qtbot.addWidget(dialog)
+    full_subject = "【】" + "題" * 248
+    long_dialog = MailConfirmationDialog(mail, replace(preparation, subject=full_subject), rendered)
+    qtbot.addWidget(long_dialog)
+    assert any(
+        label.text() == f"件名: {full_subject}" for label in long_dialog.findChildren(QLabel)
+    )
+    dialog.show()
+    dialog.recipient_checks[0][1].setChecked(False)
+    dialog.launch_button.click()
+    assert "To" in warnings[-1]
+    dialog.recipient_checks[0][1].setChecked(True)
+    dialog.launch_button.click()
+    assert "再送" in warnings[-1]
+    dialog.resend_check.setChecked(True)
+    dialog.launch_button.click()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+
+
+def test_editor_refuses_unsaved_changes_and_missing_recipients(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    journal = _create(service, 1)
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+        mail_service=mail,
+    )
+    qtbot.addWidget(dialog)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    edit = dialog._value_edits[journal.fields[0].field_id]
+    assert isinstance(edit, QPlainTextEdit)
+    edit.setPlainText("未保存")
+    dialog.mail_output_button.click()
+    assert "先に保存" in warnings[-1]
+    edit.setPlainText(journal.fields[0].value or "")
+    dialog.mail_output_button.click()
+    assert "To 宛先" in warnings[-1]
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("executable_missing", "Thunderbird"),
+        ("profile_unavailable", "プロファイル"),
+        ("identity_mismatch", "一致する ID"),
+        ("sender_missing", "差出人アドレス"),
+    ],
+)
+def test_editor_explains_unavailable_sender_or_thunderbird(
+    environment, tmp_path, qtbot, monkeypatch, failure, message
+):
+    _connection, common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    journal = _create(service, 1)
+    if failure == "sender_missing":
+        common.staff[0] = replace(common.staff[0], sender_address="")
+    else:
+        composer.failure = failure
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+        mail_service=mail,
+    )
+    qtbot.addWidget(dialog)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    dialog.mail_output_button.click()
+    assert message in warnings[-1]
+    assert not composer.requests
+
+
+def test_editor_requires_selected_staff_and_disables_inactive_client(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    journal = _create(service, 1)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=None,
+        output_service=output,
+        mail_service=mail,
+    )
+    qtbot.addWidget(dialog)
+    dialog.staff_combo.setCurrentIndex(-1)
+    dialog.mail_output_button.click()
+    assert "送付担当者" in warnings[-1]
+    readonly = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+        mail_service=mail,
+    )
+    qtbot.addWidget(readonly)
+    assert not readonly.mail_output_button.isEnabled()
+
+
+def test_prepare_reports_expanded_subject_limit(environment, tmp_path):
+    _connection, common, service, _output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    common.clients[0] = replace(common.clients[0], display_name="長" * 100)
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    mail.save_template(
+        MailTemplate(CLIENT_ID, "{クライアント名}" * 3, "", TIMESTAMP, STAFF_ID, "担当")
+    )
+    _create(service, 1)
+    with pytest.raises(WorkLogError, match="差込後の件名が長すぎ"):
+        mail.prepare(CLIENT_ID, date(2026, 4, 1), STAFF_ID)
+
+
+def test_mail_settings_recipients_templates_and_inactive_client(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, _output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    notices = []
+    monkeypatch.setattr(QMessageBox, "information", lambda _p, _t, text: notices.append(text))
+    monkeypatch.setattr(
+        TemplatePreviewDialog, "exec", lambda dialog: notices.append(dialog.text.toPlainText()) or 0
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    entries = iter(("one@example.com", "two@example.com"))
+
+    def accept_recipient(dialog):
+        if dialog.address.isReadOnly():
+            dialog.state.setCurrentIndex(dialog.state.findData("inactive"))
+        else:
+            dialog.address.setText(next(entries))
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(RecipientDialog, "exec", accept_recipient)
+    dialog = MailSettingsDialog(mail, service, CLIENT_ID, STAFF_ID)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    assert "既定" in dialog.template_status.text()
+    dialog.subject.clear()
+    dialog.subject.setFocus()
+    qtbot.waitUntil(dialog.subject.hasFocus)
+    next(
+        button for button in dialog.findChildren(QPushButton) if button.text() == "クライアント名"
+    ).click()
+    assert dialog.subject.text() == "{クライアント名}"
+    dialog.add_button.click()
+    dialog.add_button.click()
+    assert len(mail.list_recipients(CLIENT_ID)) == 2
+    dialog.recipients.setCurrentRow(1)
+    dialog.up_button.click()
+    assert mail.list_recipients(CLIENT_ID)[0].address == "two@example.com"
+    dialog.edit_button.click()
+    assert mail.list_recipients(CLIENT_ID)[0].state == "inactive"
+    dialog.recipients.setCurrentRow(0)
+    dialog.delete_button.click()
+    assert len(mail.list_recipients(CLIENT_ID)) == 1
+    dialog.subject.setText("件名,{クライアント名}")
+    dialog.body.setPlainText("{業務日} {添付ファイル名}")
+    dialog.preview_button.click()
+    assert "架空建物" in notices[-1] and "カンマ" in notices[-1]
+    dialog.save_button.click()
+    assert "置き換え" in notices[-1]
+    template, default = mail.get_template(CLIENT_ID)
+    assert template is not None and not default
+    assert template.subject_template == "件名，{クライアント名}"
+    dialog.clients.setCurrentIndex(1)
+    assert dialog.subject.isReadOnly()
+    assert not dialog.add_button.isEnabled() and not dialog.save_button.isEnabled()
+
+
+def test_mail_settings_close_preserves_unsaved_template(environment, tmp_path, qtbot, monkeypatch):
+    _connection, _common, service, _output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    dialog = MailSettingsDialog(mail, service, CLIENT_ID, STAFF_ID)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.subject.setText("未保存")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.No)
+    dialog.close()
+    assert dialog.isVisible()
+    assert dialog.subject.text() == "未保存"
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    dialog.close()
+    assert not dialog.isVisible()
+    assert mail.get_template(CLIENT_ID) == (None, True)
+
+
+def test_mail_settings_keeps_previous_client_when_load_fails(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, _output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    dialog = MailSettingsDialog(mail, service, CLIENT_ID, STAFF_ID)
+    qtbot.addWidget(dialog)
+    original = mail.get_template
+
+    def get_template(client_id):
+        if client_id != CLIENT_ID:
+            raise WorkLogError("読込失敗")
+        return original(client_id)
+
+    warnings = []
+    monkeypatch.setattr(mail, "get_template", get_template)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    dialog.clients.setCurrentIndex(1)
+    assert warnings == ["読込失敗"]
+    assert dialog.clients.currentData() == CLIENT_ID
+    assert dialog.subject.text() == DEFAULT_SUBJECT_TEMPLATE
+
+
+@pytest.mark.parametrize("exit_code", [0, 7, None])
+def test_launch_monitor_is_modal_and_completes_after_poll(
+    environment, tmp_path, qtbot, monkeypatch, exit_code
+):
+    connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    monitor = MailLaunchMonitor(mail, pending)
+    qtbot.addWidget(monitor)
+    monitor.show()
+    monitor.reject()
+    assert monitor.isVisible()
+    monitor.close()
+    assert monitor.isVisible()
+    monitor._poll()
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("composing",)
+    monkeypatch.setattr(pending.process, "poll", lambda: exit_code)
+    if exit_code is None:
+
+        class Elapsed(QElapsedTimer):
+            def elapsed(self):
+                return 5000
+
+        monitor._elapsed = Elapsed()
+    monitor._poll()
+    assert not monitor.isVisible()
+    assert monitor.outcome is not None
+    expected = "launch_failed" if exit_code == 7 else "launch_requested"
+    assert monitor.outcome.state == expected
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == (expected,)
+
+
+def test_failed_launch_cleanup_does_not_leave_launch_guard_stuck(
+    environment, tmp_path, monkeypatch
+):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    assert mail.is_launching()
+
+    def fail(_dispatch_id):
+        raise WorkLogError("削除に失敗しました。")
+
+    monkeypatch.setattr(mail, "_remove_dispatch_directory", fail)
+    with pytest.raises(WorkLogError, match="削除"):
+        mail.complete_launch(pending, 9)
+    assert not mail.is_launching()
+    assert mail.list_dispatches()[0].state == "launch_failed"
+
+
+def test_launch_monitor_blocks_other_windows_until_five_second_timeout(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.set_mail_service(mail)
+    page.show()
+    runtime = WorkLogRuntime(
+        AppPaths.from_root(tmp_path),
+        dependencies=WorkLogRuntimeDependencies(),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    runtime.mail_service = mail
+    assert not runtime.can_leave(page)
+    opened = []
+    monkeypatch.setattr(MailHistoryDialog, "exec", lambda _self: opened.append(True) or 0)
+    monitor = MailLaunchMonitor(mail, pending, page)
+    qtbot.addWidget(monitor)
+    monitor.show()
+    qtbot.waitUntil(lambda: QApplication.activeModalWidget() is monitor)
+    assert monitor.windowModality() == Qt.WindowModality.ApplicationModal
+    qtbot.mouseClick(page.mail_history_button, Qt.MouseButton.LeftButton)
+    assert not opened
+    with pytest.raises(WorkLogError, match="確認中"):
+        mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+    qtbot.wait(4700)
+    assert monitor.isVisible()
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("composing",)
+    qtbot.waitUntil(lambda: not monitor.isVisible(), timeout=2000)
+    assert monitor._elapsed.elapsed() >= 5000
+    assert monitor.outcome == MailComposeResult("launch_requested")
+    assert runtime.can_leave(page)
+
+
+def test_monitor_poll_error_leaves_result_unknown_and_unblocks_recovery(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+
+    def fail():
+        raise OSError("test")
+
+    monkeypatch.setattr(pending.process, "poll", fail)
+    messages = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _p, _t, text: messages.append(text))
+    monitor = MailLaunchMonitor(mail, pending)
+    qtbot.addWidget(monitor)
+    monitor.show()
+    monitor._poll()
+    assert messages and "送付履歴" in messages[0]
+    assert not mail.is_launching()
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("composing",)
+    mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_mail_output_confirmation_and_launch(environment, tmp_path, qtbot, monkeypatch, accepted):
+    connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, _rendered = _ready_mail(mail, service, output)
+    monkeypatch.setattr(
+        MailConfirmationDialog,
+        "exec",
+        lambda _self: QDialog.DialogCode.Accepted if accepted else QDialog.DialogCode.Rejected,
+    )
+    monkeypatch.setattr(FakeProcess, "poll", lambda _self: 0)
+    messages = []
+    monkeypatch.setattr(QMessageBox, "information", lambda _p, _t, text: messages.append(text))
+    dialog = MailOutputDialog(mail, output, preparation)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=10000)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (int(accepted),)
+    if accepted:
+        assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == (
+            "launch_requested",
+        )
+        assert composer.requests[0].subject == preparation.subject
+        assert "起動を要求" in messages[0] and "送信後" in messages[0]
+    else:
+        assert not composer.requests
+
+
+@pytest.mark.parametrize("failure", ["process_error", "abnormal_exit"])
+def test_mail_output_reports_launch_failure_without_claiming_sent(
+    environment, tmp_path, qtbot, monkeypatch, failure
+):
+    connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, _rendered = _ready_mail(mail, service, output)
+    if failure == "process_error":
+        composer.result = MailComposeStartResult(None, "process_error")
+    else:
+        monkeypatch.setattr(FakeProcess, "poll", lambda _self: 7)
+    monkeypatch.setattr(MailConfirmationDialog, "exec", lambda _self: QDialog.DialogCode.Accepted)
+    warnings = []
+    successes = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    monkeypatch.setattr(QMessageBox, "information", lambda _p, _t, text: successes.append(text))
+    dialog = MailOutputDialog(mail, output, preparation)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=10000)
+    assert warnings and "送付履歴" in warnings[-1]
+    assert not successes
+    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
+    assert output.latest_pdf(preparation.output_plan.snapshots[0].journal.journal_id) == (
+        None,
+        False,
+    )
+
+
+def test_closing_mail_output_during_fetch_records_nothing(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, _rendered = _ready_mail(mail, service, output)
+    original_fetch = output.fetch
+    started = Event()
+    release = Event()
+    finished = Event()
+
+    def blocked_fetch(*args, **kwargs):
+        started.set()
+        try:
+            release.wait(5)
+            return original_fetch(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(output, "fetch", blocked_fetch)
+    dialog = MailOutputDialog(mail, output, preparation)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    try:
+        qtbot.waitUntil(started.is_set, timeout=10000)
+        dialog.close()
+    finally:
+        release.set()
+    qtbot.waitUntil(finished.is_set, timeout=10000)
+    assert connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone() == (0,)
+    assert connection.execute("SELECT COUNT(*) FROM journal_exports").fetchone() == (0,)
+    assert not composer.requests
+
+
+def test_manual_copy_flow_leaves_body_visible_for_manual_selection(
+    environment, tmp_path, qtbot, monkeypatch
+):
+    _connection, _common, service, output, _repository, composer, mail = _service(
+        environment, tmp_path, outbox_name="unsafe;outbox"
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, _rendered = _ready_mail(mail, service, output)
+    monkeypatch.setattr(MailConfirmationDialog, "exec", lambda _self: QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(FakeProcess, "poll", lambda _self: 0)
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+    displayed = []
+
+    def show_body(dialog):
+        displayed.append(dialog.findChild(QPlainTextEdit).toPlainText())
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ManualBodyDialog, "exec", show_body)
+    dialog = MailOutputDialog(mail, output, preparation)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
+    dialog.output_button.click()
+    qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=10000)
+    assert composer.requests[0].body_path is None
+    assert displayed == [preparation.body]
+
+
+def test_manual_copy_failure_keeps_body_available(qtbot, monkeypatch):
+    class Clipboard:
+        def setText(self, _body):
+            pass
+
+        def text(self):
+            return ""
+
+    monkeypatch.setattr(QGuiApplication, "clipboard", lambda: Clipboard())
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, text: warnings.append(text))
+    dialog = ManualBodyDialog("本文\n二行目")
+    qtbot.addWidget(dialog)
+    next(
+        button for button in dialog.findChildren(QPushButton) if button.text() == "本文をコピー"
+    ).click()
+    assert "手動でコピー" in warnings[0]
+    text = dialog.findChild(QPlainTextEdit)
+    assert text is not None
+    assert text.toPlainText() == "本文\n二行目"
+
+
 @pytest.mark.parametrize(
     ("exit_code", "expected"),
     [
@@ -818,7 +1380,9 @@ def test_cleanup_failure_can_be_retried(environment, tmp_path: Path, monkeypatch
     mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
     preparation, rendered = _ready_mail(mail, service, output)
     dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
-    mail.request_compose(dispatch)
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    mail.complete_launch(pending, 0)
     original_rmtree = mail_service_module.shutil.rmtree
 
     def fail_remove(_path):

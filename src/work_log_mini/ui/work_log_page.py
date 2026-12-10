@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import html
 import logging
+from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
 from PySide6.QtCore import QDate, QModelIndex, QPersistentModelIndex, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette
@@ -39,13 +41,16 @@ from work_log_mini.core.journal_search import parse_search_terms
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.weather_contracts import WeatherStationSettingsService
+from work_log_mini.mail_compose.thunderbird import ThunderbirdComposer
 from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.mail_history_dialog import MailHistoryDialog
+from work_log_mini.ui.mail_settings_dialog import MailSettingsDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
 from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, mail_status_text
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
+from work_log_mini.ui.thunderbird_settings_dialog import ThunderbirdSettingsDialog
 from work_log_mini.ui.weather_settings_dialog import WeatherStationSettingsDialog
 
 logger = logging.getLogger(__name__)
@@ -253,6 +258,9 @@ class WorkLogPage(QWidget):
         self._weather_settings_service = weather_settings_service
         self._output_service: JournalOutputService | None = None
         self._mail_service: MailService | None = None
+        self._thunderbird_composer: ThunderbirdComposer | None = None
+        self._read_thunderbird_settings: Callable[[], tuple[Path | None, Path | None]] | None = None
+        self._save_thunderbird_settings: Callable[[Path | None, Path | None], None] | None = None
         self._output_directory = OutputDirectory()
         self._previous_client_id: str | None = None
 
@@ -398,6 +406,16 @@ class WorkLogPage(QWidget):
         self._refresh_mail_history_count()
         self._refresh_journal_list()
 
+    def set_thunderbird_settings(
+        self,
+        composer: ThunderbirdComposer,
+        read: Callable[[], tuple[Path | None, Path | None]],
+        save: Callable[[Path | None, Path | None], None],
+    ) -> None:
+        self._thunderbird_composer = composer
+        self._read_thunderbird_settings = read
+        self._save_thunderbird_settings = save
+
     def _refresh_mail_history_count(self) -> None:
         if self._mail_service is None:
             return
@@ -413,7 +431,7 @@ class WorkLogPage(QWidget):
             QMessageBox.critical(self, "履歴を確認できません", "未確認件数の確認に失敗しました。")
 
     def _open_mail_history(self) -> None:
-        if self._mail_service is None:
+        if self._mail_service is None or self._mail_service.is_launching():
             return
         staff_id = self.staff_combo.currentData()
         try:
@@ -640,6 +658,7 @@ class WorkLogPage(QWidget):
             staff_index = self.staff_combo.findData(staff_id)
             if staff_index >= 0:
                 self.staff_combo.setCurrentIndex(staff_index)
+            self._refresh_mail_history_count()
 
     def _output_monthly(self) -> None:
         service = self._output_service
@@ -704,8 +723,12 @@ class WorkLogPage(QWidget):
             dialog.weather_settings_button.setEnabled(
                 isinstance(client_id, str) and self._weather_settings_service is not None
             )
+            dialog.mail_settings_button.setEnabled(self._mail_service is not None)
+            dialog.thunderbird_settings_button.setEnabled(self._thunderbird_composer is not None)
             dialog.meter_settings_button.clicked.connect(self._edit_meter_settings)
             dialog.weather_settings_button.clicked.connect(self._edit_weather_settings)
+            dialog.mail_settings_button.clicked.connect(self._edit_mail_settings)
+            dialog.thunderbird_settings_button.clicked.connect(self._edit_thunderbird_settings)
             if dialog.exec() != WorkLogSettingsDialog.DialogCode.Accepted:
                 return
             self._service.set_max_photo_count(dialog.photo_count_limit())
@@ -720,6 +743,49 @@ class WorkLogPage(QWidget):
         except Exception:
             logger.exception("業務日誌の設定を保存できませんでした")
             QMessageBox.critical(self, "設定を保存できません", "設定の保存に失敗しました。")
+
+    def _edit_mail_settings(self) -> None:
+        if self._mail_service is None:
+            return
+        client_id = self.client_combo.currentData()
+        staff_id = self.staff_combo.currentData()
+        try:
+            dialog = MailSettingsDialog(
+                self._mail_service,
+                self._service,
+                client_id if isinstance(client_id, str) else None,
+                staff_id if isinstance(staff_id, str) else None,
+                self,
+            )
+            dialog.exec()
+        except WorkLogError as error:
+            QMessageBox.warning(self, "メール設定を開けません", error.message)
+        except Exception:
+            logger.error("メール設定を開けませんでした")
+            QMessageBox.critical(self, "メール設定を開けません", "メール設定を開けませんでした。")
+
+    def _edit_thunderbird_settings(self) -> None:
+        composer = self._thunderbird_composer
+        read = self._read_thunderbird_settings
+        save = self._save_thunderbird_settings
+        if composer is None or read is None or save is None:
+            return
+        try:
+            executable, profile = read()
+            staff_id = self.staff_combo.currentData()
+            dialog = ThunderbirdSettingsDialog(
+                composer,
+                str(executable) if executable is not None else None,
+                str(profile) if profile is not None else None,
+                self._service.list_staff(),
+                staff_id if isinstance(staff_id, str) else None,
+                save,
+                self,
+            )
+            dialog.exec()
+        except Exception:
+            logger.error("Thunderbird の設定を開けませんでした")
+            QMessageBox.critical(self, "設定を開けません", "Thunderbird の設定を開けませんでした。")
 
     def _edit_weather_settings(self) -> None:
         client_id = self.client_combo.currentData()
