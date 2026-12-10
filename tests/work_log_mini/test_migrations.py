@@ -87,6 +87,14 @@ def test_schema_reader_rejects_incomplete_ddl() -> None:
         _statements("CREATE TABLE incomplete (")
 
 
+def test_frozen_v6_schema_matches_version_specification() -> None:
+    schema = files("work_log_mini.db").joinpath("schema_v6.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
+        for statement in migrations._statements(schema):
+            connection.execute(statement)
+        validate_schema_version(connection, 6)
+
+
 def test_validate_schema_file_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         validate_schema_file(tmp_path / "missing.db")
@@ -511,7 +519,7 @@ def test_v5_migration_preserves_journal_versions_and_adds_export_history(
     validate_database(path)
 
     with closing(connect(path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (6,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         assert connection.execute("SELECT * FROM journals").fetchone() == original_journal
         assert connection.execute("SELECT * FROM journal_revisions").fetchone() == (
             original_revision
@@ -545,6 +553,173 @@ def test_v5_migration_rolls_back_schema_and_version_on_failure(
             ).fetchone()
             is None
         )
+
+
+def _create_v6_database(path: Path) -> None:
+    _create_v5_database(path)
+    with closing(connect(path)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        migrations._migrate_v5_to_v6(connection)
+        connection.execute("PRAGMA user_version = 6")
+        content_hash = connection.execute("SELECT content_hash FROM journals").fetchone()[0]
+        connection.execute(
+            "INSERT INTO journal_exports VALUES (?, 'client', 'daily_pdf', '2026-04-01', "
+            "'2026-04-01', '2026-04-02 00:00:00', 'staff', '担当', '日誌.pdf', 123, ?, 1, '[]')",
+            ("00000000-0000-4000-8000-000000000010", "a" * 64),
+        )
+        connection.execute(
+            "INSERT INTO journal_export_entries VALUES (?, 'journal-v5', '2026-04-01', 1, ?)",
+            ("00000000-0000-4000-8000-000000000010", content_hash),
+        )
+        connection.execute("COMMIT")
+
+
+def test_v6_migration_preserves_output_history_and_journal(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-v6.db"
+    _create_v6_database(path)
+    with closing(connect(path)) as connection:
+        before = {
+            table: connection.execute(f"SELECT * FROM {table}").fetchall()
+            for table in (
+                "journals",
+                "journal_revisions",
+                "journal_exports",
+                "journal_export_entries",
+            )
+        }
+    migrate_database(path)
+    validate_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 7)
+        for table, rows in before.items():
+            assert connection.execute(f"SELECT * FROM {table}").fetchall() == rows
+
+
+def test_v6_backup_candidate_migrates_without_changing_original(tmp_path: Path) -> None:
+    source = tmp_path / "source-v6.db"
+    candidate = tmp_path / "candidate-v6.db"
+    _create_v6_database(source)
+    with (
+        closing(sqlite3.connect(source, autocommit=True)) as original,
+        closing(sqlite3.connect(candidate, autocommit=True)) as copy,
+    ):
+        original.backup(copy)
+    backup_database = work_log_backup_databases(tmp_path)["work-log"]
+    backup_database.migrate_candidate(candidate)
+    backup_database.validate_candidate(candidate)
+    validate_schema_file(source, 6)
+    validate_schema_file(candidate, 7)
+
+
+@pytest.mark.parametrize("failure_point", ["migration", "validation"])
+def test_v6_migration_failure_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    path = tmp_path / "legacy-v6.db"
+    _create_v6_database(path)
+    original_migration = migrations._migrate_v6_to_v7
+    original_validation = migrations.validate_schema_version
+
+    def fail_migration(connection: sqlite3.Connection) -> None:
+        original_migration(connection)
+        raise RuntimeError("移行失敗")
+
+    def fail_validation(connection: sqlite3.Connection, version: int) -> None:
+        if version == 7:
+            raise RuntimeError("検査失敗")
+        original_validation(connection, version)
+
+    if failure_point == "migration":
+        monkeypatch.setattr(migrations, "_migrate_v6_to_v7", fail_migration)
+    else:
+        monkeypatch.setattr(migrations, "validate_schema_version", fail_validation)
+    with pytest.raises(RuntimeError):
+        migrate_database(path)
+    with closing(connect(path)) as connection:
+        original_validation(connection, 6)
+        assert connection.execute("SELECT count(*) FROM journal_exports").fetchone() == (1,)
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'mail_dispatches'"
+            ).fetchone()
+            is None
+        )
+
+
+@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("failure_point", ["migration", "validation"])
+def test_v1_multistage_failure_rolls_back_every_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_version: int, failure_point: str
+) -> None:
+    path = tmp_path / "legacy-v1.db"
+    _create_v1_database(path)
+    original_validator = migrations.validate_schema_version
+    with closing(connect(path)) as connection:
+        original_journal = connection.execute("SELECT * FROM journals").fetchall()
+        original_revision = connection.execute("SELECT * FROM journal_revisions").fetchall()
+    if failure_point == "migration":
+        name = f"_migrate_v{target_version - 1}_to_v{target_version}"
+        original_step = getattr(migrations, name)
+
+        def fail_step(connection: sqlite3.Connection) -> None:
+            original_step(connection)
+            raise RuntimeError("移行途中の失敗")
+
+        monkeypatch.setattr(migrations, name, fail_step)
+    else:
+
+        def fail_validation(connection: sqlite3.Connection, version: int) -> None:
+            original_validator(connection, version)
+            if version == target_version:
+                raise RuntimeError("版別検査の失敗")
+
+        monkeypatch.setattr(migrations, "validate_schema_version", fail_validation)
+    with pytest.raises(RuntimeError):
+        migrate_database(path)
+    with closing(connect(path)) as connection:
+        original_validator(connection, 1)
+        assert connection.execute("SELECT * FROM journals").fetchall() == original_journal
+        assert connection.execute("SELECT * FROM journal_revisions").fetchall() == original_revision
+
+
+@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7, None])
+def test_version_update_or_commit_failure_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_version: int | None
+) -> None:
+    import work_log_mini.db.connection as connection_module
+
+    path = tmp_path / "legacy-v1.db"
+    _create_v1_database(path)
+    original_connect = connection_module.connect
+
+    def failing_connect(database_path: Path) -> sqlite3.Connection:
+        connection = original_connect(database_path)
+
+        def authorize(
+            action: int, first: str | None, second: str | None, _db: str | None, _source: str | None
+        ) -> int:
+            if (
+                target_version is not None
+                and action == sqlite3.SQLITE_PRAGMA
+                and first == "user_version"
+                and second == str(target_version)
+            ) or (
+                target_version is None
+                and action == sqlite3.SQLITE_TRANSACTION
+                and first == "COMMIT"
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    monkeypatch.setattr(connection_module, "connect", failing_connect)
+    with pytest.raises(sqlite3.DatabaseError):
+        migrate_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 1)
+        assert connection.execute("SELECT count(*) FROM journal_revisions").fetchone() == (1,)
 
 
 def test_v5_backup_restore_candidate_migrates_to_latest(tmp_path: Path) -> None:

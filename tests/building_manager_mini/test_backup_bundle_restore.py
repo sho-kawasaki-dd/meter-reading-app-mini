@@ -1136,11 +1136,14 @@ def test_v2_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -
         assert connection.execute("SELECT COUNT(*) FROM journal_weather_items").fetchone() == (0,)
 
 
-def test_v5_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
+def test_legacy_work_log_bundle_is_migrated_and_restored_as_latest(
+    tmp_path: Path, version: int
+) -> None:
     paths, databases = _environment(tmp_path)
-    _create_work_log_v5(paths.work_log_db_path)
+    _create_work_log_version(paths.work_log_db_path, version)
     databases.update(work_log_backup_databases(paths.data_dir))
-    source = tmp_path / "phase-five-v5.zip"
+    source = tmp_path / f"legacy-v{version}.zip"
     _create_bundle(source, databases)
     dependencies = {identifier: lambda: False for identifier in ("meter-reading", "work-log")}
     recovery_databases, validate_set = _work_log_restore_databases(paths, databases)
@@ -1149,7 +1152,7 @@ def test_v5_work_log_bundle_is_migrated_and_restored_as_latest(tmp_path: Path) -
         preview = next(
             item for item in prepared.preview.databases if item.database_id == "work-log"
         )
-        assert preview.source_schema_version == 5
+        assert preview.source_schema_version == version
         assert preview.candidate_schema_version == WORK_LOG_SCHEMA_VERSION
         apply_prepared_bundle_restore(
             prepared,

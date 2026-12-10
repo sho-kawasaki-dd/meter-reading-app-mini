@@ -33,6 +33,12 @@ from work_log_mini.core.jma_daily_parser import (
     WeatherValueStatus,
     normalize_weather_value,
 )
+from work_log_mini.core.mail_validation import (
+    validate_address,
+    validate_display_name,
+    validate_message,
+    validate_template,
+)
 from work_log_mini.core.meter_values import validate_meter_value
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
@@ -685,6 +691,103 @@ def _validate_rows(connection: sqlite3.Connection, version: int) -> None:
         _validate_weather_tables(connection, version)
     if version >= 6:
         _validate_export_tables(connection)
+    if version >= 7:
+        _validate_mail_tables(connection)
+
+
+def _validate_mail_tables(connection: sqlite3.Connection) -> None:
+    for recipient_id, address, name, created_at, updated_at in connection.execute(
+        "SELECT recipient_id, address, display_name, created_at, updated_at "
+        "FROM client_mail_recipients"
+    ):
+        try:
+            validate_address(address)
+            validate_display_name(name)
+            _parse_utc(created_at, "宛先の作成日時")
+            _parse_utc(updated_at, "宛先の更新日時")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"宛先が不正です: {recipient_id}") from error
+
+    for client_id, subject, body, updated_at in connection.execute(
+        "SELECT client_id, subject_template, body_template, updated_at FROM client_mail_templates"
+    ):
+        try:
+            validate_template(subject, subject=True)
+            validate_template(body, subject=False)
+            _parse_utc(updated_at, "テンプレートの更新日時")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"メールテンプレートが不正です: {client_id}") from error
+
+    for row in connection.execute(
+        "SELECT d.dispatch_id, d.sender_address, d.subject, d.body, d.created_at, "
+        "d.launch_requested_at, d.confirmed_at, d.files_deleted_at, "
+        "d.client_id, d.revision, d.content_hash, d.pdf_sha256, d.pdf_byte_count, "
+        "d.attachment_name, e.client_id, e.export_type, e.sha256, e.byte_count, e.file_name, "
+        "i.revision, i.content_hash "
+        "FROM mail_dispatches d JOIN journal_exports e ON e.export_id = d.export_id "
+        "JOIN journal_export_entries i ON i.export_id = d.export_id AND i.journal_id = d.journal_id"
+    ):
+        (
+            dispatch_id,
+            sender,
+            subject,
+            body,
+            created,
+            requested,
+            confirmed,
+            deleted,
+            client_id,
+            revision,
+            content_hash,
+            pdf_hash,
+            pdf_size,
+            name,
+            export_client,
+            export_type,
+            export_hash,
+            export_size,
+            export_name,
+            entry_revision,
+            entry_hash,
+        ) = row
+        try:
+            validate_address(sender)
+            validate_message(subject, body)
+            _parse_utc(created, "送付記録の作成日時")
+            for value in (requested, confirmed, deleted):
+                if value is not None:
+                    _parse_utc(value, "送付記録の日時")
+            if (
+                client_id != export_client
+                or export_type != "daily_pdf"
+                or (revision, content_hash) != (entry_revision, entry_hash)
+                or (pdf_hash, pdf_size, name) != (export_hash, export_size, export_name)
+            ):
+                raise ValueError("出力履歴との内容が一致しません。")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM mail_dispatch_recipients "
+                    "WHERE dispatch_id = ? AND recipient_type = 'to' LIMIT 1",
+                    (dispatch_id,),
+                ).fetchone()
+                is None
+            ):
+                raise ValueError("To 宛先がありません。")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"メール送付記録が不正です: {dispatch_id}") from error
+
+    for dispatch_id, address, name, master_address in connection.execute(
+        "SELECT d.dispatch_id, d.address, d.display_name, r.address "
+        "FROM mail_dispatch_recipients d "
+        "JOIN client_mail_recipients r ON r.recipient_id = d.recipient_id"
+    ):
+        try:
+            validate_address(address)
+            validate_display_name(name)
+            if address != master_address:
+                raise ValueError("宛先アドレスが一致しません。")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"送付記録の宛先が不正です: {dispatch_id}") from error
 
 
 def _validate_export_tables(connection: sqlite3.Connection) -> None:
@@ -996,6 +1099,12 @@ def validate_against_common(
             client_queries += ("SELECT client_id FROM client_weather_hidden_items",)
         if work_log_version >= 6:
             client_queries += ("SELECT client_id FROM journal_exports",)
+        if work_log_version >= 7:
+            client_queries += (
+                "SELECT client_id FROM client_mail_recipients",
+                "SELECT client_id FROM client_mail_templates",
+                "SELECT client_id FROM mail_dispatches",
+            )
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))
@@ -1021,6 +1130,12 @@ def validate_against_common(
             staff_queries += ("SELECT staff_id FROM journal_weather_item_reviews",)
         if work_log_version >= 6:
             staff_queries += ("SELECT exported_by_staff_id FROM journal_exports",)
+        if work_log_version >= 7:
+            staff_queries += (
+                "SELECT updated_by_staff_id FROM client_mail_templates",
+                "SELECT dispatched_by_staff_id FROM mail_dispatches",
+                "SELECT confirmed_by_staff_id FROM mail_dispatches",
+            )
         referenced_staff: set[str] = set()
         for query in staff_queries:
             referenced_staff.update(_used_ids(connection, query))

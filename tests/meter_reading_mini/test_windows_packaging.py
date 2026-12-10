@@ -19,7 +19,11 @@ spec.loader.exec_module(build_windows)
 
 @pytest.fixture(autouse=True)
 def archive_modules(monkeypatch: pytest.MonkeyPatch) -> set[str]:
-    modules = set(build_windows.REQUIRED_BACKUP_MODULES | build_windows.REQUIRED_PDF_MODULES)
+    modules = set(
+        build_windows.REQUIRED_BACKUP_MODULES
+        | build_windows.REQUIRED_PDF_MODULES
+        | build_windows.REQUIRED_MAIL_MODULES
+    )
     archive = SimpleNamespace(open_embedded_archive=lambda _: SimpleNamespace(toc=modules))
     monkeypatch.setattr(build_windows, "CArchiveReader", lambda _: archive)
     return modules
@@ -82,6 +86,10 @@ def _populate_distribution(directory: Path) -> None:
     work_log_schema_v5 = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V5
     (directory / work_log_schema_v5).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v5.sql").read_bytes()
+    )
+    work_log_schema_v6 = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V6
+    (directory / work_log_schema_v6).write_bytes(
+        (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v6.sql").read_bytes()
     )
     bundled_font = (
         directory / build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_PDF_FONT
@@ -283,6 +291,7 @@ def test_frozen_work_log_v5_schema_is_included_in_pyinstaller_spec() -> None:
     assert 'work_log_package / "db" / "schema.sql"' in spec_source
     assert 'work_log_package / "db" / "schema_v1.sql"' in spec_source
     assert 'work_log_package / "db" / "schema_v5.sql"' in spec_source
+    assert 'work_log_package / "db" / "schema_v6.sql"' in spec_source
 
 
 def test_pdf_runtime_resources_are_included_in_the_pyinstaller_spec() -> None:
@@ -297,6 +306,16 @@ def test_pdf_runtime_resources_are_included_in_the_pyinstaller_spec() -> None:
         "weasyprint",
         "weasyprint.css",
     } == build_windows.REQUIRED_PDF_MODULES
+
+
+def test_distribution_rejects_missing_mail_repository(
+    tmp_path: Path, archive_modules: set[str]
+) -> None:
+    _populate_distribution(tmp_path)
+    archive_modules.remove("work_log_mini.db.mail_repository")
+    with pytest.raises(RuntimeError, match="メール送付 DB モジュールが不足"):
+        build_windows._validate_distribution(tmp_path)
+    assert '"work_log_mini.db.mail_repository"' in build_windows.SPEC.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("name", ["schema.sql", "schema_v1.sql"])
@@ -320,6 +339,7 @@ def test_distribution_rejects_missing_or_changed_common_schema(tmp_path: Path, n
         "schema_v3.sql",
         "schema_v4.sql",
         "schema_v5.sql",
+        "schema_v6.sql",
     ],
 )
 def test_distribution_rejects_missing_or_changed_work_log_schema(tmp_path: Path, name: str) -> None:

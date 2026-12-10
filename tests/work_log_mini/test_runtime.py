@@ -398,7 +398,7 @@ def test_work_log_records_block_timezone_changes(tmp_path: Path) -> None:
         service.save_timezone("America/New_York")
 
 
-@pytest.mark.parametrize("legacy_version", [2, 3])
+@pytest.mark.parametrize("legacy_version", [2, 3, 6])
 def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     tmp_path: Path, legacy_version: int
 ) -> None:
@@ -444,7 +444,7 @@ def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     validate_set()
 
     with closing(connect(paths.work_log_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (6,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")
@@ -457,17 +457,25 @@ def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     }
 
 
-def test_interrupted_registered_v2_migration_restores_v2_database(
+@pytest.mark.parametrize("legacy_version", [2, 6])
+def test_interrupted_registered_migration_restores_original_database(
     tmp_path: Path,
+    legacy_version: int,
 ) -> None:
     paths = AppPaths.from_root(tmp_path / "data")
     _create_common(paths)
     paths.work_log_db_path.parent.mkdir(parents=True, exist_ok=True)
-    schema = files("work_log_mini.db").joinpath("schema_v2.sql").read_text(encoding="utf-8")
+    schema = (
+        files("work_log_mini.db")
+        .joinpath(f"schema_v{legacy_version}.sql")
+        .read_text(encoding="utf-8")
+    )
     with closing(sqlite3.connect(paths.work_log_db_path, autocommit=True)) as connection:
         for statement in _work_log_statements(schema):
             connection.execute(statement)
         connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        if legacy_version >= 3:
+            connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
 
     registration = register_application()
     original_migration = registration.database_migrations["work-log"]
@@ -501,8 +509,8 @@ def test_interrupted_registered_v2_migration_restores_v2_database(
         )
 
     with closing(connect(paths.work_log_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
-        migration.validate_schema_version(paths.work_log_db_path, 2)
+        assert connection.execute("PRAGMA user_version").fetchone() == (legacy_version,)
+        migration.validate_schema_version(paths.work_log_db_path, legacy_version)
     assert not paths.recovery_pending_path.exists()
 
 
