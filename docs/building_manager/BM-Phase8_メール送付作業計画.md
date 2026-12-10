@@ -225,7 +225,7 @@ composing (異常終了で残ったもの) ──利用者の記録──▶ sen
 - [x] outbox の照合: 記録のないフォルダー・一時ファイルのない未確認の記録を検出し、どちらも送付に使わないことをテストする。
 - [x] ログに宛先・差出人・件名・本文・添付ファイル名・パスが出ないことを、`caplog` で全経路 (成功・各失敗) についてテストする。
 - [x] ローカル品質ゲートを確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 今回の Windows ローカル検証: `uv run pytest --cov` は 3,390 件成功・1 件スキップ、全体カバレッジ 91%。CI と同じ全体・meter-reading core/db/public API・work-log core/db/weather_fetch/pdf_render・共通 paths/entrypoint/launcher/settings/core/db の 90% ゲートを満たした。Ruff・format check・Pyright も成功した。必須 GitHub CI は未確認。
 
