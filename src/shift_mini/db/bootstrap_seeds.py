@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import sqlite3
+import uuid
+
+
+def _id() -> str:
+    return str(uuid.uuid4())
+
+
+def insert_initial_data(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        INSERT INTO shift_settings
+        VALUES (1, 4, 6, NULL, 'weekly_one', NULL, '0.5', 10, 4, 3, 2, 1)
+        """
+    )
+
+    categories = {
+        "regular": _id(),
+        "part": _id(),
+    }
+    connection.executemany(
+        "INSERT INTO employment_categories VALUES (?, ?, ?, ?, 1)",
+        [
+            (categories["regular"], "正社員", "regular", 0),
+            (categories["part"], "パートタイマー", "part", 1),
+        ],
+    )
+    connection.executemany(
+        """
+        INSERT INTO monthly_conditions (
+            monthly_condition_id, employment_category_id, shift_target_id,
+            days_off_source, hours_target_source, condition_strength,
+            public_work_auto_assignment, monthly_public_work_limit, part_method
+        ) VALUES (?, ?, NULL, 'calendar', 'calendar', 'preferred', 0, NULL, ?)
+        """,
+        [
+            (_id(), categories["regular"], None),
+            (_id(), categories["part"], "regular"),
+        ],
+    )
+
+    day_types = {"平日": _id(), "休日": _id()}
+    connection.executemany(
+        "INSERT INTO day_types VALUES (?, ?, ?, 1)",
+        [(day_types["平日"], "平日", 0), (day_types["休日"], "休日", 1)],
+    )
+
+    type_specs = [
+        ("日勤", "日", "work", 1, None, 1, 0, 0, 0, 0, 0, 1, 1),
+        ("宿直", "宿", "work", 1, None, 1, 0, 0, 0, 0, 0, 1, 1),
+        ("明休", "明", "after_night", 0, "0", 0, 0, 0, 0, 0, 0, 0, 1),
+        ("明残", "残", "after_night", 1, None, 1, 0, 0, 0, 0, 0, 1, 1),
+        ("夜勤", "夜", "work", 1, None, 1, 0, 0, 0, 0, 0, 1, 1),
+        ("公休", "休", "day_off", 0, "0", 0, 1, 1, 0, 1, 0, 0, 0),
+        ("公出", "出", "work", 1, None, 1, 0, 1, 1, 0, 0, 1, 1),
+        ("有休", "有", "leave", 0, None, 1, 1, 0, 0, 0, 1, 0, 0),
+        ("半休・午前", "前", "leave", 1, None, 1, 0, 0, 0, 0, 1, 1, 0),
+        ("半休・午後", "後", "leave", 1, None, 1, 0, 0, 0, 0, 1, 1, 0),
+        ("特休", "特", "leave", 0, None, 1, 1, 0, 0, 0, 1, 0, 0),
+        ("研修", "研", "work", 1, None, 1, 0, 0, 0, 0, 0, 0, 1),
+        ("派遣応援", "派", "work", 1, None, 1, 0, 0, 0, 0, 0, 0, 1),
+    ]
+    shift_type_ids: dict[str, str] = {}
+    shift_type_rows: list[tuple[object, ...]] = []
+    for order, spec in enumerate(type_specs):
+        (
+            name,
+            abbreviation,
+            category,
+            has_hours,
+            credited_hours,
+            counts_consecutive,
+            legal_holiday,
+            day_off,
+            public_work,
+            default_holiday,
+            fixed_preference,
+            staffing,
+            daily_report,
+        ) = spec
+        shift_type_id = _id()
+        shift_type_ids[name] = shift_type_id
+        shift_type_rows.append(
+            (
+                shift_type_id,
+                name,
+                abbreviation,
+                category,
+                has_hours,
+                None,
+                None,
+                0,
+                credited_hours,
+                "0",
+                "1",
+                counts_consecutive,
+                legal_holiday,
+                day_off,
+                public_work,
+                default_holiday,
+                fixed_preference,
+                staffing,
+                daily_report,
+                "#FFFFFF",
+                order,
+                1,
+            )
+        )
+    connection.executemany(
+        "INSERT INTO shift_types VALUES (" + ",".join("?" for _ in range(22)) + ")",
+        shift_type_rows,
+    )
+
+    rules = {
+        "hours_balance": _id(),
+        "preference_balance": _id(),
+        "preference": _id(),
+        "overnight_followup": _id(),
+        "night_to_day": _id(),
+    }
+    connection.executemany(
+        """
+        INSERT INTO constraint_rules (
+            constraint_rule_id, rule_type, target_scope, target_id, strength,
+            priority, is_active, display_order, argument_integer, argument_decimal
+        ) VALUES (?, ?, ?, NULL, ?, ?, 1, ?, NULL, NULL)
+        """,
+        [
+            (
+                rules["hours_balance"],
+                "work_hours_balance",
+                "employment_category",
+                "preferred",
+                2,
+                0,
+            ),
+            (
+                rules["preference_balance"],
+                "preference_fulfillment_balance",
+                "employment_category",
+                "preferred",
+                2,
+                1,
+            ),
+            (rules["preference"], "preference", "all", "preferred", 1, 2),
+            (rules["overnight_followup"], "sequence", "all", "required", None, 3),
+            (rules["night_to_day"], "sequence", "all", "required", None, 4),
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO constraint_rule_shift_types VALUES (?, ?, ?)",
+        [
+            (rules["overnight_followup"], shift_type_ids["宿直"], "previous"),
+            (rules["overnight_followup"], shift_type_ids["明休"], "following"),
+            (rules["overnight_followup"], shift_type_ids["明残"], "following"),
+            (rules["night_to_day"], shift_type_ids["夜勤"], "previous"),
+            (rules["night_to_day"], shift_type_ids["日勤"], "following"),
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO labor_law_warning_rules VALUES (?, 1, ?)",
+        [
+            ("variable_working_hours_total", "40"),
+            ("weekly_legal_holiday", None),
+            ("part_weekly_hours", "40"),
+        ],
+    )

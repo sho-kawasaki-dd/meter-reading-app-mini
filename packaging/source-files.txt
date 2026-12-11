@@ -355,8 +355,15 @@ src/work_log_mini/weather_fetch/__init__.py
 src/work_log_mini/weather_fetch/jma_client.py
 src/shift_mini/__init__.py
 src/shift_mini/app.py
+src/shift_mini/core/common_settings.py
 src/shift_mini/core/__init__.py
+src/shift_mini/core/service.py
 src/shift_mini/db/__init__.py
+src/shift_mini/db/bootstrap_seeds.py
+src/shift_mini/db/connection.py
+src/shift_mini/db/integrity.py
+src/shift_mini/db/migrations.py
+src/shift_mini/db/schema.sql
 src/shift_mini/runtime.py
 src/shift_mini/ui/main_window.py
 src/shift_mini/ui/__init__.py
@@ -472,6 +479,7 @@ tests/meter_reading_mini/test_work_package_download_service.py
 tests/shift_mini/__init__.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_app.py
+tests/shift_mini/test_database.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py

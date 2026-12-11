@@ -74,6 +74,7 @@ def test_shift_layers_follow_dependency_direction_and_use_only_allowed_dependenc
             assert all(
                 module.split(".", maxsplit=1)[0] in sys.stdlib_module_names
                 or _is_module_or_child(module, "shift_mini.core")
+                or _is_module_or_child(module, "shift_mini.db")
                 or _is_module_or_child(module, "building_manager_mini.core")
                 for module in imports
             ), path
