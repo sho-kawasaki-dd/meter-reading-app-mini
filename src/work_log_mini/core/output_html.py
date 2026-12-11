@@ -27,7 +27,7 @@ th { font-weight: 700; }
 thead { display: table-header-group; }
 tr.breakable-row { break-inside: auto; }
 .document-meta { margin-bottom: 5mm; background: #f0f3f7; }
-.document-meta th { width: 27mm; color: #46596c; background: #e4eaf0; }
+.document-meta th { width: 32mm; color: #46596c; background: #e4eaf0; }
 .content-section {
     margin: 5mm 0; padding: 3mm; border: 1px solid #d5dee7;
     border-left-width: 2mm; border-radius: 2mm;

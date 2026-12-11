@@ -246,19 +246,16 @@ def test_html_escapes_all_user_text_and_has_no_active_content() -> None:
 
 def test_empty_output_sections_are_explicit_and_non_empty_sections_use_tables() -> None:
     document = build_journal_document(_snapshot()).document
-    html_text = _html(
-        [
-            replace(
-                document,
-                fields=(),
-                incidents=(),
-                meter_items=(),
-                weather_items=(),
-                weather_legend=(),
-                weather_sources=(),
-            )
-        ]
+    empty_document = replace(
+        document,
+        fields=(),
+        incidents=(),
+        meter_items=(),
+        weather_items=(),
+        weather_legend=(),
+        weather_sources=(),
     )
+    html_text = _html([empty_document])
     soup = BeautifulSoup(html_text, "html.parser")
     for selector in (
         ".fields-section",
@@ -271,6 +268,10 @@ def test_empty_output_sections_are_explicit_and_non_empty_sections_use_tables() 
         assert section.find(string="（該当なし）") is not None
     assert soup.select_one(".document-meta") is not None
     assert soup.select_one(".source-notes") is None
+    empty_pdf = WeasyPrintPdfRenderer().render(html_text, document_kind="daily")
+    empty_reader = PdfReader(io.BytesIO(empty_pdf.pdf_bytes))
+    assert empty_pdf.page_count == 1
+    assert _pdf_body(empty_reader, [empty_document]) == _html_body(html_text)
 
     populated = _html(
         [
