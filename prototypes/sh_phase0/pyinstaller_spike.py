@@ -389,18 +389,18 @@ def run_all(
     environment_label: str = "unspecified",
     report_name: str = "report.json",
 ) -> dict[str, object]:
-    if os.name != "nt":
-        raise RuntimeError("5.9 のビルドは Windows で実行してください")
     if runs < 2:
         raise ValueError("2 通りの読込順を確認するため run 数は 2 以上でなければなりません")
-    inno_version = _inno_version(compiler)
-    if inno_version != "6.7.3":
-        raise ValueError(f"Inno Setup 6.7.3 が必要です: {inno_version}")
     if not environment_label.strip():
         raise ValueError("計測環境のラベルは空にできません")
     report_path = Path(report_name)
     if report_path.name != report_name or report_path.suffix.lower() != ".json":
         raise ValueError("レポート名は拡張子 .json のファイル名だけを指定してください")
+    if os.name != "nt":
+        raise RuntimeError("5.9 のビルドは Windows で実行してください")
+    inno_version = _inno_version(compiler)
+    if inno_version != "6.7.3":
+        raise ValueError(f"Inno Setup 6.7.3 が必要です: {inno_version}")
     if not reuse_builds and output_root.exists() and any(output_root.iterdir()):
         raise FileExistsError(f"新しい空の出力先が必要です: {output_root}")
     output_root.mkdir(parents=True, exist_ok=True)
