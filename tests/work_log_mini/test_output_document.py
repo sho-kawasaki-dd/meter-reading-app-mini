@@ -283,9 +283,15 @@ def test_empty_output_sections_are_explicit_and_non_empty_sections_use_tables() 
         ]
     )
     populated_soup = BeautifulSoup(populated, "html.parser")
-    assert populated_soup.select_one(".fields-table thead th").get_text() == "項目"
-    assert populated_soup.select_one(".meter-table thead th").get_text() == "項目"
-    assert populated_soup.select_one(".weather-table thead th").get_text() == "観測項目"
+    expected_headings = (
+        (".fields-table thead th", "項目"),
+        (".meter-table thead th", "項目"),
+        (".weather-table thead th", "観測項目"),
+    )
+    for selector, expected in expected_headings:
+        heading = populated_soup.select_one(selector)
+        assert heading is not None
+        assert heading.get_text() == expected
 
 
 def test_snapshot_reads_saved_incidents_and_only_submitted_photos(
