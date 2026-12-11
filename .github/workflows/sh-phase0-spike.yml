@@ -34,7 +34,14 @@ jobs:
       - name: 依存関係を同期
         run: uv sync --locked
 
-      - name: 試作内テスト
+      - name: 試作内テスト (Windows)
+        if: runner.os == 'Windows'
+        run: uv run pytest -q prototypes/sh_phase0/tests
+
+      - name: 試作内テスト (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: uv run pytest -q prototypes/sh_phase0/tests
 
       - name: 5.3 依存解決と最小求解
