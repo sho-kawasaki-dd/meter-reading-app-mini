@@ -213,5 +213,6 @@ jobs:
         with:
           name: sh-phase0-pyinstaller-windows
           path: prototypes/sh_phase0/out/pyinstaller/
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7

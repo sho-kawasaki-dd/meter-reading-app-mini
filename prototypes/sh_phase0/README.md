@@ -228,7 +228,9 @@ CP-SAT はまず目的関数なしで実行可能解を求め、その割当を�
 依存解決 smoke test と計測を実行します。
 Windows では MSYS2 の Pango と Inno Setup 6.7.3 を準備して、5.9 の
 A/B/C onedir 試作をビルド・起動・圧縮・計測します。Ubuntu では LibreOffice
-で xlsx を CSV へ変換します。成果物の保存期間は 7 日です。
+で xlsx を CSV へ変換します。5.9 は他の試作項目とは独立した job で実行し、
+OR-Tools の `ortools/.libs` を欠落させないため artifact の hidden file も
+含めて保存します。成果物の保存期間は 7 日です。
 
 試作の成果物が成功しただけでは採用・G1〜G4 の合格を意味しません。各結果は
 [SH-Phase 0 技術検証計画](../../docs/shift/SH-Phase0_技術検証計画.md)

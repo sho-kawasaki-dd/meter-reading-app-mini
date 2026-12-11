@@ -280,7 +280,7 @@ def _run_bundle(
                 startup_to_import_seconds = time.perf_counter() - started
             time.sleep(0.005)
         process_wall_seconds = time.perf_counter() - started
-    stderr = stderr_path.read_text(encoding="utf-8")
+    stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
     if process.returncode != 0:
         raise RuntimeError(
             f"{variant} の試作 exe ({run_number} 回目) が失敗しました: {stderr.strip()}"
