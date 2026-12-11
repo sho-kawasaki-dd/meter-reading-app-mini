@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 完了記録作成中 (5.1〜5.13 完了、5.14 は PR・CI 待ち)
+- ステータス: 完了 (凍結、条件付き Go)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -223,7 +223,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 - [x] 試作コードが `ruff check`・`ruff format --check` を通り、全品質ゲートが成功し、件数・coverage が 6.0 の基準値から変わらないことを確認する。
 - [x] 検証済みの項目だけを完了にし、未確認・不合格の理由を記録する。
 - [x] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の本書と要件定義の相対リンクを修正・確認する。
-- [ ] 日本語の Conventional Commits でコミットし、PR を作成する。PR の最終コミットで必須 CI が成功し、`main` にマージされた時点を SH-Phase 0 の完了とする。マージ後に凍結した本書を更新しない。
+- [x] 日本語の Conventional Commits でコミットし、PR #148 を作成した。PR の最終コミットで必須 CI が成功し、`main` にマージされた時点を SH-Phase 0 の完了とする。マージ後に凍結した本書を更新しない。
 
 ## 6. 検証結果
 
@@ -788,9 +788,10 @@ PySide6 / WeasyPrint との共存を確認した。DLL は読込順で再利用�
   全体を条件付き Go とした。
 - 本書を `docs/shift/implemented/` へ移動した。移動後の参照先を修正し、
   要件定義 11 章も `implemented/` 配下を参照するように更新した。
-- 日本語の Conventional Commits と PR 作成、PR の最終コミットでの必須 CI、
-  `main` へのマージは 5.14 の最後の運用確認として扱う。マージ完了後は、
-  凍結した本書を更新しない。
+- PR [#148](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/pull/148)
+  を日本語の Conventional Commits で作成し、凍結前コミットで Windows / Ubuntu
+  の必須 CI 成功を確認した。最終コミットでも必須 CI の成功を条件に `main`
+  へマージする。マージ完了後は、凍結した本書を更新しない。
 
 ## 7. リスク・留意点
 
