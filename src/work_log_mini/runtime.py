@@ -17,6 +17,7 @@ from building_manager_mini.core.application_contracts import (
     ApplicationRuntime,
     BackupDatabase,
     RegisteredDatabase,
+    bundled_icon_path,
     confirm_registered_leave,
     open_registered_screen,
     shutdown_registered_application,
@@ -401,6 +402,7 @@ def register_application(
         prepare_common_settings=prepare_common_settings,
         skip_automatic_backup=lambda _paths, _snapshots: False,
         diagnostic_handler=handle_pdf_diagnostic,
+        icon_path=bundled_icon_path("work-log.png"),
         database_migrations={
             _APPLICATION_ID: ApplicationDatabaseMigration(
                 current_version=SCHEMA_VERSION,

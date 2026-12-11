@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from typing import TypeGuard
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,6 +25,10 @@ type ApplicationOpener = Callable[[str], QWidget]
 type ApplicationSelectionHandler = Callable[[str], None]
 type ApplicationErrorHandler = Callable[[Exception], None]
 type ApplicationLeaveHandler = Callable[[str, QWidget], bool]
+
+_QWIDGETSIZE_MAX = 16777215
+_DEFAULT_APPLICATION_SIZE = QSize(1100, 720)
+_EXPANDED_STATES = Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen
 
 
 def _is_qapplication(application: object) -> TypeGuard[QApplication]:
@@ -117,6 +121,10 @@ class ApplicationHostWindow(QMainWindow):
         self.setCentralWidget(self._stack)
         self.selection.open_requested.connect(self._open_requested_application)
         self.selection.common_settings_requested.connect(self.common_settings_requested.emit)
+        self._selection_size = self.selection.sizeHint()
+        self._application_geometry: QRect | None = None
+        self._application_state = Qt.WindowState.WindowNoState
+        self._apply_selection_window()
 
         self.switch_action = QAction("アプリ選択に戻る", self)
         self.switch_action.setVisible(False)
@@ -171,7 +179,35 @@ class ApplicationHostWindow(QMainWindow):
         self._stack.setCurrentWidget(self.selection)
         self.switch_action.setVisible(False)
         self._switch_toolbar.setVisible(False)
+        self._apply_selection_window(remember_application_window=True)
         return True
+
+    def _apply_selection_window(self, *, remember_application_window: bool = False) -> None:
+        if remember_application_window:
+            self._application_state = self.windowState() & _EXPANDED_STATES
+            self._application_geometry = self.normalGeometry()
+        self.setWindowState(self.windowState() & ~_EXPANDED_STATES)
+        self.setFixedSize(self._selection_size)
+        if remember_application_window:
+            self._center_on_screen()
+
+    def _apply_application_window(self, page: QWidget) -> None:
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(_QWIDGETSIZE_MAX, _QWIDGETSIZE_MAX)
+        if self._application_geometry is None:
+            size = page.sizeHint().expandedTo(_DEFAULT_APPLICATION_SIZE)
+            size = size.boundedTo(self.screen().availableGeometry().size())
+            self.resize(size)
+            self._center_on_screen()
+        else:
+            self.setGeometry(self._application_geometry)
+        if self._application_state:
+            self.setWindowState(self.windowState() | self._application_state)
+
+    def _center_on_screen(self) -> None:
+        frame = self.frameGeometry()
+        frame.moveCenter(self.screen().availableGeometry().center())
+        self.move(frame.topLeft())
 
     def _open_requested_application(self, application_id: str) -> None:
         if self._transition_in_progress:
@@ -188,6 +224,7 @@ class ApplicationHostWindow(QMainWindow):
                 self._stack.addWidget(page)
             self._current_application = application_id
             self._stack.setCurrentWidget(page)
+            self._apply_application_window(page)
             page.show()
             self.switch_action.setVisible(True)
             self._switch_toolbar.setVisible(True)

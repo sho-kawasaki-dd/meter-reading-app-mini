@@ -338,7 +338,9 @@ def run_host(
     try:
         if not registrations:
             raise RuntimeError("起動するアプリの登録がありません。")
-        choices = tuple((item.application_id, item.display_name) for item in registrations)
+        choices = tuple(
+            (item.application_id, item.display_name, item.icon_path) for item in registrations
+        )
         registrations_by_id = {item.application_id: item for item in registrations}
         if len(registrations_by_id) != len(registrations):
             raise ValueError("アプリ識別子が重複しています。")
