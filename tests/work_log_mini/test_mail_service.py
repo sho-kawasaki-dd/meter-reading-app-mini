@@ -44,6 +44,7 @@ from tests.work_log_mini.test_output_service import (
 from work_log_mini.core.contracts import JournalFieldInput, TemplateFieldRecord
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.mail_contracts import (
+    MailComposeFailure,
     MailComposeRequest,
     MailComposeResult,
     MailComposerVerification,
@@ -331,18 +332,26 @@ def test_manual_copy_omits_body_file(environment, tmp_path: Path, outbox_name: s
     assert not (dispatch.attachment_path.parent / "body.txt").exists()
 
 
-def test_launch_failure_and_result_cleanup(environment, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "failure", ["process_error", "thunderbird_running", "process_check_failed"]
+)
+def test_launch_failure_and_result_cleanup(
+    environment, tmp_path: Path, failure: MailComposeFailure
+) -> None:
     connection, _common, service, output, _repository, composer, mail = _service(
         environment, tmp_path
     )
     mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
     preparation, rendered = _ready_mail(mail, service, output)
     dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
-    composer.result = MailComposeStartResult(None, "process_error")
+    composer.result = MailComposeStartResult(None, failure)
 
-    assert mail.request_compose(dispatch) == MailComposeResult("launch_failed", "process_error")
+    assert mail.request_compose(dispatch) == MailComposeResult("launch_failed", failure)
     assert not dispatch.attachment_path.parent.exists()
-    assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
+    assert connection.execute("SELECT state, launch_failure FROM mail_dispatches").fetchone() == (
+        "launch_failed",
+        "process_error",
+    )
     with pytest.raises(WorkLogError):
         mail.record_result(dispatch.dispatch_id, "not_sent", STAFF_ID)
 
@@ -917,19 +926,27 @@ def test_mail_output_confirmation_and_launch(environment, tmp_path, qtbot, monke
         assert not composer.requests
 
 
-@pytest.mark.parametrize("failure", ["process_error", "abnormal_exit"])
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("process_error", "プロセスを起動できません"),
+        ("abnormal_exit", "異常終了"),
+        ("thunderbird_running", "すべて終了"),
+        ("process_check_failed", "起動状態を確認できません"),
+    ],
+)
 def test_mail_output_reports_launch_failure_without_claiming_sent(
-    environment, tmp_path, qtbot, monkeypatch, failure
+    environment, tmp_path, qtbot, monkeypatch, failure, message
 ):
     connection, _common, service, output, _repository, composer, mail = _service(
         environment, tmp_path
     )
     mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
     preparation, _rendered = _ready_mail(mail, service, output)
-    if failure == "process_error":
-        composer.result = MailComposeStartResult(None, "process_error")
-    else:
+    if failure == "abnormal_exit":
         monkeypatch.setattr(FakeProcess, "poll", lambda _self: 7)
+    else:
+        composer.result = MailComposeStartResult(None, failure)
     monkeypatch.setattr(MailConfirmationDialog, "exec", lambda _self: QDialog.DialogCode.Accepted)
     warnings = []
     successes = []
@@ -941,7 +958,7 @@ def test_mail_output_reports_launch_failure_without_claiming_sent(
     qtbot.waitUntil(dialog.output_button.isEnabled, timeout=10000)
     dialog.output_button.click()
     qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=10000)
-    assert warnings and "送付履歴" in warnings[-1]
+    assert warnings and "送付履歴" in warnings[-1] and message in warnings[-1]
     assert not successes
     assert connection.execute("SELECT state FROM mail_dispatches").fetchone() == ("launch_failed",)
     assert output.latest_pdf(preparation.output_plan.snapshots[0].journal.journal_id) == (

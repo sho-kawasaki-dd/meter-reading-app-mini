@@ -502,11 +502,16 @@ class MailService:
                 dispatch_id, "launch_requested", self._timestamp(self._clock())
             )
         elif result.state == "launch_failed" and result.failure is not None:
+            stored_failure = (
+                "process_error"
+                if result.failure in {"thunderbird_running", "process_check_failed"}
+                else result.failure
+            )
             self._repository.transition(
                 dispatch_id,
                 "launch_failed",
                 self._timestamp(self._clock()),
-                failure=result.failure,
+                failure=stored_failure,
             )
             self.retry_file_cleanup(dispatch_id)
         else:

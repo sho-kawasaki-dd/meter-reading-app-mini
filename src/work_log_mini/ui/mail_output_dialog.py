@@ -294,6 +294,12 @@ class MailOutputDialog(OutputDialog):
                     "identity_mismatch": "差出人と一致する ID がありません。",
                     "invalid_arguments": "宛先・件名または起動引数を確認してください。",
                     "process_error": "Thunderbird のプロセスを起動できません。",
+                    "thunderbird_running": (
+                        "Thunderbird が起動中です。すべて終了してからやり直してください。"
+                    ),
+                    "process_check_failed": (
+                        "Thunderbird の起動状態を確認できません。確認後にやり直してください。"
+                    ),
                     "abnormal_exit": "Thunderbird の起動プロセスが異常終了しました。",
                 }.get(launch.failure or "", "Thunderbird の起動要求に失敗しました。")
                 QMessageBox.warning(
