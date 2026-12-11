@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import platform
@@ -47,6 +48,12 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     temporary.replace(path)
+
+
+def _print_json(payload: dict[str, object]) -> None:
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _directory_size(directory: Path) -> int:
@@ -534,7 +541,7 @@ def main() -> None:
         environment_label=args.environment_label,
         report_name=args.report_name,
     )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    _print_json(result)
 
 
 if __name__ == "__main__":

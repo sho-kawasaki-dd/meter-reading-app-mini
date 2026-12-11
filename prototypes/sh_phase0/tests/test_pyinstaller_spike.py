@@ -8,6 +8,7 @@ from prototypes.sh_phase0.pyinstaller_spike import (
     _bundle_path,
     _directory_size,
     _package_breakdown,
+    _print_json,
     _timing_summary,
     run_all,
 )
@@ -62,6 +63,25 @@ def test_pyinstaller_spec_is_onedir_without_upx() -> None:
     assert "upx=False" in spec
     assert 'collect_all("ortools")' in spec
     assert "duplicate_ortools_dll_names" in spec
+
+
+def test_print_json_supports_japanese_on_cp1252_console(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import io
+
+    output_path = tmp_path / "stdout.txt"
+    with output_path.open("w+b") as binary:
+        console = io.TextIOWrapper(binary, encoding="cp1252")
+        monkeypatch.setattr("sys.stdout", console)
+
+        _print_json({"environment": "Windows ランナー"})
+
+        console.flush()
+        assert output_path.read_text(encoding="utf-8") == (
+            '{\n  "environment": "Windows ランナー"\n}\n'
+        )
 
 
 @pytest.mark.parametrize("report_name", ("../report.json", "nested/report.json", "report.txt"))
