@@ -1,0 +1,7 @@
+{
+  "include": [
+    "solver_spike.py"
+  ],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.13"
+}

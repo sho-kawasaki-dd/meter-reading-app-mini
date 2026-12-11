@@ -1,0 +1,283 @@
+name: SH Phase 0 技術検証
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/sh-phase0-tech-spike]
+    paths:
+      - .github/workflows/sh-phase0-spike.yml
+      - prototypes/sh_phase0/**
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  spike:
+    name: 技術検証 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.11.32"
+
+      - name: Qt の実行時ライブラリを準備
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libegl1 libopengl0
+
+      - name: Pango を準備
+        id: msys
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-pango
+
+      - name: Pango の確認環境を準備
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dllDir = Join-Path '${{ steps.msys.outputs.msys2-location }}' 'ucrt64\bin'
+          Add-Content $env:GITHUB_ENV "WEASYPRINT_DLL_DIRECTORIES=$dllDir"
+          Add-Content $env:GITHUB_ENV (
+            "SH_PHASE0_RUNTIME_PATH=$env:SystemRoot\System32;$env:SystemRoot"
+          )
+
+      - name: 依存関係を同期
+        run: uv sync --locked
+
+      - name: 試作内テスト (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          uv run --with ortools==9.15.6755 --with jpholiday==1.0.3
+          --with openpyxl==3.1.5 pytest
+          -c prototypes/sh_phase0/pytest.ini
+          -q prototypes/sh_phase0/tests
+
+      - name: 試作内テスト (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          uv run --with ortools==9.15.6755 --with jpholiday==1.0.3
+          --with openpyxl==3.1.5 pytest
+          -c prototypes/sh_phase0/pytest.ini
+          -q prototypes/sh_phase0/tests
+
+      - name: 5.7 solver の strict 型検査
+        run: >-
+          uv run --with ortools==9.15.6755
+          pyright -p prototypes/sh_phase0
+
+      - name: 5.7 小規模問題のカバレッジ計測
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          uv run --with ortools==9.15.6755 pytest
+          -p pytest_cov.plugin
+          -c prototypes/sh_phase0/pytest.ini
+          prototypes/sh_phase0/tests/test_solver_quality_spike.py
+          --cov=prototypes.sh_phase0.solver_spike
+          --cov-report=term-missing
+
+      - name: 5.3 依存解決と最小求解
+        run: >-
+          uv run --with ortools==9.15.6755
+          --with jpholiday==1.0.3
+          --with openpyxl==3.1.5
+          python -m prototypes.sh_phase0.exe_entry
+          --profile C
+          --scenario small
+          --output prototypes/sh_phase0/out/dependency-${{ matrix.os }}.json
+
+      - name: 5.5 標準構成の計測
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.benchmark
+          --scenario standard --workers 4 --trials 5 --time-limit 10
+          --require-g4
+          --output prototypes/sh_phase0/out/benchmark-${{ matrix.os }}.json
+
+      - name: 5.11 jpholiday の祝日生成と公表値照合
+        run: >-
+          uv run --with jpholiday==1.0.3
+          python -m prototypes.sh_phase0.holiday_spike
+          --require-pass
+          --output prototypes/sh_phase0/out/holiday-${{ matrix.os }}.json
+
+      - name: 5.6 2 段階方式の矛盾候補抽出
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.infeasibility_spike
+          --workers 1 --time-limit 10 --require-pass
+          --output prototypes/sh_phase0/out/infeasibility-${{ matrix.os }}.json
+
+      - name: 5.8 追加検証 (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.additional_spike all
+          --output-dir prototypes/sh_phase0/out/additional-${{ matrix.os }}
+
+      - name: 5.8 追加検証 (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.additional_spike all
+          --output-dir prototypes/sh_phase0/out/additional-${{ matrix.os }}
+
+      - name: LibreOffice を準備
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libreoffice-calc
+
+      - name: 5.12 xlsx の生成と検査
+        if: runner.os == 'Linux'
+        run: |
+          uv run --with openpyxl==3.1.5 python -m prototypes.sh_phase0.xlsx_spike generate \
+            --output-dir prototypes/sh_phase0/out/xlsx
+          uv run --with openpyxl==3.1.5 python -m prototypes.sh_phase0.xlsx_spike inspect \
+            prototypes/sh_phase0/out/xlsx/*.xlsx
+          mkdir -p prototypes/sh_phase0/out/csv
+          for method in prefixed string quote-prefix; do
+            soffice --headless --convert-to csv --outdir prototypes/sh_phase0/out/csv \
+              "prototypes/sh_phase0/out/xlsx/formula-${method}.xlsx"
+            uv run --with openpyxl==3.1.5 python \
+              -m prototypes.sh_phase0.xlsx_spike validate-csv \
+              --method "${method}" \
+              "prototypes/sh_phase0/out/csv/formula-${method}.csv"
+          done
+
+      - name: 試作成果物を保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase0-${{ matrix.os }}
+          path: |
+            prototypes/sh_phase0/out/
+          if-no-files-found: warn
+          retention-days: 7
+
+  determinism-comparison:
+    name: 5.8 決定性の OS 間比較
+    runs-on: ubuntu-latest
+    needs: spike
+    if: always()
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sh-phase0-*-latest
+          path: prototypes/sh_phase0/out/ci-artifacts
+          merge-multiple: true
+
+      - name: Windows / Ubuntu の決定性結果を比較
+        run: |
+          python -m prototypes.sh_phase0.determinism_compare \
+            --report windows=prototypes/sh_phase0/out/ci-artifacts/additional-windows-latest/additional.json \
+            --report ubuntu=prototypes/sh_phase0/out/ci-artifacts/additional-ubuntu-latest/additional.json \
+            --output prototypes/sh_phase0/out/determinism-comparison.json
+
+      - name: OS 間比較結果を保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase0-determinism-comparison
+          path: prototypes/sh_phase0/out/determinism-comparison.json
+          retention-days: 7
+
+  pyinstaller:
+    name: 5.9 Windows A/B/C 試作
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.11.32"
+
+      - name: Pango を準備
+        id: msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-pango
+
+      - name: Inno Setup 6.7.3 を準備
+        shell: pwsh
+        run: |
+          $dllDir = Join-Path '${{ steps.msys.outputs.msys2-location }}' 'ucrt64\bin'
+          Add-Content $env:GITHUB_ENV "WEASYPRINT_DLL_DIRECTORIES=$dllDir"
+          Add-Content $env:GITHUB_ENV (
+            "SH_PHASE0_RUNTIME_PATH=$env:SystemRoot\System32;$env:SystemRoot"
+          )
+          winget install --id JRSoftware.InnoSetup --exact --version 6.7.3 `
+            --scope machine --silent `
+            --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup 6.7.3 の準備に失敗しました。'
+          }
+
+      - name: 依存関係を同期
+        run: uv sync --locked
+
+      - name: A/B/C をビルド・起動・圧縮・計測
+        shell: pwsh
+        run: >-
+          uv run --with ortools==9.15.6755
+          --with jpholiday==1.0.3
+          --with openpyxl==3.1.5
+          python -m prototypes.sh_phase0.pyinstaller_spike
+          --output-root prototypes/sh_phase0/out/pyinstaller
+          --runs 5
+          --environment-label windows-runner
+
+      - name: 5.10 C と A のネイティブ差分を監査
+        shell: pwsh
+        run: >-
+          uv run python -m prototypes.sh_phase0.licensing_audit_spike
+          --base prototypes/sh_phase0/out/pyinstaller/A/dist-A/sh-phase0-A
+          --candidate prototypes/sh_phase0/out/pyinstaller/C/dist-C/sh-phase0-C
+          --base-label A
+          --candidate-label C
+          --source-artifact-id "${{ github.run_id }}/${{ github.sha }}"
+          --output prototypes/sh_phase0/out/pyinstaller/licensing-audit.json
+
+      - name: A/B/C 試作成果物を保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase0-pyinstaller-windows
+          path: prototypes/sh_phase0/out/pyinstaller/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7

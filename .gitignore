@@ -18,5 +18,6 @@ dist/
 packaging/dependency-sources/*
 !packaging/dependency-sources/manifest.json
 /prototypes/bm_phase0/out/
+/prototypes/sh_phase0/out/
 /portable/
 /sample/
