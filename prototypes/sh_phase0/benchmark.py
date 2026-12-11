@@ -36,6 +36,10 @@ def benchmark(
             seed=problem.seed,
         )
         report = evaluate(problem, summary.assignments)
+        score_consistent = (
+            summary.score_breakdown == report.score
+            and summary.objective_value == report.objective_value
+        )
         records.append(
             {
                 "trial": trial + 1,
@@ -53,6 +57,14 @@ def benchmark(
                 "shortfall_total": report.shortfall_total,
                 "shortfall_intervals": report.shortfall_intervals,
                 "overage_total": report.overage_total,
+                "qualification_shortfall": report.qualification_shortfall,
+                "score_consistent": score_consistent,
+                "solver_score": (
+                    summary.score_breakdown.as_dict()
+                    if summary.score_breakdown is not None
+                    else None
+                ),
+                "checker_score": report.score.as_dict(),
                 "errors": report.errors,
             }
         )

@@ -37,7 +37,7 @@ jobs:
       - name: 試作内テスト (Windows)
         if: runner.os == 'Windows'
         run: >-
-          uv run pytest
+          uv run --with ortools==9.15.6755 pytest
           -c prototypes/sh_phase0/pytest.ini
           -q prototypes/sh_phase0/tests
 
@@ -47,7 +47,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: >-
-          uv run pytest
+          uv run --with ortools==9.15.6755 pytest
           -c prototypes/sh_phase0/pytest.ini
           -q prototypes/sh_phase0/tests
 
