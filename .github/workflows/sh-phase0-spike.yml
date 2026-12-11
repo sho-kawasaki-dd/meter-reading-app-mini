@@ -51,6 +51,19 @@ jobs:
           -c prototypes/sh_phase0/pytest.ini
           -q prototypes/sh_phase0/tests
 
+      - name: 5.7 solver の strict 型検査
+        run: >-
+          uv run --with ortools==9.15.6755
+          pyright -p prototypes/sh_phase0
+
+      - name: 5.7 小規模問題のカバレッジ計測
+        run: >-
+          uv run --with ortools==9.15.6755 pytest
+          -c prototypes/sh_phase0/pytest.ini
+          prototypes/sh_phase0/tests/test_solver_quality_spike.py
+          --cov=prototypes.sh_phase0.solver_spike
+          --cov-report=term-missing
+
       - name: 5.3 依存解決と最小求解
         run: >-
           uv run --with ortools==9.15.6755

@@ -108,6 +108,30 @@ uv run --with ortools==9.15.6755 `
 必須条件をグループ単位で `only_enforce_if()` し、真の仮定を
 `add_assumptions()` へ登録します。
 
+5.7 の型検査は、試作専用の設定だけを使って `solver_spike.py` を strict で
+検査します。OR-Tools の `Unknown` 伝播は境界用の小さなラッパーへ閉じ込め、
+業務ロジックへ全体的な抑止を加えません。
+
+```powershell
+uv run --with ortools==9.15.6755 pyright -p prototypes\sh_phase0
+```
+
+カバレッジ計測は 3 人×7 日・乱数シード固定・単一ワーカーの専用テストを
+使います。2 回の求解結果と、ソルバーから独立した評価器の結果が一致すること
+まで確認します。
+
+```powershell
+uv run --with ortools==9.15.6755 pytest `
+  -c prototypes\sh_phase0\pytest.ini `
+  prototypes\sh_phase0\tests\test_solver_quality_spike.py `
+  --cov=prototypes.sh_phase0.solver_spike --cov-report=term-missing
+```
+
+試作結果を踏まえ、利用者が 2026-12-11 に承認した製品基準は `solver/` を
+Pyright strict、全 solver テストの行カバレッジ 90% 以上です。試作の専用
+テスト単独の 60% は製品の採用ゲートではなく、型境界の量と到達困難分岐の
+試験方法を決めるための計測値です。
+
 ## 標準構成の試料
 
 標準構成は 2027 年 1 月の 31 日で、元日と成人の日を含みます。
@@ -140,7 +164,8 @@ CP-SAT はまず目的関数なしで実行可能解を求め、その割当を�
 [`.github/workflows/sh-phase0-spike.yml`](../../.github/workflows/sh-phase0-spike.yml)
 は `workflow_dispatch` と
 `feature/sh-phase0-tech-spike` への push でのみ起動し、必須チェックには
-しません。Windows・Ubuntu で依存解決 smoke test と計測を実行します。
+しません。Windows・Ubuntu で strict の型検査、小規模問題のカバレッジ計測、
+依存解決 smoke test と計測を実行します。
 Windows では PyInstaller の onedir 試作をビルドし、Ubuntu では LibreOffice
 で xlsx を CSV へ変換します。成果物の保存期間は 7 日です。
 

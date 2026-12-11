@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1〜5.6 完了)
+- ステータス: 技術検証中 (5.1〜5.7 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -152,10 +152,10 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.7 `solver/` の型検査・カバレッジの基準
 
-- [ ] 試作専用の Pyright の設定を `prototypes/sh_phase0/` に置き、`uv run --with ortools==9.15.6755 pyright -p prototypes/sh_phase0` で `solver_spike.py` を strict で検査する。エラーの件数と種類 (ortools の型情報の不足に起因するもの等) を記録する。
-- [ ] strict を通すために必要な抑止 (`# pyright: ignore[...]`)・ラッパーの量を記録し、`solver/` を strict にするか standard にするかの案を作る。
-- [ ] 小規模な問題 (例: 3 人 × 7 日) で、乱数シードを固定した単一ワーカーの試作内テストを書き、`solver_spike.py` の行カバレッジを測る。到達しにくい分岐 (時間切れ・中断・`INFEASIBLE`) の検証方法を記録し、カバレッジ目標の案を作る。
-- [ ] 案を利用者に確認する。承認された基準を 5.13 で要件定義 9 章に反映する。
+- [x] 試作専用の Pyright の設定を `prototypes/sh_phase0/` に置き、`uv run --with ortools==9.15.6755 pyright -p prototypes/sh_phase0` で `solver_spike.py` を strict で検査する。エラーの件数と種類 (ortools の型情報の不足に起因するもの等) を記録する。
+- [x] strict を通すために必要な抑止 (`# pyright: ignore[...]`)・ラッパーの量を記録し、`solver/` を strict にするか standard にするかの案を作る。
+- [x] 小規模な問題 (例: 3 人 × 7 日) で、乱数シードを固定した単一ワーカーの試作内テストを書き、`solver_spike.py` の行カバレッジを測る。到達しにくい分岐 (時間切れ・中断・`INFEASIBLE`) の検証方法を記録し、カバレッジ目標の案を作る。
+- [x] 案を利用者に確認する。利用者が strict・行カバレッジ 90% を承認した (2026-12-11)。承認された基準は 5.13 で要件定義 9 章に反映する。
 
 ### 5.8 追加検証
 
@@ -363,6 +363,62 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 - SH-Phase 3 では初期の利用者表示単位を「ルール×人×日」、対象外の月次条件は「ルール×人」、日全体の資格・指導条件は「ルール×日」とする案とする。候補は確定理由ではないため、UI では「矛盾候補」と表示する。
 
 ### 6.4 `solver/` の型検査・カバレッジ (5.7)
+
+`prototypes/sh_phase0/pyrightconfig.json` で `solver_spike.py` だけを
+`typeCheckingMode: strict` にし、次のコマンドを Windows の開発 PC と試作用
+workflow の Windows / Ubuntu の双方で実行する構成にした。
+
+```powershell
+uv run --with ortools==9.15.6755 pyright -p prototypes\sh_phase0
+```
+
+初回の strict 診断は 17 件 (`reportUnknownMemberType` 10 件、
+`reportUnknownArgumentType` 7 件) で、すべて OR-Tools 9.15.6755 の型情報に
+起因した。内訳は `Constraint.only_enforce_if()` のオーバーロード、
+未注釈の `daily_variables` から広がる `Unknown`、protobuf の
+`CpModelProto.variables` / `constraints` の要素型不明だった。
+
+初回診断を消すために、`only_enforce_if()` とモデルの件数取得をそれぞれ
+1 つの小さな関数へ分離し、OR-Tools 境界の 3 行だけに
+`# pyright: ignore[...]` を置いた。`daily_variables` は明示的な
+`list[cp_model.IntVar]` とした。業務ロジックや `solver_spike.py` 全体を
+緩和する設定は使わず、最終診断は 0 errors / 0 warnings / 0 informations。
+抑止は 2 ラッパー・3 コメント行であり、ファイル全体またはルール全体の
+`reportUnknown*` 無効化はしていない。
+
+`test_solver_quality_spike.py` に 3 人×7 日の小規模試験を追加した。試料シード
+`202701`、求解シード `17`、単一ワーカー、2 秒上限で同じ問題を 2 回解き、
+割当が一致すること、独立評価器の必須条件と評価内訳が一致することを確認する。
+専用テストだけを次のコマンドで計測した結果は、`solver_spike.py` 480
+statement のうち 194 行未到達、行カバレッジ 60% だった。
+
+```powershell
+uv run --with ortools==9.15.6755 pytest `
+  -c prototypes\sh_phase0\pytest.ini `
+  prototypes\sh_phase0\tests\test_solver_quality_spike.py `
+  --cov=prototypes.sh_phase0.solver_spike --cov-report=term-missing
+```
+
+60% は小規模試験 1 件だけの計測であり、製品で採用する目標値ではない。
+SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行カバレッジを
+90% 以上とする案とした。単一ワーカー固定シードの通常求解・独立評価器との
+照合に加え、到達しにくい分岐は次の方法で製品テストを作る。
+
+- 時間切れ・`UNKNOWN`: 小さい決定的な時間上限、または CpSolver 境界の
+  制御可能なフェイクで状態・未解時の戻り値を検証する。実 OR-Tools の
+  `UNKNOWN` を再現する試験と境界後処理の単体試験を分ける。
+- 中断: `StopSearch()` と最良解取得を実 UI とは分け、ワーカースレッドから
+  制御する小規模統合試験と、コールバック通知を Qt シグナルへ渡す試験を
+  SH-Phase 3 で追加する。実スレッド・イベントループの確認は 5.8 で行う。
+- `INFEASIBLE`: 5.6 の 3 種類の固定矛盾試料に、通常求解経路からも
+  解なし・評価値なしを返す回帰試験を加える。CpSolver の状態分岐については
+  フェイクを使い、実ネイティブの不安定な再現に依存しない。
+
+利用者は 2026-12-11 に、`solver/` を strict とし、製品の全 solver テストで
+行カバレッジ 90% 以上を CI ゲートとする基準を承認した。`# pyright: ignore`
+は OR-Tools の型境界へ限定し、用途と診断コードを明示する。試作段階では
+60% の計測値を成果として残すだけで、まだこの 90% ゲートを適用しない。
+確定した 2 点は 5.13 で要件定義 9 章へ反映する。
 
 ### 6.5 追加検証 (5.8)
 

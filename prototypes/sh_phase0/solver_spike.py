@@ -33,6 +33,19 @@ MetricExpressions = dict[str, cp_model.LinearExpr | int]
 AssumptionGranularity = Literal["rule", "rule_staff_day"]
 
 
+def _only_enforce_if(
+    constraint: cp_model.Constraint,
+    literal: cp_model.LiteralT,
+) -> None:
+    constraint.only_enforce_if(literal)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _model_counts(model: cp_model.CpModel) -> tuple[int, int]:
+    variable_count = len(model.proto.variables)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+    constraint_count = len(model.proto.constraints)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+    return variable_count, constraint_count
+
+
 @dataclass(slots=True)
 class _AssumptionGroup:
     key: str
@@ -84,7 +97,7 @@ class _AssumptionRegistry:
             literal = self._model.new_bool_var(f"assumption[{key}]")
             group = _AssumptionGroup(key, rule, scope, literal)
             self.groups[key] = group
-        constraint.only_enforce_if(group.literal)
+        _only_enforce_if(constraint, group.literal)
         return constraint
 
     def add_all_to_model(self) -> None:
@@ -290,8 +303,8 @@ def _request_satisfied_expression(
         expression = model.new_bool_var(
             f"request_satisfied[{request.staff_id},{request.target_date},{request.kind}]"
         )
-        model.add(work_expression == 0).only_enforce_if(expression)
-        model.add(work_expression >= 1).only_enforce_if(expression.negated())
+        _only_enforce_if(model.add(work_expression == 0), expression)
+        _only_enforce_if(model.add(work_expression >= 1), expression.negated())
     else:
         return 1
     if not isinstance(expression, cp_model.IntVar):
@@ -317,7 +330,7 @@ def _build_model(
         for target_date in problem.business_dates:
             if not staff.is_active_on(target_date):
                 continue
-            daily_variables = []
+            daily_variables: list[cp_model.IntVar] = []
             for shift in problem.shift_kinds:
                 if not _is_candidate(
                     problem,
@@ -859,8 +872,8 @@ def diagnose_infeasibility(
             assumption_solve_seconds=None,
             assumption_model_build_seconds=None,
             assumption_count=0,
-            variable_count=len(first_model.proto.variables),
-            constraint_count=len(first_model.proto.constraints),
+            variable_count=_model_counts(first_model)[0],
+            constraint_count=_model_counts(first_model)[1],
             candidates=(),
             expected_rules_found=False,
         )
@@ -902,8 +915,8 @@ def diagnose_infeasibility(
         assumption_solve_seconds=assumption_solve_seconds,
         assumption_model_build_seconds=assumption_model_build_seconds,
         assumption_count=len(registry.groups),
-        variable_count=len(assumption_model.proto.variables),
-        constraint_count=len(assumption_model.proto.constraints),
+        variable_count=_model_counts(assumption_model)[0],
+        constraint_count=_model_counts(assumption_model)[1],
         candidates=tuple(candidates),
         expected_rules_found=set(expected_rules) <= candidate_rules,
     )
@@ -1004,8 +1017,8 @@ def solve(
         model_build_seconds=model_build_seconds,
         wall_seconds=time.perf_counter() - wall_started,
         first_solution_seconds=callback.seconds,
-        variable_count=len(model.proto.variables),
-        constraint_count=len(model.proto.constraints),
+        variable_count=_model_counts(model)[0],
+        constraint_count=_model_counts(model)[1],
         conflicts=solver.num_conflicts,
         branches=solver.num_branches,
         score_breakdown=score_breakdown,
