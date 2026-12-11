@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import time
 from pathlib import Path
@@ -19,6 +20,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     problem = build_small_scenario() if args.scenario == "small" else build_standard_scenario()
+    dependency_import_started = time.perf_counter()
+    for module_name in ("jpholiday", "openpyxl"):
+        importlib.import_module(module_name)
+    dependency_import_seconds = time.perf_counter() - dependency_import_started
     import_started = time.perf_counter()
     from prototypes.sh_phase0.solver_spike import solve
 
@@ -30,6 +35,7 @@ def main() -> None:
     )
     report = evaluate(problem, summary.assignments)
     result = {
+        "jpholiday_openpyxl_import_seconds": dependency_import_seconds,
         "ortools_import_seconds": import_seconds,
         "status": summary.status,
         "mandatory_checks_passed": report.is_valid,
