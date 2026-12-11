@@ -1,0 +1,61 @@
+"""5.9 のビルド計測契約を検査する。"""
+
+from pathlib import Path
+
+from prototypes.sh_phase0.pyinstaller_spike import (
+    _bundle_path,
+    _directory_size,
+    _package_breakdown,
+    _timing_summary,
+)
+
+
+def _file(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+
+
+def test_bundle_size_and_package_breakdown(tmp_path: Path) -> None:
+    _file(tmp_path / "app.exe", 3)
+    _file(tmp_path / "_internal" / "ortools" / "solver.py", 5)
+    _file(tmp_path / "_internal" / "ortools" / ".libs" / "ortools.dll", 7)
+    _file(tmp_path / "_internal" / "numpy" / "core.pyd", 11)
+
+    assert _directory_size(tmp_path) == 26
+    assert _package_breakdown(tmp_path) == {"numpy": 11, "ortools": 12, "root": 3}
+
+
+def test_bundle_path_and_timing_summary_contract(tmp_path: Path) -> None:
+    assert _bundle_path(tmp_path, "B") == tmp_path / "B" / "dist-B" / "sh-phase0-B"
+    records = {}
+    for variant in ("A", "B", "C"):
+        records[variant] = [
+            {
+                "startup_to_import_seconds": 2.0 + index,
+                "startup_to_first_solution_seconds": (None if variant == "A" else 3.0 + index),
+                "process_wall_seconds": 5.0 + index,
+                "result": {
+                    "ortools_import_seconds_inside_process": None if variant == "A" else 1.0
+                },
+            }
+            for index in range(5)
+        ]
+
+    summary = _timing_summary(records)
+
+    assert summary["B"]["first_run"]["startup_to_import_seconds"] == 2.0
+    assert summary["B"]["runs_2_to_5"]["count"] == 4
+    assert summary["B"]["runs_2_to_5"]["startup_to_import_average_seconds"] == 4.5
+    assert summary["B"]["runs_2_to_5"]["startup_to_first_solution_average_seconds"] == 5.5
+
+
+def test_pyinstaller_spec_is_onedir_without_upx() -> None:
+    spec = (Path(__file__).resolve().parents[1] / "pyinstaller_spike.spec").read_text(
+        encoding="utf-8"
+    )
+
+    assert "exclude_binaries=True" in spec
+    assert "COLLECT(" in spec
+    assert "upx=False" in spec
+    assert 'collect_all("ortools")' in spec
+    assert "duplicate_ortools_dll_names" in spec

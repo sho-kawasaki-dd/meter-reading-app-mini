@@ -28,7 +28,10 @@
 - `benchmark.py`: 状態・時間・評価値・モデル規模の計測
 - `infeasibility_spike.py`: 必須条件の矛盾候補を 2 段階で抽出する計測
 - `additional_spike.py`: 別スレッド・決定性・通信・差分・共存の追加検証
-- `exe_entry.py`: PyInstaller 配布一式と依存解決の起動入口
+- `exe_entry.py`: PyInstaller A/B/C 配布一式と依存解決の起動入口
+- `pyinstaller_spike.spec`: 製品と同じ onedir・UPX なしの 3 構成 spec
+- `pyinstaller_spike.py`: 3 構成のビルド・Inno 圧縮・PE 解析・5 回計測
+- `installer_spike.iss`: `lzma2`・`SolidCompression=yes` の最小インストーラー
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
 - `tests/test_architecture.py`: AST による import 境界などの検査
@@ -50,6 +53,7 @@ uv run --with ortools==9.15.6755 pytest -c prototypes\sh_phase0\pytest.ini `
 ```powershell
 uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
   --with openpyxl==3.1.5 python -m prototypes.sh_phase0.exe_entry `
+  --profile C `
   --scenario small
 ```
 
@@ -151,6 +155,29 @@ UI 通知では Python オブジェクトとして渡します。差分比較は
 部分ヒント、ヒントなし、全基準案に 1 セル 10 億の変更罰則を加えた方式を比較
 します。
 
+5.9 の Windows A/B/C 試作は、PySide6・WeasyPrint・Pango を共通の A、
+A に OR-Tools を加えた B、B に jpholiday・openpyxl を加えた C として
+ビルドします。`WEASYPRINT_DLL_DIRECTORIES` に MSYS2 UCRT64 の `bin`
+を指定し、Inno Setup 6.7.3 を用います。出力先は実行ごとに空の新規
+ディレクトリにします。実行形式の PATH は `SH_PHASE0_RUNTIME_PATH`
+へ指定し、ビルド側の `PATH` とは分離できます。
+
+```powershell
+$env:WEASYPRINT_DLL_DIRECTORIES = 'C:\msys64\ucrt64\bin'
+$env:SH_PHASE0_RUNTIME_PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
+  --with openpyxl==3.1.5 python -m prototypes.sh_phase0.pyinstaller_spike `
+  --output-root prototypes\sh_phase0\out\pyinstaller-YYYYMMDD-HHMMSS `
+  --runs 5
+```
+
+スクリプトは A/B/C の展開後サイズとパッケージ別内訳、Inno Setup
+インストーラーサイズ、起動から OR-Tools import までと全体の 1 回目・
+2〜5 回目、標準問題の独立評価結果、追加されるネイティブファイル、PE の
+依存 DLL、実際に読み込まれた DLL のパスを `report.json` に保存します。
+同じ構成の再ビルドはせず、既存 exe だけを再計測するときは
+`--reuse-builds` を加えます。
+
 ## 標準構成の試料
 
 標準構成は 2027 年 1 月の 31 日で、元日と成人の日を含みます。
@@ -185,7 +212,8 @@ CP-SAT はまず目的関数なしで実行可能解を求め、その割当を�
 `feature/sh-phase0-tech-spike` への push でのみ起動し、必須チェックには
 しません。Windows・Ubuntu で strict の型検査、小規模問題のカバレッジ計測、
 依存解決 smoke test と計測を実行します。
-Windows では PyInstaller の onedir 試作をビルドし、Ubuntu では LibreOffice
+Windows では MSYS2 の Pango と Inno Setup 6.7.3 を準備して、5.9 の
+A/B/C onedir 試作をビルド・起動・圧縮・計測します。Ubuntu では LibreOffice
 で xlsx を CSV へ変換します。成果物の保存期間は 7 日です。
 
 試作の成果物が成功しただけでは採用・G1〜G4 の合格を意味しません。各結果は

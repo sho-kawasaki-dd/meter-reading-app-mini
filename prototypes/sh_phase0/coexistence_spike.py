@@ -19,13 +19,20 @@ else:
 def loaded_native_modules() -> list[str]:
     keywords = ("zlib1", "pango", "glib-", "gobject-", "ortools", "protobuf", "highs", "scip")
     if os.name == "nt":
+        powershell = (
+            Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
         command = (
             f"$modules = Get-Process -Id {os.getpid()} -Module "
             "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty FileName; "
             "$modules | ConvertTo-Json -Compress"
         )
         completed = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
             check=True,
             capture_output=True,
             text=True,

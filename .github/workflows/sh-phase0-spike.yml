@@ -31,6 +31,26 @@ jobs:
         with:
           version: "0.11.32"
 
+      - name: Pango を準備
+        id: msys
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-pango
+
+      - name: Pango と Inno Setup の確認環境を準備
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dllDir = Join-Path '${{ steps.msys.outputs.msys2-location }}' 'ucrt64\bin'
+          Add-Content $env:GITHUB_ENV "WEASYPRINT_DLL_DIRECTORIES=$dllDir"
+          Add-Content $env:GITHUB_ENV (
+            "SH_PHASE0_RUNTIME_PATH=$env:SystemRoot\System32;$env:SystemRoot"
+          )
+          choco install innosetup --version=6.7.3 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6.7.3 の準備に失敗しました。' }
+
       - name: 依存関係を同期
         run: uv sync --locked
 
@@ -70,6 +90,7 @@ jobs:
           --with jpholiday==1.0.3
           --with openpyxl==3.1.5
           python -m prototypes.sh_phase0.exe_entry
+          --profile C
           --scenario small
           --output prototypes/sh_phase0/out/dependency-${{ matrix.os }}.json
 
@@ -104,35 +125,16 @@ jobs:
           python -m prototypes.sh_phase0.additional_spike all
           --output-dir prototypes/sh_phase0/out/additional-${{ matrix.os }}
 
-      - name: 5.9 Windows 試作 exe のビルド
+      - name: 5.9 Windows A/B/C 試作のビルド・計測
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force build/sh-phase0-spike | Out-Null
-          uv run --with ortools==9.15.6755 `
-            --with jpholiday==1.0.3 `
-            --with openpyxl==3.1.5 `
-            python -m PyInstaller --noconfirm --onedir --noupx `
-            --name sh-phase0-spike `
-            --distpath dist/sh-phase0-spike `
-            --workpath build/sh-phase0-spike `
-            --specpath build/sh-phase0-spike `
-            --collect-all ortools `
-            --collect-all jpholiday `
-            --collect-all openpyxl `
-            prototypes/sh_phase0/exe_entry.py
-          if ($LASTEXITCODE -ne 0) { throw '試作 exe のビルドに失敗しました。' }
-
-      - name: 5.9 Windows 試作 exe の起動
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bundle = Join-Path $PWD 'dist/sh-phase0-spike/sh-phase0-spike'
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          & (Join-Path $bundle 'sh-phase0-spike.exe') `
-            --scenario small `
-            --output (Join-Path $bundle 'exe-result.json')
-          if ($LASTEXITCODE -ne 0) { throw '試作 exe の起動に失敗しました。' }
+        run: >-
+          uv run --with ortools==9.15.6755
+          --with jpholiday==1.0.3
+          --with openpyxl==3.1.5
+          python -m prototypes.sh_phase0.pyinstaller_spike
+          --output-root prototypes/sh_phase0/out/pyinstaller
+          --runs 5
 
       - name: LibreOffice を準備
         if: runner.os == 'Linux'
@@ -161,6 +163,5 @@ jobs:
           name: sh-phase0-${{ matrix.os }}
           path: |
             prototypes/sh_phase0/out/
-            dist/sh-phase0-spike/
           if-no-files-found: warn
           retention-days: 7
