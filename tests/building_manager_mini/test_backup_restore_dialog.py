@@ -104,9 +104,10 @@ def test_dialog_refuses_backup_creation_when_database_state_is_abnormal(
     [
         (("common",), False),
         (("common", "work-log", "meter-reading"), True),
+        (("common", "work-log", "meter-reading", "shift"), True),
     ],
 )
-def test_restore_only_requires_a_complete_phase3_bundle(
+def test_restore_only_requires_every_present_database_but_allows_extras(
     tmp_path: Path,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
@@ -166,12 +167,7 @@ def test_restore_only_requires_a_complete_phase3_bundle(
 
     assert dialog.restore_button.isEnabled() is accepted
     assert warnings == (
-        []
-        if accepted
-        else [
-            "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
-            "完全なバックアップ ZIP のみ復元できます。"
-        ]
+        [] if accepted else ["DB 異常時は必須 DB をすべて含むバックアップ ZIP のみ復元できます。"]
     )
     if accepted:
         dialog.close()
@@ -201,10 +197,7 @@ def test_restore_only_rejects_legacy_database_sources(
     dialog.source_edit.setText(str(source))
     dialog._run_guarded(dialog._inspect_source)
 
-    assert warnings == [
-        "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
-        "完全なバックアップ ZIP のみ復元できます。"
-    ]
+    assert warnings == ["DB 異常時は必須 DB をすべて含むバックアップ ZIP のみ復元できます。"]
     dialog.close()
 
 

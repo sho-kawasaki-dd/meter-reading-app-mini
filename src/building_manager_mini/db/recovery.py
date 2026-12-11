@@ -335,6 +335,11 @@ def prepare_operation(
             existing[identifier] = _exists(path)
             if existing[identifier]:
                 _regular_file(path)
+            elif operation_kind == "restore_bundle":
+                for suffix in _SIDECARS:
+                    sidecar = Path(f"{path}{suffix}")
+                    if _exists(sidecar):
+                        _regular_file(sidecar)
             else:
                 _require_no_sidecars(path)
 
