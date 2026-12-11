@@ -266,9 +266,10 @@ def _stylesheet_text(
             position: running(pdf-page-header);
             font-size: 8pt;
         }}
-        figure, .photo, .photo-card, img, thead, tr {{
+        figure, .photo, .photo-card, img, thead, tr:not(.breakable-row) {{
             break-inside: avoid;
         }}
+        tr.breakable-row {{ break-inside: auto; }}
         img {{
             display: block;
             max-height: 120mm;

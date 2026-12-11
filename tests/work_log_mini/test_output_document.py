@@ -244,6 +244,49 @@ def test_html_escapes_all_user_text_and_has_no_active_content() -> None:
     assert 'src="http' not in text and "href=" not in text
 
 
+def test_empty_output_sections_are_explicit_and_non_empty_sections_use_tables() -> None:
+    document = build_journal_document(_snapshot()).document
+    html_text = _html(
+        [
+            replace(
+                document,
+                fields=(),
+                incidents=(),
+                meter_items=(),
+                weather_items=(),
+                weather_legend=(),
+                weather_sources=(),
+            )
+        ]
+    )
+    soup = BeautifulSoup(html_text, "html.parser")
+    for selector in (
+        ".fields-section",
+        ".incidents-section",
+        ".meters-section",
+        ".weather-section",
+    ):
+        section = soup.select_one(selector)
+        assert section is not None
+        assert section.find(string="（該当なし）") is not None
+    assert soup.select_one(".document-meta") is not None
+    assert soup.select_one(".source-notes") is None
+
+    populated = _html(
+        [
+            replace(
+                document,
+                meter_items=(DocumentMeterItem("電力量", "数値", "12.3 kWh"),),
+                weather_items=(DocumentItem("天気概況 (昼)", "晴"),),
+            )
+        ]
+    )
+    populated_soup = BeautifulSoup(populated, "html.parser")
+    assert populated_soup.select_one(".fields-table thead th").get_text() == "項目"
+    assert populated_soup.select_one(".meter-table thead th").get_text() == "項目"
+    assert populated_soup.select_one(".weather-table thead th").get_text() == "観測項目"
+
+
 def test_snapshot_reads_saved_incidents_and_only_submitted_photos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
