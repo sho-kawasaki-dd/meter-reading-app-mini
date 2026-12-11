@@ -31,6 +31,8 @@
 - `exe_entry.py`: PyInstaller A/B/C 配布一式と依存解決の起動入口
 - `pyinstaller_spike.spec`: 製品と同じ onedir・UPX なしの 3 構成 spec
 - `pyinstaller_spike.py`: 3 構成のビルド・Inno 圧縮・PE 解析・5 回計測
+- `licensing_audit_spike.py`: A/C のネイティブ差分・SHA256・版情報・署名の採取
+- `licensing_audit_report.json`: 5.9 Windows 成果物を対象に採取した 5.10 の実証録
 - `installer_spike.iss`: `lzma2`・`SolidCompression=yes` の最小インストーラー
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
@@ -203,6 +205,25 @@ uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
 
 Microsoft Defender の影響は他の要因と分離していないため、1 回目と 2〜5
 回目の実測差として報告し、スキャン単独の時間とはみなしません。
+
+5.10 の監査は 5.9 の A/C 配布物へ `licensing_audit_spike.py` を適用し、
+ネイティブ差分の相対パス、SHA256、ファイル版、Authenticode、署名者、
+パッケージ帰属を `licensing-audit.json` に保存します。未知の帰属がある場合も
+`unresolved` として残し、空欄や署名なしへ置き換えません。
+
+```powershell
+uv run python -m prototypes.sh_phase0.licensing_audit_spike `
+  --base prototypes\sh_phase0\out\pyinstaller\A\dist-A\sh-phase0-A `
+  --candidate prototypes\sh_phase0\out\pyinstaller\C\dist-C\sh-phase0-C `
+  --base-label A `
+  --candidate-label C `
+  --source-artifact-id <run-id>/<commit> `
+  --output prototypes\sh_phase0\out\pyinstaller\licensing-audit.json
+```
+
+Windows 版情報がないデータだけを非 Windows で採取するときは
+`--skip-windows-metadata` を使います。正式な 5.10 の署名状態は Windows で
+採取し、CI の 5.9 job も同じコマンドを実行します。
 
 ## 標準構成の試料
 

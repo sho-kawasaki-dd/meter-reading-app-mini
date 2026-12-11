@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1〜5.9 完了)
+- ステータス: 技術検証中 (5.1〜5.10 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -181,13 +181,13 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.10 ライセンス・対応ソースの監査適合性 (G3)
 
-- [ ] 試作 exe C と A の差分にあたるネイティブバイナリ (`.dll`・`.pyd`) を、[監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) 1.3 の方法で一覧にする。パス・SHA256・バージョン情報・署名の状態・由来のパッケージ (ortools・numpy・pandas・protobuf 等) を記録する。
-- [ ] 各バイナリの構成部品とライセンスを特定する。`ortools.dll` 等に静的リンクされた部品は、ortools v9.15 のタグのソース (CMake の依存定義と wheel のビルド手順) から、wheel のビルドで有効になる部品 (abseil・protobuf・re2・SCIP・HiGHS・COIN-OR・GLPK 等) を確認する。版数が同じことだけでバイナリとソースの対応を確認済みとしない。
-- [ ] GPLv3 での配布方針 ([DISTRIBUTION_LICENSE.txt](../../packaging/DISTRIBUTION_LICENSE.txt)) と両立しないおそれのある部品 (例: 第二ライセンスを指定しない EPL-2.0、GPL のみの部品) とライセンス不明の部品を洗い出す。該当があれば、除外・ソースからのビルド等の回避の手段を記録する。
-- [ ] 各部品の対応ソース (タグ・コミット・アーカイブ) と wheel のビルド条件 (CI の定義・ビルドオプション) を追跡できるかを記録する。追跡できない部品は未解決として残す。
-- [ ] 新しい依存が同梱する Microsoft 製のランタイム DLL (`msvcp140` 等) を一覧にする。
-- [ ] 第三者通知に加える項目の下書きを 6.7 に記録する。`packaging/THIRD_PARTY_NOTICES.txt` 等の配布資料は変更しない (SH-Phase 6 で行う)。
-- [ ] G3 の合否を判定する。
+- [x] 試作 exe C と A の差分にあたるネイティブバイナリ (`.dll`・`.pyd`) を、[監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) 1.3 の方法で一覧にする。パス・SHA256・バージョン情報・署名の状態・由来のパッケージ (ortools・numpy・pandas・protobuf 等) を記録する。
+- [x] 各バイナリの構成部品とライセンスを特定する。`ortools.dll` 等に静的リンクされた部品は、ortools v9.15 のタグのソース (CMake の依存定義と wheel のビルド手順) から、wheel のビルドで有効になる部品 (abseil・protobuf・re2・SCIP・HiGHS・COIN-OR・GLPK 等) を確認する。版数が同じことだけでバイナリとソースの対応を確認済みとしない。
+- [x] GPLv3 での配布方針 ([DISTRIBUTION_LICENSE.txt](../../packaging/DISTRIBUTION_LICENSE.txt)) と両立しないおそれのある部品 (例: 第二ライセンスを指定しない EPL-2.0、GPL のみの部品) とライセンス不明の部品を洗い出す。該当があれば、除外・ソースからのビルド等の回避の手段を記録する。
+- [x] 各部品の対応ソース (タグ・コミット・アーカイブ) と wheel のビルド条件 (CI の定義・ビルドオプション) を追跡できるかを記録する。追跡できない部品は未解決として残す。
+- [x] 新しい依存が同梱する Microsoft 製のランタイム DLL (`msvcp140` 等) を一覧にする。
+- [x] 第三者通知に加える項目の下書きを 6.7 に記録する。`packaging/THIRD_PARTY_NOTICES.txt` 等の配布資料は変更しない (SH-Phase 6 で行う)。
+- [x] G3 の合否を判定する。
 
 ### 5.11 `jpholiday`
 
@@ -546,6 +546,103 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
 
 ### 6.7 ライセンス・対応ソース (5.10・G3)
 
+- 判定: **条件付き合格**。ただし、PyPI の
+  `ortools-9.15.6755-cp313-cp313-win_amd64.whl` をそのまま再配布する案は
+  GPLv3 の配布方針に適合しないため、**不合格**とする。`USE_COINOR=OFF` で
+  OR-Tools v9.15 を自前ビルドし、実バイナリへ COIN-OR が入っていないことと
+  再ビルド記録を SH-Phase 6 で監査することを採用条件とする。
+- 監査対象は workflow run `48824087967` の成果物
+  `sh-phase0-pyinstaller-windows`、コミット
+  `833dec49d679c9726fca70bc5eab29ac7ef76a89` とした。A と C を比較した
+  ネイティブ差分は 95 件追加・0 件変更だった。パス、SHA256、ファイル版、
+  署名状態・署名者、パッケージ帰属の全件は
+  [licensing_audit_report.json](../../prototypes/sh_phase0/licensing_audit_report.json)
+  に残した。[licensing_audit_spike.py](../../prototypes/sh_phase0/licensing_audit_spike.py)
+  が再採取し、5.9 の workflow でも自動生成する。
+- 95 件の内訳は OR-Tools とその DLL・拡張 28 件、NumPy と OpenBLAS 15 件、
+  pandas 45 件、protobuf 1 件、Pillow 1 件、Python / SQLite 3 件、
+  Microsoft Visual C++ runtime 2 件だった。未知の帰属は 0 件。90 件は署名なし、
+  5 件は署名有効だった。署名有効は Python Software Foundation 署名の
+  `_sqlite3.pyd`・`_zoneinfo.pyd`・`sqlite3.dll` と、Microsoft 署名の
+  `msvcp140` 2 件である。署名がないこと自体は違法・改変を示さない。
+
+  | 主要ファイル | SHA256 | 版情報 | 署名 |
+  | --- | --- | --- | --- |
+  | `ortools/.libs/ortools.dll` | `509bd135d9774419447838d4b9cfe72073343a4145db3ddec850dfdcd7f9c819` | なし | なし |
+  | `ortools/.libs/libscip.dll` | `d585cfb0af05b189e6c3cb3b4b3c7e78199e3d75a1186a517a744e3bf06a57bd` | なし | なし |
+  | `ortools/.libs/highs.dll` | `d1e8df4e73f115176afd3f0d764251d2b77e7c237696db57a461b9af41dd6975` | 1.12.0 / HIGHS | なし |
+  | `ortools/.libs/libprotobuf.dll` | `58cb1e5ba158d5cb00169d72f5925627dbfa0898006ad40af17a7267ff8b01ab` | 33.1.0 / Google | なし |
+  | `numpy.libs/libscipy_openblas64_*.dll` | `4e39871015dc1470c682dc512497ee22cc0dd189fc35aac1d6767605843f2a7a` | なし | なし |
+  | `numpy.libs/msvcp140-*.dll` | `a4c2229bdc2a2a630acdc095b4d86008e5c3e3bc7773174354f3da4f5beb9cde` | 14.40.33810.0 / Microsoft | 有効 |
+  | `pandas.libs/msvcp140-*.dll` | 同上 | 14.40.33810.0 / Microsoft | 有効 |
+
+- OR-Tools `v9.15` のタグはコミット
+  `551ad10d94835c99e5e1e684500d3db398c0e345` で、wheel に版名
+  `9.15.6755` として収録されている。Windows の Python 用 workflow は VS2022、
+  Release、`BUILD_PYTHON=ON`、`BUILD_DEPS=ON` を使う。`USE_COINOR`、
+  `USE_HIGHS`、`USE_SCIP` は既定 ON、`USE_GLPK` は既定 OFF である。
+  - CMake は Windows では `ortools` を共有 DLL、COIN-OR ライブラリを静的
+    ライブラリにし、`cbc_interface.cc`・`clp_interface.cc` をまとめる
+    `ortools.dll` へ Cbc/Clp、Osi、Cgl、CoinUtils をリンクする。
+  - PE import table には HiGHS、SCIP、abseil、protobuf、RE2、bzip2、zlib が
+    別 DLL として現れた。Windows では Coin 系の DLL が別にコピーされず、
+    import table にも現れないため、CMake 上の静的リンク対象であることが
+    監査根拠になる。
+  - 固定した参照は Abseil `20250814.1`、protobuf `v33.1`、RE2
+    `2025-08-12`、zlib `v1.3.1`、HiGHS `v1.12.0`、SCIP `v10.0.0`、
+    SoPlex `v8.0.0`、Eigen `3.4.0`、CoinUtils `cmake/2.11.12`、Osi
+    `cmake/0.108.11`、Clp `cmake/1.17.10`、Cgl `cmake/0.60.9`、Cbc
+    `cmake/2.10.12`、pybind11 `v2.13.6`、pybind11-abseil `v202402.0`。
+  - bzip2 の `GIT_TAG` は `master` で、タグ `v9.15` だけでは正確なコミットを
+    特定できない。wheel の `.dist-info` にあるライセンスは
+    OR-Tools 本体の `LICENSE` だけで、同梱 DLL の通知、SBOM、ビルド
+    アテステーション、使用した依存コミット一覧は含まれない。したがって
+    公開 wheel と上流タグの版一致は、実バイナリとソースの対応の証明にはならない。
+- GPLv3 との不適合リスク:
+  - 固定タグの CoinUtils・Osi・Clp・Cgl・Cbc の LICENSE はすべて
+    **EPL-1.0** で、GPLv3 に対する第二ライセンス指定がない。既定構成では
+    これらを `ortools.dll` に静的リンクするため、公開 wheel を Qt Charts
+    を含む GPLv3 アプリへ組み合わせる案は不合格とする。
+  - GLPK は既定で OFF で、今回の wheel に含まれる根拠はなかった。
+  - OR-Tools、Abseil は Apache-2.0、protobuf・RE2 は BSD-3-Clause、HiGHS
+    は MIT、SCIP・SoPlex は Apache-2.0、Eigen は
+    `EIGEN_MPL2_ONLY` により MPL-2.0、zlib は Zlib、bzip2 は
+    bzip2 License である。
+  - 回避策は、固定タグと固定した依存コミットから OR-Tools を
+    `-DUSE_COINOR=OFF` でビルドする。CP-SAT だけを使う製品構成では
+    `-DUSE_HIGHS=OFF -DUSE_SCIP=OFF -DBUILD_MATH_OPT=OFF -DBUILD_FLATZINC=OFF`
+    も適用候補とし、不要なコンポーネントを減らしてから Python wheel と
+    PyInstaller を再生成する。SH-Phase 6 では、ビルドオプション、完全な
+    依存コミット、パッチ、コンパイラー、PE 依存、再現ビルド、Coin 系シンボルの
+    不在を検証し、確認前は配布しない。
+- Python・wheel の部品も次の状態で記録した。
+
+  | 部品 | ライセンス | 対応ソースの状態 |
+  | --- | --- | --- |
+  | OR-Tools 9.15.6755 | Apache-2.0 | 上流タグは追跡可能。公開 wheel のビルドログ・完全な依存固定は未立証 |
+  | NumPy 2.5.5 | BSD-3-Clause 等、OpenBLAS を含む | NumPy タグ候補はあるが、同梱 OpenBLAS の実版・対応ソース・wheel のビルド条件は未立証 |
+  | pandas 3.1.2 | BSD-3-Clause | タグ候補はあるが、45 個の拡張モジュールと公開 wheel のビルド対応は未立証 |
+  | protobuf 6.33.6 | BSD-3-Clause | Python `_upb` 拡張と公開 wheel のビルド対応は未立証 |
+  | absl-py 2.5.1 / immutabledict 4.3.1 | Apache-2.0 / MIT | 純 Python。PyPI 配布タグの取得・SHA256 は SH-Phase 6 で固定する |
+  | `jpholiday` 1.0.3 | MIT | 純 Python |
+  | `openpyxl` 3.1.5 / et-xmlfile 2.0.0 | MIT | 純 Python |
+  | Python 3.13.17 / SQLite 3.50.4 | PSF / Public Domain | C との差分に現れるが既存 python-build-standalone の監査項目。実ビルド対応は BM-Phase 7 の未解決事項を継続する |
+  | Pillow 13.0.0 | MIT-CMU と同梱ライブラリの各ライセンス | `_imagingft.pyd` は今回の組合せ差分。既存の Pillow 対応ソース・通知監査に含める |
+
+- 新しい依存が持ち込んだ Microsoft runtime は、`numpy.libs` と `pandas.libs`
+  に同一 SHA256 の `msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll` が各 1
+  件ある。双方とも `14.40.33810.0`、Microsoft Corporation、署名状態は
+  Valid であった。これとは別に `_internal/MSVCP140.dll`、`VCRUNTIME140.dll`、
+  `VCRUNTIME140_1.dll`、UCRT API-set DLL が A にも存在する。署名だけで
+  再配布可とはせず、Visual Studio 2022 の REDIST 一覧・ライセンス条項と
+  wheel に含める必要を SH-Phase 6 で確認する。
+- 第三者通知案 (SH-Phase 6 で `packaging/THIRD_PARTY_NOTICES.txt` へ反映):
+  OR-Tools、Abseil、protobuf、RE2、SCIP、SoPlex、HiGHS、Eigen、zlib、bzip2、
+  pybind11、pybind11-abseil、NumPy、OpenBLAS、pandas、protobuf Python、
+  absl-py、immutabledict、jpholiday、openpyxl、et-xmlfile、Python/SQLite、
+  Pillow、Microsoft Visual C++ runtime。自前ビルドで Coin-OR を除外した場合、
+  除外した版・オプション・バイナリ確認方法も対応ソース資料へ残す。
+
 ### 6.8 `jpholiday` (5.11)
 
 ### 6.9 `openpyxl` の数式無効化 (5.12)
@@ -556,7 +653,7 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
 | --- | --- | --- |
 | G1 | | |
 | G2 | 合格 (5.9) | Windows ランナーで A/B/C の onedir・UPX なしのビルドとインストーラー作成、PATH を絞った B/C の標準求解、必須条件・評価内訳・DLL 共存を 5 回ずつ確認。ランナー成果物を開発 PC へ展開して 5 回再計測し、サイズ・読込時間・解の取得時間を記録 |
-| G3 | | |
+| G3 | 条件付き合格 (5.10) | 95 件を実ファイルから棚卸し。公開 OR-Tools wheel の COIN-OR (EPL-1.0) 静的リンクは GPLv3 方針に適合しないため、そのまま採用しない。`USE_COINOR=OFF` での自前ビルド、依存コミット固定、再生成バイナリ監査を SH-Phase 6 の必須条件とした |
 | G4 | 合格 (5.5) | 開発 PC・Windows ランナー・Ubuntu ランナーで標準構成 5 回すべてが 10 秒以内に `FEASIBLE`、必須条件合格・評価内訳一致。ワーカー上限の初期値 4 も変形計測で妥当 |
 | 利用者の判断 | | |
 
@@ -564,7 +661,10 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
 
 - DLL の同名衝突: ortools の `zlib1.dll` と製品の MSYS2 由来の `zlib1.dll` が同じ名前である。Windows は読込済みの同名 DLL を再利用することがあり、版の違いで異常終了や誤動作が起こりうる。5.8・5.9 で実際に読み込まれる DLL を確認する。
 - サイズ: ortools は pandas・numpy・protobuf を必須とし、`cp_model` の import で pandas も読み込まれるため、pandas を除外できない見込みである。インストーラーの増加は計測して利用者が判断する (P4)。
-- ライセンス: `ortools.dll` に静的リンクされた部品は wheel のファイル一覧からは分からない。第二ライセンスを指定しない EPL-2.0 など GPLv3 と両立しない部品が含まれる場合は、除外やソースからのビルドが必要になり、No-Go になりうる。
+- ライセンス: 5.10 で、公開 wheel の `ortools.dll` に
+  EPL-1.0 の Coin-OR 部品が静的リンクされることを確認した。現行 wheel を
+  GPLv3 の配布へ使えず、`USE_COINOR=OFF` の自前ビルドと実バイナリ監査が
+  SH-Phase 6 の必須条件である。
 - 再現性: 時間上限付きの求解は環境や負荷で結果が変わる。製品のテストは単一ワーカー・乱数シード固定・決定的な時間上限で行う前提とする。
 - 応答性: CP-SAT は既定で全コアを使う。ワーカー数に上限を設けても、求解中の解の通知 (コールバック) は GIL を取るため、通知の頻度と UI 側の処理量に注意する。
 - 異常終了: ネイティブコードで異常終了するとアプリ全体が終了する。要件定義は別スレッドでの実行としており、別プロセス化は要件の変更になるため、本フェーズでは記録にとどめる。

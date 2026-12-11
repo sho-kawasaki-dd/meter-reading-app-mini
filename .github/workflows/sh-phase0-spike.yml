@@ -249,6 +249,17 @@ jobs:
           --runs 5
           --environment-label windows-runner
 
+      - name: 5.10 C と A のネイティブ差分を監査
+        shell: pwsh
+        run: >-
+          uv run python -m prototypes.sh_phase0.licensing_audit_spike
+          --base prototypes/sh_phase0/out/pyinstaller/A/dist-A/sh-phase0-A
+          --candidate prototypes/sh_phase0/out/pyinstaller/C/dist-C/sh-phase0-C
+          --base-label A
+          --candidate-label C
+          --source-artifact-id "${{ github.run_id }}/${{ github.sha }}"
+          --output prototypes/sh_phase0/out/pyinstaller/licensing-audit.json
+
       - name: A/B/C 試作成果物を保存
         if: always()
         uses: actions/upload-artifact@v4
