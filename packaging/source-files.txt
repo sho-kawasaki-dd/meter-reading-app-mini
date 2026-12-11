@@ -22,6 +22,7 @@ docs/meter_reading/implemented/v0.2.3_raw_only読値の負数許容計画.md
 docs/meter_reading/ローカル検針管理アプリ開発計画書.md
 docs/meter_reading/implemented/v0.3.0_検針順路並び順設定計画.md
 docs/periodic_work/定期作業記録アプリ要件定義.md
+docs/shift/SH-Phase1_アプリ骨格・マスタ作業計画.md
 docs/shift/シフト管理アプリ要件定義.md
 docs/work_log/業務日誌開発計画書.md
 packaging/DISTRIBUTION_LICENSE.txt
@@ -352,6 +353,13 @@ src/work_log_mini/ui/work_log_page.py
 src/work_log_mini/ui/weather_settings_dialog.py
 src/work_log_mini/weather_fetch/__init__.py
 src/work_log_mini/weather_fetch/jma_client.py
+src/shift_mini/__init__.py
+src/shift_mini/app.py
+src/shift_mini/core/__init__.py
+src/shift_mini/db/__init__.py
+src/shift_mini/runtime.py
+src/shift_mini/ui/main_window.py
+src/shift_mini/ui/__init__.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
@@ -461,6 +469,9 @@ tests/meter_reading_mini/test_virtual_reading_history.py
 tests/meter_reading_mini/test_windows_launcher.py
 tests/meter_reading_mini/test_windows_packaging.py
 tests/meter_reading_mini/test_work_package_download_service.py
+tests/shift_mini/__init__.py
+tests/shift_mini/test_architecture.py
+tests/shift_mini/test_app.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py

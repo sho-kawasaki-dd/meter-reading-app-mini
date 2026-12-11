@@ -113,6 +113,12 @@ jobs:
       - name: Check work-log mail compose coverage threshold
         run: uv run coverage report --include="*/work_log_mini/mail_compose/*" --fail-under=90
 
+      - name: Check shift core coverage threshold
+        run: uv run coverage report --include="*/shift_mini/core/*" --fail-under=90
+
+      - name: Check shift db coverage threshold
+        run: uv run coverage report --include="*/shift_mini/db/*" --fail-under=90
+
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90
 

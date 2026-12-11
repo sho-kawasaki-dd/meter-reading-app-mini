@@ -1,6 +1,6 @@
 # SH-Phase 1 アプリ骨格・マスタ 作業計画
 
-- 作成日: 2026-12-12 ／ 状態: 計画 (未着手)
+- 作成日: 2026-12-12 ／ 状態: 作業中 (PR ① A 完了)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3 章 (共通基盤との関係)・4 章 (マスタ・設定)・11 章 (SH-Phase 1)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
 - 着手条件: [BM-Phase 2](../building_manager/implemented/BM-Phase2_共通設定DB作業計画.md) の完了 (済)、[SH-Phase 0](implemented/SH-Phase0_技術検証計画.md) の条件付き Go (2026-12-12、PR #148 でマージ済み)。
 - 関連: [BM-Phase 3 業務日誌の基本](../building_manager/implemented/BM-Phase3_業務日誌基本作業計画.md) (アプリ追加・登録契約・複数 DB バックアップの前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中。シフト管理の同梱は範囲外)
@@ -189,11 +189,11 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 
 #### A. 文書・パッケージ・品質基盤
 
-- [ ] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 1 着手)」に改め、11 章の SH-Phase 1 から本書へリンクする。
-- [ ] `src/shift_mini/` (`app.py`・`runtime.py`・`core`・`db`・`ui`) と `tests/shift_mini/` を作る。`pyproject.toml` の entry point (`shift`)・wheel の対象・Ruff の first-party・Pyright の strict 対象 (`src/shift_mini/core`・`src/shift_mini/db`)・coverage の対象を更新する。
-- [ ] [ci.yml](../../.github/workflows/ci.yml) に `*/shift_mini/core/*`・`*/shift_mini/db/*` のカバレッジ 90% ゲートを Windows・Ubuntu の両ジョブで追加する (ジョブ名は変えない)。
-- [ ] 層境界のテストを追加する: `ui → core → db` の一方向、`core`・`db` の PySide6 非依存、1.2 節の依存境界 (`jpholiday` は `holiday_source.py` だけ)、共通基盤・検針・業務日誌 → シフト管理の import 禁止、シフト管理 → 検針・業務日誌の import 禁止、時刻補助以外の現在時刻の直接取得の禁止、外部通信を行うモジュール (`socket`・`urllib`・`http` 等) の import 禁止。
-- [ ] 3.6 節のとおり spec (`WORKPATH` 配下への `entry_points.txt` 写し生成と `excludes`) と `build_windows.py` の検査 (`entry_points.txt` の `shift` 不在、`_internal` および `PYZ.pyz` の `shift_mini`・`jpholiday` 不在) を更新し、`source-files.txt` に追加したファイルを登録する。[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に、配布用の `entry_points.txt` から `shift` が除かれることの検査を加える。
+- [x] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 1 着手)」に改め、11 章の SH-Phase 1 から本書へリンクする。
+- [x] `src/shift_mini/` (`app.py`・`runtime.py`・`core`・`db`・`ui`) と `tests/shift_mini/` を作る。`pyproject.toml` の entry point (`shift`)・wheel の対象・Ruff の first-party・Pyright の strict 対象 (`src/shift_mini/core`・`src/shift_mini/db`)・coverage の対象を更新する。
+- [x] [ci.yml](../../.github/workflows/ci.yml) に `*/shift_mini/core/*`・`*/shift_mini/db/*` のカバレッジ 90% ゲートを Windows・Ubuntu の両ジョブで追加する (ジョブ名は変えない)。
+- [x] 層境界のテストを追加する: `ui → core → db` の一方向、`core`・`db` の PySide6 非依存、1.2 節の依存境界 (`jpholiday` は `holiday_source.py` だけ)、共通基盤・検針・業務日誌 → シフト管理の import 禁止、シフト管理 → 検針・業務日誌の import 禁止、時刻補助以外の現在時刻の直接取得の禁止、外部通信を行うモジュール (`socket`・`urllib`・`http` 等) の import 禁止。
+- [x] 3.6 節のとおり spec (`WORKPATH` 配下への `entry_points.txt` 写し生成と `excludes`) と `build_windows.py` の検査 (`entry_points.txt` の `shift` 不在、`_internal` および `PYZ.pyz` の `shift_mini`・`jpholiday` 不在) を更新し、`source-files.txt` に追加したファイルを登録する。[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に、配布用の `entry_points.txt` から `shift` が除かれることの検査を加える。
 
 #### B. 保存先・シフト DB v1
 

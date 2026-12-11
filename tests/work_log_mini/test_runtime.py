@@ -106,6 +106,7 @@ def test_work_log_is_an_installed_application_entrypoint() -> None:
     registrations = load_registered_applications()
     assert {registration.application_id for registration in registrations} == {
         "meter-reading",
+        "shift",
         "work-log",
     }
 

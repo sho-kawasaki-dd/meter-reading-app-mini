@@ -220,6 +220,21 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
         )
 
 
+def test_distribution_entry_points_exclude_shift() -> None:
+    entry_points = (
+        "[building_manager_mini.application]\n"
+        "meter-reading = meter_reading_mini.app:register_application\n"
+        "work-log = work_log_mini.app:register_application\n"
+        "shift = shift_mini.app:register_application\n"
+    )
+
+    filtered = builder.build_windows.without_shift_application_entry_point(entry_points)
+
+    assert "shift =" not in filtered
+    assert "meter-reading = meter_reading_mini.app:register_application" in filtered
+    assert "work-log = work_log_mini.app:register_application" in filtered
+
+
 def test_current_history_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針履歴閲覧・CSV出力計画.md"
