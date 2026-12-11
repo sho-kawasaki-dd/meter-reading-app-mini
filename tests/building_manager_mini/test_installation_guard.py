@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from meter_reading_mini import installation_guard
+from building_manager_mini import installation_guard
 
 WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows ファイル共有の検証")
 
@@ -26,7 +26,7 @@ def test_frozen_application_uses_user_local_guard_independently_of_data_override
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setenv("METER_READING_MINI_DATA_DIR", str(tmp_path / "other-data"))
+    monkeypatch.setenv("BUILDING_MANAGER_MINI_DATA_DIR", str(tmp_path / "other-data"))
     calls: list[tuple[str, bool, bool]] = []
 
     def directory(appname: str, *, appauthor: bool, roaming: bool) -> str:
@@ -38,7 +38,7 @@ def test_frozen_application_uses_user_local_guard_independently_of_data_override
     assert guard is not None
     assert guard.try_acquire()
     guard.release()
-    assert calls == [("meter-reading-mini", False, False)]
+    assert calls == [("building-manager-mini", False, False)]
     assert (tmp_path / "local" / "installation.guard").is_file()
     assert not (tmp_path / "other-data").exists()
 
@@ -99,7 +99,7 @@ def test_guard_is_held_across_processes_and_released_after_exit(tmp_path: Path) 
     path = tmp_path / "installation.guard"
     code = (
         "import sys; from pathlib import Path; "
-        "from meter_reading_mini.installation_guard import InstallationGuard; "
+        "from building_manager_mini.installation_guard import InstallationGuard; "
         "guard = InstallationGuard(Path(sys.argv[1])); "
         "assert guard.try_acquire(); print('acquired', flush=True); sys.stdin.readline()"
     )

@@ -8,7 +8,7 @@ from pathlib import Path
 from platformdirs import user_data_dir
 
 _GENERIC_READ = 0x80000000
-_INSTALLATION_GUARD_APP_NAME = "meter-reading-mini"
+_INSTALLATION_GUARD_APP_NAME = "building-manager-mini"
 _FILE_SHARE_READ = 0x00000001
 _OPEN_ALWAYS = 4
 _FILE_ATTRIBUTE_NORMAL = 0x00000080

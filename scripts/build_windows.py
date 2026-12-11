@@ -21,8 +21,8 @@ from uuid import uuid4
 from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "packaging" / "meter_reading_mini.spec"
-APP_NAME = "meter-reading-mini"
+SPEC = ROOT / "packaging" / "building_manager_mini.spec"
+APP_NAME = "building-manager-mini"
 APP_DISTRIBUTION_NAME = "building-manager-mini"
 APP_VERSION = version(APP_DISTRIBUTION_NAME)
 PACKAGE = ROOT / "src" / "meter_reading_mini"
@@ -39,8 +39,12 @@ WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
 WORK_LOG_SCHEMA_V6 = Path("db") / "schema_v6.sql"
 WORK_LOG_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
+COMMON_RESOURCES = (
+    Path("assets") / "building-manager-mini.ico",
+    Path("assets") / "meter-reading.png",
+    Path("assets") / "work-log.png",
+)
 APP_RESOURCES = (
-    Path("assets") / "meter-reading-mini.ico",
     *(
         Path("db") / name
         for name in (
@@ -71,6 +75,7 @@ REQUIRED_FILES = (
     APP_METADATA,
     INTERNAL / "building_manager_mini" / "db" / "schema.sql",
     INTERNAL / "building_manager_mini" / "db" / "schema_v1.sql",
+    *(INTERNAL / "building_manager_mini" / name for name in COMMON_RESOURCES),
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V1,
     INTERNAL / "work_log_mini" / "db" / "schema_v2.sql",
@@ -180,6 +185,11 @@ def _validate_distribution(directory: Path) -> None:
     missing_mail_modules = sorted(REQUIRED_MAIL_MODULES - modules)
     if missing_mail_modules:
         raise RuntimeError(f"メール送付 DB モジュールが不足しています: {missing_mail_modules}")
+
+    for name in COMMON_RESOURCES:
+        bundled = directory / INTERNAL / "building_manager_mini" / name
+        if bundled.read_bytes() != (COMMON_PACKAGE / name).read_bytes():
+            raise RuntimeError(f"実行時資産が現在のソースと一致しません: {bundled}")
 
     for name in APP_RESOURCES:
         bundled = directory / INTERNAL / "meter_reading_mini" / name

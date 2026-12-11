@@ -39,7 +39,7 @@ internal static class Program
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (String.IsNullOrEmpty(local))
             throw new InvalidOperationException("ユーザーのローカル保存先を取得できません。");
-        return Path.Combine(local, "meter-reading-mini", "installation.guard");
+        return Path.Combine(local, "building-manager-mini", "installation.guard");
     }
 
     private static string ApplicationPath()
@@ -49,7 +49,7 @@ internal static class Program
         if (!String.IsNullOrEmpty(testPath))
             return testPath;
 #endif
-        return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app", "meter-reading-mini.exe");
+        return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app", "building-manager-mini.exe");
     }
 
     [STAThread]

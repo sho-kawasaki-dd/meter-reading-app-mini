@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from typing import TypeGuard
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import delete as delete_qobject
 
+from building_manager_mini.core.application_contracts import bundled_icon_path
 from building_manager_mini.ui.application_selection import (
     ApplicationChoice,
     ApplicationSelectionWidget,
@@ -112,6 +113,14 @@ class ApplicationHostWindow(QMainWindow):
         self._transition_in_progress = False
 
         self.setWindowTitle("建物管理 mini")
+        application_icon = QIcon(str(bundled_icon_path("building-manager-mini.ico")))
+        if application_icon.isNull():
+            raise FileNotFoundError("統合アプリのアイコンを読み込めません。")
+        self.setWindowIcon(application_icon)
+        application = QApplication.instance()
+        if not isinstance(application, QApplication):
+            raise RuntimeError("アプリケーションのアイコンを設定できません。")
+        application.setWindowIcon(application_icon)
         self._stack = QStackedWidget(self)
         self.selection = ApplicationSelectionWidget(
             applications,

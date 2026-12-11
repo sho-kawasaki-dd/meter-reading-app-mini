@@ -11,7 +11,6 @@ from typing import Protocol
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow
 
 from building_manager_mini.core.application_contracts import (
@@ -649,11 +648,6 @@ def register_application(
             raise TypeError("検針アプリの保存先が不正です。")
         if not isinstance(application, QApplication):
             raise RuntimeError("検針アプリを初期化できません: QApplication がありません。")
-        icon_path = Path(__file__).parent / "assets" / "meter-reading-mini.ico"
-        icon = QIcon(str(icon_path))
-        if icon.isNull():
-            raise RuntimeError(f"アプリケーションアイコンを読み込めません: {icon_path}")
-        application.setWindowIcon(icon)
         settings = dependencies.display_settings_loader(paths.ui_settings_path)
         dependencies.display_settings_applier(settings)
 
