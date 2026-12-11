@@ -2,11 +2,14 @@
 
 from pathlib import Path
 
+import pytest
+
 from prototypes.sh_phase0.pyinstaller_spike import (
     _bundle_path,
     _directory_size,
     _package_breakdown,
     _timing_summary,
+    run_all,
 )
 
 
@@ -59,3 +62,26 @@ def test_pyinstaller_spec_is_onedir_without_upx() -> None:
     assert "upx=False" in spec
     assert 'collect_all("ortools")' in spec
     assert "duplicate_ortools_dll_names" in spec
+
+
+@pytest.mark.parametrize("report_name", ("../report.json", "nested/report.json", "report.txt"))
+def test_run_all_rejects_unsafe_or_non_json_report_name(
+    monkeypatch,
+    tmp_path: Path,
+    report_name: str,
+) -> None:
+    compiler = tmp_path / "ISCC.exe"
+    compiler.touch()
+    monkeypatch.setattr(
+        "prototypes.sh_phase0.pyinstaller_spike._inno_version",
+        lambda _: "6.7.3",
+    )
+
+    with pytest.raises(ValueError, match="レポート名"):
+        run_all(
+            tmp_path / "out",
+            compiler=compiler,
+            runs=2,
+            report_name=report_name,
+            environment_label="test",
+        )

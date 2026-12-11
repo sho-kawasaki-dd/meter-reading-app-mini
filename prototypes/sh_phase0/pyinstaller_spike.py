@@ -379,6 +379,8 @@ def run_all(
     compiler: Path,
     runs: int,
     reuse_builds: bool = False,
+    environment_label: str = "unspecified",
+    report_name: str = "report.json",
 ) -> dict[str, object]:
     if os.name != "nt":
         raise RuntimeError("5.9 のビルドは Windows で実行してください")
@@ -387,6 +389,11 @@ def run_all(
     inno_version = _inno_version(compiler)
     if inno_version != "6.7.3":
         raise ValueError(f"Inno Setup 6.7.3 が必要です: {inno_version}")
+    if not environment_label.strip():
+        raise ValueError("計測環境のラベルは空にできません")
+    report_path = Path(report_name)
+    if report_path.name != report_name or report_path.suffix.lower() != ".json":
+        raise ValueError("レポート名は拡張子 .json のファイル名だけを指定してください")
     if not reuse_builds and output_root.exists() and any(output_root.iterdir()):
         raise FileExistsError(f"新しい空の出力先が必要です: {output_root}")
     output_root.mkdir(parents=True, exist_ok=True)
@@ -454,6 +461,13 @@ def run_all(
         raise RuntimeError("C の試作 exe で 2 通りの読込順を確認できませんでした")
     result = {
         "passed": True,
+        "measurement": {
+            "environment_label": environment_label,
+            "build_reused": reuse_builds,
+            "runs": runs,
+            "runtime_path": os.environ.get("SH_PHASE0_RUNTIME_PATH"),
+            "defender_scan_effect": "未分離 (1 回目と 2〜5 回目の差だけを記録)",
+        },
         "environment": {
             "platform": platform.platform(),
             "python": platform.python_version(),
@@ -494,7 +508,7 @@ def run_all(
             "C": _native_dependency_map(bundles["C"]),
         },
     }
-    _write_json(output_root / "report.json", result)
+    _write_json(output_root / report_path, result)
     return result
 
 
@@ -508,6 +522,8 @@ def main() -> None:
     parser.add_argument("--inno-compiler", type=Path)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--reuse-builds", action="store_true")
+    parser.add_argument("--environment-label", default="unspecified")
+    parser.add_argument("--report-name", default="report.json")
     args = parser.parse_args()
     compiler = _find_inno(args.inno_compiler)
     result = run_all(
@@ -515,6 +531,8 @@ def main() -> None:
         compiler=compiler,
         runs=args.runs,
         reuse_builds=args.reuse_builds,
+        environment_label=args.environment_label,
+        report_name=args.report_name,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

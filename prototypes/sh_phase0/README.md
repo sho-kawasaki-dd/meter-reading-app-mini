@@ -174,9 +174,23 @@ uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
 スクリプトは A/B/C の展開後サイズとパッケージ別内訳、Inno Setup
 インストーラーサイズ、起動から OR-Tools import までと全体の 1 回目・
 2〜5 回目、標準問題の独立評価結果、追加されるネイティブファイル、PE の
-依存 DLL、実際に読み込まれた DLL のパスを `report.json` に保存します。
-同じ構成の再ビルドはせず、既存 exe だけを再計測するときは
-`--reuse-builds` を加えます。
+依存 DLL、実際に読み込まれた DLL のパス、実行環境ラベルを指定した JSON
+レポートへ保存します。Windows ランナーでは `report.json`、ランナー成果物を
+開発 PC へ展開した再計測では、次のように別名を指定してランナーの計測値を
+残します。
+
+```powershell
+$env:SH_PHASE0_RUNTIME_PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
+  --with openpyxl==3.1.5 python -m prototypes.sh_phase0.pyinstaller_spike `
+  --output-root <ダウンロードした sh-phase0-windows-latest\pyinstaller> `
+  --runs 5 --reuse-builds `
+  --environment-label downloaded-runner-artifact-on-development-pc `
+  --report-name development-pc-report.json
+```
+
+Microsoft Defender の影響は他の要因と分離していないため、1 回目と 2〜5
+回目の実測差として報告し、スキャン単独の時間とはみなしません。
 
 ## 標準構成の試料
 

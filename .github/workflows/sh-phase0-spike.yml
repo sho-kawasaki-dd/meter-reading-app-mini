@@ -48,8 +48,12 @@ jobs:
           Add-Content $env:GITHUB_ENV (
             "SH_PHASE0_RUNTIME_PATH=$env:SystemRoot\System32;$env:SystemRoot"
           )
-          choco install innosetup --version=6.7.3 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6.7.3 の準備に失敗しました。' }
+          winget install --id JRSoftware.InnoSetup --exact --version 6.7.3 `
+            --scope machine --silent `
+            --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup 6.7.3 の準備に失敗しました。'
+          }
 
       - name: 依存関係を同期
         run: uv sync --locked
@@ -77,8 +81,11 @@ jobs:
           pyright -p prototypes/sh_phase0
 
       - name: 5.7 小規模問題のカバレッジ計測
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: >-
           uv run --with ortools==9.15.6755 pytest
+          -p pytest_cov.plugin
           -c prototypes/sh_phase0/pytest.ini
           prototypes/sh_phase0/tests/test_solver_quality_spike.py
           --cov=prototypes.sh_phase0.solver_spike
@@ -135,6 +142,7 @@ jobs:
           python -m prototypes.sh_phase0.pyinstaller_spike
           --output-root prototypes/sh_phase0/out/pyinstaller
           --runs 5
+          --environment-label windows-runner
 
       - name: LibreOffice を準備
         if: runner.os == 'Linux'
