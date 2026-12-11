@@ -64,6 +64,7 @@ from work_log_mini.ui.work_log_page import WorkLogPage
 from work_log_mini.weather_fetch.jma_client import JmaDailyClient
 
 _APPLICATION_ID = "work-log"
+MAIL_FEATURE_ENABLED = False
 
 
 def _create_page(service: WorkLogService) -> QWidget:
@@ -270,53 +271,70 @@ class WorkLogRuntime(ApplicationRuntime):
             output_service = JournalOutputService(
                 service, journal_repository, WeasyPrintPdfRenderer()
             )
-            executable = application_settings.get("thunderbird_executable")
-            profile = application_settings.get("thunderbird_profile")
-            composer = ThunderbirdComposer(
-                executable=Path(executable) if isinstance(executable, str) and executable else None,
-                profile=Path(profile) if isinstance(profile, str) and profile else None,
-            )
-            mail_service = MailService(
-                service,
-                output_service,
-                SQLiteMailRepository(work_log),
-                self.paths.work_log_outbox_dir,
-                composer,
-            )
-
-            def read_thunderbird_settings() -> tuple[Path | None, Path | None]:
-                values = load_ui_settings(self.paths.ui_settings_path).applications.get(
-                    _APPLICATION_ID, {}
+            mail_service: MailService | None = None
+            thunderbird_settings: (
+                tuple[
+                    ThunderbirdComposer,
+                    Callable[[], tuple[Path | None, Path | None]],
+                    Callable[[Path | None, Path | None], None],
+                ]
+                | None
+            ) = None
+            if MAIL_FEATURE_ENABLED:
+                executable = application_settings.get("thunderbird_executable")
+                profile = application_settings.get("thunderbird_profile")
+                composer = ThunderbirdComposer(
+                    executable=(
+                        Path(executable) if isinstance(executable, str) and executable else None
+                    ),
+                    profile=Path(profile) if isinstance(profile, str) and profile else None,
                 )
-                exe = values.get("thunderbird_executable")
-                prof = values.get("thunderbird_profile")
-                return (
-                    Path(exe) if isinstance(exe, str) and exe else None,
-                    Path(prof) if isinstance(prof, str) and prof else None,
+                mail_service = MailService(
+                    service,
+                    output_service,
+                    SQLiteMailRepository(work_log),
+                    self.paths.work_log_outbox_dir,
+                    composer,
                 )
 
-            def save_thunderbird_settings(exe: Path | None, prof: Path | None) -> None:
-                updated = load_ui_settings(self.paths.ui_settings_path)
-                values = dict(updated.applications.get(_APPLICATION_ID, {}))
-                for key, path in (
-                    ("thunderbird_executable", exe),
-                    ("thunderbird_profile", prof),
-                ):
-                    if path is None:
-                        values.pop(key, None)
-                    else:
-                        values[key] = str(path)
-                set_application_settings(self.paths.ui_settings_path, _APPLICATION_ID, values)
-                composer.set_configuration(exe, prof)
+                def read_thunderbird_settings() -> tuple[Path | None, Path | None]:
+                    values = load_ui_settings(self.paths.ui_settings_path).applications.get(
+                        _APPLICATION_ID, {}
+                    )
+                    exe = values.get("thunderbird_executable")
+                    prof = values.get("thunderbird_profile")
+                    return (
+                        Path(exe) if isinstance(exe, str) and exe else None,
+                        Path(prof) if isinstance(prof, str) and prof else None,
+                    )
+
+                def save_thunderbird_settings(exe: Path | None, prof: Path | None) -> None:
+                    updated = load_ui_settings(self.paths.ui_settings_path)
+                    values = dict(updated.applications.get(_APPLICATION_ID, {}))
+                    for key, path in (
+                        ("thunderbird_executable", exe),
+                        ("thunderbird_profile", prof),
+                    ):
+                        if path is None:
+                            values.pop(key, None)
+                        else:
+                            values[key] = str(path)
+                    set_application_settings(self.paths.ui_settings_path, _APPLICATION_ID, values)
+                    composer.set_configuration(exe, prof)
+
+                thunderbird_settings = (
+                    composer,
+                    read_thunderbird_settings,
+                    save_thunderbird_settings,
+                )
 
             page = self.dependencies.page_factory(service)
             resources.callback(page.close)
             if isinstance(page, WorkLogPage):
                 page.set_output_service(output_service)
-                page.set_mail_service(mail_service)
-                page.set_thunderbird_settings(
-                    composer, read_thunderbird_settings, save_thunderbird_settings
-                )
+                if mail_service is not None and thunderbird_settings is not None:
+                    page.set_mail_service(mail_service)
+                    page.set_thunderbird_settings(*thunderbird_settings)
             self.output_service = output_service
             self.mail_service = mail_service
             self._page = page

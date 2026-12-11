@@ -435,6 +435,7 @@ class JournalEditorDialog(QDialog):
         self.html_output_button = QPushButton("HTML 出力", self)
         self.pdf_output_button = QPushButton("PDF 出力", self)
         self.mail_output_button = QPushButton("メール送付", self)
+        self.mail_output_button.setVisible(mail_service is not None)
         self.close_button = QPushButton("閉じる", self)
         footer = QHBoxLayout()
         footer.addWidget(self.status_label, 1)

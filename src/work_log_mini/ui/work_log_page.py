@@ -312,6 +312,7 @@ class WorkLogPage(QWidget):
         self.settings_button = QPushButton("業務日誌設定", self)
         self.mail_history_button = QPushButton("メール送付履歴", self)
         self.mail_history_button.setEnabled(False)
+        self.mail_history_button.setVisible(False)
         self.journal_list = QListWidget(self)
         self.handover_viewer_combo = QComboBox(self)
         self.handover_summary_label = QLabel(self)
@@ -400,9 +401,10 @@ class WorkLogPage(QWidget):
         self.monthly_output_button.setEnabled(self.client_combo.currentIndex() >= 0)
         self._refresh_journal_list()
 
-    def set_mail_service(self, service: MailService) -> None:
+    def set_mail_service(self, service: MailService | None) -> None:
         self._mail_service = service
-        self.mail_history_button.setEnabled(True)
+        self.mail_history_button.setVisible(service is not None)
+        self.mail_history_button.setEnabled(service is not None)
         self._refresh_mail_history_count()
         self._refresh_journal_list()
 
@@ -725,6 +727,8 @@ class WorkLogPage(QWidget):
             )
             dialog.mail_settings_button.setEnabled(self._mail_service is not None)
             dialog.thunderbird_settings_button.setEnabled(self._thunderbird_composer is not None)
+            dialog.mail_settings_button.setVisible(self._mail_service is not None)
+            dialog.thunderbird_settings_button.setVisible(self._thunderbird_composer is not None)
             dialog.meter_settings_button.clicked.connect(self._edit_meter_settings)
             dialog.weather_settings_button.clicked.connect(self._edit_weather_settings)
             dialog.mail_settings_button.clicked.connect(self._edit_mail_settings)
