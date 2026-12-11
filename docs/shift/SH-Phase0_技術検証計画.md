@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1〜5.7・5.9 完了、5.8 は一部確認)
+- ステータス: 技術検証中 (5.1〜5.9 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -160,7 +160,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 ### 5.8 追加検証
 
 - [x] 別スレッドでの実行: `QApplication` を動かした状態で、別スレッドで `CpSolver.Solve()` を実行する。解の通知 (コールバック) で経過時間と最良の評価値を UI 側へ渡せること、求解中のイベントループの応答性 (タイマーの遅れ) を記録する。メインスレッドから `StopSearch()` を呼び、中断までの時間と、その時点の最良案を取得できることを確認する。
-- [ ] 決定性: ワーカー数 1・乱数シード固定・決定的な時間上限 (`max_deterministic_time`) の条件で 5 回求解し、同じ割当になることを開発 PC と各ランナーで確認する。OS 間で一致するかも記録する (一致は必須としない)。
+- [x] 決定性: ワーカー数 1・乱数シード固定・決定的な時間上限 (`max_deterministic_time`) の条件で 5 回求解し、同じ割当になることを開発 PC と各ランナーで確認する。OS 間で一致するかも記録する (一致は必須としない)。
 - [x] 外部通信: Python のソケット生成・接続を例外にする監視 (`sys.addaudithook` 等) を入れて求解し、通信の試みがないことを確認する。Python のフックではネイティブコードの通信を検出できないため、開発 PC で求解中のプロセスの TCP / UDP 接続 (`Get-NetTCPConnection`・`Get-NetUDPEndpoint`) がないことも確認する。
 - [x] 差分の最小化: 基準の案に対し、希望 3 件の変更と 1 人の欠勤を加えて再生成する。ヒントなし・ヒント (`AddHint`) あり・ヒントと変更への罰則ありの 3 通りで、変更セル数・評価値・所要時間を比べる。
 - [x] 共存: 同じプロセスで PySide6 (QtWidgets・QtCharts)・WeasyPrint (Pango の DLL) と ortools を、読込順を入れ替えて読み込み、求解と簡単な PDF 生成がどちらも成功することを確認する。開発環境と試作 exe の両方で、実際に読み込まれた `zlib1.dll` 等の同名 DLL のパスを記録する。
@@ -441,8 +441,16 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
   1 とするようにした。Windows / Ubuntu の matrix job が保存する各
   `additional.json` を後続 job が `determinism_compare.py` で比較し、
   `same_assignment_across_environments`・各環境の状態・割当 SHA-256 を成果物
-  へ保存する。OS 間の一致は CI の失敗条件にしない。この作業ツリーを push
-  して workflow を実行した後、その artifact を見て 5.8 のチェックを確定する。
+  へ保存する。5.8 以外の追加検証が失敗しても両ランナーの成果物があれば比較
+  ジョブは実行し、OS 間の一致は CI の失敗条件にしない。
+  Run `48837446743` で Windows 5 回の求解時間は 4.977〜5.037 秒、全体時間は
+  9.809〜9.875 秒、Ubuntu 5 回は求解時間 2.494〜2.617 秒、全体時間
+  4.720〜4.874 秒だった。両ランナーとも 5 回すべて `OPTIMAL`・独立評価合格で、
+  割当 SHA-256 は開発 PC と同じ
+  `c0e66a70010df38ed381100f6e83c4fd65a67e8d10886de39bef603ec827a9e7` だった。
+  Windows / Ubuntu / 開発 PC の OS 間でも割当と状態は一致した。workflow
+  全体は後続の 5.12 で CR / LF の不一致が原因として失敗したが、5.8 の
+  両ランナー計測と artifact 取得、同じ比較スクリプトによる確認は完了した。
 - 外部通信: 実行可能解を得る 10 秒の求解中、`sys.addaudithook` で
   `socket.*` / `urllib.*` を監視し 0 件だった。Windows の
   `Get-NetTCPConnection` と `Get-NetUDPEndpoint` も 7 回を計測し、当プロセスの

@@ -169,6 +169,7 @@ jobs:
     name: 5.8 決定性の OS 間比較
     runs-on: ubuntu-latest
     needs: spike
+    if: always()
 
     steps:
       - uses: actions/checkout@v7
