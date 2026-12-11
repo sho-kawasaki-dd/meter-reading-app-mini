@@ -396,6 +396,54 @@ def test_installation_guard_path_matches_the_integrated_application() -> None:
     assert "AddBackslash(DirectoryName) + 'installation.guard'" in installer_source
 
 
+def test_installer_uses_new_identity_and_preserves_user_data_on_uninstall() -> None:
+    installer_source = (build_windows.ROOT / "packaging" / "building_manager_mini.iss").read_text(
+        encoding="utf-8"
+    )
+    old_app_id = "{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}"
+
+    assert "AppId={{A7B61D3E-914F-4F28-9AC2-6D52B2E437C1}" in installer_source
+    assert old_app_id in installer_source
+    assert installer_source.count(old_app_id) == 1
+    assert "DefaultDirName={localappdata}\\Programs\\building-manager-mini" in installer_source
+    assert (
+        "OldInstallDirectory = '{localappdata}\\Programs\\meter-reading-mini'" in installer_source
+    )
+    assert 'AppName "建物管理 mini"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName}"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} のライセンス"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} の第三者通知"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} の対応ソース"' in installer_source
+    assert "[UninstallDelete]" not in installer_source
+
+
+def test_installer_checks_old_guard_then_uninstalls_legacy_version() -> None:
+    installer_source = (build_windows.ROOT / "packaging" / "building_manager_mini.iss").read_text(
+        encoding="utf-8"
+    )
+    setup_code = installer_source.split("function InitializeSetup", 1)[1].split(
+        "function PrepareToInstall", 1
+    )[0]
+
+    assert "Result := False;" in setup_code
+    assert "HKEY_CURRENT_USER, OldUninstallKey" in installer_source
+    assert "HKEY_LOCAL_MACHINE" not in installer_source
+    assert "OldAppId + '_is1'" in installer_source
+    assert "ExpandConstant('{localappdata}\\meter-reading-mini')" in installer_source
+    assert (
+        setup_code.index("AcquireGuardAt(")
+        < setup_code.index("ReleaseGuard;")
+        < setup_code.index("AcquireGuard('インストールまたは更新')")
+        < setup_code.index("UninstallOldVersion")
+    )
+    assert "ewWaitUntilTerminated" in installer_source
+    assert "RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey)" in installer_source
+    assert "UninstallExitCode <> 0" in installer_source
+    assert "旧版との並存はできない" in installer_source
+    assert "手動でアンインストール" in installer_source
+    assert "ExpandConstant('{localappdata}\\building-manager-mini')" in installer_source
+
+
 def test_integrated_assets_are_bundled_and_product_icon_has_all_required_sizes(
     tmp_path: Path,
 ) -> None:

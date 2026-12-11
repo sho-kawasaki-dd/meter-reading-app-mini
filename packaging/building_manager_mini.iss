@@ -14,7 +14,7 @@
 #define AppExeName "building-manager-mini.exe"
 
 [Setup]
-AppId={{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}
+AppId={{A7B61D3E-914F-4F28-9AC2-6D52B2E437C1}
 AppName={#AppName}
 AppVersion={#AppVersion}
 #ifdef VerificationOnly
@@ -22,7 +22,7 @@ AppVerName={#AppName} {#AppVersion}（検証用）
 #endif
 VersionInfoVersion={#AppVersion}
 SetupIconFile=..\src\building_manager_mini\assets\building-manager-mini.ico
-DefaultDirName={localappdata}\Programs\meter-reading-mini
+DefaultDirName={localappdata}\Programs\building-manager-mini
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -57,6 +57,8 @@ const
   MRM_FILE_ATTRIBUTE_NORMAL = $80;
   MRM_ERROR_SHARING_VIOLATION = 32;
   MRM_ERROR_LOCK_VIOLATION = 33;
+  OldAppId = '{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}';
+  OldInstallDirectory = '{localappdata}\Programs\meter-reading-mini';
 
 var
   GuardHandle: Integer;
@@ -68,14 +70,13 @@ function CreateFileW(Name: String; Access, Share: Cardinal; Security: Integer;
 function CloseHandle(Handle: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
-function AcquireGuard(ActionName: String): Boolean;
+function AcquireGuardAt(DirectoryName, ActionName, BusyMessage: String): Boolean;
 var
-  DirectoryName, GuardPath, MessageText: String;
+  GuardPath, MessageText: String;
   ErrorCode: Integer;
 begin
   Result := False;
   GuardHandle := -1;
-  DirectoryName := ExpandConstant('{localappdata}\building-manager-mini');
   if not ForceDirectories(DirectoryName) then begin
     MsgBox('更新・削除ガードの保存先を作成できません。アクセス権を確認してください。', mbError, MB_OK);
     exit;
@@ -87,14 +88,21 @@ begin
     ErrorCode := DLLGetLastError;
     if (ErrorCode = MRM_ERROR_SHARING_VIOLATION) or
       (ErrorCode = MRM_ERROR_LOCK_VIOLATION) then
-      MessageText := 'アプリケーションまたは別のインストーラーが実行中です。終了してから' +
-        ActionName + 'をやり直してください。'
+      MessageText := BusyMessage + ' ' + ActionName + 'を中止します。'
     else
       MessageText := '更新・削除ガードを確保できません。' + #13#10 + SysErrorMessage(ErrorCode);
     MsgBox(MessageText, mbError, MB_OK);
     exit;
   end;
   Result := True;
+end;
+
+function AcquireGuard(ActionName: String): Boolean;
+begin
+  Result := AcquireGuardAt(
+    ExpandConstant('{localappdata}\building-manager-mini'),
+    ActionName,
+    'アプリケーションまたは別のインストーラーが実行中です。');
 end;
 
 procedure ReleaseGuard;
@@ -107,16 +115,128 @@ begin
   end;
 end;
 
+function OldUninstallKey: String;
+begin
+  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+    OldAppId + '_is1';
+end;
+
+function ParseUninstallCommand(CommandLine: String; var FileName, Parameters: String): Boolean;
+var
+  QuoteEnd, Separator: Integer;
+begin
+  Result := False;
+  FileName := '';
+  Parameters := '';
+  CommandLine := Trim(CommandLine);
+  if CommandLine = '' then
+    exit;
+
+  if CommandLine[1] = '"' then begin
+    QuoteEnd := Pos('"', Copy(CommandLine, 2, Length(CommandLine)));
+    if QuoteEnd = 0 then
+      exit;
+    FileName := Copy(CommandLine, 2, QuoteEnd - 1);
+    Parameters := Trim(Copy(CommandLine, QuoteEnd + 2, Length(CommandLine)));
+  end else begin
+    Separator := Pos(' ', CommandLine);
+    if Separator = 0 then
+      FileName := CommandLine
+    else begin
+      FileName := Copy(CommandLine, 1, Separator - 1);
+      Parameters := Trim(Copy(CommandLine, Separator + 1, Length(CommandLine)));
+    end;
+  end;
+  Result := FileName <> '';
+end;
+
+function UninstallOldVersion: Boolean;
+var
+  UninstallCommand, UninstallerPath, UninstallerParameters, OldDirectory: String;
+  UninstallExitCode: Integer;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, OldUninstallKey, 'UninstallString',
+    UninstallCommand) then begin
+    MsgBox('旧「検針管理 mini」のアンインストール情報を読み取れません。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    exit;
+  end;
+
+  if not ParseUninstallCommand(UninstallCommand, UninstallerPath,
+    UninstallerParameters) then begin
+    MsgBox('旧「検針管理 mini」のアンインストール情報が不正です。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    exit;
+  end;
+  OldDirectory := ExpandConstant(OldInstallDirectory);
+  if (CompareText(ExtractFileDir(UninstallerPath), OldDirectory) <> 0) or
+    (CompareText(ExtractFileExt(UninstallerPath), '.exe') <> 0) or
+    (CompareText(Copy(ExtractFileName(UninstallerPath), 1, 5), 'unins') <> 0) or
+    not FileExists(UninstallerPath) then begin
+    MsgBox('旧「検針管理 mini」のアンインストーラーを確認できません。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    exit;
+  end;
+
+  if MsgBox('旧「検針管理 mini」が導入されています。データは削除されず、新しいアプリが' +
+    '初回の検針選択時に旧 DB を複写して引き継ぎます。旧版をアンインストールしてから続けます。' + #13#10#13#10 +
+    '旧版をアンインストールしますか？',
+    mbConfirmation, MB_YESNO) <> IDYES then begin
+    MsgBox('旧版との並存はできないため、新規インストールを中止しました。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbInformation, MB_OK);
+    exit;
+  end;
+
+  if not Exec(UninstallerPath, UninstallerParameters, OldDirectory, SW_SHOW,
+    ewWaitUntilTerminated, UninstallExitCode) then begin
+    MsgBox('旧版のアンインストーラーを起動できません。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    exit;
+  end;
+  if UninstallExitCode <> 0 then begin
+    MsgBox('旧版のアンインストールが完了しませんでした (終了コード: ' +
+      IntToStr(UninstallExitCode) + ')。' + #13#10 +
+      '旧版との並存はできません。旧版を手動でアンインストールしてから、もう一度実行してください。',
+      mbError, MB_OK);
+    exit;
+  end;
+  if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
+    MsgBox('旧版の登録が残っているため、新規インストールを中止しました。' + #13#10 +
+      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    exit;
+  end;
+  Result := True;
+end;
+
 function InitializeSetup: Boolean;
 begin
-  Result := AcquireGuard('インストールまたは更新');
+  Result := False;
+  if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
+    if not AcquireGuardAt(
+      ExpandConstant('{localappdata}\meter-reading-mini'),
+      '新アプリのインストール',
+      '旧「検針管理 mini」が実行中です。終了してから再実行してください。') then
+      exit;
+    ReleaseGuard;
+  end;
+
+  if not AcquireGuard('インストールまたは更新') then
+    exit;
+  if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
+    if not UninstallOldVersion then begin
+      ReleaseGuard;
+      exit;
+    end;
+  end;
+  Result := True;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')),
-    RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Programs\meter-reading-mini'))) <> 0 then
+    RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Programs\building-manager-mini'))) <> 0 then
     Result := 'インストール先はユーザー専用の既定フォルダーである必要があります。';
 end;
 
