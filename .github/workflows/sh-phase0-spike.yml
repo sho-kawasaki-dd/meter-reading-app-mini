@@ -88,6 +88,22 @@ jobs:
           --workers 1 --time-limit 10 --require-pass
           --output prototypes/sh_phase0/out/infeasibility-${{ matrix.os }}.json
 
+      - name: 5.8 追加検証 (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.additional_spike all
+          --output-dir prototypes/sh_phase0/out/additional-${{ matrix.os }}
+
+      - name: 5.8 追加検証 (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.additional_spike all
+          --output-dir prototypes/sh_phase0/out/additional-${{ matrix.os }}
+
       - name: 5.9 Windows 試作 exe のビルド
         if: runner.os == 'Windows'
         shell: pwsh

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 from pathlib import Path
 
 if __package__:
@@ -12,6 +14,34 @@ if __package__:
 else:
     from checker import evaluate
     from scenario import build_small_scenario
+
+
+def loaded_native_modules() -> list[str]:
+    keywords = ("zlib1", "pango", "glib-", "gobject-", "ortools", "protobuf", "highs", "scip")
+    if os.name == "nt":
+        command = (
+            f"$modules = Get-Process -Id {os.getpid()} -Module "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty FileName; "
+            "$modules | ConvertTo-Json -Compress"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(completed.stdout or "[]")
+        if isinstance(payload, str):
+            payload = [payload]
+        paths = [str(path) for path in payload]
+    else:
+        paths = [
+            line.split()[-1]
+            for line in Path("/proc/self/maps").read_text(encoding="utf-8").splitlines()
+            if "/" in line
+        ]
+    normalized = sorted(set(path for path in paths if any(key in path.lower() for key in keywords)))
+    return normalized
 
 
 def load_components(order: str, output: Path) -> dict[str, object]:
@@ -39,6 +69,7 @@ def load_components(order: str, output: Path) -> dict[str, object]:
         "solver_status": summary.status,
         "mandatory_checks_passed": report.is_valid,
         "pdf_bytes": pdf.stat().st_size,
+        "loaded_native_modules": loaded_native_modules(),
     }
     output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n",

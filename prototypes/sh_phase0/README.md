@@ -27,6 +27,7 @@
 - `solver_spike.py`: CP-SAT のモデル構築・求解。`ortools` の import はここだけ
 - `benchmark.py`: 状態・時間・評価値・モデル規模の計測
 - `infeasibility_spike.py`: 必須条件の矛盾候補を 2 段階で抽出する計測
+- `additional_spike.py`: 別スレッド・決定性・通信・差分・共存の追加検証
 - `exe_entry.py`: PyInstaller 配布一式と依存解決の起動入口
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
@@ -131,6 +132,24 @@ uv run --with ortools==9.15.6755 pytest `
 Pyright strict、全 solver テストの行カバレッジ 90% 以上です。試作の専用
 テスト単独の 60% は製品の採用ゲートではなく、型境界の量と到達困難分岐の
 試験方法を決めるための計測値です。
+
+5.8 の追加検証は、次のコマンドで `QApplication` を動かした状態での別スレッド
+実行、メインスレッドからの `StopSearch()`、単一ワーカー・固定シード・決定的な
+時間上限による 5 回の再現性、Python 監査フックと Windows の TCP / UDP 監視、
+変更 3 件と欠勤 1 件の差分比較、2 通りの読込順での Qt・WeasyPrint・CP-SAT 共存
+をまとめて計測します。
+
+```powershell
+uv run --with ortools==9.15.6755 python `
+  -m prototypes.sh_phase0.additional_spike all `
+  --output-dir prototypes\sh_phase0\out\additional
+```
+
+Windows では `QT_QPA_PLATFORM` を設定せず、Ubuntu で画面なし計測するときだけ
+`offscreen` を指定します。評価値は 32-bit Qt `Signal(int)` の範囲を超えるため、
+UI 通知では Python オブジェクトとして渡します。差分比較は影響セルを除いた
+部分ヒント、ヒントなし、全基準案に 1 セル 10 億の変更罰則を加えた方式を比較
+します。
 
 ## 標準構成の試料
 

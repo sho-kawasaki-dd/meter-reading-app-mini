@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Literal
@@ -31,6 +31,7 @@ AssignmentKey = tuple[str, date, str]
 AssignmentVariables = dict[AssignmentKey, cp_model.IntVar]
 MetricExpressions = dict[str, cp_model.LinearExpr | int]
 AssumptionGranularity = Literal["rule", "rule_staff_day"]
+ProgressConsumer = Callable[["SolveProgress"], None]
 
 
 def _only_enforce_if(
@@ -116,6 +117,57 @@ class FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
     def on_solution_callback(self) -> None:
         if self.seconds is None:
             self.seconds = self.wall_time
+
+
+@dataclass(frozen=True, slots=True)
+class SolveProgress:
+    elapsed_seconds: float
+    objective_value: int
+    objective_bound: float
+
+
+class RecordingSolutionCallback(cp_model.CpSolverSolutionCallback):
+    """最良の途中案を保持し、必要なら呼出し元へ通知する。"""
+
+    def __init__(
+        self,
+        variables: AssignmentVariables,
+        metrics: MetricExpressions,
+        weighted_objective: cp_model.LinearExpr | int,
+        consumer: ProgressConsumer | None,
+    ) -> None:
+        super().__init__()
+        self._variables = variables
+        self._metrics = metrics
+        self._weighted_objective = weighted_objective
+        self._consumer = consumer
+        self.first_solution_seconds: float | None = None
+        self.assignments: tuple[Assignment, ...] = ()
+        self.score_breakdown: ScoreBreakdown | None = None
+        self.latest_objective_value: int | None = None
+
+    def on_solution_callback(self) -> None:
+        if self.first_solution_seconds is None:
+            self.first_solution_seconds = self.wall_time
+        assignments = [
+            Assignment(staff_id, target_date, shift_id)
+            for (staff_id, target_date, shift_id), variable in self._variables.items()
+            if self.boolean_value(variable)
+        ]
+        assignments.sort(key=lambda item: (item.target_date, item.staff_id))
+        self.assignments = tuple(assignments)
+        self.score_breakdown = ScoreBreakdown(
+            **{name: int(self.value(expression)) for name, expression in self._metrics.items()}
+        )
+        self.latest_objective_value = int(self.value(self._weighted_objective))
+        if self._consumer is not None:
+            self._consumer(
+                SolveProgress(
+                    elapsed_seconds=self.wall_time,
+                    objective_value=self.latest_objective_value,
+                    objective_bound=self.best_objective_bound,
+                )
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -805,8 +857,18 @@ def _build_model(
         "preference_misses": sum(preference_terms),
         "overage_total": sum(overages),
     }
+    model.minimize(_weighted_objective(problem, metrics))
+    if assumption_registry is not None:
+        assumption_registry.add_all_to_model()
+    return model, variables, metrics
+
+
+def _weighted_objective(
+    problem: ShiftProblem,
+    metrics: MetricExpressions,
+) -> cp_model.LinearExpr | int:
     weights = problem.objective_weights
-    model.minimize(
+    return (
         metrics["shortfall_total"] * weights.shortfall
         + metrics["qualification_shortfall"] * weights.qualification_shortfall
         + metrics["public_work_assignments"] * weights.public_work
@@ -820,9 +882,34 @@ def _build_model(
         + metrics["preference_misses"] * weights.preference
         + metrics["overage_total"] * weights.overage
     )
-    if assumption_registry is not None:
-        assumption_registry.add_all_to_model()
-    return model, variables, metrics
+
+
+def _add_regeneration_controls(
+    model: cp_model.CpModel,
+    problem: ShiftProblem,
+    variables: AssignmentVariables,
+    metrics: MetricExpressions,
+    baseline_assignments: Sequence[Assignment],
+    change_penalty: int,
+) -> cp_model.LinearExpr | int:
+    if change_penalty < 0:
+        raise ValueError("変更への罰則は 0 以上でなければなりません")
+    baseline = {
+        (assignment.staff_id, assignment.target_date): assignment.shift_id
+        for assignment in baseline_assignments
+    }
+    for key, variable in variables.items():
+        if key[:2] in baseline:
+            model.add_hint(variable, int(baseline[key[:2]] == key[2]))
+    changes: list[cp_model.LinearExpr] = []
+    for key, variable in variables.items():
+        if baseline.get(key[:2]) == key[2]:
+            changes.append(1 - variable)
+        else:
+            changes.append(variable)
+    penalty_expression = sum(changes) * change_penalty
+    model.minimize(_weighted_objective(problem, metrics) + penalty_expression)
+    return penalty_expression
 
 
 def build_model(
@@ -920,6 +1007,115 @@ def diagnose_infeasibility(
         candidates=tuple(candidates),
         expected_rules_found=set(expected_rules) <= candidate_rules,
     )
+
+
+def solve_direct(
+    problem: ShiftProblem,
+    *,
+    workers: int = 4,
+    time_limit_seconds: float = 10.0,
+    max_deterministic_time: float | None = None,
+    clear_objective: bool = False,
+    feasibility_first: bool = False,
+    seed: int | None = None,
+    baseline_assignments: Sequence[Assignment] = (),
+    change_penalty: int = 0,
+    progress_consumer: ProgressConsumer | None = None,
+    solve_started_consumer: Callable[[], None] | None = None,
+    solver: cp_model.CpSolver | None = None,
+) -> SolveSummary:
+    """1 回の CP-SAT 求解を制御・計測可能な形で実行する。"""
+    if workers <= 0:
+        raise ValueError("ワーカー数は 1 以上でなければなりません")
+    if time_limit_seconds <= 0:
+        raise ValueError("求解時間上限は 0 より大きくなければなりません")
+    if max_deterministic_time is not None and max_deterministic_time <= 0:
+        raise ValueError("決定的な時間上限は 0 より大きくなければなりません")
+    if change_penalty < 0:
+        raise ValueError("変更への罰則は 0 以上でなければなりません")
+    if not baseline_assignments and change_penalty:
+        raise ValueError("変更への罰則には基準割当が必要です")
+    if clear_objective and feasibility_first:
+        raise ValueError("目的関数なしと 2 段階求解は同時に指定できません")
+
+    wall_started = time.perf_counter()
+    model, variables, metrics = build_model(problem)
+    weighted_objective = _weighted_objective(problem, metrics)
+    if baseline_assignments:
+        weighted_objective += _add_regeneration_controls(
+            model,
+            problem,
+            variables,
+            metrics,
+            baseline_assignments,
+            change_penalty,
+        )
+    if clear_objective:
+        if change_penalty:
+            raise ValueError("目的関数を外す場合は変更への罰則を指定できません")
+        model.clear_objective()
+    model_build_seconds = time.perf_counter() - wall_started
+    active_solver = solver if solver is not None else cp_model.CpSolver()
+    active_solver.parameters.num_search_workers = workers
+    active_solver.parameters.random_seed = problem.seed if seed is None else seed
+    if max_deterministic_time is not None:
+        active_solver.parameters.max_deterministic_time = max_deterministic_time
+    callback = RecordingSolutionCallback(
+        variables,
+        metrics,
+        weighted_objective,
+        progress_consumer,
+    )
+    solve_started = time.perf_counter()
+    if solve_started_consumer is not None:
+        solve_started_consumer()
+    if feasibility_first:
+        feasibility_model = model.clone()
+        feasibility_model.clear_objective()
+        active_solver.parameters.max_time_in_seconds = min(
+            time_limit_seconds,
+            max(1.0, time_limit_seconds * 0.9),
+        )
+        status_code = active_solver.solve(feasibility_model, callback)
+        if status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE) and callback.assignments:
+            selected = {
+                (assignment.staff_id, assignment.target_date): assignment.shift_id
+                for assignment in callback.assignments
+            }
+            for key, variable in variables.items():
+                model.add_hint(variable, int(selected.get(key[:2]) == key[2]))
+            remaining_seconds = time_limit_seconds - (time.perf_counter() - solve_started)
+            if remaining_seconds > 0:
+                active_solver.parameters.max_time_in_seconds = remaining_seconds
+                status_code = active_solver.solve(model, callback)
+    else:
+        active_solver.parameters.max_time_in_seconds = time_limit_seconds
+        status_code = active_solver.solve(model, callback)
+    elapsed_seconds = time.perf_counter() - solve_started
+    if callback.assignments and status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        status_name = "FEASIBLE"
+    else:
+        status_name = active_solver.status_name(status_code)
+    return SolveSummary(
+        status=status_name,
+        assignments=callback.assignments,
+        objective_value=callback.latest_objective_value,
+        objective_bound=(active_solver.best_objective_bound if callback.assignments else None),
+        elapsed_seconds=elapsed_seconds,
+        model_build_seconds=model_build_seconds,
+        wall_seconds=time.perf_counter() - wall_started,
+        first_solution_seconds=callback.first_solution_seconds,
+        variable_count=_model_counts(model)[0],
+        constraint_count=_model_counts(model)[1],
+        conflicts=active_solver.num_conflicts,
+        branches=active_solver.num_branches,
+        score_breakdown=callback.score_breakdown,
+    )
+
+
+def new_solver() -> cp_model.CpSolver:
+    """Qt のメインスレッドから中断操作できる求解器を作る。"""
+    return cp_model.CpSolver()
 
 
 def solve(
