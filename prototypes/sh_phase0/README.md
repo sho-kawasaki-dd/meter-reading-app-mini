@@ -55,10 +55,41 @@ uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
 
 ```powershell
 uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
-  --scenario standard --workers 4 --trials 5 --time-limit 10
+  --scenario standard --workers 4 --trials 5 --time-limit 10 --require-g4
 ```
 
 結果は既定で `prototypes\sh_phase0\out\benchmark.json` に保存されます。
+`--require-g4` を付けると、いずれかの試行が求解不能・必須条件違反・
+評価内訳不一致の場合に終了コード 1 になります。
+
+5.5 の変形試料は `--scenario` で選びます。各試行の乱数シード、状態、
+最初の実行可能解までの時間、求解・モデル構築・全体の時間、評価内訳、
+不足区間、固定割当数、G4 の合否を同じ JSON 契約へ記録します。
+
+```powershell
+uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
+  --scenario calendar_split --workers 4 --trials 5 --time-limit 10 `
+  --require-g4 `
+  --output prototypes\sh_phase0\out\benchmark-calendar-split.json
+
+uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
+  --scenario fixed_30_percent --workers 4 --trials 5 --time-limit 10 `
+  --require-g4 `
+  --output prototypes\sh_phase0\out\benchmark-fixed-30-percent.json
+
+uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
+  --scenario overstaffed --workers 4 --trials 5 --time-limit 10 `
+  --require-g4 `
+  --output prototypes\sh_phase0\out\benchmark-overstaffed.json
+
+uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
+  --scenario previous_unconfirmed --workers 4 --trials 5 --time-limit 10 `
+  --require-g4 `
+  --output prototypes\sh_phase0\out\benchmark-previous-unconfirmed.json
+```
+
+開発 PC のワーカー数 1・8 の参考計測は `--workers` だけを変え、標準構成の
+5 回計測と同じ出力形式で保存します。
 
 ## 標準構成の試料
 
@@ -89,7 +120,8 @@ CP-SAT はまず目的関数なしで実行可能解を求め、その割当を�
 
 ## GitHub Actions
 
-`.github/workflows/sh-phase0-spike.yml` は `workflow_dispatch` と
+[`.github/workflows/sh-phase0-spike.yml`](../../.github/workflows/sh-phase0-spike.yml)
+は `workflow_dispatch` と
 `feature/sh-phase0-tech-spike` への push でのみ起動し、必須チェックには
 しません。Windows・Ubuntu で依存解決 smoke test と計測を実行します。
 Windows では PyInstaller の onedir 試作をビルドし、Ubuntu では LibreOffice

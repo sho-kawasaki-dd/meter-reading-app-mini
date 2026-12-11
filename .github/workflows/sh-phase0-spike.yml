@@ -65,6 +65,7 @@ jobs:
           uv run --with ortools==9.15.6755
           python -m prototypes.sh_phase0.benchmark
           --scenario standard --workers 4 --trials 5 --time-limit 10
+          --require-g4
           --output prototypes/sh_phase0/out/benchmark-${{ matrix.os }}.json
 
       - name: 5.9 Windows 試作 exe のビルド

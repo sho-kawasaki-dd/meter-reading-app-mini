@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import calendar
 import random
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 
 from .problem import (
+    Assignment,
     FixedAssignment,
     IncomingSupport,
     ShiftKind,
@@ -22,6 +24,7 @@ from .problem import (
 STANDARD_YEAR = 2027
 STANDARD_MONTH = 1
 STANDARD_SEED = 202701
+FIXED_REGENERATION_RATIO = 0.3
 
 
 def build_shift_kinds(minimum_unit_minutes: int = 30) -> tuple[ShiftKind, ...]:
@@ -402,6 +405,76 @@ def build_standard_scenario(seed: int = STANDARD_SEED) -> ShiftProblem:
         incoming_support=build_incoming_support(),
         seed=seed,
     )
+
+
+def build_calendar_split_scenario(seed: int = STANDARD_SEED) -> ShiftProblem:
+    """日付またぎ勤務を暦日按分する標準試料を作る。"""
+    return replace(build_standard_scenario(seed), accounting_mode="calendar_split")
+
+
+def build_overstaffed_scenario(seed: int = STANDARD_SEED) -> ShiftProblem:
+    """供給能力を確実に超える必要人員を一部へ設定する。"""
+    problem = build_standard_scenario(seed)
+    target_date = date(STANDARD_YEAR, STANDARD_MONTH, 15)
+    impossible_minimum = len(problem.staff) + sum(
+        support.count for support in problem.incoming_support
+    )
+    requirements = tuple(
+        replace(
+            requirement,
+            minimum=impossible_minimum,
+            maximum=None,
+        )
+        if requirement.qualification is None
+        and requirement.target_date == target_date
+        and 36 <= requirement.slot < 38
+        else requirement
+        for requirement in problem.requirements
+    )
+    return replace(problem, requirements=requirements)
+
+
+def build_unconfirmed_previous_scenario(seed: int = STANDARD_SEED) -> ShiftProblem:
+    """前月の固定割当が未確定の標準試料を作る。"""
+    return replace(build_standard_scenario(seed), previous_assignments=())
+
+
+def build_fixed_regeneration_scenario(
+    source: ShiftProblem,
+    assignments: Sequence[Assignment],
+    *,
+    ratio: float = FIXED_REGENERATION_RATIO,
+    selection_seed: int | None = None,
+) -> ShiftProblem:
+    """基準割当から指定割合のセルだけを固定した再生成試料を作る。"""
+    if not 0 < ratio < 1:
+        raise ValueError("固定割合は 0 より大きく 1 未満でなければなりません")
+    active_cells = {
+        (staff.id, target_date)
+        for staff in source.staff
+        for target_date in source.business_dates
+        if staff.is_active_on(target_date)
+    }
+    if len(assignments) != len(active_cells):
+        raise ValueError("固定元の割当は試料の在籍セルと完全一致する必要があります")
+    assignment_by_cell = {
+        (assignment.staff_id, assignment.target_date): assignment for assignment in assignments
+    }
+    missing_cells = active_cells - assignment_by_cell.keys()
+    unexpected_cells = assignment_by_cell.keys() - active_cells
+    if missing_cells or unexpected_cells:
+        raise ValueError("固定元の割当は試料の在籍セルと完全一致する必要があります")
+    ordered = [assignment_by_cell[cell] for cell in sorted(active_cells)]
+    count = round(len(ordered) * ratio)
+    rng = random.Random(source.seed if selection_seed is None else selection_seed)
+    selected = rng.sample(ordered, count)
+    fixed_assignments = tuple(
+        sorted(
+            (FixedAssignment(item.staff_id, item.target_date, item.shift_id) for item in selected),
+            key=lambda item: (item.target_date, item.staff_id),
+        )
+    )
+    return replace(source, fixed_assignments=fixed_assignments)
 
 
 def build_small_scenario(seed: int = 0) -> ShiftProblem:
