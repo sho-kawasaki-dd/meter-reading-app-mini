@@ -36,13 +36,20 @@ jobs:
 
       - name: 試作内テスト (Windows)
         if: runner.os == 'Windows'
-        run: uv run pytest -q prototypes/sh_phase0/tests
+        run: >-
+          uv run pytest
+          -c prototypes/sh_phase0/pytest.ini
+          -q prototypes/sh_phase0/tests
 
       - name: 試作内テスト (Linux)
         if: runner.os == 'Linux'
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -q prototypes/sh_phase0/tests
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          uv run pytest
+          -c prototypes/sh_phase0/pytest.ini
+          -q prototypes/sh_phase0/tests
 
       - name: 5.3 依存解決と最小求解
         run: >-

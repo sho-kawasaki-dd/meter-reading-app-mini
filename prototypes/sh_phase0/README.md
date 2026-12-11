@@ -39,7 +39,8 @@
 試作内の境界・契約・架空データの検査:
 
 ```powershell
-uv run pytest -q prototypes\sh_phase0\tests
+uv run pytest -c prototypes\sh_phase0\pytest.ini `
+  -q prototypes\sh_phase0\tests
 ```
 
 依存の import、モデル構築、最小問題の求解:
