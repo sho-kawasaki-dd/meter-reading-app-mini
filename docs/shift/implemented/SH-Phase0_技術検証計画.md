@@ -1,10 +1,10 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1〜5.13 完了、5.14 進行待ち)
+- ステータス: 完了記録作成中 (5.1〜5.13 完了、5.14 は PR・CI 待ち)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
-- 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
-- 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
+- 要件: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
+- 関連: [第三者ソフトウェア・対応ソース監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../../building_manager/BM-Phase7_配布作業計画.md) (実施中)
 - ブランチ: `feature/sh-phase0-tech-spike` (1 PR)
 
 ## 1. 目的
@@ -33,8 +33,8 @@ SH-Phase 1 以降でシフト DB・マスタ・自動生成を実装する前に
 - ortools の Windows 用 wheel (`ortools-9.15.6755-cp313-cp313-win_amd64.whl`。22.8MB、展開後約 80MB) を事前に確認した結果 (2026-12-11):
   - `ortools/.libs/` には `ortools.dll` (32.9MB)・`libprotobuf.dll` (12.9MB)・`libscip.dll` (12.2MB)・`highs.dll` (8.1MB)・`abseil_dll.dll`・`re2.dll`・`zlib1.dll`・`bz2.dll`・`libutf8_validity.dll` が入っている。wheel に含まれるライセンスファイルは ortools 本体の `LICENSE` だけで、同梱 DLL の第三者通知は含まれていない。
   - `ortools/sat/py.typed`・`ortools/sat/python/py.typed`・`cp_model_helper.pyi` がある。
-  - 製品の配布物は MSYS2 由来の `_internal/zlib1.dll` を同梱している ([bundle-files.txt](../../packaging/bundle-files.txt) 260 行目)。ortools の `zlib1.dll` と同じ名前である。
-- 試作コードは `prototypes/sh_phase0/` に置いてコミットする。配布物 (wheel・[source-files.txt](../../packaging/source-files.txt))、リポジトリの Pyright・pytest・coverage の対象外とする。Ruff はリポジトリ全体を対象とするため、`ruff check`・`ruff format --check` は試作も通す。
+  - 製品の配布物は MSYS2 由来の `_internal/zlib1.dll` を同梱している ([bundle-files.txt](../../../packaging/bundle-files.txt) 260 行目)。ortools の `zlib1.dll` と同じ名前である。
+- 試作コードは `prototypes/sh_phase0/` に置いてコミットする。配布物 (wheel・[source-files.txt](../../../packaging/source-files.txt))、リポジトリの Pyright・pytest・coverage の対象外とする。Ruff はリポジトリ全体を対象とするため、`ruff check`・`ruff format --check` は試作も通す。
 - 試料には架空のデータだけを使う。担当者名は「職員01」等の架空名とし、業務情報や実在の人名を使わない。生成物 (exe・インストーラー・xlsx・計測ログ) は `prototypes/sh_phase0/out/` に出力し、`.gitignore` で除外する。
 - 試作用の GitHub Actions workflow は、BM-Phase 0 の前例 (`bm-phase0-pdf-spike.yml`) と同じく `workflow_dispatch` と本ブランチへの push だけで起動し、必須チェックにしない。成果物の保存期間は 7 日とする。
 - Windows で Qt の画面を伴う確認をするときは `QT_QPA_PLATFORM=offscreen` を指定しない (Windows では異常終了する既知の問題がある)。offscreen は Ubuntu でだけ使う。
@@ -181,9 +181,9 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.10 ライセンス・対応ソースの監査適合性 (G3)
 
-- [x] 試作 exe C と A の差分にあたるネイティブバイナリ (`.dll`・`.pyd`) を、[監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) 1.3 の方法で一覧にする。パス・SHA256・バージョン情報・署名の状態・由来のパッケージ (ortools・numpy・pandas・protobuf 等) を記録する。
+- [x] 試作 exe C と A の差分にあたるネイティブバイナリ (`.dll`・`.pyd`) を、[監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md) 1.3 の方法で一覧にする。パス・SHA256・バージョン情報・署名の状態・由来のパッケージ (ortools・numpy・pandas・protobuf 等) を記録する。
 - [x] 各バイナリの構成部品とライセンスを特定する。`ortools.dll` 等に静的リンクされた部品は、ortools v9.15 のタグのソース (CMake の依存定義と wheel のビルド手順) から、wheel のビルドで有効になる部品 (abseil・protobuf・re2・SCIP・HiGHS・COIN-OR・GLPK 等) を確認する。版数が同じことだけでバイナリとソースの対応を確認済みとしない。
-- [x] GPLv3 での配布方針 ([DISTRIBUTION_LICENSE.txt](../../packaging/DISTRIBUTION_LICENSE.txt)) と両立しないおそれのある部品 (例: 第二ライセンスを指定しない EPL-2.0、GPL のみの部品) とライセンス不明の部品を洗い出す。該当があれば、除外・ソースからのビルド等の回避の手段を記録する。
+- [x] GPLv3 での配布方針 ([DISTRIBUTION_LICENSE.txt](../../../packaging/DISTRIBUTION_LICENSE.txt)) と両立しないおそれのある部品 (例: 第二ライセンスを指定しない EPL-2.0、GPL のみの部品) とライセンス不明の部品を洗い出す。該当があれば、除外・ソースからのビルド等の回避の手段を記録する。
 - [x] 各部品の対応ソース (タグ・コミット・アーカイブ) と wheel のビルド条件 (CI の定義・ビルドオプション) を追跡できるかを記録する。追跡できない部品は未解決として残す。
 - [x] 新しい依存が同梱する Microsoft 製のランタイム DLL (`msvcp140` 等) を一覧にする。
 - [x] 第三者通知に加える項目の下書きを 6.7 に記録する。`packaging/THIRD_PARTY_NOTICES.txt` 等の配布資料は変更しない (SH-Phase 6 で行う)。
@@ -220,9 +220,9 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.14 完了処理
 
-- [ ] 試作コードが `ruff check`・`ruff format --check` を通り、全品質ゲートが成功し、件数・coverage が 6.0 の基準値から変わらないことを確認する。
-- [ ] 検証済みの項目だけを完了にし、未確認・不合格の理由を記録する。
-- [ ] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の本書と要件定義の相対リンクを修正・確認する。
+- [x] 試作コードが `ruff check`・`ruff format --check` を通り、全品質ゲートが成功し、件数・coverage が 6.0 の基準値から変わらないことを確認する。
+- [x] 検証済みの項目だけを完了にし、未確認・不合格の理由を記録する。
+- [x] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の本書と要件定義の相対リンクを修正・確認する。
 - [ ] 日本語の Conventional Commits でコミットし、PR を作成する。PR の最終コミットで必須 CI が成功し、`main` にマージされた時点を SH-Phase 0 の完了とする。マージ後に凍結した本書を更新しない。
 
 ## 6. 検証結果
@@ -570,8 +570,8 @@ PySide6 / WeasyPrint との共存を確認した。DLL は読込順で再利用�
   `833dec49d679c9726fca70bc5eab29ac7ef76a89` とした。A と C を比較した
   ネイティブ差分は 95 件追加・0 件変更だった。パス、SHA256、ファイル版、
   署名状態・署名者、パッケージ帰属の全件は
-  [licensing_audit_report.json](../../prototypes/sh_phase0/licensing_audit_report.json)
-  に残した。[licensing_audit_spike.py](../../prototypes/sh_phase0/licensing_audit_spike.py)
+  [licensing_audit_report.json](../../../prototypes/sh_phase0/licensing_audit_report.json)
+  に残した。[licensing_audit_spike.py](../../../prototypes/sh_phase0/licensing_audit_spike.py)
   が再採取し、5.9 の workflow でも自動生成する。
 - 95 件の内訳は OR-Tools とその DLL・拡張 28 件、NumPy と OpenBLAS 15 件、
   pandas 45 件、protobuf 1 件、Pillow 1 件、Python / SQLite 3 件、
@@ -661,7 +661,7 @@ PySide6 / WeasyPrint との共存を確認した。DLL は読込順で再利用�
 
 - 判定: **合格**。
 - `jpholiday==1.0.3` の純 Python 実装を
-  [holiday_spike.py](../../prototypes/sh_phase0/holiday_spike.py)
+  [holiday_spike.py](../../../prototypes/sh_phase0/holiday_spike.py)
   で検証した。対象は 2026-04-01〜2029-03-31 の 3 年度分で、対象期間
   52 件 (2026 年 13 件、2027 年 17 件、2028 年 16 件、2029 年 6 件) を
   生成した。各年の件数は同じ対象期間内の件数であり、2026・2027 年の公表値
@@ -701,8 +701,8 @@ PySide6 / WeasyPrint との共存を確認した。DLL は読込順で再利用�
   S7) により追加・削除・日付変更できる前提を維持し、未公表年を確定値として
   自動ロックしない。
 - 再実行コマンドと出力契約は
-  [README.md](../../prototypes/sh_phase0/README.md) に記載した。
-  [試作 workflow](../../.github/workflows/sh-phase0-spike.yml) の
+  [README.md](../../../prototypes/sh_phase0/README.md) に記載した。
+  [試作 workflow](../../../.github/workflows/sh-phase0-spike.yml) の
   Windows / Ubuntu matrix で同じ照合を自動実行し、exe C の結果へも同じ
   レポートを含める。
 
@@ -766,6 +766,31 @@ PySide6 / WeasyPrint との共存を確認した。DLL は読込順で再利用�
   2〜5 回目平均 13.634 秒だった。
 - 求解時間の 10 秒は 2 段階の合計であり、モデル構築とスキャナー・OS
   キャッシュの影響を含む読込時間とは分けて評価する。
+
+### 6.11 完了処理 (5.14)
+
+判定: **合格**。技術検証に必要な品質ゲートを再実行し、製品テストの件数・skip
+と coverage の各基準値は 6.0 から変化しなかった。
+
+| 項目 | 5.14 の結果 | 6.0 との差 |
+| --- | --- | --- |
+| 対象コミット | `481765c` (Windows、Python 3.13.13、2026-12-12) | 製品コード・依存ロック変更なし |
+| `uv sync --locked` | 成功 (53 packages を解決、51 packages を確認) | 変化なし |
+| `ruff check` | 成功 (`All checks passed!`) | 変化なし |
+| `ruff format --check` | 成功 (`427 files already formatted`) | 6.0 の 401 件から 26 件増加。試作の Python ファイルと spec をリポジトリ全体の Ruff 対象へ追加した分で、失敗・整形差分なし |
+| `pyright` | 成功 (`0 errors, 0 warnings, 0 informations`) | 変化なし |
+| `pytest --cov` | 3486 成功 / 1 skip、13 分 59 秒、全体 91% | 成功・skip 件数と coverage は変化なし。時間は計測環境の負荷を含むため基準値の同一性の対象外 |
+| coverage の各ゲート | 全体 91%、検針 `core/` 96%・`db/` 91%・`public_api/` 93%、業務日誌 `core/` 91%・`db/` 91%・`weather_fetch/` 95%・`pdf_render/` 96%・`mail_compose/` 96%、共通 `paths.py` 95%・`entrypoint.py` 96%・`launcher.py` 100%・`settings.py` 95%・`core/` 94%・`db/` 90%。15/15 成功 | 変化なし |
+
+- 未確認・不合格として新たに完了扱いへ含める項目はない。6.7 の公開 wheel は
+  GPLv3 方針との組合せでは不合格と判定し、`USE_COINOR=OFF` の自前ビルドと
+  実バイナリ監査を SH-Phase 6 へ明示的に引き継いだうえで、G3 を条件付き合格、
+  全体を条件付き Go とした。
+- 本書を `docs/shift/implemented/` へ移動した。移動後の参照先を修正し、
+  要件定義 11 章も `implemented/` 配下を参照するように更新した。
+- 日本語の Conventional Commits と PR 作成、PR の最終コミットでの必須 CI、
+  `main` へのマージは 5.14 の最後の運用確認として扱う。マージ完了後は、
+  凍結した本書を更新しない。
 
 ## 7. リスク・留意点
 
