@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1 完了)
+- ステータス: 技術検証中 (5.1・5.2 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -92,17 +92,17 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.2 試作の準備
 
-- [ ] `prototypes/sh_phase0/` を作り、目的・実行方法・固定した版・対象外の扱い・架空データだけを使うことを記した `README.md` を置く。
-- [ ] `.gitignore` に `/prototypes/sh_phase0/out/` を追加する。
-- [ ] 試作のモジュールを製品の依存境界 (要件定義 3.1) にそろえて分ける。
+- [x] `prototypes/sh_phase0/` を作り、目的・実行方法・固定した版・対象外の扱い・架空データだけを使うことを記した `README.md` を置く。
+- [x] `.gitignore` に `/prototypes/sh_phase0/out/` を追加する。
+- [x] 試作のモジュールを製品の依存境界 (要件定義 3.1) にそろえて分ける。
   - `problem.py`: 不変の問題データ (frozen dataclass)。標準ライブラリだけを使う。Decimal の時間・換算値を、分・設定した最小単位の整数へ厳密に変換し、割り切れない値を拒否する。
   - `scenario.py`: 標準構成の試料を乱数シードを固定して生成する。
   - `checker.py`: ソルバーから独立した制約評価器 (純 Python)。ortools を import しない。
   - `solver_spike.py`: CP-SAT のモデル構築・求解。ortools を import するのはこのモジュールだけとする。
   - 計測・exe の入口・共存確認のスクリプト。
-- [ ] ortools を import するのが `solver_spike.py` だけであることを、AST を走査する試作内のテストで確認する。
-- [ ] `packaging/source-files.txt` に `prototypes/` が含まれないこと、wheel の対象パッケージが変わらないことを確認する。
-- [ ] 試作用の workflow `.github/workflows/sh-phase0-spike.yml` を追加する。Windows / Ubuntu の matrix で 5.3・5.5 を実行し、Windows では 5.9 の exe をビルドし、Ubuntu では 5.12 の LibreOffice の変換を行う。
+- [x] ortools を import するのが `solver_spike.py` だけであることを、AST を走査する試作内のテストで確認する。
+- [x] `packaging/source-files.txt` に `prototypes/` が含まれないこと、wheel の対象パッケージが変わらないことを確認する。
+- [x] 試作用の workflow `.github/workflows/sh-phase0-spike.yml` を追加する。Windows / Ubuntu の matrix で 5.3・5.5 を実行し、Windows では 5.9 の exe をビルドし、Ubuntu では 5.12 の LibreOffice の変換を行う。
 
 ### 5.3 依存の解決と CI (G1)
 
@@ -239,6 +239,18 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 | pyright | 成功 (`0 errors, 0 warnings, 0 informations`) |
 | pytest (成功 / skip) | 3486 成功 / 1 skip (Windows で利用できない `time.tzset()`、13 分 49 秒) |
 | coverage (全体・各ゲート) | 全体 91%、検針 `core/` 96%・`db/` 91%・`public_api/` 93%、業務日誌 `core/` 91%・`db/` 91%・`weather_fetch/` 95%・`pdf_render/` 96%・`mail_compose/` 96%、共通 `paths.py` 95%・`entrypoint.py` 96%・`launcher.py` 100%・`settings.py` 95%・`core/` 94%・`db/` 90%。15/15 ゲート成功 |
+
+### 6.0.1 試作準備 (5.2)
+
+| 項目 | 結果 |
+| --- | --- |
+| 配置・依存境界 | `problem.py`・`scenario.py`・`checker.py` を標準ライブラリ境界に分け、`ortools` の import を `solver_spike.py` だけにした。計測・exe・共存・xlsx の入口も追加した |
+| 試料 | 30 人・2027 年 1 月・勤務種類 13 種類の架空標準構成を、固定シード `202701` で生成する |
+| 境界試験 | AST の試作内テスト 4 件が成功し、wheel の対象パッケージと `packaging/source-files.txt` に `prototypes/` が含まれないことを確認した |
+| 品質 | `ruff check` と `ruff format --check` が成功し、Pylance の構文検査で `problem.py`・`solver_spike.py` にエラーがなかった |
+| 実行 smoke | 固定版の依存を `--with` で加え、小規模問題が `OPTIMAL` になり、独立評価器の必須条件検査が通過した。標準構成もローカルの 1 試行で `OPTIMAL`・必須条件検査通過となった |
+| xlsx | `baseline` は `<f>` を含み、`prefixed`・`string`・`quote-prefix` は `<f>` を含まず文字列として保存された |
+| CI | 非必須の Windows / Ubuntu workflow を追加した。依存解決、5 回計測、Windows の onedir exe、Ubuntu の LibreOffice 変換を起動対象にした |
 
 ### 6.1 依存の解決と CI (5.3・G1)
 
