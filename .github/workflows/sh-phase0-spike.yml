@@ -34,6 +34,12 @@ jobs:
         with:
           version: "0.11.32"
 
+      - name: Qt の実行時ライブラリを準備
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libegl1 libopengl0
+
       - name: Pango を準備
         id: msys
         if: runner.os == 'Windows'
