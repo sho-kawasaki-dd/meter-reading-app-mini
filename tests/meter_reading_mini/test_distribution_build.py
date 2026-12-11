@@ -199,7 +199,7 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/meter_reading_mini/db/schema_v8.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
-    assert "_internal/building_manager_mini-0.3.0.dist-info/entry_points.txt" in bundle_files
+    assert "_internal/building_manager_mini-0.4.0.dist-info/entry_points.txt" in bundle_files
     assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
     assert {
         "packaging/licenses/beautifulsoup4-LICENSE.txt",
@@ -293,10 +293,10 @@ def _fake_bundle(
 ) -> tuple[Path, dict[str, str], Path]:
     stage = tmp_path / "stage"
     allowlist = tmp_path / "bundle-files.txt"
-    allowlist.write_text("meter-reading-mini.exe\n_internal/python313.dll\n", encoding="utf-8")
-    _file(stage / "app" / "meter-reading-mini.exe")
+    allowlist.write_text("building-manager-mini.exe\n_internal/python313.dll\n", encoding="utf-8")
+    _file(stage / "app" / "building-manager-mini.exe")
     _file(stage / "app" / "_internal" / "python313.dll")
-    _file(stage / "meter-reading-mini.exe")
+    _file(stage / "building-manager-mini.exe")
     _file(stage / "licenses" / "Qt-third-party-notices.txt")
     _file(stage / "licenses" / "Rust-third-party-notices.txt")
     _file(stage / "app" / "_internal" / "tzdata" / "zoneinfo" / "Asia" / "Tokyo", b"zone")
@@ -613,7 +613,7 @@ def test_successful_verification_output_has_exact_artifacts_and_hashes(
     monkeypatch.setattr(builder.subprocess, "run", compile_installer)
     result = builder.build(output, tmp_path, verification_only=True, inno_compiler=inno)
     names = sorted(path.name for path in result.iterdir())
-    prefix = "meter-reading-mini-0.1.0-verification"
+    prefix = "building-manager-mini-0.1.0-verification"
     assert names == sorted(
         [
             "SHA256SUMS.txt",

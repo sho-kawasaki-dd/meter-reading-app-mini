@@ -40,9 +40,9 @@ from PySide6.QtCore import qVersion
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ALLOWLIST = ROOT / "packaging" / "source-files.txt"
 BUNDLE_ALLOWLIST = ROOT / "packaging" / "bundle-files.txt"
-INSTALLER = ROOT / "packaging" / "meter_reading_mini.iss"
+INSTALLER = ROOT / "packaging" / "building_manager_mini.iss"
 LAUNCHER = ROOT / "packaging" / "windows_launcher.cs"
-APP_NAME = "meter-reading-mini"
+APP_NAME = "building-manager-mini"
 REQUIRED_ROOT_FILES = (
     "LICENSE",
     "DISTRIBUTION_LICENSE.txt",
@@ -575,6 +575,7 @@ def _assemble_bundle(
             shutil.copyfile(ROOT / name, destination)
     write_qt_notices(sources, source_dir, stage / "licenses" / "Qt-third-party-notices.txt")
     write_cargo_notices(sources, source_dir, stage / "licenses" / "Rust-third-party-notices.txt")
+    icon = ROOT / "src" / "building_manager_mini" / "assets" / "building-manager-mini.ico"
     subprocess.run(
         [
             str(_compiler_path()),
@@ -583,6 +584,7 @@ def _assemble_bundle(
             "/target:winexe",
             "/platform:x64",
             "/optimize+",
+            f"/win32icon:{icon}",
             f"/out:{stage / f'{APP_NAME}.exe'}",
             str(LAUNCHER),
         ],

@@ -112,6 +112,11 @@ def test_common_base_does_not_import_work_log() -> None:
         )
 
 
+def test_common_base_does_not_import_meter_reading_implementation() -> None:
+    for path in _python_files(COMMON):
+        assert not _meter_reading_imports(path), path
+
+
 def test_meter_public_api_contract_uses_only_standard_library_imports() -> None:
     path = METER_PUBLIC_API / "contracts.py"
     for module in _imports(path):

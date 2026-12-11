@@ -81,8 +81,9 @@ _internal/api-ms-win-crt-string-l1-1-0.dll
 _internal/api-ms-win-crt-time-l1-1-0.dll
 _internal/api-ms-win-crt-utility-l1-1-0.dll
 _internal/base_library.zip
-_internal/building_manager_mini-0.3.0.dist-info/METADATA
-_internal/building_manager_mini-0.3.0.dist-info/entry_points.txt
+_internal/building_manager_mini-0.4.0.dist-info/METADATA
+_internal/building_manager_mini-0.4.0.dist-info/entry_points.txt
+_internal/building_manager_mini/assets/building-manager-mini.ico
 _internal/building_manager_mini/assets/meter-reading.png
 _internal/building_manager_mini/assets/work-log.png
 _internal/building_manager_mini/db/schema.sql
@@ -97,7 +98,6 @@ _internal/work_log_mini/db/schema_v6.sql
 _internal/libcrypto-3-x64.dll
 _internal/libffi-8.dll
 _internal/libssl-3-x64.dll
-_internal/meter_reading_mini/assets/meter-reading-mini.ico
 _internal/meter_reading_mini/core/mobile_reading_assets/sheet.css
 _internal/meter_reading_mini/core/mobile_reading_assets/sheet.html
 _internal/meter_reading_mini/core/mobile_reading_assets/sheet.js
@@ -134,7 +134,7 @@ _internal/shiboken6/shiboken6.abi3.dll
 _internal/sqlite3.dll
 _internal/ucrtbase.dll
 _internal/unicodedata.pyd
-meter-reading-mini.exe
+building-manager-mini.exe
 _internal/_brotli.cp313-win_amd64.pyd
 _internal/_cffi_backend.cp313-win_amd64.pyd
 _internal/_elementtree.pyd

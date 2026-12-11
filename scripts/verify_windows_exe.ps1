@@ -230,6 +230,14 @@ function Send-Click(
     }
 }
 
+function Select-ApplicationTile(
+    [System.Windows.Automation.AutomationElement]$Selection,
+    [string]$ApplicationName
+) {
+    $tile = Find-Name $Selection $ApplicationName ([System.Windows.Automation.ControlType]::CheckBox)
+    Send-Click ([IntPtr]$Selection.Current.NativeWindowHandle) $tile
+}
+
 function Send-PopupClick([System.Windows.Automation.AutomationElement]$Element) {
     $rectangle = $Element.Current.BoundingRectangle
     $point = [MeterSmokeNative+Point]::new()
@@ -342,8 +350,7 @@ function Open-MeterReading([int]$ProcessId) {
     if (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
         return
     }
-    $button = Find-Name $hostWindow '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$hostWindow.Current.NativeWindowHandle) $button
+    Select-ApplicationTile $hostWindow '検針'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while (
         -not (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) -and
@@ -483,7 +490,9 @@ function Confirm-Restore(
     }
     Close-Notice $notice
     $selection = Wait-Window $restartedId '建物管理 mini'
-    $null = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
+    $null = Find-Name $selection '検針' ([System.Windows.Automation.ControlType]::CheckBox)
+    $null = Find-Name $selection '業務日誌' ([System.Windows.Automation.ControlType]::CheckBox)
+    $null = Find-Name $selection '共通設定' ([System.Windows.Automation.ControlType]::Button)
     $null = Find-Name $selection 'バックアップ・復元' ([System.Windows.Automation.ControlType]::Button)
     if (Has-Name $selection 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
         throw 'アプリ選択画面ではなく検針画面が開きました。'
@@ -529,7 +538,13 @@ function Restore-Bundle(
             }
         }
         if ([DateTime]::UtcNow -ge $deadline) {
-            throw "復元候補の検査が完了しませんでした: $Path"
+            $logPath = Join-Path $DataDirectory 'logs\app.log'
+            $logDetails = if (Test-Path -LiteralPath $logPath) {
+                (Get-Content -LiteralPath $logPath -Tail 60) -join [Environment]::NewLine
+            } else {
+                'アプリログがありません。'
+            }
+            throw "復元候補の検査が完了しませんでした: $Path`n$logDetails"
         }
         if ($null -eq $button -or -not $button.Current.IsEnabled) {
             Start-Sleep -Milliseconds 200
@@ -676,9 +691,12 @@ function Invoke-InitialMigration(
     [switch]$ThroughCommonSettings
 ) {
     $selection = Wait-Window $ProcessId '建物管理 mini'
-    $buttonName = if ($ThroughCommonSettings) { '共通設定' } else { '開く' }
-    $button = Find-Name $selection $buttonName ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
+    if ($ThroughCommonSettings) {
+        $button = Find-Name $selection '共通設定' ([System.Windows.Automation.ControlType]::Button)
+        Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $button
+    } else {
+        Select-ApplicationTile $selection '検針'
+    }
     if ($ExpectConfirmation) {
         $confirmation = Wait-Window $ProcessId '旧データの移行'
         $yes = Find-Name $confirmation 'Yes' ([System.Windows.Automation.ControlType]::Button)
@@ -1094,19 +1112,7 @@ with sqlite3.connect(database, autocommit=True) as connection:
     $weatherAppId = Wait-LockProcess $commonV1Directory
     Register-Process $weatherAppId
     $selection = Wait-Window $weatherAppId '建物管理 mini'
-    $appCombo = $selection.FindFirst(
-        [System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [System.Windows.Automation.ControlType]::ComboBox
-        )
-    )
-    if ($null -eq $appCombo) {
-        throw 'アプリ選択欄が見つかりません。'
-    }
-    Select-LastComboItem $selection $appCombo '業務日誌'
-    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    Select-ApplicationTile $selection '業務日誌'
     $workLogPage = Wait-Window $weatherAppId '建物管理 mini'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while (
@@ -1305,8 +1311,7 @@ open_database(path, path.parent, backup_timestamp=local_timestamp_for_filename).
     $abnormalId = Wait-LockProcess $abnormalDirectory
     Register-Process $abnormalId
     $selection = Wait-Window $abnormalId '建物管理 mini'
-    $openButton = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $openButton
+    Select-ApplicationTile $selection '検針'
     $notice = Wait-Window $abnormalId '入力内容を確認してください'
     Close-Notice $notice
     $selection.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
@@ -1779,17 +1784,7 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
     $workLogV1Id = Wait-LockProcess $workLogV1Directory
     Register-Process $workLogV1Id
     $selection = Wait-Window $workLogV1Id '建物管理 mini'
-    $comboCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::ComboBox
-    )
-    $appCombo = $selection.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $comboCondition)
-    if ($null -eq $appCombo) {
-        throw 'アプリ選択欄が見つかりません。'
-    }
-    Select-LastComboItem $selection $appCombo '業務日誌'
-    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    Select-ApplicationTile $selection '業務日誌'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $workLogV1Database = Join-Path $workLogV1Directory 'work_log\work_log.db'
     $workLogReadyMessage = 'クライアントが登録されていません。共通設定から登録してください。'
@@ -2029,19 +2024,7 @@ with sqlite3.connect(database, autocommit=True) as connection:
     $workLogV4Id = Wait-LockProcess $workLogV1Directory
     Register-Process $workLogV4Id
     $selection = Wait-Window $workLogV4Id '建物管理 mini'
-    $appCombo = $selection.FindFirst(
-        [System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [System.Windows.Automation.ControlType]::ComboBox
-        )
-    )
-    if ($null -eq $appCombo) {
-        throw 'アプリ選択欄が見つかりません。'
-    }
-    Select-LastComboItem $selection $appCombo '業務日誌'
-    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    Select-ApplicationTile $selection '業務日誌'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $workLogV4Database = Join-Path $workLogV1Directory 'work_log\work_log.db'
     while (
@@ -2116,17 +2099,7 @@ with ZipFile(matching[0]) as archive, TemporaryDirectory(dir=root) as directory:
     $threeDbId = Wait-LockProcess $threeDbDirectory
     Register-Process $threeDbId
     $selection = Wait-Window $threeDbId '建物管理 mini'
-    $comboCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::ComboBox
-    )
-    $appCombo = $selection.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $comboCondition)
-    if ($null -eq $appCombo) {
-        throw 'アプリ選択欄が見つかりません。'
-    }
-    Select-LastComboItem $selection $appCombo '業務日誌'
-    $open = Find-Name $selection '開く' ([System.Windows.Automation.ControlType]::Button)
-    Send-Click ([IntPtr]$selection.Current.NativeWindowHandle) $open
+    Select-ApplicationTile $selection '業務日誌'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $workLogDatabase = Join-Path $threeDbDirectory 'work_log\work_log.db'
     while (

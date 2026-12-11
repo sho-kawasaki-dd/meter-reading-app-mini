@@ -10,8 +10,8 @@
   #error "BundleDir を指定してください。"
 #endif
 
-#define AppName "検針管理 mini"
-#define AppExeName "meter-reading-mini.exe"
+#define AppName "建物管理 mini"
+#define AppExeName "building-manager-mini.exe"
 
 [Setup]
 AppId={{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}
@@ -21,6 +21,7 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}（検証用）
 #endif
 VersionInfoVersion={#AppVersion}
+SetupIconFile=..\src\building_manager_mini\assets\building-manager-mini.ico
 DefaultDirName={localappdata}\Programs\meter-reading-mini
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -44,7 +45,7 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
 Name: "{userprograms}\{#AppName} のライセンス"; Filename: "{app}\licenses\GPL-3.0.txt"
 Name: "{userprograms}\{#AppName} の第三者通知"; Filename: "{app}\THIRD_PARTY_NOTICES.txt"
 Name: "{userprograms}\{#AppName} の対応ソース"; Filename: "{app}\SOURCE_CODE.txt"
@@ -74,7 +75,7 @@ var
 begin
   Result := False;
   GuardHandle := -1;
-  DirectoryName := ExpandConstant('{localappdata}\meter-reading-mini');
+  DirectoryName := ExpandConstant('{localappdata}\building-manager-mini');
   if not ForceDirectories(DirectoryName) then begin
     MsgBox('更新・削除ガードの保存先を作成できません。アクセス権を確認してください。', mbError, MB_OK);
     exit;

@@ -71,11 +71,15 @@ def test_selection_exposes_common_backup_restore_entry(qapp) -> None:
         on_error=lambda error: pytest.fail(str(error)),
     )
     requested: list[bool] = []
+    common_settings_requested: list[bool] = []
     host.selection.backup_restore_requested.connect(lambda: requested.append(True))
+    host.selection.common_settings_requested.connect(lambda: common_settings_requested.append(True))
 
     host.selection.backup_restore_button.click()
+    host.selection.common_settings_button.click()
 
     assert requested == [True]
+    assert common_settings_requested == [True]
     host.close()
 
 
@@ -133,7 +137,16 @@ def test_selection_opens_application_from_icon_tile(qapp, tmp_path: Path) -> Non
         selection.set_selected_application("unknown")
 
 
-def test_selection_window_is_fixed_size_and_application_window_state_is_restored(qapp) -> None:
+@pytest.mark.parametrize(
+    ("show_state", "is_state"),
+    [
+        (QWidget.showMaximized, QWidget.isMaximized),
+        (QWidget.showFullScreen, QWidget.isFullScreen),
+    ],
+)
+def test_selection_window_is_fixed_size_and_application_window_state_is_restored(
+    qapp, show_state, is_state
+) -> None:
     page = QWidget()
     host = ApplicationHostWindow(
         (("meter-reading", "検針"),),
@@ -147,20 +160,43 @@ def test_selection_window_is_fixed_size_and_application_window_state_is_restored
     host.show()
     assert host.open_application("meter-reading")
     assert host.minimumSize() != host.maximumSize()
-    host.showMaximized()
+    show_state(host)
     qapp.processEvents()
-    assert host.isMaximized()
+    assert is_state(host)
 
     assert host.return_to_selection()
     qapp.processEvents()
-    assert not host.isMaximized()
+    assert not is_state(host)
     assert host.minimumSize() == host.maximumSize() == selection_size
     assert host.size() == selection_size
 
     assert host.open_application("meter-reading")
     qapp.processEvents()
-    assert host.isMaximized()
+    assert is_state(host)
     host.close()
+
+
+def test_host_and_taskbar_use_integrated_application_icon(qapp) -> None:
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: QWidget(),
+        on_selected=lambda _application_id: None,
+        on_error=lambda error: pytest.fail(str(error)),
+    )
+
+    assert not host.windowIcon().isNull()
+    assert not qapp.windowIcon().isNull()
+    host.close()
+
+
+def test_selection_tile_opens_with_enter_key(qapp, qtbot) -> None:
+    selection = ApplicationSelectionWidget((("meter-reading", "検針"),))
+    requested: list[str] = []
+    selection.open_requested.connect(requested.append)
+
+    qtbot.keyClick(selection.application_buttons["meter-reading"], Qt.Key.Key_Return)
+
+    assert requested == ["meter-reading"]
 
 
 def test_host_reports_prepare_failure_and_keeps_selection_available(qapp) -> None:

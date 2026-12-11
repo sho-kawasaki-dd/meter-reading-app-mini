@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from PIL import Image
 
 spec = importlib.util.spec_from_file_location(
     "build_windows", Path(__file__).resolve().parents[2] / "scripts" / "build_windows.py"
@@ -53,6 +54,10 @@ def _populate_distribution(directory: Path) -> None:
     for relative in build_windows.APP_RESOURCES:
         target = directory / build_windows.INTERNAL / "meter_reading_mini" / relative
         target.write_bytes((build_windows.PACKAGE / relative).read_bytes())
+    for relative in build_windows.COMMON_RESOURCES:
+        target = directory / build_windows.INTERNAL / "building_manager_mini" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((build_windows.COMMON_PACKAGE / relative).read_bytes())
     common_schema = build_windows.INTERNAL / "building_manager_mini" / "db" / "schema.sql"
     (directory / common_schema).write_bytes(
         (build_windows.COMMON_PACKAGE / "db" / "schema.sql").read_bytes()
@@ -374,19 +379,44 @@ def test_pango_directory_requires_the_complete_bundled_dll_set(
         build_windows._find_pango_dll_directory()
 
 
-def test_installation_guard_keeps_the_legacy_path_across_exe_and_installer() -> None:
+def test_installation_guard_path_matches_the_integrated_application() -> None:
     root = build_windows.ROOT
-    guard_source = (root / "src" / "meter_reading_mini" / "installation_guard.py").read_text(
+    guard_source = (root / "src" / "building_manager_mini" / "installation_guard.py").read_text(
         encoding="utf-8"
     )
     launcher_source = (root / "packaging" / "windows_launcher.cs").read_text(encoding="utf-8")
-    installer_source = (root / "packaging" / "meter_reading_mini.iss").read_text(encoding="utf-8")
+    installer_source = (root / "packaging" / "building_manager_mini.iss").read_text(
+        encoding="utf-8"
+    )
 
-    assert build_windows.APP_NAME == "meter-reading-mini"
-    assert '_INSTALLATION_GUARD_APP_NAME = "meter-reading-mini"' in guard_source
-    assert 'Path.Combine(local, "meter-reading-mini", "installation.guard")' in launcher_source
-    assert "ExpandConstant('{localappdata}\\meter-reading-mini')" in installer_source
+    assert build_windows.APP_NAME == "building-manager-mini"
+    assert '_INSTALLATION_GUARD_APP_NAME = "building-manager-mini"' in guard_source
+    assert 'Path.Combine(local, "building-manager-mini", "installation.guard")' in launcher_source
+    assert "ExpandConstant('{localappdata}\\building-manager-mini')" in installer_source
     assert "AddBackslash(DirectoryName) + 'installation.guard'" in installer_source
+
+
+def test_integrated_assets_are_bundled_and_product_icon_has_all_required_sizes(
+    tmp_path: Path,
+) -> None:
+    _populate_distribution(tmp_path)
+    build_windows._validate_distribution(tmp_path)
+
+    icon_path = build_windows.COMMON_PACKAGE / "assets" / "building-manager-mini.ico"
+    with Image.open(icon_path) as icon:
+        assert icon.format == "ICO"
+        assert sorted(icon.info["sizes"]) == [
+            (16, 16),
+            (20, 20),
+            (24, 24),
+            (32, 32),
+            (40, 40),
+            (48, 48),
+            (64, 64),
+            (96, 96),
+            (128, 128),
+            (256, 256),
+        ]
 
 
 def test_distribution_requires_the_meter_reading_entry_point_metadata(tmp_path: Path) -> None:

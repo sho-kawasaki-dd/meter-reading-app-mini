@@ -1,6 +1,6 @@
 # BM-Phase 7 配布 作業計画
 
-- 作成日: 2026-12-10 ／ 順序変更: 2026-12-11 ／ 状態: 計画 (着手可。着手条件は下記)
+- 作成日: 2026-12-10 ／ 順序変更: 2026-12-11 ／ 状態: 実施中
 - 正本: [共通基盤・業務日誌アプリ要件定義](業務日誌アプリ要件定義.md) 3.1 (実行ファイル名・インストーラーの AppId)・3.2 (保存先)・8 章 (BM-Phase 7 への引継ぎ)。PDF の要件は [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) 6 章・7.1 (Q13)。
 - 着手条件: [BM-Phase 6](implemented/BM-Phase6_出力作業計画.md) の完了 (済)。[BM-Phase 8](BM-Phase8_メール送付作業計画.md) の完了は条件としない。
 - 実施順: 2026-12-11 の利用者の判断により、本フェーズを BM-Phase 8 (メール送付) より先に実施する。メール送付は実装・自動検証まで済んでいるが、製品への搭載 (利用者への公開) と Sandbox での実機検証を BM-Phase 8 へ延期し、自己利用版ではメール送付の画面を無効にする (1.1・3.5)。旧計画で本書の Sandbox 検証に含めていたメール送付・Thunderbird の確認は BM-Phase 8 が引き継ぐ (2.2)。
@@ -122,7 +122,7 @@ BM-Phase 8 の実機検証が未了のため、自己利用版ではメール送
 - 検針・業務日誌をそれぞれ画像と名前のタイルで表示し、クリックまたはキーボードで開く。前回選択したアプリを示し、共通設定・バックアップ / 復元への入口は維持する。共通基盤から各アプリ実装へ依存せず、アプリ登録情報から画像を指定する。
 - 選択画面のウィンドウは内容に応じた固定サイズとする。アプリ画面から戻る際は最大化・全画面を解除し、選択画面を中央に表示する。アプリを再度開くと直前のアプリ画面のサイズ・最大化 / 全画面状態を復元する。
 - 選択画面の仮画像 `meter-reading.png`・`work-log.png` は `src/building_manager_mini/assets/` に置き、そこから読み込んで同梱する。差し替え時は同フォルダーの画像を更新し、配布物も再ビルドする。画像を読み込めない場合は名前のみ表示する。
-- 統合アプリ用の `src/building_manager_mini/assets/building-manager-mini.ico` は上記 PNG とは別であり、PR ① で適用する。現時点で適用済みとは扱わない。
+- 統合アプリ用の `src/building_manager_mini/assets/building-manager-mini.ico` は上記 PNG とは別であり、PR ① で exe・インストーラー・ショートカット・ウィンドウ・タスクバーに適用する。
 
 ## 4. PR 分割とタスク
 
@@ -130,14 +130,14 @@ BM-Phase 8 の実機検証が未了のため、自己利用版ではメール送
 
 ### PR ① 名称・アイコン・版数の切替
 
-- [ ] 着手前: 着手条件 (BM-Phase 6 の完了) を確認し、本書の状態を「実施中」に更新する。BM-Phase 8 の状態 (実装済み・搭載と実機検証は延期) は変更しない。
-- [ ] `src/building_manager_mini/assets/building-manager-mini.ico` をスクリプト・README から参照し、exe・インストーラー・ショートカット・ウィンドウ・タスクバーに適用する。10 サイズが 16〜256 px で含まれることをテストする (Pillow は既存依存)。
-- [ ] 3.6 のアプリ選択画面・固定サイズ・アプリ画面の状態復元を確認する。タイルの操作、前回選択、設定・バックアップへの入口、画像の読込と未読込時の表示、最大化・全画面からの切替をテストする。
-- [ ] `src/building_manager_mini/assets/` の選択画面用 PNG の仮画像を確認・差し替える。PyInstaller とソース / バンドル許可リストへの同梱、配布物からの読込、差し替え手順を確認する。
-- [ ] `pyproject.toml` の版を 0.4.0 にし、`uv lock` で `uv.lock` を更新する (依存の変更ではないため差分が版だけであることを確認)。README・正本の「v0.3.0」記述のうち製品版数を指すものを更新する。検針アプリ単独の改修履歴 (v0.2.x・v0.3.0 の確認記録) は変更しない。
-- [ ] 3.1 の表のとおり spec・iss を `git mv` し、`name`・`icon`・exe 名・ランチャーの内部 exe パス・ガード定数・`APP_NAME`・ビルド出力名・`verify_windows_exe.ps1`・[packaging/bundle-files.txt](../../packaging/bundle-files.txt)・[packaging/source-files.txt](../../packaging/source-files.txt) (新規・移動したテストを含む。各ファイルが許可リストに載ることを `test_distribution_build.py` が検査する) を一括で更新する。
-- [ ] ガード実装の整理 (3.1)。依存方向・PySide6 非依存・契約の独立性テストを更新する。ガードの保存先が `BUILDING_MANAGER_MINI_DATA_DIR` と独立であること、旧パスを参照しないことをテストする。
-- [ ] 検査: Ruff・format・Pyright、対象テストの後に全体。Windows exe の一時保存先での自動検証 (`verify_windows_exe.ps1`) が新名称で成功すること。
+- [x] 着手前: 着手条件 (BM-Phase 6 の完了) を確認し、本書の状態を「実施中」に更新する。BM-Phase 8 の状態 (実装済み・搭載と実機検証は延期) は変更しない。
+- [x] `src/building_manager_mini/assets/building-manager-mini.ico` をスクリプト・README から参照し、exe・インストーラー・ショートカット・ウィンドウ・タスクバーに適用する。10 サイズが 16〜256 px で含まれることをテストする (Pillow は既存依存)。
+- [x] 3.6 のアプリ選択画面・固定サイズ・アプリ画面の状態復元を確認する。タイルの操作、前回選択、設定・バックアップへの入口、画像の読込と未読込時の表示、最大化・全画面からの切替をテストする。
+- [x] `src/building_manager_mini/assets/` の選択画面用 PNG の仮画像を確認し、差し替え素材がないため既存画像を採用する。PyInstaller とソース / バンドル許可リストへの同梱、配布物からの読込、差し替え手順を確認する。
+- [x] `pyproject.toml` の版を 0.4.0 にし、`uv lock` で `uv.lock` を更新する (依存の変更ではないため差分が版だけであることを確認)。README・正本の「v0.3.0」記述のうち製品版数を指すものを更新する。検針アプリ単独の改修履歴 (v0.2.x・v0.3.0 の確認記録) は変更しない。
+- [x] 3.1 の表のとおり spec・iss を `git mv` し、`name`・`icon`・exe 名・ランチャーの内部 exe パス・ガード定数・`APP_NAME`・ビルド出力名・`verify_windows_exe.ps1`・[packaging/bundle-files.txt](../../packaging/bundle-files.txt)・[packaging/source-files.txt](../../packaging/source-files.txt) (新規・移動したテストを含む。各ファイルが許可リストに載ることを `test_distribution_build.py` が検査する) を一括で更新する。
+- [x] ガード実装の整理 (3.1)。依存方向・PySide6 非依存・契約の独立性テストを更新する。ガードの保存先が `BUILDING_MANAGER_MINI_DATA_DIR` と独立であること、旧パスを参照しないことをテストする。
+- [x] 検査: Ruff・format・Pyright、対象テストの後に全体。Windows exe の一時保存先での自動検証 (`verify_windows_exe.ps1`) が新名称で成功すること。
 
 ### PR ② インストーラー: AppId・旧版の検出と移行誘導
 

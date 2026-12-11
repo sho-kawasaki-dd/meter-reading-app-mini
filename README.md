@@ -1,8 +1,8 @@
-# 検針管理アプリ (Meter Reading mini)
+# 建物管理 mini
 
-施設内の電気・ガス・水道・ボイラー等の検針業務を管理する、ローカル完結型の PySide6 デスクトップアプリです。
-PC で管理・集計し、現場では自己完結型の単一 HTML を Android の Chrome で開いて検針します。
-HTML と結果は Quick Share 等で受け渡し、アプリ自身は外部通信や HTTP サーバーの起動を行いません。
+施設内の検針業務と業務日誌を管理する、ローカル完結型の PySide6 デスクトップアプリです。
+検針結果の入力・集計や業務日誌の作成・出力を PC で行い、検針現場では自己完結型の単一 HTML を Android の Chrome で開きます。
+検針 HTML と結果は Quick Share 等で受け渡し、アプリ自身は外部通信や HTTP サーバーの起動を行いません。
 
 備品在庫管理アプリ・業務日誌アプリとの将来統合を見据え、技術スタック・層構成・DB 接続規約・バックアップ基盤を共通化します。
 
@@ -22,7 +22,7 @@ BM-Phase 5 (天気) は 2026-12-08 に完了しました。観測地点管理、
 BM-Phase 6 (出力) は 2026-12-09 に完了しました。日次 HTML・PDF、月次 PDF、出力履歴、出力前再比較、提出対象写真と出典表示を実装し、Windows / Ubuntu の必須 CI と Windows exe の一時保存先での手動受入を確認しています。PDF は当面 WeasyPrint を暫定採用し、正式採用の決定、依存のない Windows Sandbox / VM での動作、ライセンス・対応ソースの最終確認は BM-Phase 7 に引き継ぎます。Q13 は未決のままです。[完了記録](docs/building_manager/implemented/BM-Phase6_出力作業計画.md)を参照してください。
 BM-Phase 8 (メール送付) は実装済みですが、製品画面での Sandbox 手動検証・インストール版 Thunderbird での確認が未完了です。2026-12-11 に実施順を変更し、BM-Phase 7 (配布: 自己利用版) を先に行います。自己利用版ではメール送付の画面を無効にし、有効化と実機検証は BM-Phase 7 の完了後に行います。別プロファイル起動中の動作の実機確認も未了です。実データで使用しないでください。業務日誌 DB は v7 に移行し、旧版へのダウングレードには対応しません。[作業計画](docs/building_manager/BM-Phase8_メール送付作業計画.md)を参照してください。
 
-現在のアプリ版数は **v0.3.0** (本改修では変更せず、配布時に統合後の版数を別途決定) で、検針 DB スキーマは v9 です。PC のマスタ画面「検針順路」で場所・場所ごとのカテゴリ・カテゴリ内の測定定義の順を設定でき、新しく出力するスマホ検針シートに反映します。設定を変更した後はアプリでシートを再出力してください。以前に出力したシートと途中入力の順序は変わらず、結果の取込は引き続きできます。
+現在の統合アプリ版数は **v0.4.0** で、検針 DB スキーマは v9 です。PC のマスタ画面「検針順路」で場所・場所ごとのカテゴリ・カテゴリ内の測定定義の順を設定でき、新しく出力するスマホ検針シートに反映します。設定を変更した後はアプリでシートを再出力してください。以前に出力したシートと途中入力の順序は変わらず、結果の取込は引き続きできます。
 日次の測定定義を主定義として、日次 1 回・週次・月次・隔月の測定定義を連動させられます。入力は主定義側で 1 回行い、結果を同一トランザクションで連動定義へ書き写します。PC 直接入力・スマホ取込・連動定義の履歴表示に対応し、連動定義ごとの倍率と前回値で使用量を計算します。連動設定前に出力したシートからの取込も主定義の入力として扱います。連動シートの Android 実機確認も完了しています。仕様・実装記録は[測定定義の検針連動計画](docs/meter_reading/implemented/測定定義の検針連動計画.md)を参照してください。
 
 - 並び順未設定時は、場所名 (同名なら場所 ID)、カテゴリ (`electricity` → `gas` → `water` → `boiler` → `others`)、測定定義名 (同名なら定義 ID) の順です。従来のシートに比べて、`boiler` と `others` の混在、同じ場所 ID の場所名不一致、同名定義の順序が変わる場合があります。基本多言語面外の文字を含む名前では Python とブラウザーの文字列比較差により順序が異なる場合もあります。
@@ -505,9 +505,12 @@ DB の状態に異常がある場合は原則 ZIP を使います。共通 DB �
 ## Windows 開発用 exe のビルドと検証
 
 Windows x64 の Python と開発用依存を用意し、リポジトリのルートで実行します。
-PyInstaller の `onedir` ビルドは毎回新しい `dist\pyinstaller\meter-reading-mini-<ID>` を作り、
+PyInstaller の `onedir` ビルドは毎回新しい `dist\pyinstaller\building-manager-mini-<ID>` を作り、
 成功時に検証済み exe のパスを表示します。エラー時は今回の出力だけを削除し、
 中断で `.build-in-progress` が残った出力は使用しません。
+製品アイコンは `src\building_manager_mini\assets\building-manager-mini.ico` から読み込みます。
+アプリ選択タイルの画像は同じフォルダーの `meter-reading.png` と `work-log.png` です。
+画像を差し替えた場合は、配布物へ反映するため exe・インストーラーを再ビルドしてください。
 
 ```powershell
 uv run --locked python scripts\build_windows.py
@@ -518,7 +521,7 @@ uv run --locked python scripts\build_windows.py
 以下の `$exe` はビルド完了時に表示された絶対パスに置き換えてください。
 
 ```powershell
-$exe = 'C:\ビルド完了時に表示されたパス\meter-reading-mini.exe'
+$exe = 'C:\ビルド完了時に表示されたパス\building-manager-mini.exe'
 $env:BUILDING_MANAGER_MINI_DATA_DIR = Join-Path $env:TEMP ("building-manager-mini-exe-" + [guid]::NewGuid().ToString('N'))
 & $exe
 ```
@@ -558,7 +561,7 @@ uv run --locked python scripts\build_distribution.py --verification-only
 取得時に固定一覧・`uv.lock` と pydantic-core の `Cargo.lock` に基づき、
 依存ソース候補の SHA256 を照合します。既存ファイルが不一致なら上書きせず中止します。
 ソース、実行ファイル、ライセンス等の許可リストと業務データの混入を検査し、
-成功時は毎回新しい `dist\distribution\meter-reading-mini-verification-<ID>` に
+成功時は毎回新しい `dist\distribution\building-manager-mini-verification-<ID>` に
 インストーラー、ソース ZIP、構成一覧と `SHA256SUMS.txt` を出力します。
 失敗時は今回の出力だけを削除し、中断マーカーの残る成果物は使用しません。
 SHA256 は破損・変更検出であり、発行者の認証ではありません。
@@ -568,12 +571,14 @@ SHA256 は破損・変更検出であり、発行者の認証ではありませ�
 既定の場所に Inno Setup がない場合は `--inno-compiler 'C:\...\ISCC.exe'` で指定します。
 指定先のインストール登録版が 6.7.3 でなければビルドを中止します。
 
-ユーザー単位のインストール先は `%LOCALAPPDATA%\Programs\meter-reading-mini` です。
-起動はショートカットまたは直下の `meter-reading-mini.exe` を使い、
-内部の `app\meter-reading-mini.exe` を直接起動しません。
+PR①では旧版との競合を避ける移行処理と新しい AppId・インストール先をまだ導入していません。
+検証用ビルドをインストールせず、Sandbox / VM 検証と移行誘導を整える BM-Phase 7 PR② まで待ってください。
+現行スクリプトのインストール先は `%LOCALAPPDATA%\Programs\meter-reading-mini` です。
+起動はショートカットまたは直下の `building-manager-mini.exe` を使い、
+内部の `app\building-manager-mini.exe` を直接起動しません。
 ランチャーは本体の読み込み前から共有ガードを取得し、
 インストーラー・アンインストーラーは同じガードを排他取得する設計です。
-ガードは `%LOCALAPPDATA%\meter-reading-mini\installation.guard` にあり、
+ガードは `%LOCALAPPDATA%\building-manager-mini\installation.guard` にあり、
 `BUILDING_MANAGER_MINI_DATA_DIR` で指定する DB 保存先とは独立しています。
 実 Windows API で競合を検証しましたが、インストーラー自体の実行は未検証です。
 アンインストールは DB・バックアップ・ログを削除しない設計です。
@@ -688,7 +693,7 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 ├── pyproject.toml
 ├── uv.lock
 ├── packaging/
-│   └── meter_reading_mini.spec
+│   └── building_manager_mini.spec
 ├── scripts/
 │   ├── build_windows.py
 │   └── verify_windows_exe.ps1
@@ -725,7 +730,7 @@ DB・バックアップ・ログが残ることを確認し、環境・版数・
 | `src/meter_reading_mini/app.py` | 検針アプリの起動アダプターを組み立て |
 | `src/meter_reading_mini/config.py` | 共通保存先 API の後方互換 |
 | `src/meter_reading_mini/restart.py` | 実行形態に応じた再起動と起動完了の確認 |
-| `packaging/meter_reading_mini.spec` | Windows x64 exe の実行時資産と `tzdata` の同梱設定 |
+| `packaging/building_manager_mini.spec` | Windows x64 exe の実行時資産と `tzdata` の同梱設定 |
 | `scripts/build_windows.py`・`scripts/verify_windows_exe.ps1` | 開発用 exe の新規ビルドと一時保存先での実行検証 |
 | 各 `__init__.py` | `meter_reading_mini`・`core`・`db`・`ui` を Python パッケージとして定義 |
 | `core/contract_models.py` | Enum、DTO、Decimal 文字列等のデータ契約 |

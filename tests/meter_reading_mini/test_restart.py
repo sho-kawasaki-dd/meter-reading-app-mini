@@ -152,10 +152,10 @@ def test_frozen_restart_uses_the_executable_and_preserves_the_override(
     paths.data_dir.mkdir()
     monkeypatch.setenv(DATA_DIR_ENV, str(paths.data_dir))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", "meter-reading-mini.exe")
+    monkeypatch.setattr(sys, "executable", "building-manager-mini.exe")
 
     def launch(command: list[str], *, env: Mapping[str, str]) -> RunningProcess:
-        assert command == ["meter-reading-mini.exe"]
+        assert command == ["building-manager-mini.exe"]
         assert env[DATA_DIR_ENV] == str(paths.data_dir.resolve())
         assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
         notice = restart.take_restart_notice(dict(env), paths.data_dir)

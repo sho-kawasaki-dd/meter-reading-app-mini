@@ -42,7 +42,7 @@ def _run_generator(
 
 def test_generator_creates_valid_photo_manual_data_and_images(tmp_path: Path) -> None:
     data_dir = tmp_path / "photo-check"
-    executable = tmp_path / "meter-reading-mini.exe"
+    executable = tmp_path / "building-manager-mini.exe"
     executable.write_bytes(b"test executable path")
     result = _run_generator(data_dir, executable)
     paths = AppPaths.from_root(data_dir)
@@ -91,7 +91,7 @@ def test_generator_creates_valid_photo_manual_data_and_images(tmp_path: Path) ->
 
 def test_generator_refuses_to_overwrite_manual_data(tmp_path: Path) -> None:
     data_dir = tmp_path / "photo-check"
-    executable = tmp_path / "meter-reading-mini.exe"
+    executable = tmp_path / "building-manager-mini.exe"
     executable.write_bytes(b"test executable path")
     assert _run_generator(data_dir, executable).returncode == 0
 

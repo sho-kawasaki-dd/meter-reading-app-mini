@@ -32,7 +32,11 @@ datas = [
             str(common_package / "assets" / name),
             str(Path("building_manager_mini") / "assets"),
         )
-        for name in ("meter-reading.png", "work-log.png")
+        for name in (
+            "building-manager-mini.ico",
+            "meter-reading.png",
+            "work-log.png",
+        )
     ],
     (
         str(common_package / "db" / "schema.sql"),
@@ -69,10 +73,6 @@ datas = [
     (
         str(work_log_package / "db" / "schema_v6.sql"),
         str(Path("work_log_mini") / "db"),
-    ),
-    (
-        str(package / "assets" / "meter-reading-mini.ico"),
-        str(Path("meter_reading_mini") / "assets"),
     ),
     *[
         (str(package / "db" / name), str(Path("meter_reading_mini") / "db"))
@@ -190,9 +190,9 @@ exe = EXE(
     pyz,
     analysis.scripts,
     [],
-    icon=str(package / "assets" / "meter-reading-mini.ico"),
+    icon=str(common_package / "assets" / "building-manager-mini.ico"),
     exclude_binaries=True,
-    name="meter-reading-mini",
+    name="building-manager-mini",
     console=False,
     upx=False,
 )
@@ -202,5 +202,5 @@ coll = COLLECT(
     analysis.datas,
     strip=False,
     upx=False,
-    name="meter-reading-mini",
+    name="building-manager-mini",
 )
