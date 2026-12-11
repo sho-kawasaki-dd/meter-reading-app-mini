@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from building_manager_mini.core.backup_bundle import inspect_bundle_archive
 from building_manager_mini.core.settings_contracts import Client, CommonSettingsError, Staff
@@ -44,18 +44,21 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicReadRequest,
     MeterPublicReadResponse,
 )
+from work_log_mini import runtime as runtime_module
 from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
 from work_log_mini.db.connection import transaction as work_log_transaction
 from work_log_mini.db.migrations import _statements as _work_log_statements
 from work_log_mini.db.migrations import create_database
+from work_log_mini.mail_compose import thunderbird
 from work_log_mini.runtime import (
     WorkLogRuntime,
     WorkLogRuntimeDependencies,
     has_business_date_dependencies,
     register_application,
 )
+from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
 from work_log_mini.ui.work_log_page import WorkLogPage
 
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
@@ -127,14 +130,15 @@ def test_runtime_can_leave_without_journal_page_confirmation(tmp_path: Path) -> 
         open_backup_restore=lambda: None,
     )
 
-    assert runtime.can_leave(QWidget())
+    assert runtime.can_leave(object())
 
     runtime.shutdown()
 
 
 def test_thunderbird_settings_persist_and_update_runtime(
-    tmp_path: Path, qapp: QApplication
+    tmp_path: Path, qapp: QApplication, monkeypatch
 ) -> None:
+    monkeypatch.setattr(runtime_module, "MAIL_FEATURE_ENABLED", True)
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
     set_application_settings(paths.ui_settings_path, "work-log", {"last_saved_staff_id": STAFF_ID})
@@ -228,8 +232,9 @@ def _connection_error() -> sqlite3.Connection:
 
 
 def test_runtime_opens_common_database_readonly_and_releases_resources(
-    tmp_path: Path, qapp: QApplication
+    tmp_path: Path, qapp: QApplication, monkeypatch
 ) -> None:
+    monkeypatch.setattr(runtime_module, "MAIL_FEATURE_ENABLED", True)
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
     common_connections: list[sqlite3.Connection] = []
@@ -252,7 +257,6 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
         dependencies=WorkLogRuntimeDependencies(
             common_database_opener=open_common,
             work_log_database_opener=open_work_log,
-            page_factory=lambda _service: QWidget(),
         ),
         open_common_settings=lambda: None,
         open_backup_restore=lambda: None,
@@ -261,8 +265,11 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
     page = runtime.open_screen()
 
     assert isinstance(page, QWidget)
+    assert isinstance(page, WorkLogPage)
     assert runtime.output_service is not None
     assert runtime.mail_service is not None
+    assert page._mail_service is runtime.mail_service
+    assert page._thunderbird_composer is not None
     assert common_connections[0].execute("PRAGMA query_only").fetchone() == (1,)
     assert paths.work_log_db_path.is_file()
     assert runtime.open_screen() is page
@@ -275,6 +282,59 @@ def test_runtime_opens_common_database_readonly_and_releases_resources(
         work_log_connections[0].execute("SELECT 1")
     with pytest.raises(RuntimeError, match="終了済み"):
         runtime.open_screen()
+
+
+def test_runtime_disables_mail_dependencies_and_ui_by_default(
+    tmp_path: Path, qapp: QApplication, monkeypatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    unexpected_calls: list[str] = []
+
+    def unexpected(name: str):
+        def fail(*_args, **_kwargs):
+            unexpected_calls.append(name)
+            raise AssertionError(f"無効なメール機能が呼び出されました: {name}")
+
+        return fail
+
+    monkeypatch.setattr(runtime_module, "MailService", unexpected("MailService"))
+    monkeypatch.setattr(runtime_module, "ThunderbirdComposer", unexpected("ThunderbirdComposer"))
+    for function_name in (
+        "detect_executable",
+        "_registry_candidates",
+        "resolve_profile",
+        "read_identity_addresses",
+    ):
+        monkeypatch.setattr(thunderbird, function_name, unexpected(f"Thunderbird.{function_name}"))
+    monkeypatch.setattr(thunderbird.subprocess, "Popen", unexpected("subprocess.Popen"))
+    runtime = register_application().create_runtime(
+        paths,
+        None,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+
+    page = runtime.open_screen()
+
+    assert isinstance(runtime, WorkLogRuntime)
+    assert isinstance(page, WorkLogPage)
+    assert runtime.mail_service is None
+    assert page._mail_service is None
+    assert page._thunderbird_composer is None
+    assert page.mail_history_button.isHidden()
+
+    dialogs: list[WorkLogSettingsDialog] = []
+    monkeypatch.setattr(
+        WorkLogSettingsDialog,
+        "exec",
+        lambda dialog: dialogs.append(dialog) or QDialog.DialogCode.Rejected,
+    )
+    page._edit_settings()
+    assert dialogs[0].mail_settings_button.isHidden()
+    assert dialogs[0].thunderbird_settings_button.isHidden()
+    assert unexpected_calls == []
+    runtime.shutdown()
 
 
 def test_runtime_persists_saved_and_viewed_staff_separately(

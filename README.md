@@ -20,7 +20,7 @@ BM-Phase 3 (業務日誌基本) は 2026-12-03 に完了しました。クライ
 BM-Phase 4 (検針データの取込) は 2026-12-07 に完了しました。取込・差分注記、系統 UUID のない既存検針 DB の保全付き修復とバックアップの系統確認付き復元を実装し、Windows exe の通し検証・手動受入と Windows / Ubuntu の必須 CI を確認しました。出力・メール送付は後続フェーズの対象です。仕様正本は[業務日誌開発計画書](docs/work_log/業務日誌開発計画書.md)、完了記録は[BM-Phase 4 作業計画](docs/building_manager/implemented/BM-Phase4_検針データ取込作業計画.md)を参照してください。
 BM-Phase 5 (天気) は 2026-12-08 に完了しました。観測地点管理、気象庁からの取得・手入力・保存・差分注記、クライアント別の表示項目設定と、降水量合計・1 時間最大降水量・平均気温を実装しました。全体テスト・カバレッジゲート、Windows exe の一時保存先での既存 DB v4 → v5 移行・手動受入、Linux UI テスト・必須 CI の成功を確認しています。京都の見出し照合不具合も修正し、修正版 exe で 1 時間最大降水量の最新値 22.0 mm の表示を確認しました。修正前に登録した京都地点は修正版で再確認・保存してから天気を取得してください。完了記録は[BM-Phase 5 天気作業計画](docs/building_manager/implemented/BM-Phase5_天気作業計画.md)を参照してください。出力・出典表示・出力直前の再比較は BM-Phase 6 で扱います。
 BM-Phase 6 (出力) は 2026-12-09 に完了しました。日次 HTML・PDF、月次 PDF、出力履歴、出力前再比較、提出対象写真と出典表示を実装し、Windows / Ubuntu の必須 CI と Windows exe の一時保存先での手動受入を確認しています。PDF は当面 WeasyPrint を暫定採用し、正式採用の決定、依存のない Windows Sandbox / VM での動作、ライセンス・対応ソースの最終確認は BM-Phase 7 に引き継ぎます。Q13 は未決のままです。[完了記録](docs/building_manager/implemented/BM-Phase6_出力作業計画.md)を参照してください。
-BM-Phase 8 (メール送付) は実装済みですが、製品画面での Sandbox 手動検証・インストール版 Thunderbird での確認が未完了です。2026-12-11 に実施順を変更し、BM-Phase 7 (配布: 自己利用版) を先に行います。自己利用版ではメール送付の画面を無効にし、有効化と実機検証は BM-Phase 7 の完了後に行います。別プロファイル起動中の動作の実機確認も未了です。実データで使用しないでください。業務日誌 DB は v7 に移行し、旧版へのダウングレードには対応しません。[作業計画](docs/building_manager/BM-Phase8_メール送付作業計画.md)を参照してください。
+BM-Phase 8 (メール送付) は実装・自動検証済みですが、自己利用版では無効です (送付・履歴・設定の入口は表示されず、Thunderbird 連携も行いません)。有効化・Sandbox 手動検証・インストール版 Thunderbird での確認は BM-Phase 7 の完了後に行います。別プロファイル起動中の動作の実機確認も未了です。実データで使用しないでください。業務日誌 DB は v7 に移行し、旧版へのダウングレードには対応しません。[作業計画](docs/building_manager/BM-Phase8_メール送付作業計画.md)を参照してください。
 
 現在の統合アプリ版数は **v0.4.0** で、検針 DB スキーマは v9 です。PC のマスタ画面「検針順路」で場所・場所ごとのカテゴリ・カテゴリ内の測定定義の順を設定でき、新しく出力するスマホ検針シートに反映します。設定を変更した後はアプリでシートを再出力してください。以前に出力したシートと途中入力の順序は変わらず、結果の取込は引き続きできます。
 日次の測定定義を主定義として、日次 1 回・週次・月次・隔月の測定定義を連動させられます。入力は主定義側で 1 回行い、結果を同一トランザクションで連動定義へ書き写します。PC 直接入力・スマホ取込・連動定義の履歴表示に対応し、連動定義ごとの倍率と前回値で使用量を計算します。連動設定前に出力したシートからの取込も主定義の入力として扱います。連動シートの Android 実機確認も完了しています。仕様・実装記録は[測定定義の検針連動計画](docs/meter_reading/implemented/測定定義の検針連動計画.md)を参照してください。
@@ -75,9 +75,9 @@ mDNS 探索、ネイティブ Android アプリ、コードペアリング、端
 
 保存済みの日誌は編集画面の「HTML 出力」「PDF 出力」で、月次 PDF は一覧の対象月を選んで出力します。出力担当者を選択し、未保存の変更は先に保存してください。出力前に検針・天気の警告、月次の未作成日、予想サイズを確認します。提出許可が取り消された検針項目がある場合は日誌から外すまで出力できません。保存先は毎回選択し、出力後にサイズと保存先を表示します。申し送りと提出対象外の写真は出力しません。PDF の出力履歴は日誌一覧と編集画面で確認でき、HTML のみの出力は PDF 出力済みとして数えません。
 
-メール送付の検証時は、一時保存先と架空の担当者・宛先を使用します。共通設定で担当者の差出人アドレスを登録し、業務日誌設定の「メール送付の設定」でクライアント別の宛先・テンプレートを設定します。「Thunderbird の設定」で実行ファイル・プロファイルを確認または指定し、担当者の差出人と一致する ID があることを確認します。Windows の Thunderbird デスクトップ版を対象とし、別プロファイル起動中のインストール版などの手動検証は未完了です。
+メール送付は自己利用版では無効で、送付・履歴・設定の画面入口はありません。BM-Phase 8 で有効化・検証する際は、一時保存先と架空の担当者・宛先を使用します。共通設定で担当者の差出人アドレスを登録し、業務日誌設定の「メール送付の設定」でクライアント別の宛先・テンプレートを設定します。「Thunderbird の設定」で実行ファイル・プロファイルを確認または指定し、担当者の差出人と一致する ID があることを確認します。Windows の Thunderbird デスクトップ版を対象とし、別プロファイル起動中のインストール版などの手動検証は未完了です。
 
-保存済みの日誌の「メール送付」から出力前確認・PDF 生成・宛先と本文の確認を行い、Thunderbird の作成画面の起動を要求します。起動要求は送信成功を意味しません。利用者が Thunderbird で内容を確認して送信し、業務日誌の「メール送付履歴」で担当者を選んで結果を記録します。本文を自動で渡せない場合は表示された本文を手動でコピーします。未確認の記録は送信済みフォルダーを確認し、結果を記録してください。送付一時ファイルはバックアップに含まれず、履歴画面で削除の再試行と残存ファイルの照合ができます。
+BM-Phase 8 で機能を有効化した後は、保存済みの日誌の「メール送付」から出力前確認・PDF 生成・宛先と本文の確認を行い、Thunderbird の作成画面の起動を要求します。起動要求は送信成功を意味しません。利用者が Thunderbird で内容を確認して送信し、業務日誌の「メール送付履歴」で担当者を選んで結果を記録します。本文を自動で渡せない場合は表示された本文を手動でコピーします。未確認の記録は送信済みフォルダーを確認し、結果を記録してください。送付一時ファイルはバックアップに含まれず、履歴画面で削除の再試行と残存ファイルの照合ができます。
 
 業務日誌の設定でクライアントごとに提出を許可する測定定義と記載項目を設定し、作成済みの日誌の編集ダイアログから「検針データを取込」でプレビューできます。選択した項目は日誌の保存で写しとして確定し、検針の値を自動では上書きしません。ダイアログを開いたとき・「再確認」で差分を確認し、要確認の項目は警告バッジで示します。許可された項目は「最新値に更新」または「現状維持 (確認済み)」を選べます。検針アプリ側の値を変更した後は、ダイアログを閉じて再度開いてください。未検針・欠測は 0 と区別し、検針日以外の項目は通常表示から省きます。設定・取込・差分の詳細は[業務日誌開発計画書](docs/work_log/業務日誌開発計画書.md#5-取得元データの取込と差分注記)を参照してください。
 
@@ -533,6 +533,8 @@ $env:BUILDING_MANAGER_MINI_DATA_DIR = Join-Path $env:TEMP ("building-manager-min
 シート出力と Chromium・ZIP の作成と復元・自動保全 ZIP の再復元・旧 v6 単体の別系統復元と担当者追加・
 v7 単体の拒否・アプリ選択画面への再起動・タイムゾーンを検証します。
 空の保存先から最新スキーマの DB が作成されることも確認します。実データは使用しません。
+日次・月次 PDF の診断と、GUI exe の失敗詳細ファイル、メール送付の入口がないこと、
+業務日誌 DB v6 から v7 への起動時移行と Phase 6 相当 ZIP の復元も確認します。
 
 ```powershell
 pwsh -NoProfile -File scripts\verify_windows_exe.ps1 -Executable $exe
@@ -541,11 +543,12 @@ pwsh -NoProfile -File scripts\verify_windows_exe.ps1 -Executable $exe
 これは開発検証用ビルドであり、配布物ではありません。
 インストール後の確認、法的資産の監査、Release 自動化は未完了です。
 
-## Windows インストーラーの検証用ビルド
+## Windows インストーラーのビルド
 
-**現在のインストーラー・ソース一式は検証用であり、配布しないでください。**
+**検証用・自己利用版のインストーラーとソース一式は第三者へ譲渡せず、Release に添付しないでください。**
 対応ソースと通知の監査、および実データのない Sandbox / VM での実地確認は未完了です。
 通常の配布用ビルドは監査状態または Sandbox / VM 検証状態が `pending` の間、明示的に拒否します。
+自己利用版は本人の利用に限り、Sandbox / VM での検証が完了するまで実環境に導入しません。
 
 Windows x64 の Python 3.13.12 (python-build-standalone `20260211`)、ロック済み依存、
 Inno Setup 6.7.3 と Windows 標準の .NET Framework C# コンパイラーが必要です。
@@ -556,13 +559,17 @@ Inno Setup 6.7.3 と Windows 標準の .NET Framework C# コンパイラーが�
 uv sync --locked
 uv run --locked python scripts\fetch_dependency_sources.py
 uv run --locked python scripts\build_distribution.py --verification-only
+# または、本人の利用に限る自己利用版
+uv run --locked python scripts\build_distribution.py --personal-use
 ```
 
 取得時に固定一覧・`uv.lock` と pydantic-core の `Cargo.lock` に基づき、
 依存ソース候補の SHA256 を照合します。既存ファイルが不一致なら上書きせず中止します。
 ソース、実行ファイル、ライセンス等の許可リストと業務データの混入を検査し、
-成功時は毎回新しい `dist\distribution\building-manager-mini-verification-<ID>` に
+成功時は毎回新しい `dist\distribution\building-manager-mini-<版>-<種別>-<ID>` に
 インストーラー、ソース ZIP、構成一覧と `SHA256SUMS.txt` を出力します。
+種別は `verification` または `personal-use` で、両オプションは同時に指定できません。
+自己利用版はファイル名・構成一覧・インストーラー画面で検証用と区別します。
 失敗時は今回の出力だけを削除し、中断マーカーの残る成果物は使用しません。
 SHA256 は破損・変更検出であり、発行者の認証ではありません。
 版数は `pyproject.toml` から取得し、検証用インストーラーのファイル名と画面に
@@ -571,9 +578,8 @@ SHA256 は破損・変更検出であり、発行者の認証ではありませ�
 既定の場所に Inno Setup がない場合は `--inno-compiler 'C:\...\ISCC.exe'` で指定します。
 指定先のインストール登録版が 6.7.3 でなければビルドを中止します。
 
-PR①では旧版との競合を避ける移行処理と新しい AppId・インストール先をまだ導入していません。
-検証用ビルドをインストールせず、Sandbox / VM 検証と移行誘導を整える BM-Phase 7 PR② まで待ってください。
-現行スクリプトのインストール先は `%LOCALAPPDATA%\Programs\meter-reading-mini` です。
+旧版検出・アンインストール誘導は実装済みですが、Sandbox / VM での動作は未検証です。
+インストール先は `%LOCALAPPDATA%\Programs\building-manager-mini` です。
 起動はショートカットまたは直下の `building-manager-mini.exe` を使い、
 内部の `app\building-manager-mini.exe` を直接起動しません。
 ランチャーは本体の読み込み前から共有ガードを取得し、
@@ -596,6 +602,155 @@ Rust の通知候補には `r-efi` の `AUTHORS` と、`wit-bindgen-rt` の crat
 インストール後の復元 / 再起動・オフライン通知・ソースからの再ビルドは、
 実データのない Sandbox / VM で確認してください。開発 PC では既定保存先で
 インストールや復元後の再起動を行いません。
+
+### Sandbox / VM への持ち込み準備 (BM-Phase 7)
+
+以下は検証の準備であり、実際の Sandbox / VM 検証は未実施です。
+変更後の exe を含む新しい自己利用版をビルドし、`SHA256SUMS.txt` と照合してください。
+PR ④ のビルドは、その後の変更を含まないため使いません。
+Sandbox / VM に持ち込むのは次だけです。
+
+- 新しい自己利用版インストーラー・`SHA256SUMS.txt`・構成一覧。
+- 旧 v0.3.0 検証用インストーラー・その `SHA256SUMS.txt`・構成一覧。
+- 下記で新規作成した合成 DB と合成写真のみ。実 DB・実バックアップ・ログ・実際の写真は含めない。
+
+旧インストーラーは検証用であり、Sandbox / VM 内だけで実行し、第三者へ渡しません。
+記録済み成果物がある場合は `dist\distribution\meter-reading-mini-verification-049fa508784d420ba9761e0fbbb21c82\`
+の `meter-reading-mini-0.3.0-verification-setup.exe` を使えます。
+SHA256 が `ad05100931ff5eeb8708e427265053d6bfd2bdea1a7b2ee2d7311e4a201ed452` に
+一致し、同じ成果物の `SHA256SUMS.txt` 全項目も一致することを確認してください。
+存在しない場合は、隔離した別コピーのコミット `c53365d86ac5b081aebea6a442361d9bdd2e9204` から再ビルドします。
+現在の作業ツリーや実データは変更しません。ビルド環境・依存の準備にはネットワークが必要です。
+
+```powershell
+$legacySource = Join-Path $env:TEMP ("meter-v030-source-" + [guid]::NewGuid().ToString('N'))
+git clone --no-hardlinks --no-checkout . $legacySource
+git -C $legacySource switch --detach c53365d86ac5b081aebea6a442361d9bdd2e9204
+Push-Location $legacySource
+try {
+    uv sync --locked
+    uv run --locked python scripts\fetch_dependency_sources.py
+    uv run --locked python scripts\build_distribution.py --verification-only
+} finally { Pop-Location }
+```
+
+各コマンドが成功したこと、生成された構成一覧の版が `0.3.0`・種別が
+`local-verification` であることと、`SHA256SUMS.txt` の全項目を確認してください。
+既存成果物とはハッシュが異なり得るため、新しい構成一覧・ハッシュを一緒に持ち込みます。
+ビルドを中断した成果物は使いません。
+
+旧版からの移行には **旧版のスクリプト**で作った v6 の合成 DB を使います。
+現在のスクリプトが作る新スキーマの DB を旧版に渡してはいけません。
+上記の旧ソースを使うか、同じコミットの隔離コピーを用意して実行します。
+
+```powershell
+$legacyData = Join-Path $env:TEMP ("meter-v030-sample-" + [guid]::NewGuid().ToString('N'))
+Push-Location $legacySource
+try {
+    uv run --locked python scripts\create_manual_test_data.py --data-dir $legacyData --days-back 30 --measured-percent 100
+} finally { Pop-Location }
+```
+
+旧 DB も SQLite のバックアップ API で、持ち込み用の整合したコピーにします。
+
+```powershell
+$legacyStage = Join-Path $env:TEMP ("meter-v030-transfer-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $legacyStage | Out-Null
+$legacySnapshotScript = @'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+    with closing(sqlite3.connect(target)) as writer:
+        reader.backup(writer)
+        if writer.execute("PRAGMA user_version").fetchone() != (6,):
+            raise RuntimeError("旧検針 DB のスキーマ版が v6 ではありません。")
+        if writer.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise RuntimeError("旧検針 DB の整合性検査に失敗しました。")
+'@
+$legacySnapshotScript | uv run --locked python - (Join-Path $legacyData 'meter_reading.db') (Join-Path $legacyStage 'meter_reading.db')
+if ($LASTEXITCODE -ne 0) { throw '旧 DB の持ち込み用コピーを作成できませんでした。' }
+```
+
+持ち込むのは `$legacyStage\meter_reading.db` だけです。
+旧アプリを Sandbox / VM にインストールし、起動していない状態で、空の旧既定保存先
+`%APPDATA%\meter-reading-mini\meter_reading.db` に配置します。既存 DB があれば上書きせず、
+実データのない新しい Sandbox / VM を使ってください。旧アプリの画面で内容を確認して
+バックアップし、DB とバックアップのハッシュを記録したうえで移行検証を始めます。
+
+業務日誌の写真確認には、現在のソースで別の一時ディレクトリに合成データを作成します。
+
+```powershell
+$photoData = Join-Path $env:TEMP ("work-log-photo-sample-" + [guid]::NewGuid().ToString('N'))
+uv run --locked python scripts\create_work_log_photo_test_data.py --data-dir $photoData
+```
+
+スクリプト終了後も SQLite の `-wal` / `-shm` が残る場合があるため、DB ファイルの単純コピーはしません。
+次の手順で SQLite のバックアップ API により、持ち込み用の新しいフォルダーへ整合した DB と合成画像を作ります。
+
+```powershell
+$photoStage = Join-Path $env:TEMP ("work-log-photo-transfer-" + [guid]::NewGuid().ToString('N'))
+$snapshotScript = @'
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+target.mkdir()
+for parts in (("common", "common.db"), ("work_log", "work_log.db")):
+    original, snapshot = source.joinpath(*parts), target.joinpath(*parts)
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(original.as_uri() + "?mode=ro", uri=True)) as reader:
+        with closing(sqlite3.connect(snapshot)) as writer:
+            reader.backup(writer)
+            if writer.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise RuntimeError(f"DB の整合性検査に失敗しました: {snapshot}")
+shutil.copytree(source / "manual-photo-samples", target / "manual-photo-samples")
+'@
+$snapshotScript | uv run --locked python - $photoData $photoStage
+if ($LASTEXITCODE -ne 0) { throw '持ち込み用データを作成できませんでした。' }
+```
+
+持ち込むのは `$photoStage\common\common.db`・`$photoStage\work_log\work_log.db` と
+`$photoStage\manual-photo-samples\` 内の 3 画像だけです。
+これらは独立した合成データであり、旧検針の移行先とは混ぜません。
+Sandbox / VM の別フォルダーに同じ構造で置き、`BUILDING_MANAGER_MINI_DATA_DIR` に
+そのフォルダーを指定して検証します。終了後は環境変数を解除し、移行検証には既定保存先を使います。
+
+インストール後の PDF 診断は、Sandbox / VM の PowerShell で次のように実行できます。
+出力先には新規の書込可能な空フォルダーを使い、診断は架空の固定データだけで実行します。
+ランチャーを含む変更後のインストーラーが必要です。
+
+```powershell
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\building-manager-mini\building-manager-mini.exe'
+$pdfTest = Join-Path $env:TEMP ("pdf-check-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $pdfTest | Out-Null
+$daily = Join-Path $pdfTest 'daily.pdf'
+$monthly = Join-Path $pdfTest 'monthly.pdf'
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$daily`"") -PassThru -Wait
+$p.ExitCode
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$monthly`"", '--monthly') -PassThru -Wait
+$p.ExitCode
+```
+
+各終了コードが 0 で PDF が作られることを確認します。失敗時は終了コードと、
+指定した PDF パスに `.error.txt` を付けた UTF-8 ファイルを確認します。
+詳細ファイルを作れない保存先では詳細を記録できないため、必ず書込可能なフォルダーを指定します。
+失敗詳細を意図的に確認するには、同じフォルダーに `failure.pdf` という**ディレクトリ**を作り、
+それを出力先に指定します。終了コード 1 と隣の `failure.pdf.error.txt` を確認します。
+
+```powershell
+$failure = Join-Path $pdfTest 'failure.pdf'
+New-Item -ItemType Directory -Path $failure | Out-Null
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$failure`"") -PassThru -Wait
+$p.ExitCode
+Get-Content -LiteralPath "$failure.error.txt" -Encoding utf8
+```
 
 ### Sandbox / VM での確認項目 (未実施)
 

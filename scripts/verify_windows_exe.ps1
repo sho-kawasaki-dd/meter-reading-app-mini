@@ -110,6 +110,33 @@ function Has-Name(
     return $false
 }
 
+# Qt は非表示の部品を UI Automation に公開しないため、名前の有無で表示を判定する。
+function Assert-NoMailEntry([System.Windows.Automation.AutomationElement]$Parent, [string]$Context) {
+    $items = $Parent.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+    foreach ($item in $items) {
+        $name = $item.Current.Name
+        if ($name -and ($name.Contains('メール送付') -or $name.Contains('Thunderbird') -or $name.Contains('送付済み'))) {
+            throw "メール送付が無効の exe の$Context にメール送付の入口があります: $name"
+        }
+    }
+}
+
+function Test-ExclusiveFileOpen([string]$Path) {
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $stream.Dispose()
+        return $true
+    } catch [System.IO.IOException] {
+        if (($_.Exception.HResult -band 0xFFFF) -in @(32, 33)) {
+            return $false
+        }
+        throw
+    }
+}
+
 function Find-IdSuffix(
     [System.Windows.Automation.AutomationElement]$Parent,
     [string]$Suffix
@@ -802,6 +829,13 @@ $exePath = (Resolve-Path -LiteralPath $Executable).Path
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
     throw '検証する exe が見つかりません。'
 }
+if ([IO.Path]::GetFileName($exePath) -cne 'building-manager-mini.exe') {
+    throw "検証する exe の名前が building-manager-mini.exe ではありません: $exePath"
+}
+$localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+$installationGuardPath = Join-Path $localApplicationData 'building-manager-mini\installation.guard'
+$legacyInstallationGuardPath = Join-Path $localApplicationData 'meter-reading-mini\installation.guard'
+$legacyInstallationGuardExisted = Test-Path -LiteralPath $legacyInstallationGuardPath
 $commonSchema = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema.sql'
 $sourceCommonSchema = Join-Path $projectRoot 'src\building_manager_mini\db\schema.sql'
 $commonSchemaV1 = Join-Path (Split-Path -Parent $exePath) '_internal\building_manager_mini\db\schema_v1.sql'
@@ -921,20 +955,42 @@ try {
         $_ -notmatch '(?i)(^|\\)msys64(\\|$)'
     }) -join ';'
 
-    $diagnosticArguments = @('--diagnose-pdf', "`"$diagnosticPdfPath`"")
-    $diagnostic = Start-Process -FilePath $exePath -ArgumentList $diagnosticArguments `
-        -WorkingDirectory $runDirectory -PassThru -Wait
-    if ($diagnostic.ExitCode -ne 0) {
-        $diagnosticErrorPath = "$diagnosticPdfPath.error.txt"
-        $diagnosticDetail = if (Test-Path -LiteralPath $diagnosticErrorPath -PathType Leaf) {
-            Get-Content -LiteralPath $diagnosticErrorPath -Raw -Encoding utf8
-        } else {
-            '診断エラーの詳細ファイルがありません。'
+    $monthlyDiagnosticPath = Join-Path $runDirectory 'pdf-runtime-monthly.pdf'
+    foreach ($case in @(
+        @{ Path = $diagnosticPdfPath; Monthly = $false },
+        @{ Path = $monthlyDiagnosticPath; Monthly = $true }
+    )) {
+        $diagnosticArguments = @('--diagnose-pdf', "`"$($case.Path)`"")
+        if ($case.Monthly) { $diagnosticArguments += '--monthly' }
+        $diagnostic = Start-Process -FilePath $exePath -ArgumentList $diagnosticArguments `
+            -WorkingDirectory $runDirectory -PassThru -Wait
+        if ($diagnostic.ExitCode -ne 0) {
+            $diagnosticErrorPath = "$($case.Path).error.txt"
+            $diagnosticDetail = if (Test-Path -LiteralPath $diagnosticErrorPath -PathType Leaf) {
+                Get-Content -LiteralPath $diagnosticErrorPath -Raw -Encoding utf8
+            } else {
+                '診断エラーの詳細ファイルがありません。'
+            }
+            throw "PDF 診断に失敗しました (終了コード $($diagnostic.ExitCode)): $diagnosticDetail"
         }
-        throw "PDF 診断に失敗しました (終了コード $($diagnostic.ExitCode)): $diagnosticDetail"
+        if (-not (Test-Path -LiteralPath $case.Path -PathType Leaf)) {
+            throw "PDF 診断が成功コードを返しましたが、PDF がありません: $($case.Path)"
+        }
     }
-    if (-not (Test-Path -LiteralPath $diagnosticPdfPath -PathType Leaf)) {
-        throw 'PDF 診断が成功コードを返しましたが、PDF がありません。'
+    $failedDiagnosticPath = Join-Path $runDirectory 'pdf-output-is-directory.pdf'
+    New-Item -ItemType Directory -Path $failedDiagnosticPath | Out-Null
+    $failedDiagnostic = Start-Process -FilePath $exePath `
+        -ArgumentList @('--diagnose-pdf', "`"$failedDiagnosticPath`"") `
+        -WorkingDirectory $runDirectory -PassThru -Wait
+    $failedDiagnosticError = "$failedDiagnosticPath.error.txt"
+    if ($failedDiagnostic.ExitCode -ne 1 -or
+        -not (Test-Path -LiteralPath $failedDiagnosticError -PathType Leaf)) {
+        throw 'PDF 診断失敗時の終了コードまたは詳細ファイルを確認できませんでした。'
+    }
+    $failureDetail = Get-Content -LiteralPath $failedDiagnosticError -Raw -Encoding utf8
+    if ($failureDetail -notmatch 'PDF 診断に失敗しました' -or
+        $failureDetail -notmatch '(PermissionError|IsADirectoryError)') {
+        throw "PDF 診断失敗の詳細が不正です: $failureDetail"
     }
     if (Test-Path -LiteralPath $diagnosticDataDirectory) {
         throw "PDF 診断が通常起動して保存先に触れました: $diagnosticDataDirectory"
@@ -953,13 +1009,9 @@ import sys
 from pypdf import PdfReader
 
 reader = PdfReader(sys.argv[1])
-if len(reader.pages) != 1:
+expected_pages = int(sys.argv[2])
+if len(reader.pages) != expected_pages:
     raise RuntimeError(f"診断 PDF のページ数が不正です: {len(reader.pages)}")
-page = reader.pages[0]
-width = float(page.mediabox.width)
-height = float(page.mediabox.height)
-if abs(width - 210 * 72 / 25.4) > 1 or not 0 < height <= 14400:
-    raise RuntimeError(f"診断 PDF の寸法が不正です: {width} x {height} pt")
 
 def has_embedded_font(reference):
     font = reference.get_object()
@@ -972,9 +1024,16 @@ def has_embedded_font(reference):
     descriptor = descriptor.get_object()
     return bool(descriptor.get("/FontFile") or descriptor.get("/FontFile2") or descriptor.get("/FontFile3"))
 
-fonts = page["/Resources"].get_object().get("/Font", {}).get_object()
-if not any(has_embedded_font(reference) for reference in fonts.values()):
-    raise RuntimeError("診断 PDF にフォントが埋め込まれていません")
+for page in reader.pages:
+    width = float(page.mediabox.width)
+    height = float(page.mediabox.height)
+    if abs(width - 210 * 72 / 25.4) > 1 or not 0 < height <= 14400:
+        raise RuntimeError(f"診断 PDF の寸法が不正です: {width} x {height} pt")
+    fonts = page["/Resources"].get_object().get("/Font", {}).get_object()
+    if not any(has_embedded_font(reference) for reference in fonts.values()):
+        raise RuntimeError("診断 PDF にフォントが埋め込まれていません")
+if expected_pages == 2 and "2 日目" not in reader.pages[1].extract_text():
+    raise RuntimeError("月次診断 PDF の 2 日目がありません")
 metadata = reader.metadata
 if metadata.title != "業務日誌":
     raise RuntimeError(f"診断 PDF のタイトルが不正です: {metadata.title}")
@@ -982,8 +1041,9 @@ for key in ("/Author", "/Subject", "/Keywords"):
     if metadata.get(key) is not None:
         raise RuntimeError(f"診断 PDF に不要なメタデータがあります: {key}")
 '@
-    Invoke-ProjectPython @('-c', $diagnosticPdfCheck, $diagnosticPdfPath)
-    Write-Output 'MSYS2 DLL なしでの PDF 診断・ページ寸法・フォント・メタデータを確認しました。'
+    Invoke-ProjectPython @('-c', $diagnosticPdfCheck, $diagnosticPdfPath, '1')
+    Invoke-ProjectPython @('-c', $diagnosticPdfCheck, $monthlyDiagnosticPath, '2')
+    Write-Output 'MSYS2 DLL なしでの日次・月次 PDF 診断と console=False での失敗詳細を確認しました。'
 
     [Environment]::SetEnvironmentVariable(
         'BUILDING_MANAGER_MINI_DATA_DIR', $previousEnvironment['BUILDING_MANAGER_MINI_DATA_DIR'], 'Process'
@@ -1124,6 +1184,23 @@ with sqlite3.connect(database, autocommit=True) as connection:
     if (-not (Has-Name $workLogPage '表示・作成' ([System.Windows.Automation.ControlType]::Button))) {
         throw '業務日誌の画面が表示されませんでした。'
     }
+    Assert-NoMailEntry $workLogPage '業務日誌画面'
+    $settingsButton = Find-Name $workLogPage '業務日誌設定' ([System.Windows.Automation.ControlType]::Button)
+    Send-Click ([IntPtr]$workLogPage.Current.NativeWindowHandle) $settingsButton
+    $workLogSettings = Wait-Window $weatherAppId '業務日誌の設定'
+    $null = Find-Name $workLogSettings '観測地点の設定' ([System.Windows.Automation.ControlType]::Button)
+    Assert-NoMailEntry $workLogSettings '業務日誌の設定'
+    $workLogSettings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (
+        [MeterSmokeNative]::FindWindow($weatherAppId, '業務日誌の設定', [IntPtr]::Zero) -ne [IntPtr]::Zero -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if ([MeterSmokeNative]::FindWindow($weatherAppId, '業務日誌の設定', [IntPtr]::Zero) -ne [IntPtr]::Zero) {
+        throw '業務日誌の設定を閉じられませんでした。'
+    }
     $staffCombo = Find-ComboNextToLabel $workLogPage '操作・保存担当者 (値・備考は提出対象)'
     Select-ComboItem $staffCombo 'exe検証担当' $weatherAppId
     $clientCombo = Find-ComboNextToLabel $workLogPage 'クライアント'
@@ -1131,6 +1208,8 @@ with sqlite3.connect(database, autocommit=True) as connection:
     $openJournal = Find-Name $workLogPage '表示・作成' ([System.Windows.Automation.ControlType]::Button)
     Send-Click ([IntPtr]$workLogPage.Current.NativeWindowHandle) $openJournal
     $journalEditor = Wait-Window $weatherAppId '業務日誌編集'
+    $null = Find-Name $journalEditor '保存' ([System.Windows.Automation.ControlType]::Button)
+    Assert-NoMailEntry $journalEditor '業務日誌編集'
     $weatherTab = Find-Name $journalEditor '天気' ([System.Windows.Automation.ControlType]::TabItem)
     Send-Click ([IntPtr]$journalEditor.Current.NativeWindowHandle) $weatherTab
     $weatherEdit = Find-Name $journalEditor '天気概況 (昼)' ([System.Windows.Automation.ControlType]::Edit)
@@ -1197,7 +1276,7 @@ if station_count != 0 or attempt_count != 0:
     Invoke-ProjectPython @('-c', $weatherManualCheck, $commonV1Directory)
     $journalEditor.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Close-Host $weatherAppId
-    Write-Output 'Windows exe の地点未割当・天気手入力・保存・weather_updated 版上げを確認しました。'
+    Write-Output 'Windows exe の地点未割当・天気手入力・保存・weather_updated 版上げと、メール送付の入口がないことを確認しました。'
 
     $legacyDatabase = Join-Path $legacyDataDirectory 'meter_reading.db'
     New-Item -ItemType Directory -Path $legacyDataDirectory | Out-Null
@@ -1333,6 +1412,20 @@ open_database(path, path.parent, backup_timestamp=local_timestamp_for_filename).
     Check-DatabasePath $processId (Join-Path $dataDirectory 'meter_reading\meter_reading.db')
     Check-Timezone $processId 'Asia/Tokyo'
     Write-Output '起動・DB 保存先・Asia/Tokyo の同梱データを確認しました。'
+
+    if (-not (Test-Path -LiteralPath $installationGuardPath -PathType Leaf)) {
+        throw "起動中の exe の更新・削除ガードがありません: $installationGuardPath"
+    }
+    if (Test-ExclusiveFileOpen $installationGuardPath) {
+        throw "起動中の exe が更新・削除ガードを共有取得していません: $installationGuardPath"
+    }
+    if (Get-ChildItem -LiteralPath $dataDirectory -Recurse -Filter 'installation.guard' -Force) {
+        throw '更新・削除ガードが DB 保存先に作成されました。'
+    }
+    if (-not $legacyInstallationGuardExisted -and (Test-Path -LiteralPath $legacyInstallationGuardPath)) {
+        throw "旧検針アプリのガードが作成されました: $legacyInstallationGuardPath"
+    }
+    Write-Output "新しい更新・削除ガード ($installationGuardPath) の共有取得と保存先・旧ガードからの独立を確認しました。"
 
     $duplicate = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
     Register-Process $duplicate.Id
@@ -2282,7 +2375,7 @@ with sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True) as conne
         (Join-Path $emptyDataDirectory 'meter_reading\meter_reading.db'),
         (Join-Path $emptyDataDirectory 'common\common.db')
     )
-    Write-Output '空の保存先で exe が検針 DB v8 と共通 DB v2 を作成したことを確認しました。'
+    Write-Output '空の保存先で exe が検針 DB v9 と共通 DB v2 を作成したことを確認しました。'
 
     $invalidDataPath = Join-Path $runDirectory 'not-a-directory'
     Set-Content -LiteralPath $invalidDataPath -Value 'invalid' -NoNewline

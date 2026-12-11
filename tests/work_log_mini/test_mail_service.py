@@ -368,7 +368,9 @@ def test_sent_and_output_status_in_list_and_editor(environment, tmp_path: Path, 
     page.all_period_checkbox.setChecked(True)
     page._apply_journal_search()
     page.set_output_service(output)
+    assert page.mail_history_button.isHidden()
     page.set_mail_service(mail)
+    assert not page.mail_history_button.isHidden()
 
     def list_text() -> str:
         page._refresh_journal_list()
@@ -406,8 +408,48 @@ def test_sent_and_output_status_in_list_and_editor(environment, tmp_path: Path, 
         mail_service=mail,
     )
     qtbot.addWidget(dialog)
+    assert not dialog.mail_output_button.isHidden()
     assert "v1 送付済み" in dialog.header_label.text()
     assert "送付済み v1 より新しい" in dialog.header_label.text()
+
+
+def test_mail_ui_entries_and_status_are_hidden_without_mail_service(environment, tmp_path, qtbot):
+    _connection, _common, service, output, _repository, _composer, mail = _service(
+        environment, tmp_path
+    )
+    mail.add_recipient(_recipient(CLIENT_ID, "to", "to@example.com", 0))
+    preparation, rendered = _ready_mail(mail, service, output)
+    dispatch = mail.save_dispatch(preparation, rendered, (preparation.recipients[0].recipient_id,))
+    pending = mail.request_compose(dispatch)
+    assert isinstance(pending, MailLaunchPending)
+    mail.complete_launch(pending, 0)
+    mail.record_result(dispatch.dispatch_id, "sent_confirmed", STAFF_ID)
+    journal = preparation.output_plan.snapshots[0].journal
+
+    page = WorkLogPage(service)
+    qtbot.addWidget(page)
+    page.all_period_checkbox.setChecked(True)
+    page._apply_journal_search()
+    page.set_output_service(output)
+    list_text = page.journal_list.item(0).text()
+    assert page.mail_history_button.isHidden()
+    assert "出力済み" in list_text
+    assert "送付済み" not in list_text
+    assert mail.list_dispatches()[0].state == "sent_confirmed"
+
+    dialog = JournalEditorDialog(
+        service,
+        journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id=STAFF_ID,
+        output_service=output,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.mail_output_button.isHidden()
+    assert "最後の PDF" in dialog.header_label.text()
+    assert "メール:" not in dialog.header_label.text()
 
 
 def test_history_records_result_and_reconciles_outbox(environment, tmp_path, qtbot, monkeypatch):
