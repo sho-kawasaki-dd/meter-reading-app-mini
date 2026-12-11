@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1〜5.7 完了、5.8・5.9 は一部確認)
+- ステータス: 技術検証中 (5.1〜5.7・5.9 完了、5.8 は一部確認)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -102,7 +102,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
   - 計測・exe の入口・共存確認のスクリプト。
 - [x] ortools を import するのが `solver_spike.py` だけであることを、AST を走査する試作内のテストで確認する。
 - [x] `packaging/source-files.txt` に `prototypes/` が含まれないこと、wheel の対象パッケージが変わらないことを確認する。
-- [x] 試作用の workflow `.github/workflows/sh-phase0-spike.yml` を追加する。Windows / Ubuntu の matrix で 5.3・5.5 を実行し、Windows では 5.9 の exe をビルドし、Ubuntu では 5.12 の LibreOffice の変換を行う。
+- [x] 試作用の workflow `.github/workflows/sh-phase0-spike.yml` を追加する。Windows / Ubuntu の matrix で 5.3・5.5、Ubuntu で 5.12 の LibreOffice の変換を実行し、5.9 は独立した Windows job で exe をビルドする。
 
 ### 5.3 依存の解決と CI (G1)
 
@@ -167,17 +167,17 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.9 PyInstaller への同梱・サイズ・初回読込時間 (G2)
 
-- [ ] Windows ランナーで、製品と同じ onedir 形式・UPX なしの試作 exe を 3 種類ビルドする。
+- [x] Windows ランナーで、製品と同じ onedir 形式・UPX なしの試作 exe を 3 種類ビルドする。
   - A (基準): PySide6 (QtWidgets・QtCharts)・WeasyPrint と Pango の DLL。
   - B: A に ortools を加えたもの。
   - C: B に `jpholiday`・`openpyxl` を加えたもの (5.8 の共存確認と 5.11・5.12 に使う)。
 - [x] ortools の同梱に必要な設定 (`pyinstaller-hooks-contrib` のフックの有無、`--collect-*`・hidden import の要否、`ortools/.libs` の DLL の配置) を記録する。
 - [x] `ortools.dll` が読み込む DLL (`libscip.dll`・`highs.dll` 等) を依存関係の解析で調べ、除外できるものがあるかを記録する。除外は解析結果と動作確認の両方で問題がない場合に限り試す。
-- [ ] 試作 exe を、PATH を `System32` 等に絞ったランナー上で起動し、標準構成の問題を解く。結果が評価器の必須条件の検査を通ることを確認する。
+- [x] 試作 exe を、PATH を `System32` 等に絞ったランナー上で起動し、標準構成の問題を解く。結果が評価器の必須条件の検査を通ることを確認する。
 - [x] 展開後のサイズ (A・B・C とその差) と、ortools・numpy・pandas・protobuf 等のパッケージ別の内訳を記録する。
 - [x] Inno Setup 6.7.3 (版を確認する) で、製品と同じ圧縮設定 (`Compression=lzma2`・`SolidCompression=yes`) の最小の iss から A・B・C のインストーラーを作り、サイズとその差を記録する。
-- [ ] 初回の読込時間: exe の起動から `ortools.sat.python.cp_model` の import 完了まで、および最初の求解の完了までの時間を、展開直後の 1 回目と 2〜5 回目に分けて、ランナーと開発 PC (成果物をダウンロードして実行) で計測する。Microsoft Defender のスキャンの影響があれば記録する。
-- [ ] G2 の合否を判定し、サイズ・初回読込時間の計測値を利用者に示す (P4)。
+- [x] 初回の読込時間: exe の起動から `ortools.sat.python.cp_model` の import 完了まで、および最初の求解の完了までの時間を、展開直後の 1 回目と 2〜5 回目に分けて、ランナーと開発 PC (成果物をダウンロードして実行) で計測する。Microsoft Defender のスキャンの影響があれば記録する。
+- [x] G2 の合否を判定し、サイズ・初回読込時間の計測値を利用者に示す (P4)。
 
 ### 5.10 ライセンス・対応ソースの監査適合性 (G3)
 
@@ -476,23 +476,27 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
 
 | 構成 | 展開後のサイズ | インストーラーのサイズ | A との差 (展開後 / インストーラー) |
 | --- | --- | --- | --- |
-| A (基準) | 115.64 MiB | 35.93 MiB | - |
-| B (+ ortools) | 268.52 MiB | 71.59 MiB | +152.88 MiB / +35.66 MiB |
-| C (+ jpholiday・openpyxl) | 269.90 MiB | 72.27 MiB | +154.26 MiB / +36.34 MiB |
+| A (基準) | 123.92 MiB | 37.68 MiB | - |
+| B (+ ortools) | 276.80 MiB | 73.35 MiB | +152.88 MiB / +35.66 MiB |
+| C (+ jpholiday・openpyxl) | 278.18 MiB | 74.00 MiB | +154.27 MiB / +36.32 MiB |
 
 | 環境 | import 完了 (1 回目 / 2〜5 回目) | 最初の求解完了 (1 回目 / 2〜5 回目) |
 | --- | --- | --- |
-| Windows ランナー | 未実測 | 未実測 |
-| 開発 PC | B 2.053 秒 / 1.563 秒平均、C 2.342 秒 / 1.557 秒平均 | B 14.065 秒 / 13.438 秒平均、C 16.394 秒 / 13.544 秒平均 |
+| Windows ランナー | B 1.322 秒 / 1.231 秒平均、C 1.572 秒 / 1.331 秒平均 | B 12.156 秒 / 11.774 秒平均、C 13.348 秒 / 13.031 秒平均 |
+| ランナー成果物を再実行した開発 PC | B 1.877 秒 / 1.610 秒平均、C 1.979 秒 / 1.510 秒平均 | B 14.211 秒 / 14.198 秒平均、C 14.254 秒 / 13.634 秒平均 |
 
-- 判定: 部分確認。Windows 開発 PC (Python 3.13.13・PyInstaller 6.22.3・
-  `pyinstaller-hooks-contrib` 2026.9) で、製品と同じ onedir・UPX なしの
-  A/B/C をビルドし、Inno Setup 6.7.3 の `lzma2`・`SolidCompression=yes`
-  で 3 種類のインストーラーを作成した。Windows ランナーでの同じ計測は workflow
-  へ配線済みで、push 後の run の完了を待つため G2 は未判定とする。
+- 判定: 合格。Windows ランナー (Python 3.13.17・Windows Server 2025) で製品と
+  同じ onedir・UPX なしの A/B/C を PyInstaller 6.22.3・
+  `pyinstaller-hooks-contrib` 2026.9 でビルドし、Inno Setup 6.7.3 の
+  `lzma2`・`SolidCompression=yes` で 3 種類のインストーラーを作成した。
+  workflow run `48824087967` は他の試作項目の job で失敗したが、独立した
+  `5.9 Windows A/B/C 試作` job は成功し、ランナーの `report.json` を含む成果物を
+  保存した。G2 の機能条件は、サイズ・時間の数値基準を設けない P4 と合わせて
+  合格とする。
 - A/B/C の入口は PySide6 (QtWidgets・QtCharts) と WeasyPrint を先に読み、
-  B/C では標準構成をワーカー 4・10 秒上限で求解した。C の 2 回目は
-  OR-Tools を先に読む順も実行した。開発 PC の 5 回すべてで B/C は
+  B/C では PATH を System32 と Windows ディレクトリだけに絞って、標準構成を
+  ワーカー 4・10 秒上限で求解した。C の 2 回目は OR-Tools を先に読む順も
+  実行した。ランナーとランナー成果物を開発 PC で再実行した各 5 回すべてで B/C は
   `FEASIBLE`、必須条件と評価内訳が独立評価に合格し、C は `jpholiday` の
   2027 年祝日 17 件と 4 KB 超の xlsx 生成も成功した。
 - 入口の動的 import に対して試作内の
@@ -516,11 +520,17 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
   と `ortools.dll`・`libscip.dll`・`highs.dll`・`libprotobuf.dll` を
   実際に読み込んだ。読込順を逆にしても求解と PDF 生成に成功し、Windows の
   同名 DLL の取り違えは今回の実測では発生しなかった。
-- PATH を `System32` と Windows ディレクトリへ絞って実行した。初回は
-  Microsoft Defender を含む保護機能の影響を個別には分離していないが、
-  B の import は 2〜5 回目の平均より 0.490 秒、C は 0.785 秒長く、
-  最初の実行可能解までは B 0.627 秒、C 2.850 秒長かった。Windows ランナーとランナー成果物を
-  開発 PC へ展開した計測後に、環境間の差も追記する。
+- 成果物を Actions artifact へ保存した当初、`.` で始まる
+  `ortools/.libs` が除外され、ダウンロードした B/C だけ `cp_model_helper` の
+  DLL 読込に失敗した。artifact に `include-hidden-files: true` を設定して
+  `ortools.dll`・`libscip.dll`・`highs.dll`・`zlib1.dll` 等 9 DLL を含めた
+  成果物へ修正し、開発 PC へ再ダウンロードして同じ 5 回計測に成功した。
+- Microsoft Defender を含む保護機能の影響はスキャン単独で分離していない。
+  ランナーでは 1 回目から 2〜5 回目平均までの増加が import で B 0.091 秒・
+  C 0.241 秒、最初の解までで B 0.382 秒・C 0.317 秒だった。開発 PC の
+  同一成果物では import で B 0.267 秒・C 0.469 秒、最初の解までで
+  B 0.012 秒・C 0.620 秒だった。これらはスキャンと OS のファイルキャッシュ、
+  求解負荷を分離していない合計の差として扱う。
 
 ### 6.7 ライセンス・対応ソース (5.10・G3)
 
@@ -533,7 +543,7 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
 | # | 判定 | 根拠 |
 | --- | --- | --- |
 | G1 | | |
-| G2 | | |
+| G2 | 合格 (5.9) | Windows ランナーで A/B/C の onedir・UPX なしのビルドとインストーラー作成、PATH を絞った B/C の標準求解、必須条件・評価内訳・DLL 共存を 5 回ずつ確認。ランナー成果物を開発 PC へ展開して 5 回再計測し、サイズ・読込時間・解の取得時間を記録 |
 | G3 | | |
 | G4 | 合格 (5.5) | 開発 PC・Windows ランナー・Ubuntu ランナーで標準構成 5 回すべてが 10 秒以内に `FEASIBLE`、必須条件合格・評価内訳一致。ワーカー上限の初期値 4 も変形計測で妥当 |
 | 利用者の判断 | | |
