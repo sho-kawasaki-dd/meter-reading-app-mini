@@ -9,6 +9,11 @@
 #ifndef BundleDir
   #error "BundleDir を指定してください。"
 #endif
+#ifdef VerificationOnly
+  #ifdef PersonalUse
+    #error "検証用と自己利用版は同時に指定できません。"
+  #endif
+#endif
 
 #define AppName "建物管理 mini"
 #define AppExeName "building-manager-mini.exe"
@@ -19,6 +24,8 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 #ifdef VerificationOnly
 AppVerName={#AppName} {#AppVersion}（検証用）
+#elif defined(PersonalUse)
+AppVerName={#AppName} {#AppVersion}（自己利用版・第三者への譲渡禁止）
 #endif
 VersionInfoVersion={#AppVersion}
 SetupIconFile=..\src\building_manager_mini\assets\building-manager-mini.ico
@@ -62,6 +69,14 @@ const
 
 var
   GuardHandle: Integer;
+
+procedure InitializeWizard;
+begin
+#ifdef PersonalUse
+  WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 +
+    '自己利用版です。第三者へ渡さないでください。Release への添付も禁止です。';
+#endif
+end;
 
 function CreateFileW(Name: String; Access, Share: Cardinal; Security: Integer;
   Creation, Flags: Cardinal; Template: Integer): Integer;

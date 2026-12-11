@@ -541,11 +541,12 @@ pwsh -NoProfile -File scripts\verify_windows_exe.ps1 -Executable $exe
 これは開発検証用ビルドであり、配布物ではありません。
 インストール後の確認、法的資産の監査、Release 自動化は未完了です。
 
-## Windows インストーラーの検証用ビルド
+## Windows インストーラーのビルド
 
-**現在のインストーラー・ソース一式は検証用であり、配布しないでください。**
+**検証用・自己利用版のインストーラーとソース一式は第三者へ譲渡せず、Release に添付しないでください。**
 対応ソースと通知の監査、および実データのない Sandbox / VM での実地確認は未完了です。
 通常の配布用ビルドは監査状態または Sandbox / VM 検証状態が `pending` の間、明示的に拒否します。
+自己利用版は本人の利用に限り、Sandbox / VM での検証が完了するまで実環境に導入しません。
 
 Windows x64 の Python 3.13.12 (python-build-standalone `20260211`)、ロック済み依存、
 Inno Setup 6.7.3 と Windows 標準の .NET Framework C# コンパイラーが必要です。
@@ -556,13 +557,17 @@ Inno Setup 6.7.3 と Windows 標準の .NET Framework C# コンパイラーが�
 uv sync --locked
 uv run --locked python scripts\fetch_dependency_sources.py
 uv run --locked python scripts\build_distribution.py --verification-only
+# または、本人の利用に限る自己利用版
+uv run --locked python scripts\build_distribution.py --personal-use
 ```
 
 取得時に固定一覧・`uv.lock` と pydantic-core の `Cargo.lock` に基づき、
 依存ソース候補の SHA256 を照合します。既存ファイルが不一致なら上書きせず中止します。
 ソース、実行ファイル、ライセンス等の許可リストと業務データの混入を検査し、
-成功時は毎回新しい `dist\distribution\building-manager-mini-verification-<ID>` に
+成功時は毎回新しい `dist\distribution\building-manager-mini-<版>-<種別>-<ID>` に
 インストーラー、ソース ZIP、構成一覧と `SHA256SUMS.txt` を出力します。
+種別は `verification` または `personal-use` で、両オプションは同時に指定できません。
+自己利用版はファイル名・構成一覧・インストーラー画面で検証用と区別します。
 失敗時は今回の出力だけを削除し、中断マーカーの残る成果物は使用しません。
 SHA256 は破損・変更検出であり、発行者の認証ではありません。
 版数は `pyproject.toml` から取得し、検証用インストーラーのファイル名と画面に
@@ -571,9 +576,8 @@ SHA256 は破損・変更検出であり、発行者の認証ではありませ�
 既定の場所に Inno Setup がない場合は `--inno-compiler 'C:\...\ISCC.exe'` で指定します。
 指定先のインストール登録版が 6.7.3 でなければビルドを中止します。
 
-PR①では旧版との競合を避ける移行処理と新しい AppId・インストール先をまだ導入していません。
-検証用ビルドをインストールせず、Sandbox / VM 検証と移行誘導を整える BM-Phase 7 PR② まで待ってください。
-現行スクリプトのインストール先は `%LOCALAPPDATA%\Programs\meter-reading-mini` です。
+旧版検出・アンインストール誘導は実装済みですが、Sandbox / VM での動作は未検証です。
+インストール先は `%LOCALAPPDATA%\Programs\building-manager-mini` です。
 起動はショートカットまたは直下の `building-manager-mini.exe` を使い、
 内部の `app\building-manager-mini.exe` を直接起動しません。
 ランチャーは本体の読み込み前から共有ガードを取得し、

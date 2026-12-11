@@ -1,4 +1,4 @@
-"""Windows x64 の検証用インストーラーと対応ソース候補を作成する。"""
+"""Windows x64 のインストーラーと対応ソース候補を作成する。"""
 
 from __future__ import annotations
 
@@ -637,10 +637,14 @@ def build(
     source_dir: Path,
     *,
     verification_only: bool,
+    personal_use: bool = False,
     inno_compiler: Path | None = None,
 ) -> Path:
+    if verification_only and personal_use:
+        raise ValueError("検証用と自己利用版は同時に指定できません。")
+    mode = "verification" if verification_only else "personal-use" if personal_use else "release"
     audit, sandbox_validation, sources = read_sources()
-    if not verification_only:
+    if mode == "release":
         if audit != "complete":
             raise ValueError("対応ソースの監査が未完了です。配布用ビルドはできません。")
         if sandbox_validation != "complete":
@@ -656,16 +660,13 @@ def build(
     version = _project_version()
     output_root = output_root.expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
-    run_directory = (
-        output_root
-        / f"{APP_NAME}-{'verification' if verification_only else 'release'}-{uuid4().hex}"
-    )
+    run_directory = output_root / f"{APP_NAME}-{version}-{mode}-{uuid4().hex}"
     run_directory.mkdir()
     with ExitStack() as cleanup:
         cleanup.callback(shutil.rmtree, run_directory)
         marker = run_directory / ".build-in-progress"
         marker.touch(exist_ok=False)
-        prefix = f"{APP_NAME}-{version}" + ("-verification" if verification_only else "")
+        prefix = f"{APP_NAME}-{version}-{mode}"
         setup = run_directory / f"{prefix}-setup.exe"
         source_archive = run_directory / f"{prefix}-sources.zip"
         manifest_path = run_directory / f"{prefix}-manifest.json"
@@ -682,6 +683,7 @@ def build(
                     "/Q",
                     f"/DAppVersion={version}",
                     *(["/DVerificationOnly"] if verification_only else []),
+                    *(["/DPersonalUse"] if personal_use else []),
                     f"/DOutputName={setup.stem}",
                     f"/DBundleDir={stage}",
                     f"/O{run_directory}",
@@ -698,7 +700,7 @@ def build(
                 raise ValueError("ビルド中にソースが変更されました。")
         manifest = {
             "schema_version": 1,
-            "build_type": "local-verification" if verification_only else "release",
+            "build_type": "local-verification" if verification_only else mode,
             "source_audit": audit,
             "sandbox_validation": sandbox_validation,
             "application_version": version,
@@ -732,7 +734,9 @@ def build(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verification-only", action="store_true", help="配布禁止の検証用ビルド")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--verification-only", action="store_true", help="配布禁止の検証用ビルド")
+    modes.add_argument("--personal-use", action="store_true", help="本人限定・第三者への譲渡禁止")
     parser.add_argument("--source-dir", type=Path, default=SOURCE_DIRECTORY)
     parser.add_argument("--output-root", type=Path, default=ROOT / "dist" / "distribution")
     parser.add_argument("--inno-compiler", type=Path)
@@ -742,6 +746,7 @@ def main() -> int:
             args.output_root,
             args.source_dir,
             verification_only=args.verification_only,
+            personal_use=args.personal_use,
             inno_compiler=args.inno_compiler,
         )
     except (
@@ -756,6 +761,8 @@ def main() -> int:
     print(f"ビルドが完了しました: {destination}")
     if args.verification_only:
         print("検証用です。監査と Sandbox / VM 確認が終わるまで配布しないでください。")
+    elif args.personal_use:
+        print("自己利用版です。第三者への譲渡・Release への添付は禁止です。")
     return 0
 
 

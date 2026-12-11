@@ -104,6 +104,11 @@ def test_source_snapshot_rejects_unlisted_and_business_files(tmp_path: Path) -> 
 def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
     bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
+    assert "src/building_manager_mini/assets/building-manager-mini.ico" in snapshot
+    assert "packaging/windows_launcher.cs" in snapshot
+    assert "_internal/building_manager_mini/assets/building-manager-mini.ico" in bundle_files
+    assert "building-manager-mini.exe" in bundle_files
+    assert not any("meter-reading-mini.exe" in name for name in bundle_files)
     assert {
         "src/meter_reading_mini/public_api/__init__.py",
         "src/meter_reading_mini/public_api/contracts.py",
@@ -331,6 +336,10 @@ def test_bundle_requires_exact_files_and_verified_timezone_data(
     with pytest.raises(ValueError, match="許可対象外"):
         builder.verify_bundle(stage, snapshot, allowlist=allowlist)
     unexpected.unlink()
+    _file(stage / "app" / "meter-reading-mini.exe", b"old")
+    with pytest.raises(ValueError, match="許可対象外"):
+        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+    (stage / "app" / "meter-reading-mini.exe").unlink()
     (stage / "app" / "_internal" / "tzdata" / "zoneinfo" / "Asia" / "Tokyo").write_bytes(b"old")
     with pytest.raises(ValueError, match="タイムゾーン資産"):
         builder.verify_bundle(stage, snapshot, allowlist=allowlist)
@@ -527,6 +536,20 @@ def test_release_is_refused_when_source_audit_is_pending(
     assert not output.exists()
 
 
+def test_build_modes_are_mutually_exclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="同時に指定"):
+        builder.build(tmp_path / "output", tmp_path, verification_only=True, personal_use=True)
+    monkeypatch.setattr(
+        sys, "argv", ["build_distribution.py", "--verification-only", "--personal-use"]
+    )
+    with pytest.raises(SystemExit) as error:
+        builder.main()
+    assert error.value.code == 2
+    assert not (tmp_path / "output").exists()
+
+
 def test_release_is_refused_when_sandbox_validation_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -551,6 +574,50 @@ def test_verification_build_rejects_wrong_inno_version(
     with pytest.raises(ValueError, match="Inno Setup 6.7.3"):
         builder.build(tmp_path / "output", tmp_path, verification_only=True, inno_compiler=inno)
     assert not (tmp_path / "output").exists()
+
+
+def test_personal_build_rejects_business_data_before_building(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, manifest, names = _source_tree(tmp_path)
+    _file(root / "src" / "customer.db")
+    manifest.write_text("\n".join([*names, "src/customer.db"]) + "\n", encoding="utf-8")
+    snapshot_source_files = builder.snapshot_source_files
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    monkeypatch.setattr(
+        builder, "snapshot_source_files", lambda: snapshot_source_files(root, manifest)
+    )
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="業務データ"):
+        builder.build(output, tmp_path, verification_only=False, personal_use=True)
+    assert not output.exists()
+
+
+def test_personal_build_rejects_previous_distribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inno = tmp_path / "ISCC.exe"
+    _file(inno)
+    old_distribution = tmp_path / "previous" / builder.APP_NAME
+    old_distribution.mkdir(parents=True)
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
+    monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
+    monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
+    monkeypatch.setattr(builder, "verify_environment", lambda sources: {})
+    monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
+    monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
+    monkeypatch.setattr(builder.build_windows, "build", lambda working: old_distribution)
+    with pytest.raises(ValueError, match="今回完了した"):
+        builder.build(
+            tmp_path / "output",
+            tmp_path,
+            verification_only=False,
+            personal_use=True,
+            inno_compiler=inno,
+        )
+    assert old_distribution.is_dir()
+    assert not list((tmp_path / "output").iterdir())
 
 
 def test_failed_build_removes_only_new_output(
@@ -581,8 +648,15 @@ def test_failed_build_removes_only_new_output(
     assert (output / "previous" / "sentinel.txt").read_bytes() == b"keep"
 
 
-def test_successful_verification_output_has_exact_artifacts_and_hashes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("mode", "build_type", "definition"),
+    [
+        ("verification", "local-verification", "/DVerificationOnly"),
+        ("personal-use", "personal-use", "/DPersonalUse"),
+    ],
+)
+def test_successful_non_release_output_has_exact_artifacts_and_hashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, build_type: str, definition: str
 ) -> None:
     output = tmp_path / "output"
     _file(output / "previous" / "sentinel.txt", b"keep")
@@ -603,7 +677,8 @@ def test_successful_verification_output_has_exact_artifacts_and_hashes(
     )
 
     def compile_installer(command: list[str], **kwargs: object) -> None:
-        assert "/DVerificationOnly" in command
+        assert definition in command
+        assert ("/DVerificationOnly" in command) != ("/DPersonalUse" in command)
         name = next(
             arg.removeprefix("/DOutputName=") for arg in command if arg.startswith("/DOutputName=")
         )
@@ -611,9 +686,16 @@ def test_successful_verification_output_has_exact_artifacts_and_hashes(
         _file(Path(directory) / f"{name}.exe", b"installer")
 
     monkeypatch.setattr(builder.subprocess, "run", compile_installer)
-    result = builder.build(output, tmp_path, verification_only=True, inno_compiler=inno)
+    result = builder.build(
+        output,
+        tmp_path,
+        verification_only=mode == "verification",
+        personal_use=mode == "personal-use",
+        inno_compiler=inno,
+    )
+    assert re.fullmatch(rf"building-manager-mini-0\.1\.0-{mode}-[0-9a-f]{{32}}", result.name)
     names = sorted(path.name for path in result.iterdir())
-    prefix = "building-manager-mini-0.1.0-verification"
+    prefix = f"building-manager-mini-0.1.0-{mode}"
     assert names == sorted(
         [
             "SHA256SUMS.txt",
@@ -625,7 +707,7 @@ def test_successful_verification_output_has_exact_artifacts_and_hashes(
     manifest = json.loads((result / f"{prefix}-manifest.json").read_text(encoding="utf-8"))
     assert manifest["source_audit"] == "pending"
     assert manifest["sandbox_validation"] == "pending"
-    assert manifest["build_type"] == "local-verification"
+    assert manifest["build_type"] == build_type
     sums = (result / "SHA256SUMS.txt").read_text(encoding="ascii")
     for name in names:
         if name != "SHA256SUMS.txt":

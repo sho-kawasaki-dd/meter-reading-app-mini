@@ -158,9 +158,12 @@ BM-Phase 8 の実機検証が未了のため、自己利用版ではメール送
 
 ### PR ④ 自己利用ビルドモード
 
-- [ ] `scripts/build_distribution.py` に `--personal-use` を追加する (3.3)。`build_type`・出力名・iss の `/D` 定義・開始画面・`AppVerName`・構成一覧・README の説明を更新する。排他指定・`pending` 中の `release` 拒否・旧成果物混入拒否・業務データ混入検査が自己利用版でも働くことをテストする。
-- [ ] 成果物の許可リストに新アイコン・新 exe 名・ランチャーを反映し、旧名が残っていないことを検査する (旧名は旧版検出の定数に限る)。
-- [ ] 実ビルド: `uv run --locked python scripts\build_distribution.py --personal-use` を新しい出力先で実行し、成功・SHA256・`build_type` を確認する。`--verification-only` も引き続き成功すること。メール送付の切替が無効のソースからビルドしたことを記録する。
+- [x] `scripts/build_distribution.py` に `--personal-use` を追加する (3.3)。`build_type`・出力名・iss の `/D` 定義・開始画面・`AppVerName`・構成一覧・README の説明を更新する。排他指定・`pending` 中の `release` 拒否・旧成果物混入拒否・業務データ混入検査が自己利用版でも働くことをテストする。
+- [x] 成果物の許可リストに新アイコン・新 exe 名・ランチャーが反映済みであることと、バンドル許可リストに旧 exe 名が残っていないことを検査する。
+- [x] 実ビルド: `uv run --locked python scripts\build_distribution.py --personal-use` を新しい出力先で実行し、成功・SHA256・`build_type` を確認する。`--verification-only` も引き続き成功すること。メール送付の切替が無効のソースからビルドしたことを記録する。
+  - 2026-12-11、Python 3.13.12 (`20260211`) の隔離環境で両モードをビルドし、`SHA256SUMS.txt` の全項目と構成一覧の `build_type` (`personal-use` / `local-verification`) を照合した。両ソース ZIP の `MAIL_FEATURE_ENABLED = False` と構成一覧のハッシュも確認した。
+  - 自己利用版 setup SHA256: `d6689f0065e3011d2f9f0c7638c603e9a2d94b784ca464e4de65af83be195b11`。検証用 setup SHA256: `efd8756ba795f7404e031671c1648b19bcc0c30ac3533089b587973336e60307`。いずれも監査・Sandbox 検証は `pending` のまま。
+  - ビルド元には同時作業中の未コミット文書変更を含む。ビルド中のソース変更で 1 回中止した後、変更のない状態で再ビルドした。これらの成果物は PR のコミットからの再現実績ではない。
 
 ### PR ⑤ exe の自動検証の更新と PDF の準備
 
