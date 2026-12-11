@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1・5.2 完了)
+- ステータス: 技術検証中 (5.1〜5.3 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -106,9 +106,9 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.3 依存の解決と CI (G1)
 
-- [ ] 開発 PC と Windows / Ubuntu のランナーで、`uv sync --locked` の後に `uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 --with openpyxl==3.1.5 python ...` で import と最小のモデルの求解ができることを確認する。
-- [ ] `git worktree` で一時的な作業ツリーを作り、3 パッケージを `uv add` して `uv lock` が解決できることを確認する。既存の固定版の変化 (numpy・tzdata・typing-extensions 等) と追加されるパッケージの一覧を 6.1 に記録し、作業ツリーを削除する。結果をコミットしない。
-- [ ] ortools が求める `protobuf<6.34` 等の上限付きの依存を記録し、将来の依存追加や更新で衝突しうる箇所を 7 章のリスクに反映する。
+- [x] 開発 PC と Windows / Ubuntu のランナーで、`uv sync --locked` の後に `uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 --with openpyxl==3.1.5 python ...` で import と最小のモデルの求解ができることを確認する。
+- [x] `git worktree` で一時的な作業ツリーを作り、3 パッケージを `uv add` して `uv lock` が解決できることを確認する。既存の固定版の変化 (numpy・tzdata・typing-extensions 等) と追加されるパッケージの一覧を 6.1 に記録し、作業ツリーを削除する。結果をコミットしない。
+- [x] ortools が求める `protobuf<6.34` 等の上限付きの依存を記録し、将来の依存追加や更新で衝突しうる箇所を 7 章のリスクに反映する。
 
 ### 5.4 30 人規模の試料と CP-SAT モデルの試作
 
@@ -254,6 +254,21 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 6.1 依存の解決と CI (5.3・G1)
 
+| 環境 | `jpholiday`・`openpyxl` import | `ortools` import | 求解状態 | 求解時間 / 全体時間 | 必須条件 |
+| --- | ---: | ---: | --- | ---: | --- |
+| 開発 PC (Windows、CPython 3.13.13、uv 0.11.32) | 0.563 秒 | 0.698 秒 | `OPTIMAL` | 0.018 秒 / 0.024 秒 | 合格 |
+| Windows ランナー | 0.227 秒 | 0.331 秒 | `OPTIMAL` | 0.013 秒 / 0.024 秒 | 合格 |
+| Ubuntu ランナー | 0.566 秒 | 1.099 秒 | `OPTIMAL` | 0.008 秒 / 0.010 秒 | 合格 |
+
+- 開発 PCと両ランナーで `uv sync --locked` が成功し、固定版 3 パッケージを `--with` で加えた `exe_entry` で、`jpholiday`・`openpyxl` の import、CP-SAT の最小問題の求解、独立評価器による必須条件の検査がすべて成功した。
+- Windows / Ubuntu の確認には workflow run `48774045120` (対象コミット `2a7aa94`) を使った。両 OS の 5.3 ステップは成功した。run 全体は後段の 5.12 の LibreOffice 検査で失敗しているため、G1 と 5.12 の結果は分けて扱う。
+- Ubuntu では試作テストの pytest-qt 自動読込に `libEGL.so.1` が必要だったため、試作専用の `pytest.ini` と `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` を使用する構成へ直した。Qt を使う試作 (5.8・5.9) はこの試作内テストとは別に実行する。
+- 一時的な detached worktree で `uv add --no-sync ortools==9.15.6755 jpholiday==1.0.3 openpyxl==3.1.5` と `uv lock` を実行し、53 から 63 パッケージへ 10 件追加して解決した。worktree は削除し、`pyproject.toml`・`uv.lock` の変更はコミットしていない。
+- 追加: `absl-py==2.5.1`、`et-xmlfile==2.0.0`、`immutabledict==4.3.1`、`jpholiday==1.0.3`、`numpy==2.5.5`、`openpyxl==3.1.5`、`ortools==9.15.6755`、`pandas==3.1.2`、`protobuf==6.33.6`、`python-dateutil==4.0.0`。
+- 既存パッケージの版変更・削除はなかった。特に `tzdata` は `2026.5`、`typing-extensions` は `4.16.0` のまま変わらず、`numpy` は既存ロックになかった新規追加である。
+- OR-Tools 9.15.6755 の配布メタデータは `absl-py>=2.0.0`、`numpy>=2.0.2`、`pandas>=2.0.0`、`protobuf>=6.33.1,<6.34`、`typing-extensions>=4.12`、`immutabledict>=3.0.0` を要求する。`jpholiday` に必須の Python 依存はなく、`openpyxl` は `et-xmlfile` を要求する。
+- 判定: G1 の全条件を満たしたため、5.3 の範囲は合格とする。
+
 ### 6.2 試料・モデル・求解時間 (5.4・5.5・G4)
 
 | 環境 | ワーカー数 | 試料 | 状態 (5 回) | 最初の解までの時間 | 全体の時間 | 評価値 | 不足の区間数 |
@@ -305,6 +320,6 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 - 再現性: 時間上限付きの求解は環境や負荷で結果が変わる。製品のテストは単一ワーカー・乱数シード固定・決定的な時間上限で行う前提とする。
 - 応答性: CP-SAT は既定で全コアを使う。ワーカー数に上限を設けても、求解中の解の通知 (コールバック) は GIL を取るため、通知の頻度と UI 側の処理量に注意する。
 - 異常終了: ネイティブコードで異常終了するとアプリ全体が終了する。要件定義は別スレッドでの実行としており、別プロセス化は要件の変更になるため、本フェーズでは記録にとどめる。
-- 依存の上限: ortools は `protobuf<6.34` 等の上限付きの依存を持つ。今後追加する依存や ortools の更新で解決できなくなるおそれがある。
+- 依存の上限: ortools 9.15.6755 は `protobuf>=6.33.1,<6.34` を要求する。現在は 6.33.6 で解決できているが、将来、`protobuf>=6.34` を必要とする機能を追加する場合や ortools を更新する場合に制約を再確認する必要がある。`jpholiday` は必須依存なし、`openpyxl` は `et-xmlfile` を追加するため、10 件の追加パッケージを実装フェーズでも前提にする。
 - 初回の読込時間: Microsoft Defender 等のスキャンで、展開直後の 1 回目が大きく遅くなることがある。要件定義 3.1 のとおり、ortools は生成を初めて実行するときに読み込む前提で評価する。
 - 未導入環境: Sandbox / VM での確認を本フェーズで行わないため (P3)、ランナーに既定で入っているランタイムに依存している問題を見落としうる。SH-Phase 6 で必ず確認する。
