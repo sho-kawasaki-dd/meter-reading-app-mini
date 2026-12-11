@@ -1,6 +1,11 @@
 """5.8 の求解制御と追加検証契約をテストする。"""
 
+import json
+from pathlib import Path
+
+from prototypes.sh_phase0 import additional_spike
 from prototypes.sh_phase0.additional_spike import _changed_problem
+from prototypes.sh_phase0.coexistence_spike import native_module_evidence
 from prototypes.sh_phase0.scenario import build_small_scenario, build_standard_scenario
 from prototypes.sh_phase0.solver_spike import SolveProgress, new_solver, solve_direct
 
@@ -66,3 +71,60 @@ def test_changed_problem_adds_three_request_changes_and_one_absence() -> None:
         == 3
     )
     assert changed.requests[-1].kind == "unavailable"
+
+
+def test_native_module_evidence_keeps_both_zlib_paths() -> None:
+    evidence = native_module_evidence(
+        [
+            r"C:\bundle\_internal\Qt6Charts.dll",
+            r"C:\bundle\_internal\libpango-1.0-0.dll",
+            r"C:\bundle\_internal\ortools\.libs\ortools.dll",
+            r"C:\bundle\_internal\ortools\.libs\zlib1.dll",
+            r"C:\bundle\_internal\zlib1.dll",
+        ]
+    )
+
+    assert evidence["qt_charts"] == [r"C:\bundle\_internal\Qt6Charts.dll"]
+    assert evidence["pango"] == [r"C:\bundle\_internal\libpango-1.0-0.dll"]
+    assert evidence["ortools"] == [r"C:\bundle\_internal\ortools\.libs\ortools.dll"]
+    assert evidence["zlib1"] == [
+        r"C:\bundle\_internal\ortools\.libs\zlib1.dll",
+        r"C:\bundle\_internal\zlib1.dll",
+    ]
+
+
+def test_coexistence_checks_load_orders_in_separate_processes(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        order = command[command.index("--order") + 1]
+        output = Path(command[command.index("--output") + 1])
+        payload = {
+            "order": order.split(","),
+            "solver_status": "OPTIMAL",
+            "mandatory_checks_passed": True,
+            "pdf_bytes": 1,
+            "loaded_native_modules": [
+                r"C:\bundle\_internal\Qt6Charts.dll",
+                r"C:\bundle\_internal\libpango-1.0-0.dll",
+                r"C:\bundle\_internal\ortools\.libs\ortools.dll",
+                r"C:\bundle\_internal\ortools\.libs\zlib1.dll",
+            ],
+        }
+        output.write_text(json.dumps(payload), encoding="utf-8")
+        return type("Completed", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(additional_spike.subprocess, "run", run)
+
+    result = additional_spike.coexistence(output_dir=tmp_path)
+
+    assert len(calls) == 2
+    assert result["isolated_processes"] is True
+    assert [order["order"] for order in result["orders"]] == [
+        ["qt", "weasyprint", "solver"],
+        ["solver", "weasyprint", "qt"],
+    ]

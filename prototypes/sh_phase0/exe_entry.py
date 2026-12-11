@@ -168,6 +168,16 @@ def main() -> None:
         full_result = _run_full_smoke(args.output)
 
     coexistence = importlib.import_module("prototypes.sh_phase0.coexistence_spike")
+    loaded_native_modules = coexistence.loaded_native_modules()
+    native_module_evidence = coexistence.native_module_evidence(loaded_native_modules)
+    native_failures = coexistence.native_module_failures(
+        loaded_native_modules,
+        require_solver=args.profile != "A",
+    )
+    if native_failures:
+        raise RuntimeError(
+            f"{args.profile} のネイティブ DLL 検出に失敗しました: " + "、".join(native_failures)
+        )
     result = {
         "profile": args.profile,
         "load_order": args.load_order,
@@ -180,7 +190,8 @@ def main() -> None:
         "solver": solver_result,
         "full": full_result,
         "ortools_import_seconds_inside_process": solver_import_seconds,
-        "loaded_native_modules": coexistence.loaded_native_modules(),
+        "loaded_native_modules": loaded_native_modules,
+        "native_module_evidence": native_module_evidence,
     }
     _write_json(args.output, result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

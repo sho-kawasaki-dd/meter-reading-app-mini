@@ -17,13 +17,13 @@ from pathlib import Path
 
 if __package__:
     from .checker import evaluate
-    from .coexistence_spike import load_components
+    from .coexistence_spike import result_failures
     from .problem import Assignment, ShiftProblem, ShiftRequest, SolveSummary
     from .scenario import build_standard_scenario
     from .solver_spike import new_solver, solve_direct
 else:
     from checker import evaluate
-    from coexistence_spike import load_components
+    from coexistence_spike import result_failures
     from problem import Assignment, ShiftProblem, ShiftRequest, SolveSummary
     from scenario import build_standard_scenario
     from solver_spike import new_solver, solve_direct
@@ -450,14 +450,40 @@ def qt_thread_control(*, stop_after_seconds: float = 10.0) -> dict[str, object]:
 
 def coexistence(*, output_dir: Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    results = []
+    results: list[dict[str, object]] = []
+    root = Path(__file__).resolve().parents[2]
     for index, order in enumerate(
         ("qt,weasyprint,solver", "solver,weasyprint,qt"),
         start=1,
     ):
-        results.append(load_components(order, output_dir / f"coexistence-{index}.json"))
+        output = output_dir / f"coexistence-{index}.json"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "prototypes.sh_phase0.coexistence_spike",
+                "--order",
+                order,
+                "--output",
+                str(output),
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(f"共存確認 ({order}) が失敗しました: {completed.stderr.strip()}")
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"共存確認 ({order}) の結果形式が不正です")
+        failures = result_failures(payload)
+        if failures:
+            raise RuntimeError(f"共存確認 ({order}) の検証に失敗しました: {'、'.join(failures)}")
+        results.append(payload)
     return {
         "orders": results,
+        "isolated_processes": True,
         "same_dll_result": results[0].get("loaded_native_modules")
         == results[1].get("loaded_native_modules"),
     }
@@ -508,13 +534,20 @@ def _all_check_failures(result: dict[str, object]) -> list[str]:
         failures.append("変更罰則により変更セル数が減りませんでした")
     if not isinstance(coexistence_result, dict):
         return [*failures, "共存結果の形式が不正です"]
-    if not all(
-        order["solver_status"] in {"OPTIMAL", "FEASIBLE"}
-        and order["mandatory_checks_passed"]
-        and order["pdf_bytes"] > 0
-        for order in coexistence_result["orders"]
-    ):
-        failures.append("読込順のいずれかで求解または PDF 生成に失敗しました")
+    orders = coexistence_result["orders"]
+    if coexistence_result.get("isolated_processes") is not True:
+        failures.append("読込順を独立プロセスで確認できませんでした")
+    if not isinstance(orders, list) or len(orders) != 2:
+        failures.append("2 通りの読込順を記録できませんでした")
+    else:
+        order_failures = [
+            failure
+            for order in orders
+            if isinstance(order, dict)
+            for failure in result_failures(order)
+        ]
+        if order_failures:
+            failures.extend(order_failures)
     return failures
 
 

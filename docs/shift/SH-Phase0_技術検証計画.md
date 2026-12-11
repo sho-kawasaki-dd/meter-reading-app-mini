@@ -163,7 +163,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 - [ ] 決定性: ワーカー数 1・乱数シード固定・決定的な時間上限 (`max_deterministic_time`) の条件で 5 回求解し、同じ割当になることを開発 PC と各ランナーで確認する。OS 間で一致するかも記録する (一致は必須としない)。
 - [x] 外部通信: Python のソケット生成・接続を例外にする監視 (`sys.addaudithook` 等) を入れて求解し、通信の試みがないことを確認する。Python のフックではネイティブコードの通信を検出できないため、開発 PC で求解中のプロセスの TCP / UDP 接続 (`Get-NetTCPConnection`・`Get-NetUDPEndpoint`) がないことも確認する。
 - [x] 差分の最小化: 基準の案に対し、希望 3 件の変更と 1 人の欠勤を加えて再生成する。ヒントなし・ヒント (`AddHint`) あり・ヒントと変更への罰則ありの 3 通りで、変更セル数・評価値・所要時間を比べる。
-- [ ] 共存: 同じプロセスで PySide6 (QtWidgets・QtCharts)・WeasyPrint (Pango の DLL) と ortools を、読込順を入れ替えて読み込み、求解と簡単な PDF 生成がどちらも成功することを確認する。開発環境と試作 exe の両方で、実際に読み込まれた `zlib1.dll` 等の同名 DLL のパスを記録する。
+- [x] 共存: 同じプロセスで PySide6 (QtWidgets・QtCharts)・WeasyPrint (Pango の DLL) と ortools を、読込順を入れ替えて読み込み、求解と簡単な PDF 生成がどちらも成功することを確認する。開発環境と試作 exe の両方で、実際に読み込まれた `zlib1.dll` 等の同名 DLL のパスを記録する。
 
 ### 5.9 PyInstaller への同梱・サイズ・初回読込時間 (G2)
 
@@ -456,14 +456,21 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
   変更罰則を含む求解評価値は 25,838,800,588 だった。部分ヒントだけでは 237
   セルを変更し、強い変更罰則を加えると 2 セルまで減った。変更罰則は業務
   評価と別の最適化目的として記録し、最終案の業務評価は独立評価器で再計算する。
-- 共存: 開発環境で `qt,weasyprint,solver` と `solver,weasyprint,qt` の両順を
-  実行し、どちらも小規模求解 `OPTIMAL`・必須条件合格・PDF 4,492 bytes となった。
-  両順で OR-Tools の `ortools.dll`・`libprotobuf.dll`・`libscip.dll`・
-  `highs.dll`・`zlib1.dll` と WeasyPrint の MSYS2 UCRT64
-  `libpango-1.0-0.dll` 等が同じプロセスへ読み込まれた。OR-Tools の `zlib1.dll`
-  は uv キャッシュ配下の `ortools/.libs/zlib1.dll`、Pango は
-  `C:\msys64\ucrt64\bin` であった。試作 exe での実際の読込パスは 5.9 の C
-  構成 exe の完成後に追記し、その時点まで共存の項目は未完了とする。
+- 共存: import キャッシュを避けるため、開発環境では各読込順を独立プロセスで
+  `qt,weasyprint,solver` と `solver,weasyprint,qt` の順に実行し、どちらも小規模
+  求解 `OPTIMAL`・必須条件合格・PDF 4,492 bytes となった。両順で OR-Tools の
+  `ortools.dll`・`libprotobuf.dll`・`libscip.dll`・`highs.dll` と WeasyPrint の
+  MSYS2 UCRT64 `libpango-1.0-0.dll`、QtCharts の `Qt6Charts.dll` を同じプロセス
+  へ読み込んだ。基準順では uv キャッシュ配下の
+  `ortools/.libs/zlib1.dll` と `C:\msys64\mingw64\bin\zlib1.dll` の両方、逆順では
+  `ortools/.libs/zlib1.dll` のみが実際に読み込まれた。
+  同名 DLL の再利用によりパス構成は変わったが、双方で求解と PDF 生成が成功した。
+  C 構成の試作 exe でも独立プロセスの基準順・逆順を実行した。基準順では
+  `_internal\zlib1.dll` と `_internal\ortools\.libs\zlib1.dll`、逆順では
+  `_internal\ortools\.libs\zlib1.dll` のみが実際に読み込まれた。Pango の
+  `_internal\libpango-1.0-0.dll` と OR-Tools / QtCharts の DLL は双方に残り、
+  求解・PDF 生成ともに成功した。Windows の同名 DLL の先着再利用を前提に、
+  両順を品質ゲートとして残す。
 
 ### 6.6 PyInstaller・サイズ・初回読込時間 (5.9・G2)
 

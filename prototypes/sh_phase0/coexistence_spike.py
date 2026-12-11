@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 if __package__:
     from .checker import evaluate
@@ -17,7 +18,17 @@ else:
 
 
 def loaded_native_modules() -> list[str]:
-    keywords = ("zlib1", "pango", "glib-", "gobject-", "ortools", "protobuf", "highs", "scip")
+    keywords = (
+        "zlib1",
+        "pango",
+        "glib-",
+        "gobject-",
+        "ortools",
+        "protobuf",
+        "highs",
+        "scip",
+        "qt6charts",
+    )
     if os.name == "nt":
         powershell = (
             Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
@@ -51,6 +62,40 @@ def loaded_native_modules() -> list[str]:
     return normalized
 
 
+def native_module_evidence(paths: list[str]) -> dict[str, list[str]]:
+    def matching(*needles: str) -> list[str]:
+        return [
+            path
+            for path in paths
+            if any(needle in path.lower().replace("\\", "/") for needle in needles)
+        ]
+
+    return {
+        "qt_charts": matching("qt6charts."),
+        "pango": matching("libpango-1.0"),
+        "ortools": matching("ortools.dll", "libortools.so", "ortools.so"),
+        "zlib1": [
+            path
+            for path in paths
+            if path.lower().replace("\\", "/").rsplit("/", 1)[-1] == "zlib1.dll"
+        ],
+    }
+
+
+def native_module_failures(paths: list[str], *, require_solver: bool) -> list[str]:
+    evidence = native_module_evidence(paths)
+    failures = []
+    if not evidence["qt_charts"]:
+        failures.append("QtCharts のネイティブ DLL を検出できませんでした")
+    if not evidence["pango"]:
+        failures.append("Pango のネイティブ DLL を検出できませんでした")
+    if require_solver and not evidence["ortools"]:
+        failures.append("OR-Tools のネイティブ DLL を検出できませんでした")
+    if os.name == "nt" and require_solver and not evidence["zlib1"]:
+        failures.append("OR-Tools と同名になる zlib1.dll の読込パスを検出できませんでした")
+    return failures
+
+
 def load_components(order: str, output: Path) -> dict[str, object]:
     for component in order.split(","):
         if component == "qt":
@@ -70,19 +115,42 @@ def load_components(order: str, output: Path) -> dict[str, object]:
     output.parent.mkdir(parents=True, exist_ok=True)
     pdf = output.with_suffix(".pdf")
     HTML(string="<p>架空試料の共存確認</p>").write_pdf(pdf)
+    native_modules = loaded_native_modules()
+    native_failures = native_module_failures(native_modules, require_solver=True)
+    if native_failures:
+        raise RuntimeError(
+            "共存時のネイティブ DLL 検出に失敗しました: " + "、".join(native_failures)
+        )
     result = {
         "order": order.split(","),
         "qt_version": QtCore.qVersion(),
         "solver_status": summary.status,
         "mandatory_checks_passed": report.is_valid,
         "pdf_bytes": pdf.stat().st_size,
-        "loaded_native_modules": loaded_native_modules(),
+        "loaded_native_modules": native_modules,
+        "native_module_evidence": native_module_evidence(native_modules),
     }
     output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return result
+
+
+def result_failures(result: dict[str, Any]) -> list[str]:
+    failures = []
+    if result.get("solver_status") not in {"OPTIMAL", "FEASIBLE"}:
+        failures.append("求解が実行可能な状態になりませんでした")
+    if not result.get("mandatory_checks_passed"):
+        failures.append("独立評価の必須条件に失敗しました")
+    if not isinstance(result.get("pdf_bytes"), int) or result["pdf_bytes"] <= 0:
+        failures.append("PDF が生成されませんでした")
+    paths = result.get("loaded_native_modules")
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        failures.append("読込済みネイティブモジュールの形式が不正です")
+    else:
+        failures.extend(native_module_failures(paths, require_solver=True))
+    return failures
 
 
 def main() -> None:

@@ -292,6 +292,10 @@ def _run_bundle(
         result["full"]["jpholiday_count"] <= 0 or result["full"]["xlsx_bytes"] <= 0
     ):
         raise RuntimeError("C の jpholiday・openpyxl smoke test に失敗しました")
+    if variant in {"B", "C"}:
+        evidence = result["native_module_evidence"]
+        if not all(evidence[name] for name in ("qt_charts", "pango", "ortools", "zlib1")):
+            raise RuntimeError(f"{variant} の共存 DLL の実読込パスが不足しています")
     startup_to_first_solution_seconds = None
     if startup_to_import_seconds is not None and result["solver"] is not None:
         startup_to_first_solution_seconds = (
@@ -378,8 +382,8 @@ def run_all(
 ) -> dict[str, object]:
     if os.name != "nt":
         raise RuntimeError("5.9 のビルドは Windows で実行してください")
-    if runs < 1:
-        raise ValueError("run 数は 1 以上でなければなりません")
+    if runs < 2:
+        raise ValueError("2 通りの読込順を確認するため run 数は 2 以上でなければなりません")
     inno_version = _inno_version(compiler)
     if inno_version != "6.7.3":
         raise ValueError(f"Inno Setup 6.7.3 が必要です: {inno_version}")
@@ -441,6 +445,13 @@ def run_all(
         }
         for variant in VARIANTS
     }
+    coexistence_orders = {
+        record["result"]["load_order"]: record["result"]["native_module_evidence"]
+        for record in run_records["C"]
+        if record["result"].get("native_module_evidence")
+    }
+    if set(coexistence_orders) != {"base-first", "solver-first"}:
+        raise RuntimeError("C の試作 exe で 2 通りの読込順を確認できませんでした")
     result = {
         "passed": True,
         "environment": {
@@ -477,6 +488,7 @@ def run_all(
                 if native_files["C"][path] != native_files["A"][path]
             ),
         },
+        "coexistence": coexistence_orders,
         "ortools_native_dependencies": {
             "B": _native_dependency_map(bundles["B"]),
             "C": _native_dependency_map(bundles["C"]),
