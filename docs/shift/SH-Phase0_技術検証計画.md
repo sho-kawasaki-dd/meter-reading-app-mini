@@ -203,7 +203,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
   - (b) 値を変えず、セルの型を文字列 (`data_type = "s"`) に明示する。
   - (c) (b) に引用符プレフィックスのスタイル (`quotePrefix`) を加える。
 - [x] 生成した xlsx のシートの XML で、数式 (`<f>`) ではなく文字列として保存されていることを確認する。
-- [ ] LibreOffice Calc: Ubuntu のランナーで `soffice --headless --convert-to csv` により変換し、各セルが入力した文字列のまま出力され、数式が評価されていないことを自動で確認する。
+- [x] LibreOffice Calc: Ubuntu のランナーで `soffice --headless --convert-to csv` により変換し、各セルが入力した文字列のまま出力され、数式が評価されていないことを自動で確認する。
 - [x] Microsoft Excel (利用者が確認): 各方式のファイルを開き、文字列として表示されること、数式の評価や外部連携の警告が出ないこと、セルを編集して確定した後に数式に変わるかを記録する。Excel の版も記録する。
 - [x] CSV の規約との一貫性と表示の分かりやすさを踏まえて方式の案を作り、利用者の承認を得る。
 
@@ -707,7 +707,11 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
   正規化された。改行コード以外の差分を数式評価または値の変更として失敗に
   する自動検査へ修正した。
 - 試作 workflow は 3 方式すべてを Ubuntu で LibreOffice へ CSV 変換して検査する。
-  修正後の GitHub Actions 実行は未実施である。
+  修正後の GitHub Actions 実行
+  ([run 48858384200](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/48858384200))
+  は Ubuntu ジョブが成功し、成果物の 3 CSV も `matches_input = true` を確認した。
+  `prefixed` は入力値へ加えた引用符を含めて維持し、`string`・`quote-prefix`
+  は入力した実値を維持した。
 - Microsoft Excel 365 バージョン 2611 (ビルド 20625.20174 クイック実行) で、
   方式 (a)・(b)・(c) はすべて文字列として表示され、数式評価や外部連携の
   警告はなかった。先頭タブ・先頭 CR の空白は表示上は視認できなかった。
