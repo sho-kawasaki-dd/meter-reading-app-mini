@@ -244,6 +244,56 @@ def test_html_escapes_all_user_text_and_has_no_active_content() -> None:
     assert 'src="http' not in text and "href=" not in text
 
 
+def test_empty_output_sections_are_explicit_and_non_empty_sections_use_tables() -> None:
+    document = build_journal_document(_snapshot()).document
+    empty_document = replace(
+        document,
+        fields=(),
+        incidents=(),
+        meter_items=(),
+        weather_items=(),
+        weather_legend=(),
+        weather_sources=(),
+    )
+    html_text = _html([empty_document])
+    soup = BeautifulSoup(html_text, "html.parser")
+    for selector in (
+        ".fields-section",
+        ".incidents-section",
+        ".meters-section",
+        ".weather-section",
+    ):
+        section = soup.select_one(selector)
+        assert section is not None
+        assert section.find(string="（該当なし）") is not None
+    assert soup.select_one(".document-meta") is not None
+    assert soup.select_one(".source-notes") is None
+    empty_pdf = WeasyPrintPdfRenderer().render(html_text, document_kind="daily")
+    empty_reader = PdfReader(io.BytesIO(empty_pdf.pdf_bytes))
+    assert empty_pdf.page_count == 1
+    assert _pdf_body(empty_reader, [empty_document]) == _html_body(html_text)
+
+    populated = _html(
+        [
+            replace(
+                document,
+                meter_items=(DocumentMeterItem("電力量", "数値", "12.3 kWh"),),
+                weather_items=(DocumentItem("天気概況 (昼)", "晴"),),
+            )
+        ]
+    )
+    populated_soup = BeautifulSoup(populated, "html.parser")
+    expected_headings = (
+        (".fields-table thead th", "項目"),
+        (".meter-table thead th", "項目"),
+        (".weather-table thead th", "観測項目"),
+    )
+    for selector, expected in expected_headings:
+        heading = populated_soup.select_one(selector)
+        assert heading is not None
+        assert heading.get_text() == expected
+
+
 def test_snapshot_reads_saved_incidents_and_only_submitted_photos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

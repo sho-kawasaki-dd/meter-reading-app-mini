@@ -20,7 +20,7 @@ MAX_PAGE_HEIGHT_PT = 14_400
 MAX_MONTH_DAYS = 31
 PAGE_MARGIN_TOP_MM = 16
 PAGE_MARGIN_BOTTOM_MM = 17
-PAGE_HEIGHT_EXTRA_MM = 2
+PAGE_HEIGHT_EXTRA_MM = 5
 FONT_RESOURCE_URL = "work-log-font://noto-sans-jp"
 FONT_PATH = Path(__file__).resolve().parent / "fonts" / "NotoSansJP[wght].ttf"
 _MONTH_PAGE_NAME = "journal-month-{}"
@@ -266,9 +266,10 @@ def _stylesheet_text(
             position: running(pdf-page-header);
             font-size: 8pt;
         }}
-        figure, .photo, .photo-card, img, thead, tr {{
+        figure, .photo, .photo-card, img, thead, tr:not(.breakable-row) {{
             break-inside: avoid;
         }}
+        tr.breakable-row {{ break-inside: auto; }}
         img {{
             display: block;
             max-height: 120mm;
