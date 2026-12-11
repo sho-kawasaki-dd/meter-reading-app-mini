@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 技術検証中 (5.1 着手)
+- ステータス: 技術検証中 (5.1 完了)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -88,7 +88,7 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 - [x] `main` が最新で作業ツリーがクリーンであることを確認し、`feature/sh-phase0-tech-spike` を作る。本書を最初のコミットに含める。
 - [x] 要件定義の冒頭のステータスを「要件確定 (SH-Phase 0 着手)」に改め、11 章の SH-Phase 0 から本書へリンクする。
-- [ ] 全品質ゲート (`uv sync --locked`・`ruff check`・`ruff format --check`・`pyright`・`pytest --cov`・coverage の各閾値) を実行し、基準値 (成功・skip の件数、coverage) を 6.0 に記録する。
+- [x] 全品質ゲート (`uv sync --locked`・`ruff check`・`ruff format --check`・`pyright`・`pytest --cov`・coverage の各閾値) を実行し、基準値 (成功・skip の件数、coverage) を 6.0 に記録する。
 
 ### 5.2 試作の準備
 
@@ -233,11 +233,12 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 | 項目 | 結果 |
 | --- | --- |
-| 対象コミット | |
-| ruff check / format | |
-| pyright | |
-| pytest (成功 / skip) | |
-| coverage (全体・各ゲート) | |
+| 対象コミット | `5bc370c6f7f35f5cdfd6c59caa7df54463eef555` (Windows、Python 3.13.13、2026-12-11) |
+| uv sync --locked | 成功 (53 packages を解決、51 packages を確認) |
+| ruff check / format | 成功 (`All checks passed!`、`401 files already formatted`) |
+| pyright | 成功 (`0 errors, 0 warnings, 0 informations`) |
+| pytest (成功 / skip) | 3486 成功 / 1 skip (Windows で利用できない `time.tzset()`、13 分 49 秒) |
+| coverage (全体・各ゲート) | 全体 91%、検針 `core/` 96%・`db/` 91%・`public_api/` 93%、業務日誌 `core/` 91%・`db/` 91%・`weather_fetch/` 95%・`pdf_render/` 96%・`mail_compose/` 96%、共通 `paths.py` 95%・`entrypoint.py` 96%・`launcher.py` 100%・`settings.py` 95%・`core/` 94%・`db/` 90%。15/15 ゲート成功 |
 
 ### 6.1 依存の解決と CI (5.3・G1)
 
