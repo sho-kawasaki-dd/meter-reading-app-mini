@@ -1,7 +1,7 @@
 # SH-Phase 0 技術検証 作業計画
 
 - 作成日: 2026-12-11
-- ステータス: 計画 (未着手)
+- ステータス: 技術検証中 (5.1 着手)
 - 対象: シフト管理アプリの実装前に行う技術検証。OR-Tools CP-SAT・`jpholiday`・`openpyxl` を採用してよいか (Go / No-Go) を判定する。製品コードは変更しない
 - 要件: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 11 章 (SH-Phase 0)・3.1 節 (配置・依存境界)・5.2 節 (自動生成)・6 章 (CP-SAT モデル)・8 章 (出力)・9 章 (非機能・依存)
 - 関連: [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md)、[BM-Phase 0 技術検証](../building_manager/implemented/BM-Phase0_文書整理・技術検証計画.md) (試作の進め方の前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中)
@@ -86,8 +86,8 @@ No-Go の場合は SH-Phase 1 に進まない。原因と代替案 (例: 不要�
 
 ### 5.1 事前準備
 
-- [ ] `main` が最新で作業ツリーがクリーンであることを確認し、`feature/sh-phase0-tech-spike` を作る。本書を最初のコミットに含める。
-- [ ] 要件定義の冒頭のステータスを「要件確定 (SH-Phase 0 着手)」に改め、11 章の SH-Phase 0 から本書へリンクする。
+- [x] `main` が最新で作業ツリーがクリーンであることを確認し、`feature/sh-phase0-tech-spike` を作る。本書を最初のコミットに含める。
+- [x] 要件定義の冒頭のステータスを「要件確定 (SH-Phase 0 着手)」に改め、11 章の SH-Phase 0 から本書へリンクする。
 - [ ] 全品質ゲート (`uv sync --locked`・`ruff check`・`ruff format --check`・`pyright`・`pytest --cov`・coverage の各閾値) を実行し、基準値 (成功・skip の件数、coverage) を 6.0 に記録する。
 
 ### 5.2 試作の準備
