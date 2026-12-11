@@ -57,6 +57,27 @@ def _summary_record(problem: ShiftProblem, summary: SolveSummary) -> dict[str, o
     }
 
 
+def _determinism_failures(result: dict[str, object]) -> list[str]:
+    failures: list[str] = []
+    if not result["same_assignment_within_os"]:
+        failures.append("固定条件でも割当が試行ごとに変化しました")
+    if not result["same_status_within_os"]:
+        failures.append("固定条件でも求解状態が試行ごとに変化しました")
+    trials = result["trials"]
+    if not isinstance(trials, list):
+        return [*failures, "決定性試験の試行結果の形式が不正です"]
+    if not all(
+        isinstance(trial, dict) and trial["mandatory_checks_passed"] and trial["score_consistent"]
+        for trial in trials
+    ):
+        failures.append("決定性試験の一部が独立評価に失敗しました")
+    if not all(
+        isinstance(trial, dict) and trial["status"] in {"OPTIMAL", "FEASIBLE"} for trial in trials
+    ):
+        failures.append("決定性試験の一部で実行可能な解を得られませんでした")
+    return failures
+
+
 def determinism(
     *,
     trials: int = 5,
@@ -81,7 +102,7 @@ def determinism(
         records.append(record)
     digests = {str(record["assignment_digest"]) for record in records}
     statuses = {str(record["status"]) for record in records}
-    return {
+    result: dict[str, object] = {
         "workers": 1,
         "random_seed": problem.seed,
         "max_deterministic_time": max_deterministic_time,
@@ -90,6 +111,9 @@ def determinism(
         "same_status_within_os": len(statuses) == 1,
         "trials": records,
     }
+    result["failures"] = _determinism_failures(result)
+    result["passed"] = not result["failures"]
+    return result
 
 
 class _AuditState:
@@ -502,13 +526,7 @@ def _all_check_failures(result: dict[str, object]) -> list[str]:
         failures.append("Qt の途中解通知または中断時の独立評価に失敗しました")
     if not isinstance(determinism_result, dict):
         return [*failures, "決定性結果の形式が不正です"]
-    if not determinism_result["same_assignment_within_os"]:
-        failures.append("固定条件でも割当が試行ごとに変化しました")
-    if not all(
-        trial["mandatory_checks_passed"] and trial["score_consistent"]
-        for trial in determinism_result["trials"]
-    ):
-        failures.append("決定性試験の一部が独立評価に失敗しました")
+    failures.extend(_determinism_failures(determinism_result))
     if not isinstance(network, dict):
         return [*failures, "通信監視結果の形式が不正です"]
     if network["python_socket_attempts"] or (
@@ -629,7 +647,7 @@ def main() -> None:
         encoding="utf-8",
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if args.check == "all" and not result["passed"]:
+    if args.check in {"determinism", "all"} and not result["passed"]:
         raise SystemExit(1)
 
 

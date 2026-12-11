@@ -156,6 +156,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  determinism-comparison:
+    name: 5.8 決定性の OS 間比較
+    runs-on: ubuntu-latest
+    needs: spike
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sh-phase0-*-latest
+          path: prototypes/sh_phase0/out/ci-artifacts
+          merge-multiple: true
+
+      - name: Windows / Ubuntu の決定性結果を比較
+        run: |
+          python -m prototypes.sh_phase0.determinism_compare \
+            --report windows=prototypes/sh_phase0/out/ci-artifacts/additional-windows-latest/additional.json \
+            --report ubuntu=prototypes/sh_phase0/out/ci-artifacts/additional-ubuntu-latest/additional.json \
+            --output prototypes/sh_phase0/out/determinism-comparison.json
+
+      - name: OS 間比較結果を保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase0-determinism-comparison
+          path: prototypes/sh_phase0/out/determinism-comparison.json
+          retention-days: 7
+
   pyinstaller:
     name: 5.9 Windows A/B/C 試作
     runs-on: windows-latest

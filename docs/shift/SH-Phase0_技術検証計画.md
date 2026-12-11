@@ -433,12 +433,16 @@ SH-Phase 3 の製品 `solver/` では、全 solver テストを合算した行�
   だった。評価値が Qt の 32-bit `Signal(int)` 上限を超えて `OverflowError`
   になることを実測したため、試作では `Signal(object)` にした。
 - 決定性: ワーカー数 1、乱数シード 202701、決定的な時間上限 10、実時間上限
-  20 秒で 5 回求解した。5 回すべて `OPTIMAL`、割当 SHA-256
+  20 秒で 5 回求解した。開発 PC の再計測で 5 回すべて `OPTIMAL`、割当 SHA-256
   `c0e66a70010df38ed381100f6e83c4fd65a67e8d10886de39bef603ec827a9e7`、
   評価値 24,188,203,492 で一致し、独立評価も全試行合格だった。求解時間は
-  4.727〜4.813 秒、全体時間は 8.973〜9.282 秒だった。Windows / Ubuntu
-  ランナーの同じ計測は workflow の 5.8 ステップとして追加済みで、実行後に
-  OS 間の一致 / 不一致を記録する。
+  5.371〜5.614 秒、モデル構築を含む全体時間は 10.324〜10.390 秒だった。
+  単独コマンドでも環境内の状態・割当・独立評価に不一致があれば終了コード
+  1 とするようにした。Windows / Ubuntu の matrix job が保存する各
+  `additional.json` を後続 job が `determinism_compare.py` で比較し、
+  `same_assignment_across_environments`・各環境の状態・割当 SHA-256 を成果物
+  へ保存する。OS 間の一致は CI の失敗条件にしない。この作業ツリーを push
+  して workflow を実行した後、その artifact を見て 5.8 のチェックを確定する。
 - 外部通信: 実行可能解を得る 10 秒の求解中、`sys.addaudithook` で
   `socket.*` / `urllib.*` を監視し 0 件だった。Windows の
   `Get-NetTCPConnection` と `Get-NetUDPEndpoint` も 7 回を計測し、当プロセスの

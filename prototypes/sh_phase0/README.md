@@ -34,6 +34,7 @@
 - `installer_spike.iss`: `lzma2`・`SolidCompression=yes` の最小インストーラー
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
+- `determinism_compare.py`: Windows / Ubuntu / 開発 PC の決定性レポート比較
 - `tests/test_architecture.py`: AST による import 境界などの検査
 
 `problem.py` は Decimal の時間・換算値を、分または設定した最小単位の
@@ -155,6 +156,17 @@ UI 通知では Python オブジェクトとして渡します。差分比較は
 部分ヒント、ヒントなし、全基準案に 1 セル 10 億の変更罰則を加えた方式を比較
 します。
 
+決定性の `determinism` 単独実行も、5 回の状態・割当・独立評価が一致しない場合は
+終了コード 1 になります。開発 PC とランナーの `additional.json` を比較するときは
+OS 間の一致を必須とせず、次のコマンドで一致 / 不一致と割当 SHA-256 を記録します。
+
+```powershell
+python -m prototypes.sh_phase0.determinism_compare `
+  --report development-pc=prototypes\sh_phase0\out\additional-development-pc\additional.json `
+  --report windows=prototypes\sh_phase0\out\additional-windows\additional.json `
+  --report ubuntu=prototypes\sh_phase0\out\additional-ubuntu\additional.json
+```
+
 5.9 の Windows A/B/C 試作は、PySide6・WeasyPrint・Pango を共通の A、
 A に OR-Tools を加えた B、B に jpholiday・openpyxl を加えた C として
 ビルドします。`WEASYPRINT_DLL_DIRECTORIES` に MSYS2 UCRT64 の `bin`
@@ -230,7 +242,9 @@ Windows では MSYS2 の Pango と Inno Setup 6.7.3 を準備して、5.9 の
 A/B/C onedir 試作をビルド・起動・圧縮・計測します。Ubuntu では LibreOffice
 で xlsx を CSV へ変換します。5.9 は他の試作項目とは独立した job で実行し、
 OR-Tools の `ortools/.libs` を欠落させないため artifact の hidden file も
-含めて保存します。成果物の保存期間は 7 日です。
+含めて保存します。matrix job の後に Windows / Ubuntu の決定性レポートを比較し、
+環境ごとの状態・割当 SHA-256 と OS 間の一致 / 不一致を別 artifact へ保存します。
+OS 間の不一致自体は失敗条件にしません。成果物の保存期間は 7 日です。
 
 試作の成果物が成功しただけでは採用・G1〜G4 の合格を意味しません。各結果は
 [SH-Phase 0 技術検証計画](../../docs/shift/SH-Phase0_技術検証計画.md)
