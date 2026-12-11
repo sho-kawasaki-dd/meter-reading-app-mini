@@ -36,6 +36,7 @@
 - `installer_spike.iss`: `lzma2`・`SolidCompression=yes` の最小インストーラー
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
+- `holiday_spike.py`: `jpholiday` の 3 年度祝日生成・公表値照合・通信拒否
 - `determinism_compare.py`: Windows / Ubuntu / 開発 PC の決定性レポート比較
 - `tests/test_architecture.py`: AST による import 境界などの検査
 
@@ -58,6 +59,18 @@ uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
   --with openpyxl==3.1.5 python -m prototypes.sh_phase0.exe_entry `
   --profile C `
   --scenario small
+```
+
+5.11 は 2026 年 4 月から 2029 年 3 月までをオフラインで生成し、内閣府が
+公表済みの 2026・2027 年全日と名称を照合します。Python の監査フックで
+DNS・接続・送信を拒否し、通信試行があれば失敗します。2028・2029 年の
+未公表値は参考値とし、春分の日・秋分の日を含め利用者がカレンダーで編集できる
+前提をレポートへ残します。
+
+```powershell
+uv run --with jpholiday==1.0.3 `
+  python -m prototypes.sh_phase0.holiday_spike --require-pass `
+  --output prototypes\sh_phase0\out\holiday-spike.json
 ```
 
 30 人・2027 年 1 月の標準構成を、ワーカー数 4・10 秒上限で求解します。
@@ -263,7 +276,9 @@ Windows では MSYS2 の Pango と Inno Setup 6.7.3 を準備して、5.9 の
 A/B/C onedir 試作をビルド・起動・圧縮・計測します。Ubuntu では LibreOffice
 で xlsx を CSV へ変換します。5.9 は他の試作項目とは独立した job で実行し、
 OR-Tools の `ortools/.libs` を欠落させないため artifact の hidden file も
-含めて保存します。matrix job の後に Windows / Ubuntu の決定性レポートを比較し、
+含めて保存します。5.11 の祝日照合も Windows / Ubuntu の matrix で実行し、
+試作 exe C の 5.9 実行結果へ同じ 3 年度レポートを埋め込みます。
+matrix job の後に Windows / Ubuntu の決定性レポートを比較し、
 環境ごとの状態・割当 SHA-256 と OS 間の一致 / 不一致を別 artifact へ保存します。
 OS 間の不一致自体は失敗条件にしません。成果物の保存期間は 7 日です。
 

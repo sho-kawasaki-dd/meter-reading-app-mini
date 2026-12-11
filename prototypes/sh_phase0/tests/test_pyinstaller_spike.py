@@ -62,6 +62,7 @@ def test_pyinstaller_spec_is_onedir_without_upx() -> None:
     assert "COLLECT(" in spec
     assert "upx=False" in spec
     assert 'collect_all("ortools")' in spec
+    assert '("jpholiday", "openpyxl")' in spec
     assert "duplicate_ortools_dll_names" in spec
 
 

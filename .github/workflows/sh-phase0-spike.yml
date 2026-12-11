@@ -112,6 +112,13 @@ jobs:
           --require-g4
           --output prototypes/sh_phase0/out/benchmark-${{ matrix.os }}.json
 
+      - name: 5.11 jpholiday の祝日生成と公表値照合
+        run: >-
+          uv run --with jpholiday==1.0.3
+          python -m prototypes.sh_phase0.holiday_spike
+          --require-pass
+          --output prototypes/sh_phase0/out/holiday-${{ matrix.os }}.json
+
       - name: 5.6 2 段階方式の矛盾候補抽出
         run: >-
           uv run --with ortools==9.15.6755

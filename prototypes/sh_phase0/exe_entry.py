@@ -11,6 +11,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from prototypes.sh_phase0.holiday_spike import generate_holiday_report
+
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,9 +91,10 @@ def _run_solver(
 
 
 def _run_full_smoke(output: Path) -> dict[str, object]:
-    jpholiday = importlib.import_module("jpholiday")
     openpyxl = importlib.import_module("openpyxl")
-    holidays = tuple(jpholiday.year_holidays(2027))
+    holiday_report = generate_holiday_report()
+    if not holiday_report["passed"]:
+        raise RuntimeError("C の jpholiday 祝日照合に失敗しました")
     workbook = openpyxl.Workbook()
     sheet = workbook.active
     sheet["A1"] = "SH-Phase 0"
@@ -99,7 +102,8 @@ def _run_full_smoke(output: Path) -> dict[str, object]:
     workbook.save(workbook_path)
     return {
         "jpholiday_year": 2027,
-        "jpholiday_count": len(holidays),
+        "jpholiday_count": holiday_report["counts_by_year"]["2027"],
+        "holiday_report": holiday_report,
         "xlsx_bytes": workbook_path.stat().st_size,
     }
 

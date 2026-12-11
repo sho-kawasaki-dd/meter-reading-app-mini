@@ -296,9 +296,11 @@ def _run_bundle(
     ):
         raise RuntimeError(f"{variant} の求解結果が独立評価に合格しませんでした")
     if variant == "C" and (
-        result["full"]["jpholiday_count"] <= 0 or result["full"]["xlsx_bytes"] <= 0
+        not result["full"]["holiday_report"]["passed"]
+        or result["full"]["holiday_report"]["holiday_count"] != 52
+        or result["full"]["xlsx_bytes"] <= 0
     ):
-        raise RuntimeError("C の jpholiday・openpyxl smoke test に失敗しました")
+        raise RuntimeError("C の jpholiday 5.11・openpyxl smoke test に失敗しました")
     if variant in {"B", "C"}:
         evidence = result["native_module_evidence"]
         if not all(evidence[name] for name in ("qt_charts", "pango", "ortools", "zlib1")):
