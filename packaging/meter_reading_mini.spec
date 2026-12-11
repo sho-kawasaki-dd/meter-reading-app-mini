@@ -27,6 +27,13 @@ for name in pango_dll_names:
     pango_binaries.append((name, str(source), "BINARY"))
 
 datas = [
+    *[
+        (
+            str(common_package / "assets" / name),
+            str(Path("building_manager_mini") / "assets"),
+        )
+        for name in ("meter-reading.png", "work-log.png")
+    ],
     (
         str(common_package / "db" / "schema.sql"),
         str(Path("building_manager_mini") / "db"),

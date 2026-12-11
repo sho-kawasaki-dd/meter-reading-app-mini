@@ -197,6 +197,7 @@ class ApplicationRegistration:
         default_factory=_empty_database_migrations
     )
     diagnostic_handler: ApplicationDiagnosticHandler | None = None
+    icon_path: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.application_id or not self.display_name:
@@ -227,6 +228,10 @@ class ApplicationRegistration:
 
 def open_registered_screen(runtime: ApplicationRuntime) -> object:
     return runtime.open_screen()
+
+
+def bundled_icon_path(filename: str) -> Path:
+    return Path(__file__).resolve().parent.parent / "assets" / filename
 
 
 def confirm_registered_leave(runtime: ApplicationRuntime, page: object) -> bool:

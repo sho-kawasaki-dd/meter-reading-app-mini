@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from building_manager_mini.ui.application_host import (
@@ -10,6 +13,7 @@ from building_manager_mini.ui.application_host import (
     confirm_leave_application,
     initialize_qapplication,
 )
+from building_manager_mini.ui.application_selection import ApplicationSelectionWidget
 
 
 def test_initialize_qapplication_reuses_existing_instance(qapp) -> None:
@@ -99,6 +103,63 @@ def test_host_preserves_current_page_when_switch_is_cancelled(qapp) -> None:
     assert host.current_application == "meter-reading"
     assert host.current_page is pages["meter-reading"]
     assert open_calls == ["meter-reading", "work-log-test", "meter-reading"]
+    host.close()
+
+
+def test_selection_opens_application_from_icon_tile(qapp, tmp_path: Path) -> None:
+    icon_path = tmp_path / "icon.png"
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.blue)
+    assert pixmap.save(str(icon_path))
+    selection = ApplicationSelectionWidget(
+        (
+            ("meter-reading", "検針", icon_path),
+            ("work-log-test", "テスト", tmp_path / "missing.png"),
+        ),
+        last_application="work-log-test",
+    )
+    requested: list[str] = []
+    selection.open_requested.connect(requested.append)
+    tiles = selection.application_buttons
+
+    assert selection.selected_application == "work-log-test"
+    assert not tiles["meter-reading"].icon().isNull()
+    assert tiles["work-log-test"].icon().isNull()
+    tiles["meter-reading"].click()
+
+    assert requested == ["meter-reading"]
+    assert selection.selected_application == "meter-reading"
+    with pytest.raises(LookupError):
+        selection.set_selected_application("unknown")
+
+
+def test_selection_window_is_fixed_size_and_application_window_state_is_restored(qapp) -> None:
+    page = QWidget()
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: page,
+        on_selected=lambda _application_id: None,
+        on_error=lambda error: pytest.fail(str(error)),
+    )
+    selection_size = host.selection.sizeHint()
+    assert host.minimumSize() == host.maximumSize() == selection_size
+
+    host.show()
+    assert host.open_application("meter-reading")
+    assert host.minimumSize() != host.maximumSize()
+    host.showMaximized()
+    qapp.processEvents()
+    assert host.isMaximized()
+
+    assert host.return_to_selection()
+    qapp.processEvents()
+    assert not host.isMaximized()
+    assert host.minimumSize() == host.maximumSize() == selection_size
+    assert host.size() == selection_size
+
+    assert host.open_application("meter-reading")
+    qapp.processEvents()
+    assert host.isMaximized()
     host.close()
 
 
