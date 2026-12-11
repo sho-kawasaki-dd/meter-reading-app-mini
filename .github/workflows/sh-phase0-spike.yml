@@ -68,6 +68,13 @@ jobs:
           --require-g4
           --output prototypes/sh_phase0/out/benchmark-${{ matrix.os }}.json
 
+      - name: 5.6 2 段階方式の矛盾候補抽出
+        run: >-
+          uv run --with ortools==9.15.6755
+          python -m prototypes.sh_phase0.infeasibility_spike
+          --workers 1 --time-limit 10 --require-pass
+          --output prototypes/sh_phase0/out/infeasibility-${{ matrix.os }}.json
+
       - name: 5.9 Windows 試作 exe のビルド
         if: runner.os == 'Windows'
         shell: pwsh

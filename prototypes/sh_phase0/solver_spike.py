@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Literal
 
 from ortools.sat.python import cp_model
 
@@ -28,6 +30,67 @@ else:
 AssignmentKey = tuple[str, date, str]
 AssignmentVariables = dict[AssignmentKey, cp_model.IntVar]
 MetricExpressions = dict[str, cp_model.LinearExpr | int]
+AssumptionGranularity = Literal["rule", "rule_staff_day"]
+
+
+@dataclass(slots=True)
+class _AssumptionGroup:
+    key: str
+    rule: str
+    scope: str
+    literal: cp_model.IntVar
+
+
+class _AssumptionRegistry:
+    def __init__(
+        self,
+        granularity: AssumptionGranularity,
+    ) -> None:
+        self._model: cp_model.CpModel | None = None
+        self._granularity = granularity
+        self.groups: dict[str, _AssumptionGroup] = {}
+
+    def bind(self, model: cp_model.CpModel) -> None:
+        if self._model is not None:
+            raise RuntimeError("仮定レジストリは 1 つのモデルにだけ紐付けできます")
+        self._model = model
+
+    def enforce(
+        self,
+        constraint: cp_model.Constraint,
+        *,
+        rule: str,
+        staff_id: str | None = None,
+        target_date: date | None = None,
+        detail: str | None = None,
+    ) -> cp_model.Constraint:
+        if self._granularity == "rule":
+            key = rule
+            scope = "all"
+        else:
+            parts = [rule]
+            if staff_id is not None:
+                parts.append(f"staff={staff_id}")
+            if target_date is not None:
+                parts.append(f"date={target_date.isoformat()}")
+            if staff_id is None and target_date is None and detail is not None:
+                parts.append(detail)
+            key = "|".join(parts)
+            scope = "|".join(parts[1:]) if len(parts) > 1 else "all"
+        group = self.groups.get(key)
+        if group is None:
+            if self._model is None:
+                raise RuntimeError("仮定レジストリがモデルに紐付いていません")
+            literal = self._model.new_bool_var(f"assumption[{key}]")
+            group = _AssumptionGroup(key, rule, scope, literal)
+            self.groups[key] = group
+        constraint.only_enforce_if(group.literal)
+        return constraint
+
+    def add_all_to_model(self) -> None:
+        if self._model is None:
+            raise RuntimeError("仮定レジストリがモデルに紐付いていません")
+        self._model.add_assumptions([group.literal for group in self.groups.values()])
 
 
 class FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
@@ -40,6 +103,29 @@ class FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
     def on_solution_callback(self) -> None:
         if self.seconds is None:
             self.seconds = self.wall_time
+
+
+@dataclass(frozen=True, slots=True)
+class InfeasibilityCandidate:
+    key: str
+    rule: str
+    scope: str
+
+
+@dataclass(frozen=True, slots=True)
+class InfeasibilityDiagnosis:
+    granularity: AssumptionGranularity
+    first_status: str
+    first_solve_seconds: float
+    first_model_build_seconds: float
+    assumption_status: str
+    assumption_solve_seconds: float | None
+    assumption_model_build_seconds: float | None
+    assumption_count: int
+    variable_count: int
+    constraint_count: int
+    candidates: tuple[InfeasibilityCandidate, ...]
+    expected_rules_found: bool
 
 
 def _previous_shift(problem: ShiftProblem, staff_id: str, target_date: date) -> str | None:
@@ -75,7 +161,14 @@ def _covers_problem_slot(
     )
 
 
-def _is_candidate(problem: ShiftProblem, staff_id: str, target_date: date, shift_id: str) -> bool:
+def _is_candidate(
+    problem: ShiftProblem,
+    staff_id: str,
+    target_date: date,
+    shift_id: str,
+    *,
+    filter_unavailable: bool,
+) -> bool:
     staff = next(item for item in problem.staff if item.id == staff_id)
     shift = next(item for item in problem.shift_kinds if item.id == shift_id)
     if staff.allowed_shift_ids and shift_id not in staff.allowed_shift_ids:
@@ -103,14 +196,15 @@ def _is_candidate(problem: ShiftProblem, staff_id: str, target_date: date, shift
         }
         if target_date not in available_dates:
             return False
-    for request in problem.requests:
-        if request.staff_id != staff_id or request.kind != "unavailable":
-            continue
-        day_offset = (request.target_date - target_date).days
-        if day_offset not in {0, 1}:
-            continue
-        if _covers_problem_slot(problem, shift_id, target_date, request):
-            return False
+    if filter_unavailable:
+        for request in problem.requests:
+            if request.staff_id != staff_id or request.kind != "unavailable":
+                continue
+            day_offset = (request.target_date - target_date).days
+            if day_offset not in {0, 1}:
+                continue
+            if _covers_problem_slot(problem, shift_id, target_date, request):
+                return False
     return True
 
 
@@ -210,11 +304,14 @@ def _request_satisfied_expression(
     return expression
 
 
-def build_model(
+def _build_model(
     problem: ShiftProblem,
+    assumption_registry: _AssumptionRegistry | None = None,
 ) -> tuple[cp_model.CpModel, AssignmentVariables, MetricExpressions]:
     """担当者×日×勤務種類と事前定義した制約を CP-SAT モデルへ変換する。"""
     model = cp_model.CpModel()
+    if assumption_registry is not None:
+        assumption_registry.bind(model)
     variables: AssignmentVariables = {}
     for staff in problem.staff:
         for target_date in problem.business_dates:
@@ -222,26 +319,77 @@ def build_model(
                 continue
             daily_variables = []
             for shift in problem.shift_kinds:
-                if not _is_candidate(problem, staff.id, target_date, shift.id):
+                if not _is_candidate(
+                    problem,
+                    staff.id,
+                    target_date,
+                    shift.id,
+                    filter_unavailable=assumption_registry is None,
+                ):
                     continue
                 variable = model.new_bool_var(f"assign[{staff.id},{target_date},{shift.id}]")
                 variables[(staff.id, target_date, shift.id)] = variable
                 daily_variables.append(variable)
             if not daily_variables:
                 raise ValueError(f"勤務候補がありません: {staff.id} / {target_date}")
-            model.add_exactly_one(daily_variables)
+            constraint = model.add_exactly_one(daily_variables)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="daily_assignment",
+                    staff_id=staff.id,
+                    target_date=target_date,
+                )
 
     for fixed in problem.fixed_assignments:
-        model.add(variables.get((fixed.staff_id, fixed.target_date, fixed.shift_id), 0) == 1)
+        constraint = model.add(
+            variables.get((fixed.staff_id, fixed.target_date, fixed.shift_id), 0) == 1
+        )
+        if assumption_registry is not None:
+            assumption_registry.enforce(
+                constraint,
+                rule="fixed_assignment",
+                staff_id=fixed.staff_id,
+                target_date=fixed.target_date,
+                detail=f"shift={fixed.shift_id}",
+            )
     for request in problem.requests:
         if request.kind == "required_shift" and request.shift_id is not None:
-            model.add(
+            constraint = model.add(
                 variables.get(
                     (request.staff_id, request.target_date, request.shift_id),
                     0,
                 )
                 == 1
             )
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="required_shift",
+                    staff_id=request.staff_id,
+                    target_date=request.target_date,
+                    detail=f"shift={request.shift_id}",
+                )
+
+    for request in problem.requests if assumption_registry is not None else ():
+        if request.kind != "unavailable":
+            continue
+        for (staff_id, start_date, shift_id), variable in variables.items():
+            if staff_id != request.staff_id:
+                continue
+            if request.target_date - start_date not in (timedelta(0), timedelta(days=1)):
+                continue
+            if not _covers_problem_slot(problem, shift_id, start_date, request):
+                continue
+            constraint = model.add(variable == 0)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="unavailable",
+                    staff_id=request.staff_id,
+                    target_date=request.target_date,
+                    detail=f"start={start_date.isoformat()}|shift={shift_id}",
+                )
 
     shift_by_id = {shift.id: shift for shift in problem.shift_kinds}
     general_shortfalls: list[cp_model.IntVar] = []
@@ -313,20 +461,44 @@ def build_model(
             len(problem.business_dates) * 24 * 60,
         )
         if staff.monthly_minimum_minutes is not None:
-            model.add(total_work >= staff.monthly_minimum_minutes)
+            constraint = model.add(total_work >= staff.monthly_minimum_minutes)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="monthly_minimum_minutes",
+                    staff_id=staff.id,
+                )
         if staff.monthly_maximum_minutes is not None:
-            model.add(total_work <= staff.monthly_maximum_minutes)
+            constraint = model.add(total_work <= staff.monthly_maximum_minutes)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="monthly_maximum_minutes",
+                    staff_id=staff.id,
+                )
         workdays = sum(
             _workday_count(variables, problem, staff.id, target_date)
             for target_date in problem.business_dates
             if staff.is_active_on(target_date)
         )
         if staff.monthly_minimum_workdays is not None:
-            model.add(workdays >= staff.monthly_minimum_workdays)
+            constraint = model.add(workdays >= staff.monthly_minimum_workdays)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="monthly_minimum_workdays",
+                    staff_id=staff.id,
+                )
         if staff.monthly_maximum_workdays is not None:
-            model.add(workdays <= staff.monthly_maximum_workdays)
+            constraint = model.add(workdays <= staff.monthly_maximum_workdays)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="monthly_maximum_workdays",
+                    staff_id=staff.id,
+                )
         if staff.required_holiday_count is not None:
-            model.add(
+            constraint = model.add(
                 sum(
                     _assignment_expression(
                         variables,
@@ -342,6 +514,12 @@ def build_model(
                 )
                 == staff.required_holiday_count
             )
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="required_holiday_count",
+                    staff_id=staff.id,
+                )
         if staff.weekly_maximum_minutes is not None:
             week_start = problem.business_dates[0] - timedelta(
                 days=problem.business_dates[0].weekday()
@@ -350,7 +528,7 @@ def build_model(
                 days=problem.business_dates[-1].weekday()
             )
             while week_start <= final_start:
-                model.add(
+                constraint = model.add(
                     _credited_minutes(
                         problem,
                         variables,
@@ -360,6 +538,13 @@ def build_model(
                     )
                     <= staff.weekly_maximum_minutes
                 )
+                if assumption_registry is not None:
+                    assumption_registry.enforce(
+                        constraint,
+                        rule="weekly_maximum_minutes",
+                        staff_id=staff.id,
+                        target_date=week_start,
+                    )
                 week_start += timedelta(days=7)
         if staff.monthly_target_minutes:
             deviation = model.new_int_var(
@@ -384,10 +569,17 @@ def build_model(
                 target_date - timedelta(days=offset)
                 for offset in range(problem.max_consecutive_workdays + 1)
             )
-            model.add(
+            constraint = model.add(
                 sum(_workday_count(variables, problem, staff.id, day) for day in window)
                 <= problem.max_consecutive_workdays
             )
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="max_consecutive_workdays",
+                    staff_id=staff.id,
+                    target_date=target_date,
+                )
             previous_day = target_date - timedelta(days=1)
             resident = _assignment_expression(
                 variables,
@@ -406,7 +598,14 @@ def build_model(
                 )
                 for shift_id in ("post_rest", "post_work")
             )
-            model.add(resident <= followup)
+            constraint = model.add(resident <= followup)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="resident_followup",
+                    staff_id=staff.id,
+                    target_date=target_date,
+                )
             night = _assignment_expression(
                 variables,
                 problem,
@@ -421,7 +620,14 @@ def build_model(
                 target_date,
                 "day",
             )
-            model.add(night + day <= 1)
+            constraint = model.add(night + day <= 1)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="night_next_day",
+                    staff_id=staff.id,
+                    target_date=target_date,
+                )
             for shift in problem.shift_kinds:
                 if not shift.counts_as_workday:
                     continue
@@ -429,7 +635,7 @@ def build_model(
                     target_date - timedelta(days=offset)
                     for offset in range(problem.max_same_shift_days + 1)
                 )
-                model.add(
+                constraint = model.add(
                     sum(
                         _assignment_expression(
                             variables,
@@ -442,6 +648,14 @@ def build_model(
                     )
                     <= problem.max_same_shift_days
                 )
+                if assumption_registry is not None:
+                    assumption_registry.enforce(
+                        constraint,
+                        rule="max_same_shift_days",
+                        staff_id=staff.id,
+                        target_date=target_date,
+                        detail=f"shift={shift.id}",
+                    )
     relevant_label_staff = [
         staff for staff in problem.staff if "新人" in staff.labels or "指導担当" in staff.labels
     ]
@@ -474,9 +688,23 @@ def build_model(
             mentors = [
                 presence[staff.id] for staff in relevant_label_staff if "指導担当" in staff.labels
             ]
-            model.add(sum(newcomers) <= 1)
+            constraint = model.add(sum(newcomers) <= 1)
+            if assumption_registry is not None:
+                assumption_registry.enforce(
+                    constraint,
+                    rule="newcomers_not_together",
+                    target_date=target_date,
+                    detail=f"slot={slot}",
+                )
             if mentors:
-                model.add(sum(mentors) >= sum(newcomers))
+                constraint = model.add(sum(mentors) >= sum(newcomers))
+                if assumption_registry is not None:
+                    assumption_registry.enforce(
+                        constraint,
+                        rule="mentor_for_newcomer",
+                        target_date=target_date,
+                        detail=f"slot={slot}",
+                    )
 
     satisfaction_variables: dict[tuple[str, date, str, str | None], cp_model.IntVar] = {}
     rest_metrics: dict[int, list[cp_model.LinearExpr | int]] = {1: [], 2: [], 3: []}
@@ -579,7 +807,106 @@ def build_model(
         + metrics["preference_misses"] * weights.preference
         + metrics["overage_total"] * weights.overage
     )
+    if assumption_registry is not None:
+        assumption_registry.add_all_to_model()
     return model, variables, metrics
+
+
+def build_model(
+    problem: ShiftProblem,
+) -> tuple[cp_model.CpModel, AssignmentVariables, MetricExpressions]:
+    """通常の目的関数付きモデルを構築する。"""
+    return _build_model(problem)
+
+
+def diagnose_infeasibility(
+    problem: ShiftProblem,
+    *,
+    expected_rules: Sequence[str],
+    granularity: AssumptionGranularity = "rule_staff_day",
+    workers: int = 1,
+    time_limit_seconds: float = 10.0,
+    seed: int | None = None,
+) -> InfeasibilityDiagnosis:
+    """仮定なし・仮定付きの 2 段階で必須条件の矛盾候補を返す。"""
+    if workers <= 0:
+        raise ValueError("ワーカー数は 1 以上でなければなりません")
+    if time_limit_seconds <= 0:
+        raise ValueError("求解時間上限は 0 より大きくなければなりません")
+    solver_seed = problem.seed if seed is None else seed
+
+    first_started = time.perf_counter()
+    first_model, _, _ = _build_model(problem)
+    first_model_build_seconds = time.perf_counter() - first_started
+    first_model.clear_objective()
+    first_solver = cp_model.CpSolver()
+    first_solver.parameters.num_search_workers = workers
+    first_solver.parameters.max_time_in_seconds = time_limit_seconds
+    first_solver.parameters.random_seed = solver_seed
+    first_solver.parameters.cp_model_presolve = True
+    solve_started = time.perf_counter()
+    first_status_code = first_solver.solve(first_model)
+    first_solve_seconds = time.perf_counter() - solve_started
+    first_status = first_solver.status_name(first_status_code)
+
+    if first_status_code != cp_model.INFEASIBLE:
+        return InfeasibilityDiagnosis(
+            granularity=granularity,
+            first_status=first_status,
+            first_solve_seconds=first_solve_seconds,
+            first_model_build_seconds=first_model_build_seconds,
+            assumption_status="NOT_RUN",
+            assumption_solve_seconds=None,
+            assumption_model_build_seconds=None,
+            assumption_count=0,
+            variable_count=len(first_model.proto.variables),
+            constraint_count=len(first_model.proto.constraints),
+            candidates=(),
+            expected_rules_found=False,
+        )
+
+    assumption_started = time.perf_counter()
+    registry = _AssumptionRegistry(granularity)
+    assumption_model, _, _ = _build_model(problem, registry)
+    assumption_model_build_seconds = time.perf_counter() - assumption_started
+    assumption_model.clear_objective()
+    assumption_solver = cp_model.CpSolver()
+    assumption_solver.parameters.num_search_workers = workers
+    assumption_solver.parameters.max_time_in_seconds = time_limit_seconds
+    assumption_solver.parameters.random_seed = solver_seed
+    assumption_solver.parameters.cp_model_presolve = True
+    assumption_started = time.perf_counter()
+    assumption_status_code = assumption_solver.solve(assumption_model)
+    assumption_solve_seconds = time.perf_counter() - assumption_started
+    assumption_status = assumption_solver.status_name(assumption_status_code)
+    candidates: list[InfeasibilityCandidate] = []
+    if assumption_status_code == cp_model.INFEASIBLE:
+        by_index = {group.literal.index: group for group in registry.groups.values()}
+        for literal_index in assumption_solver.sufficient_assumptions_for_infeasibility():
+            group = by_index[int(literal_index)]
+            candidates.append(
+                InfeasibilityCandidate(
+                    key=group.key,
+                    rule=group.rule,
+                    scope=group.scope,
+                )
+            )
+    candidates.sort(key=lambda candidate: candidate.key)
+    candidate_rules = {candidate.rule for candidate in candidates}
+    return InfeasibilityDiagnosis(
+        granularity=granularity,
+        first_status=first_status,
+        first_solve_seconds=first_solve_seconds,
+        first_model_build_seconds=first_model_build_seconds,
+        assumption_status=assumption_status,
+        assumption_solve_seconds=assumption_solve_seconds,
+        assumption_model_build_seconds=assumption_model_build_seconds,
+        assumption_count=len(registry.groups),
+        variable_count=len(assumption_model.proto.variables),
+        constraint_count=len(assumption_model.proto.constraints),
+        candidates=tuple(candidates),
+        expected_rules_found=set(expected_rules) <= candidate_rules,
+    )
 
 
 def solve(

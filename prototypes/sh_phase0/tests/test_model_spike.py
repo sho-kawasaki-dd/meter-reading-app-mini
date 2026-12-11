@@ -1,18 +1,23 @@
 """30 人試料と CP-SAT モデルの技術検証を行う。"""
 
+from pathlib import Path
+
 import pytest
 
 from prototypes.sh_phase0.benchmark import benchmark
 from prototypes.sh_phase0.checker import evaluate
+from prototypes.sh_phase0.infeasibility_spike import diagnose
 from prototypes.sh_phase0.problem import Assignment, ScoreBreakdown
 from prototypes.sh_phase0.scenario import (
+    ConflictCase,
     build_calendar_split_scenario,
+    build_conflict_cases,
     build_fixed_regeneration_scenario,
     build_overstaffed_scenario,
     build_standard_scenario,
     build_unconfirmed_previous_scenario,
 )
-from prototypes.sh_phase0.solver_spike import build_model, solve
+from prototypes.sh_phase0.solver_spike import build_model, diagnose_infeasibility, solve
 
 
 def test_standard_scenario_contains_all_planned_input_dimensions() -> None:
@@ -174,3 +179,42 @@ def test_benchmark_rejects_non_positive_measurement_settings(
             time_limit_seconds=time_limit_seconds,
             output=tmp_path / "benchmark.json",
         )
+
+
+@pytest.mark.parametrize("case", build_conflict_cases(), ids=lambda case: case.id)
+def test_two_stage_diagnosis_finds_introduced_conflict(case: ConflictCase) -> None:
+    diagnoses = {
+        granularity: diagnose_infeasibility(
+            case.problem,
+            expected_rules=case.expected_rules,
+            granularity=granularity,
+            workers=1,
+            time_limit_seconds=2,
+        )
+        for granularity in ("rule", "rule_staff_day")
+    }
+
+    assert all(result.first_status == "INFEASIBLE" for result in diagnoses.values())
+    assert all(result.assumption_status == "INFEASIBLE" for result in diagnoses.values())
+    assert all(result.expected_rules_found for result in diagnoses.values())
+    assert all(len(result.candidates) >= 2 for result in diagnoses.values())
+    assert len(diagnoses["rule_staff_day"].candidates) >= len(diagnoses["rule"].candidates)
+
+
+def test_infeasibility_spike_writes_all_conflict_cases(tmp_path: Path) -> None:
+    output = tmp_path / "infeasibility.json"
+
+    result = diagnose(
+        workers=1,
+        time_limit_seconds=2,
+        output=output,
+    )
+
+    assert output.exists()
+    assert result["passed"] is True
+    assert result["passed_cases"] >= 3
+    assert set(result["solver_parameters"]) == {
+        "cp_model_presolve",
+        "random_seed",
+        "assumption_model",
+    }

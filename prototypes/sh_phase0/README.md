@@ -26,6 +26,7 @@
 - `checker.py`: `ortools` に依存しない独立評価器
 - `solver_spike.py`: CP-SAT のモデル構築・求解。`ortools` の import はここだけ
 - `benchmark.py`: 状態・時間・評価値・モデル規模の計測
+- `infeasibility_spike.py`: 必須条件の矛盾候補を 2 段階で抽出する計測
 - `exe_entry.py`: PyInstaller 配布一式と依存解決の起動入口
 - `coexistence_spike.py`: PySide6・WeasyPrint・CP-SAT の共存確認
 - `xlsx_spike.py`: xlsx の文字列・数式解釈と LibreOffice 変換確認
@@ -90,6 +91,22 @@ uv run --with ortools==9.15.6755 python -m prototypes.sh_phase0.benchmark `
 
 開発 PC のワーカー数 1・8 の参考計測は `--workers` だけを変え、標準構成の
 5 回計測と同じ出力形式で保存します。
+
+5.6 の 3 種類の矛盾試料は、まず仮定なしで `INFEASIBLE` を確認し、次に
+ルール単位・ルール×人×日の 2 種類の粒度で仮定を付けて
+`SufficientAssumptionsForInfeasibility()` の候補を比較します。
+
+```powershell
+uv run --with ortools==9.15.6755 `
+  python -m prototypes.sh_phase0.infeasibility_spike `
+  --workers 1 --time-limit 10 --require-pass `
+  --output prototypes\sh_phase0\out\infeasibility.json
+```
+
+矛盾候補は確定ではなく候補です。1 段目が `UNKNOWN` の場合は 2 段目を実行
+せず、結果を失敗として扱います。候補取得は仮定つきのモデルへすべての
+必須条件をグループ単位で `only_enforce_if()` し、真の仮定を
+`add_assumptions()` へ登録します。
 
 ## 標準構成の試料
 

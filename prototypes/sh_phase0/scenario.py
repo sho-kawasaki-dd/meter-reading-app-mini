@@ -5,7 +5,7 @@ from __future__ import annotations
 import calendar
 import random
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -25,6 +25,14 @@ STANDARD_YEAR = 2027
 STANDARD_MONTH = 1
 STANDARD_SEED = 202701
 FIXED_REGENERATION_RATIO = 0.3
+
+
+@dataclass(frozen=True, slots=True)
+class ConflictCase:
+    id: str
+    description: str
+    problem: ShiftProblem
+    expected_rules: tuple[str, ...]
 
 
 def build_shift_kinds(minimum_unit_minutes: int = 30) -> tuple[ShiftKind, ...]:
@@ -512,4 +520,83 @@ def build_small_scenario(seed: int = 0) -> ShiftProblem:
         seed=seed,
         max_consecutive_workdays=10,
         max_same_shift_days=10,
+    )
+
+
+def build_conflict_cases() -> tuple[ConflictCase, ...]:
+    """2 段階方式を検証するための小規模な必須条件矛盾を作る。"""
+    base = build_small_scenario()
+    staff = base.staff[0]
+    qualified_staff = replace(staff, qualifications=("介護資格",))
+
+    first_case = replace(
+        base,
+        staff=(
+            replace(staff, required_holiday_count=0),
+            *base.staff[1:],
+        ),
+        requests=(
+            ShiftRequest(
+                staff.id,
+                base.business_dates[0],
+                "required_shift",
+                "paid_leave",
+                priority=3,
+            ),
+        ),
+    )
+    second_case = replace(
+        base,
+        staff=(qualified_staff, *base.staff[1:]),
+        requests=(
+            ShiftRequest(
+                qualified_staff.id,
+                base.business_dates[0],
+                "required_shift",
+                "resident",
+                priority=3,
+            ),
+            ShiftRequest(
+                qualified_staff.id,
+                base.business_dates[0],
+                "unavailable",
+                priority=3,
+            ),
+        ),
+    )
+    third_case = replace(
+        base,
+        staff=(qualified_staff, *base.staff[1:]),
+        fixed_assignments=(
+            FixedAssignment(
+                qualified_staff.id,
+                base.business_dates[0],
+                "resident",
+            ),
+            FixedAssignment(
+                qualified_staff.id,
+                base.business_dates[1],
+                "paid_leave",
+            ),
+        ),
+    )
+    return (
+        ConflictCase(
+            "holiday-count-vs-leave",
+            "公休日数 0 と同日の必須有休が両立しない",
+            first_case,
+            ("required_holiday_count", "required_shift"),
+        ),
+        ConflictCase(
+            "qualified-shift-vs-unavailable",
+            "資格勤務の必須割当と当日終日の勤務不可が両立しない",
+            second_case,
+            ("required_shift", "unavailable"),
+        ),
+        ConflictCase(
+            "resident-followup-vs-leave",
+            "宿直翌日の明休・明残必須と有休固定が両立しない",
+            third_case,
+            ("resident_followup", "fixed_assignment"),
+        ),
     )
