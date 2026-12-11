@@ -48,7 +48,9 @@
 試作内の境界・契約・架空データ・CP-SAT モデルの検査:
 
 ```powershell
-uv run --with ortools==9.15.6755 pytest -c prototypes\sh_phase0\pytest.ini `
+uv run --with ortools==9.15.6755 --with jpholiday==1.0.3 `
+  --with openpyxl==3.1.5 `
+  pytest -c prototypes\sh_phase0\pytest.ini `
   -q prototypes\sh_phase0\tests
 ```
 
@@ -72,6 +74,26 @@ uv run --with jpholiday==1.0.3 `
   python -m prototypes.sh_phase0.holiday_spike --require-pass `
   --output prototypes\sh_phase0\out\holiday-spike.json
 ```
+
+5.12 は openpyxl へ値を代入した基準方式と、先頭の引用符・文字列型の明示・
+`quotePrefix` を組み合わせた方式を比較します。`inspect` は `baseline` で
+`=` 始まりの 2 セルだけが数式になり、それ以外の 3 方式に式要素がないこと、
+すべての表示値が文字列、数値列が数値型のままであることを検査します。
+
+```powershell
+uv run --with openpyxl==3.1.5 `
+  python -m prototypes.sh_phase0.xlsx_spike generate `
+  --output-dir prototypes\sh_phase0\out\xlsx
+
+uv run --with openpyxl==3.1.5 `
+  python -m prototypes.sh_phase0.xlsx_spike inspect `
+  (Get-ChildItem prototypes\sh_phase0\out\xlsx\*.xlsx).FullName
+```
+
+LibreOffice Calc での変換は Ubuntu の試作 workflow で 3 方式を CSV へ変換し、
+数式として評価されていないことを自動検査します。先頭 CR はスプレッドシートの
+仕様上、openpyxl の読込と LibreOffice の CSV 出力で LF へ正規化されます。
+この改行正規化だけを記録上は許容し、それ以外の文字変更や数式評価は失敗とします。
 
 30 人・2027 年 1 月の標準構成を、ワーカー数 4・10 秒上限で求解します。
 

@@ -64,7 +64,8 @@ jobs:
       - name: 試作内テスト (Windows)
         if: runner.os == 'Windows'
         run: >-
-          uv run --with ortools==9.15.6755 pytest
+          uv run --with ortools==9.15.6755 --with jpholiday==1.0.3
+          --with openpyxl==3.1.5 pytest
           -c prototypes/sh_phase0/pytest.ini
           -q prototypes/sh_phase0/tests
 
@@ -74,7 +75,8 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: >-
-          uv run --with ortools==9.15.6755 pytest
+          uv run --with ortools==9.15.6755 --with jpholiday==1.0.3
+          --with openpyxl==3.1.5 pytest
           -c prototypes/sh_phase0/pytest.ini
           -q prototypes/sh_phase0/tests
 
@@ -156,11 +158,14 @@ jobs:
           uv run --with openpyxl==3.1.5 python -m prototypes.sh_phase0.xlsx_spike inspect \
             prototypes/sh_phase0/out/xlsx/*.xlsx
           mkdir -p prototypes/sh_phase0/out/csv
-          soffice --headless --convert-to csv --outdir prototypes/sh_phase0/out/csv \
-            prototypes/sh_phase0/out/xlsx/formula-quote-prefix.xlsx
-          uv run --with openpyxl==3.1.5 python -m prototypes.sh_phase0.xlsx_spike validate-csv \
-            --method quote-prefix \
-            prototypes/sh_phase0/out/csv/formula-quote-prefix.csv
+          for method in prefixed string quote-prefix; do
+            soffice --headless --convert-to csv --outdir prototypes/sh_phase0/out/csv \
+              "prototypes/sh_phase0/out/xlsx/formula-${method}.xlsx"
+            uv run --with openpyxl==3.1.5 python \
+              -m prototypes.sh_phase0.xlsx_spike validate-csv \
+              --method "${method}" \
+              "prototypes/sh_phase0/out/csv/formula-${method}.csv"
+          done
 
       - name: 試作成果物を保存
         if: always()
