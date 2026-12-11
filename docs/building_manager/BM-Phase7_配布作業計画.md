@@ -167,9 +167,12 @@ BM-Phase 8 の実機検証が未了のため、自己利用版ではメール送
 
 ### PR ⑤ exe の自動検証の更新と PDF の準備
 
-- [ ] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) を新 exe 名・新ガードで更新する。既存の検証 (起動・DB パス・二重起動・集計・シート出力・バックアップ・復元・タイムゾーン・日次 / 月次 PDF 診断) が新名称で成功することを確認する。メール送付が無効の exe で、業務日誌 v6 → v7 の起動時移行と Phase 6 相当の ZIP の復元が成功することも含める。
-- [ ] Sandbox の手動手順用に、合成データ作成スクリプト ([create_manual_test_data.py](../../scripts/create_manual_test_data.py)・[create_work_log_photo_test_data.py](../../scripts/create_work_log_photo_test_data.py)) が Sandbox へ持ち込める形で使えるか確認し、必要なら Sandbox 向けの手順 (持ち込むファイル一覧・業務データを含めないこと) を整える。旧 v0.3.0 の検証用インストーラーは、該当コミットから `--verification-only` で再ビルドするか既存の出力を使う手順を README に書く (旧インストーラーは配布禁止の検証用であり、Sandbox 内にだけ置く)。
+- [x] [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) を新 exe 名・新ガードで更新する。既存の検証 (起動・DB パス・二重起動・集計・シート出力・バックアップ・復元・タイムゾーン・日次 / 月次 PDF 診断) が新名称で成功することを確認する。メール送付が無効の exe で、業務日誌 v6 → v7 の起動時移行と Phase 6 相当の ZIP の復元が成功することも含める。
+  - 2026-12-11、Windows 11 x64・Python 3.13.13 の開発環境で新規ビルドし、一時保存先で全シナリオが成功した。exe SHA256: `c7c3bc5837d989072a761d9e9895b49cd7893d00ce4626587678ad4f5667dc73`。メール入口の非表示・新ガード・日次 / 月次 PDF の生成と失敗詳細も確認した。
+- [x] Sandbox の手動手順用に、合成データ作成スクリプト ([create_manual_test_data.py](../../scripts/create_manual_test_data.py)・[create_work_log_photo_test_data.py](../../scripts/create_work_log_photo_test_data.py)) が Sandbox へ持ち込める形で使えるか確認し、必要なら Sandbox 向けの手順 (持ち込むファイル一覧・業務データを含めないこと) を整える。旧 v0.3.0 の検証用インストーラーは、該当コミットから `--verification-only` で再ビルドするか既存の出力を使う手順を README に書く (旧インストーラーは配布禁止の検証用であり、Sandbox 内にだけ置く)。
+  - 旧コミット `c53365d86ac5b081aebea6a442361d9bdd2e9204` の隔離コピーから合成 DB v6 を作成し、整合性を確認した (現行 Python 環境を使用。旧インストーラーの再ビルドは未実施)。写真用データは SQLite の副ファイルが残ったため、README のバックアップ API による持ち込み用スナップショット生成を実行し、両 DB の整合性と合成画像 3 点を確認した。
 - [ ] PDF の診断 (`--diagnose-pdf`) の失敗詳細が、Sandbox で `console=False` の exe でも読み取れることを確認する。
+  - 開発 PC の新しい `console=False` exe と、コンパイルした製品用ランチャー経由では、出力先をディレクトリにした失敗時の終了コード 1 と UTF-8 詳細ファイルを確認した。Sandbox のインストール版での確認は未実施で、⑥ で行う。
 
 ### PR ⑥ Sandbox / VM の手動検証と記録
 

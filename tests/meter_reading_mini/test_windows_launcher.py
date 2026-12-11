@@ -41,7 +41,10 @@ using System.IO;
 using System.Threading;
 internal static class Child {
     private static int Main() {
-        File.WriteAllText(Environment.GetEnvironmentVariable("MRM_READY"), "ready");
+        File.WriteAllText(
+            Environment.GetEnvironmentVariable("MRM_READY"),
+            String.Join("\\n", Environment.GetCommandLineArgs(), 1,
+                Environment.GetCommandLineArgs().Length - 1));
         while (!File.Exists(Environment.GetEnvironmentVariable("MRM_FINISH")))
             Thread.Sleep(20);
         return 7;
@@ -125,6 +128,25 @@ def test_launcher_guards_before_start_and_until_child_exit(
         if process.poll() is None:
             finish.touch()
             process.wait(timeout=10)
+
+
+@WINDOWS_ONLY
+def test_launcher_forwards_arguments_to_app(
+    tmp_path: Path, compiled_launchers: tuple[Path, Path, Path]
+) -> None:
+    launcher, _, child = compiled_launchers
+    ready = tmp_path / "ready"
+    finish = tmp_path / "finish"
+    finish.touch()
+    arguments = ["--diagnose-pdf", str(tmp_path / "空白 を含む" / "診断.pdf"), 'a"b', ""]
+    result = subprocess.run(
+        [str(launcher), *arguments],
+        env=_environment(tmp_path / "installation.guard", child, ready, finish),
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 7
+    assert ready.read_text(encoding="utf-8").split("\n") == arguments
 
 
 @WINDOWS_ONLY

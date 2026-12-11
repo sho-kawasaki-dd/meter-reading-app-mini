@@ -533,6 +533,8 @@ $env:BUILDING_MANAGER_MINI_DATA_DIR = Join-Path $env:TEMP ("building-manager-min
 シート出力と Chromium・ZIP の作成と復元・自動保全 ZIP の再復元・旧 v6 単体の別系統復元と担当者追加・
 v7 単体の拒否・アプリ選択画面への再起動・タイムゾーンを検証します。
 空の保存先から最新スキーマの DB が作成されることも確認します。実データは使用しません。
+日次・月次 PDF の診断と、GUI exe の失敗詳細ファイル、メール送付の入口がないこと、
+業務日誌 DB v6 から v7 への起動時移行と Phase 6 相当 ZIP の復元も確認します。
 
 ```powershell
 pwsh -NoProfile -File scripts\verify_windows_exe.ps1 -Executable $exe
@@ -600,6 +602,155 @@ Rust の通知候補には `r-efi` の `AUTHORS` と、`wit-bindgen-rt` の crat
 インストール後の復元 / 再起動・オフライン通知・ソースからの再ビルドは、
 実データのない Sandbox / VM で確認してください。開発 PC では既定保存先で
 インストールや復元後の再起動を行いません。
+
+### Sandbox / VM への持ち込み準備 (BM-Phase 7)
+
+以下は検証の準備であり、実際の Sandbox / VM 検証は未実施です。
+変更後の exe を含む新しい自己利用版をビルドし、`SHA256SUMS.txt` と照合してください。
+PR ④ のビルドは、その後の変更を含まないため使いません。
+Sandbox / VM に持ち込むのは次だけです。
+
+- 新しい自己利用版インストーラー・`SHA256SUMS.txt`・構成一覧。
+- 旧 v0.3.0 検証用インストーラー・その `SHA256SUMS.txt`・構成一覧。
+- 下記で新規作成した合成 DB と合成写真のみ。実 DB・実バックアップ・ログ・実際の写真は含めない。
+
+旧インストーラーは検証用であり、Sandbox / VM 内だけで実行し、第三者へ渡しません。
+記録済み成果物がある場合は `dist\distribution\meter-reading-mini-verification-049fa508784d420ba9761e0fbbb21c82\`
+の `meter-reading-mini-0.3.0-verification-setup.exe` を使えます。
+SHA256 が `ad05100931ff5eeb8708e427265053d6bfd2bdea1a7b2ee2d7311e4a201ed452` に
+一致し、同じ成果物の `SHA256SUMS.txt` 全項目も一致することを確認してください。
+存在しない場合は、隔離した別コピーのコミット `c53365d86ac5b081aebea6a442361d9bdd2e9204` から再ビルドします。
+現在の作業ツリーや実データは変更しません。ビルド環境・依存の準備にはネットワークが必要です。
+
+```powershell
+$legacySource = Join-Path $env:TEMP ("meter-v030-source-" + [guid]::NewGuid().ToString('N'))
+git clone --no-hardlinks --no-checkout . $legacySource
+git -C $legacySource switch --detach c53365d86ac5b081aebea6a442361d9bdd2e9204
+Push-Location $legacySource
+try {
+    uv sync --locked
+    uv run --locked python scripts\fetch_dependency_sources.py
+    uv run --locked python scripts\build_distribution.py --verification-only
+} finally { Pop-Location }
+```
+
+各コマンドが成功したこと、生成された構成一覧の版が `0.3.0`・種別が
+`local-verification` であることと、`SHA256SUMS.txt` の全項目を確認してください。
+既存成果物とはハッシュが異なり得るため、新しい構成一覧・ハッシュを一緒に持ち込みます。
+ビルドを中断した成果物は使いません。
+
+旧版からの移行には **旧版のスクリプト**で作った v6 の合成 DB を使います。
+現在のスクリプトが作る新スキーマの DB を旧版に渡してはいけません。
+上記の旧ソースを使うか、同じコミットの隔離コピーを用意して実行します。
+
+```powershell
+$legacyData = Join-Path $env:TEMP ("meter-v030-sample-" + [guid]::NewGuid().ToString('N'))
+Push-Location $legacySource
+try {
+    uv run --locked python scripts\create_manual_test_data.py --data-dir $legacyData --days-back 30 --measured-percent 100
+} finally { Pop-Location }
+```
+
+旧 DB も SQLite のバックアップ API で、持ち込み用の整合したコピーにします。
+
+```powershell
+$legacyStage = Join-Path $env:TEMP ("meter-v030-transfer-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $legacyStage | Out-Null
+$legacySnapshotScript = @'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+    with closing(sqlite3.connect(target)) as writer:
+        reader.backup(writer)
+        if writer.execute("PRAGMA user_version").fetchone() != (6,):
+            raise RuntimeError("旧検針 DB のスキーマ版が v6 ではありません。")
+        if writer.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise RuntimeError("旧検針 DB の整合性検査に失敗しました。")
+'@
+$legacySnapshotScript | uv run --locked python - (Join-Path $legacyData 'meter_reading.db') (Join-Path $legacyStage 'meter_reading.db')
+if ($LASTEXITCODE -ne 0) { throw '旧 DB の持ち込み用コピーを作成できませんでした。' }
+```
+
+持ち込むのは `$legacyStage\meter_reading.db` だけです。
+旧アプリを Sandbox / VM にインストールし、起動していない状態で、空の旧既定保存先
+`%APPDATA%\meter-reading-mini\meter_reading.db` に配置します。既存 DB があれば上書きせず、
+実データのない新しい Sandbox / VM を使ってください。旧アプリの画面で内容を確認して
+バックアップし、DB とバックアップのハッシュを記録したうえで移行検証を始めます。
+
+業務日誌の写真確認には、現在のソースで別の一時ディレクトリに合成データを作成します。
+
+```powershell
+$photoData = Join-Path $env:TEMP ("work-log-photo-sample-" + [guid]::NewGuid().ToString('N'))
+uv run --locked python scripts\create_work_log_photo_test_data.py --data-dir $photoData
+```
+
+スクリプト終了後も SQLite の `-wal` / `-shm` が残る場合があるため、DB ファイルの単純コピーはしません。
+次の手順で SQLite のバックアップ API により、持ち込み用の新しいフォルダーへ整合した DB と合成画像を作ります。
+
+```powershell
+$photoStage = Join-Path $env:TEMP ("work-log-photo-transfer-" + [guid]::NewGuid().ToString('N'))
+$snapshotScript = @'
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+target.mkdir()
+for parts in (("common", "common.db"), ("work_log", "work_log.db")):
+    original, snapshot = source.joinpath(*parts), target.joinpath(*parts)
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(original.as_uri() + "?mode=ro", uri=True)) as reader:
+        with closing(sqlite3.connect(snapshot)) as writer:
+            reader.backup(writer)
+            if writer.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise RuntimeError(f"DB の整合性検査に失敗しました: {snapshot}")
+shutil.copytree(source / "manual-photo-samples", target / "manual-photo-samples")
+'@
+$snapshotScript | uv run --locked python - $photoData $photoStage
+if ($LASTEXITCODE -ne 0) { throw '持ち込み用データを作成できませんでした。' }
+```
+
+持ち込むのは `$photoStage\common\common.db`・`$photoStage\work_log\work_log.db` と
+`$photoStage\manual-photo-samples\` 内の 3 画像だけです。
+これらは独立した合成データであり、旧検針の移行先とは混ぜません。
+Sandbox / VM の別フォルダーに同じ構造で置き、`BUILDING_MANAGER_MINI_DATA_DIR` に
+そのフォルダーを指定して検証します。終了後は環境変数を解除し、移行検証には既定保存先を使います。
+
+インストール後の PDF 診断は、Sandbox / VM の PowerShell で次のように実行できます。
+出力先には新規の書込可能な空フォルダーを使い、診断は架空の固定データだけで実行します。
+ランチャーを含む変更後のインストーラーが必要です。
+
+```powershell
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\building-manager-mini\building-manager-mini.exe'
+$pdfTest = Join-Path $env:TEMP ("pdf-check-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $pdfTest | Out-Null
+$daily = Join-Path $pdfTest 'daily.pdf'
+$monthly = Join-Path $pdfTest 'monthly.pdf'
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$daily`"") -PassThru -Wait
+$p.ExitCode
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$monthly`"", '--monthly') -PassThru -Wait
+$p.ExitCode
+```
+
+各終了コードが 0 で PDF が作られることを確認します。失敗時は終了コードと、
+指定した PDF パスに `.error.txt` を付けた UTF-8 ファイルを確認します。
+詳細ファイルを作れない保存先では詳細を記録できないため、必ず書込可能なフォルダーを指定します。
+失敗詳細を意図的に確認するには、同じフォルダーに `failure.pdf` という**ディレクトリ**を作り、
+それを出力先に指定します。終了コード 1 と隣の `failure.pdf.error.txt` を確認します。
+
+```powershell
+$failure = Join-Path $pdfTest 'failure.pdf'
+New-Item -ItemType Directory -Path $failure | Out-Null
+$p = Start-Process -FilePath $exe -ArgumentList @('--diagnose-pdf', "`"$failure`"") -PassThru -Wait
+$p.ExitCode
+Get-Content -LiteralPath "$failure.error.txt" -Encoding utf8
+```
 
 ### Sandbox / VM での確認項目 (未実施)
 

@@ -52,6 +52,24 @@ internal static class Program
         return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app", "building-manager-mini.exe");
     }
 
+    // 先頭の実行ファイル名を除いた元の引数文字列を、引用符を保ったまま本体へ渡す。
+    private static string ForwardedArguments()
+    {
+        string commandLine = Environment.CommandLine;
+        int index = 0;
+        if (commandLine.Length > 0 && commandLine[0] == '"')
+        {
+            int closing = commandLine.IndexOf('"', 1);
+            index = closing < 0 ? commandLine.Length : closing + 1;
+        }
+        else
+        {
+            while (index < commandLine.Length && commandLine[index] != ' ' && commandLine[index] != '\t')
+                index++;
+        }
+        return commandLine.Substring(index).TrimStart(' ', '\t');
+    }
+
     [STAThread]
     private static int Main()
     {
@@ -78,6 +96,7 @@ internal static class Program
                 var start = new ProcessStartInfo
                 {
                     FileName = application,
+                    Arguments = ForwardedArguments(),
                     WorkingDirectory = Path.GetDirectoryName(application),
                     UseShellExecute = false,
                 };
