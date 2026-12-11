@@ -152,10 +152,9 @@ BM-Phase 8 の実機検証が未了のため、自己利用版ではメール送
 - [x] UI・組立のテストで、無効時に各入口が表示されないこと、Thunderbird の検出・`prefs.js` の読取・`subprocess` の起動が呼ばれないこと、DB v7 の移行・バックアップ・復元・通常の出力済み判定が従来どおり動くことを確認する。既存のメール関連テスト (BM-Phase 8) は有効化した状態で引き続き成功すること。
 - [x] [test_architecture.py](../../tests/work_log_mini/test_architecture.py) の境界検査 (`subprocess`・`winreg` が `mail_compose/` だけにある等) が変わらないこと、`mail_compose/` の 90% カバレッジゲートが維持されることを確認する。
 - [x] README・BM-Phase 8 計画書の状態表記を「実装済み・自己利用版では無効 (有効化は BM-Phase 8 で実機検証後)」に整合させる。
-- [ ] 検査: Ruff・format・Pyright、対象テストの後に全体。
-  - 実施済み: Ruff・format・Pyright、変更対象テスト 110 件、アーキテクチャ・DB 移行 / 整合性・復元テスト 184 件。`mail_compose/` のカバレッジは 95.44%。
-  - 対応済み: `test_runtime_can_leave_without_journal_page_confirmation` は Qt を必要としない `object()` を渡す形に修正し、`test_runtime.py` 全体 23 件が成功。
-  - 未完了: プロジェクト全体の `uv run pytest --cov` は 3481 件中 42% まで進み、その時点で失敗はなかったが、実行時間のため中断。
+- [x] 検査: Ruff・format・Pyright、対象テストの後に全体。
+  - 実施済み: `uv run ruff check`・`uv run ruff format --check`・`uv run pyright` はすべて成功。対象のメールサービス・ランタイムテスト 89 件が成功。
+  - 実施済み: `uv run pytest --cov` は 3480 件成功、Windows で利用できない `time.tzset()` のテスト 1 件をスキップ。総合カバレッジ 91%、`mail_compose/` は 96% で、確認した 90% ゲートを満たした。
 
 ### PR ④ 自己利用ビルドモード
 
