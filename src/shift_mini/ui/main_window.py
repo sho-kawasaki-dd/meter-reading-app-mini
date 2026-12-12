@@ -3,11 +3,13 @@ from collections.abc import Callable
 from PySide6.QtWidgets import QLabel, QPushButton, QTabWidget, QVBoxLayout, QWidget
 
 from shift_mini.core.service import ShiftService
+from shift_mini.ui.calendar_pages import ShiftCalendarPage, StaffingRequirementsPage
 from shift_mini.ui.master_pages import (
     EmploymentAndAttributesPage,
     ShiftSettingsPage,
     ShiftTypesPage,
 )
+from shift_mini.ui.support_pages import SupportSlotsPage
 from shift_mini.ui.target_page import ShiftTargetsPage
 
 _TAB_NAMES = (
@@ -52,6 +54,9 @@ class ShiftMainWindow(QWidget):
             self.tabs,
             open_constraint_rules=lambda: self.tabs.setCurrentIndex(_TAB_NAMES.index("制約ルール")),
         )
+        self.calendar_page = ShiftCalendarPage(service, self.tabs)
+        self.staffing_page = StaffingRequirementsPage(service, self.tabs)
+        self.support_page = SupportSlotsPage(service, self.tabs)
         self.tab_pages: dict[str, QWidget] = {}
         for name in _TAB_NAMES:
             if name == "対象者":
@@ -66,6 +71,12 @@ class ShiftMainWindow(QWidget):
                 page = self.employment_page
             elif name == "勤務種類":
                 page = self.shift_types_page
+            elif name == "カレンダー":
+                page = self.calendar_page
+            elif name == "必要人員":
+                page = self.staffing_page
+            elif name == "受入応援枠":
+                page = self.support_page
             elif name == "設定":
                 page = QWidget(self.tabs)
                 page_layout = QVBoxLayout(page)
@@ -91,7 +102,16 @@ class ShiftMainWindow(QWidget):
             self.settings_page.reload()
         self.employment_page.reload()
         self.shift_types_page.reload()
+        self.calendar_page.reload()
+        self.staffing_page.reload()
+        self.support_page.reload()
         self.setToolTip(f"業務タイムゾーン: {timezone}")
 
     def has_unsaved_changes(self) -> bool:
-        return self._unsaved_changes or self.settings_page.has_unsaved_changes()
+        return (
+            self._unsaved_changes
+            or self.settings_page.has_unsaved_changes()
+            or self.calendar_page.has_unsaved_changes()
+            or self.staffing_page.has_unsaved_changes()
+            or self.support_page.has_unsaved_changes()
+        )

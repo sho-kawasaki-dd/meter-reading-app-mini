@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+from shift_mini.core.calendar_service import ShiftCalendarService
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
 from shift_mini.core.master_contracts import (
     Attribute,
@@ -20,6 +21,7 @@ from shift_mini.core.master_contracts import (
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
 )
+from shift_mini.core.support_service import ShiftSupportService
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
@@ -37,6 +39,18 @@ class ShiftService:
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
+        self.calendar = ShiftCalendarService(
+            master_repository,
+            get_settings=self.get_settings,
+            list_employment_categories=self.list_employment_categories,
+            list_attributes=self.list_attributes,
+            timezone=self.timezone,
+        )
+        self.support_slots = ShiftSupportService(
+            master_repository,
+            self.calendar,
+            self.list_attributes,
+        )
 
     def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
         return self._common_settings.list_staff(include_inactive=include_inactive)

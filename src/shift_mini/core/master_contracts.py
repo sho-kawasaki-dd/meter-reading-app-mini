@@ -4,6 +4,18 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
+from shift_mini.core.calendar_contracts import (
+    CalendarDay,
+    CalendarMonthValue,
+    CalendarWeekdayRule,
+    DayType,
+    FiscalYear,
+    StaffingAttributeRequirement,
+    StaffingDateOverride,
+    StaffingRequirement,
+)
+from shift_mini.core.support_contracts import SupportSlot
+
 
 @dataclass(frozen=True, slots=True)
 class ShiftSettings:
@@ -224,3 +236,81 @@ class ShiftMasterRepository(Protocol):
     def save_target_monthly_overrides(
         self, target_id: str, values: TargetMonthlyConditionOverrides
     ) -> None: ...
+
+    def list_day_types(self) -> tuple[DayType, ...]: ...
+
+    def save_day_type(self, day_type: DayType, *, is_new: bool) -> None: ...
+
+    def list_fiscal_years(self) -> tuple[FiscalYear, ...]: ...
+
+    def get_fiscal_year(self, fiscal_year_id: str) -> FiscalYear | None: ...
+
+    def create_fiscal_year(
+        self,
+        fiscal_year: FiscalYear,
+        rules: tuple[CalendarWeekdayRule, ...],
+        days: tuple[CalendarDay, ...],
+    ) -> None: ...
+
+    def list_calendar_rules(self, fiscal_year_id: str) -> tuple[CalendarWeekdayRule, ...]: ...
+
+    def save_calendar_rules(
+        self, fiscal_year_id: str, rules: tuple[CalendarWeekdayRule, ...]
+    ) -> None: ...
+
+    def list_calendar_days(self, fiscal_year_id: str) -> tuple[CalendarDay, ...]: ...
+
+    def save_calendar_day(self, calendar_day: CalendarDay) -> None: ...
+
+    def list_calendar_month_values(self, fiscal_year_id: str) -> tuple[CalendarMonthValue, ...]: ...
+
+    def save_calendar_month_value(
+        self,
+        fiscal_year_id: str,
+        value: CalendarMonthValue | None,
+        *,
+        month: int,
+        employment_category_id: str,
+    ) -> None: ...
+
+    def replace_calendar_month_values(
+        self, fiscal_year_id: str, values: tuple[CalendarMonthValue, ...]
+    ) -> None: ...
+
+    def list_staffing_requirements(self, day_type_id: str) -> tuple[StaffingRequirement, ...]: ...
+
+    def save_staffing_requirements(
+        self, day_type_id: str, requirements: tuple[StaffingRequirement, ...]
+    ) -> None: ...
+
+    def list_staffing_attribute_requirements(
+        self, day_type_id: str, attribute_id: str
+    ) -> tuple[StaffingAttributeRequirement, ...]: ...
+
+    def save_staffing_attribute_requirements(
+        self,
+        day_type_id: str,
+        attribute_id: str,
+        requirements: tuple[StaffingAttributeRequirement, ...],
+    ) -> None: ...
+
+    def list_staffing_date_overrides(
+        self, fiscal_year_id: str
+    ) -> tuple[StaffingDateOverride, ...]: ...
+
+    def save_staffing_date_override(
+        self,
+        calendar_day_id: str,
+        requirements: tuple[StaffingRequirement, ...],
+        attribute_requirements: tuple[StaffingAttributeRequirement, ...],
+    ) -> None: ...
+
+    def delete_staffing_date_override(self, calendar_day_id: str) -> None: ...
+
+    def list_support_slots(self, start_date: str, end_date: str) -> tuple[SupportSlot, ...]: ...
+
+    def get_support_slot(self, support_slot_id: str) -> SupportSlot | None: ...
+
+    def save_support_slot(self, slot: SupportSlot, *, is_new: bool) -> None: ...
+
+    def delete_support_slot(self, support_slot_id: str) -> None: ...

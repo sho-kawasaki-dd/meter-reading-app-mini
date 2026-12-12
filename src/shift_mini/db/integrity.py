@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import TypeGuard
 
 from shift_mini.db.connection import connect_readonly
 from shift_mini.db.migrations import validate_schema_version
@@ -24,16 +26,6 @@ _SEEDED_TABLES = frozenset(
 )
 _UNIMPLEMENTED_TABLES = frozenset(
     {
-        "fiscal_years",
-        "calendar_weekday_rules",
-        "calendar_days",
-        "calendar_monthly_values",
-        "staffing_requirements",
-        "staffing_attribute_requirements",
-        "staffing_date_overrides",
-        "staffing_date_attribute_overrides",
-        "support_slots",
-        "support_slot_attributes",
         "constraint_rule_attributes",
     }
 )
@@ -60,8 +52,10 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         != connection.execute("SELECT COUNT(*) FROM employment_categories").fetchone()
     ):
         raise ValueError("雇用区分の月間条件が不正です。")
-    if connection.execute("SELECT COUNT(*) FROM day_types WHERE is_active = 1").fetchone() != (2,):
-        raise ValueError("初期日区分が不正です。")
+    if connection.execute("SELECT COUNT(*) FROM day_types WHERE is_active = 1").fetchone()[
+        0
+    ] < 2 and connection.execute("SELECT EXISTS(SELECT 1 FROM fiscal_years)").fetchone() == (0,):
+        raise ValueError("有効な日区分が 2 種類未満です。")
     if connection.execute("SELECT COUNT(*) FROM shift_types").fetchone()[0] < 13:
         raise ValueError("初期勤務種類が不正です。")
     if connection.execute(
@@ -97,6 +91,8 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         raise ValueError("初期制約ルールの勤務種類参照が不正です。")
     _validate_master_values(connection)
     _validate_target_values(connection)
+    _validate_calendar_and_staffing_data(connection)
+    _validate_support_slots(connection)
 
 
 def _validate_master_values(connection: sqlite3.Connection) -> None:
@@ -556,6 +552,319 @@ def _validate_candidate_shift_breaks(
         for previous, current in zip(intervals, intervals[1:], strict=False)
     ):
         raise ValueError("休憩・仮眠の時間帯が重複しています。")
+
+
+def _validate_calendar_and_staffing_data(connection: sqlite3.Connection) -> None:
+    day_types = {
+        str(row[0]): row
+        for row in connection.execute(
+            "SELECT day_type_id, name, display_order, is_active FROM day_types"
+        )
+    }
+    for day_type_id, name, display_order, is_active in day_types.values():
+        if _UUID.fullmatch(day_type_id) is None:
+            raise ValueError("日区分の UUID が不正です。")
+        if not isinstance(name, str) or not name.strip() or name.strip() != name:
+            raise ValueError("日区分の名称が不正です。")
+        if type(display_order) is not int or display_order < 0 or is_active not in {0, 1}:
+            raise ValueError("日区分の表示順または状態が不正です。")
+
+    settings = connection.execute(
+        "SELECT fiscal_year_start_month FROM shift_settings WHERE singleton = 1"
+    ).fetchone()
+    if settings is None:
+        raise ValueError("シフト設定がありません。")
+    start_month = int(settings[0])
+    fiscal_years: dict[str, tuple[int, date, date]] = {}
+    periods: list[tuple[date, date]] = []
+    for (
+        fiscal_year_id,
+        identification_year,
+        start_value,
+        end_value,
+        _created_at,
+    ) in connection.execute(
+        """
+            SELECT fiscal_year_id, identification_year, start_date, end_date, created_at
+            FROM fiscal_years
+            """
+    ):
+        if not isinstance(fiscal_year_id, str) or _UUID.fullmatch(fiscal_year_id) is None:
+            raise ValueError("年度カレンダーの UUID が不正です。")
+        if type(identification_year) is not int or not 1 <= identification_year <= 9998:
+            raise ValueError("年度カレンダーの識別年が不正です。")
+        _validate_iso_date(start_value, "年度開始日")
+        _validate_iso_date(end_value, "年度終了日")
+        start = date.fromisoformat(start_value)
+        end = date.fromisoformat(end_value)
+        expected_start = date(identification_year, start_month, 1)
+        next_start = date(identification_year + 1, start_month, 1)
+        expected_end = date.fromordinal(next_start.toordinal() - 1)
+        if start != expected_start or end != expected_end:
+            raise ValueError("年度カレンダーの期間が年度開始月と一致しません。")
+        if start > end:
+            raise ValueError("年度カレンダーの期間が不正です。")
+        periods.append((start, end))
+        fiscal_years[fiscal_year_id] = (identification_year, start, end)
+    periods.sort()
+    if any(
+        current[0] <= previous[1] for previous, current in zip(periods, periods[1:], strict=False)
+    ):
+        raise ValueError("年度カレンダーの期間が重複しています。")
+
+    weekday_rules: dict[str, dict[tuple[str, int], str]] = {}
+    for (fiscal_year_id,) in connection.execute("SELECT fiscal_year_id FROM fiscal_years"):
+        rules = tuple(
+            connection.execute(
+                """
+                SELECT rule_type, weekday, day_type_id FROM calendar_weekday_rules
+                WHERE fiscal_year_id = ?
+                """,
+                (fiscal_year_id,),
+            )
+        )
+        keys = {(row[0], row[1]) for row in rules}
+        expected_keys = {("weekday", weekday) for weekday in range(7)} | {("holiday", -1)}
+        if len(rules) != 8 or keys != expected_keys:
+            raise ValueError("年度カレンダーの曜日規則が不足または重複しています。")
+        mapping: dict[tuple[str, int], str] = {}
+        for rule_type, weekday, day_type_id in rules:
+            if day_type_id not in day_types:
+                raise ValueError("曜日規則が存在しない日区分を参照しています。")
+            mapping[(str(rule_type), int(weekday))] = str(day_type_id)
+        weekday_rules[str(fiscal_year_id)] = mapping
+
+    seen_dates: set[str] = set()
+    days_by_year: dict[str, set[str]] = {item: set() for item in fiscal_years}
+    for row in connection.execute(
+        """
+        SELECT calendar_day_id, fiscal_year_id, calendar_date, day_type_id, is_holiday,
+               holiday_name, is_day_type_overridden
+        FROM calendar_days
+        """
+    ):
+        (
+            calendar_day_id,
+            fiscal_year_id,
+            date_value,
+            day_type_id,
+            is_holiday,
+            holiday_name,
+            override,
+        ) = row
+        if not isinstance(calendar_day_id, str) or _UUID.fullmatch(calendar_day_id) is None:
+            raise ValueError("カレンダー日付の UUID が不正です。")
+        if fiscal_year_id not in fiscal_years or day_type_id not in day_types:
+            raise ValueError("カレンダー日付が存在しない年度または日区分を参照しています。")
+        _validate_iso_date(date_value, "カレンダー日付")
+        day = date.fromisoformat(date_value)
+        _, start, end = fiscal_years[str(fiscal_year_id)]
+        if not start <= day <= end or date_value in seen_dates:
+            raise ValueError("カレンダー日付が年度期間外または重複しています。")
+        seen_dates.add(str(date_value))
+        days_by_year[str(fiscal_year_id)].add(str(date_value))
+        if is_holiday not in {0, 1} or override not in {0, 1}:
+            raise ValueError("カレンダー日付の状態が不正です。")
+        if (
+            is_holiday == 1
+            and (
+                not isinstance(holiday_name, str)
+                or not holiday_name.strip()
+                or holiday_name.strip() != holiday_name
+            )
+        ) or (is_holiday == 0 and holiday_name is not None):
+            raise ValueError("祝日名と祝日状態が一致しません。")
+        rule = weekday_rules[str(fiscal_year_id)][
+            ("holiday", -1) if is_holiday else ("weekday", day.weekday())
+        ]
+        if override == 0 and day_type_id != rule:
+            raise ValueError("曜日規則と日区分の上書き状態が一致しません。")
+    for fiscal_year_id, (_, start, end) in fiscal_years.items():
+        expected_dates = {
+            date.fromordinal(ordinal).isoformat()
+            for ordinal in range(start.toordinal(), end.toordinal() + 1)
+        }
+        if days_by_year[fiscal_year_id] != expected_dates:
+            raise ValueError("年度カレンダーが期間内の全日を網羅していません。")
+
+    categories = {
+        str(row[0]): str(row[1])
+        for row in connection.execute(
+            "SELECT employment_category_id, condition_type FROM employment_categories"
+        )
+    }
+    for fiscal_year_id, month, category_id, days_off, hours in connection.execute(
+        """
+        SELECT fiscal_year_id, month, employment_category_id, prescribed_days_off,
+               prescribed_work_hours FROM calendar_monthly_values
+        """
+    ):
+        if fiscal_year_id not in fiscal_years or categories.get(category_id) != "regular":
+            raise ValueError("月別値が存在しない年度または正社員型以外の雇用区分を参照しています。")
+        if type(month) is not int or not 1 <= month <= 12 or type(days_off) is not int:
+            raise ValueError("月別値の月または所定公休数が不正です。")
+        _, start, end = fiscal_years[str(fiscal_year_id)]
+        months = {start.month}
+        current = start
+        while current <= end:
+            months.add(current.month)
+            current = date(current.year + (current.month == 12), current.month % 12 + 1, 1)
+        if month not in months or days_off < 0:
+            raise ValueError("月別値の月または所定公休数が範囲外です。")
+        _validate_hours(hours, "所定労働時間")
+
+    _validate_staffing_data(connection, day_types)
+
+
+def _validate_staffing_data(
+    connection: sqlite3.Connection,
+    day_types: dict[str, tuple[object, ...]],
+) -> None:
+    general_intervals: dict[str, set[int]] = {}
+    for day_type_id, interval, minimum, maximum in connection.execute(
+        """
+        SELECT day_type_id, interval_index, minimum_staff, maximum_staff
+        FROM staffing_requirements
+        """
+    ):
+        if day_type_id not in day_types or type(interval) is not int or not 0 <= interval <= 47:
+            raise ValueError("必要人員の区分または 30 分区間が不正です。")
+        if type(minimum) is not int or not 0 <= minimum <= 99:
+            raise ValueError("必要人員の最低人数は 0〜99 人にしてください。")
+        if maximum is not None and (type(maximum) is not int or not minimum <= maximum <= 99):
+            raise ValueError("必要人員の上限人数が最低人数以上、99 人以下ではありません。")
+        general_intervals.setdefault(str(day_type_id), set()).add(interval)
+    if any(intervals != set(range(48)) for intervals in general_intervals.values()):
+        raise ValueError("基準必要人員は日区分ごとに 48 区間を指定してください。")
+
+    attributes = {str(row[0]) for row in connection.execute("SELECT attribute_id FROM attributes")}
+    attribute_intervals: dict[tuple[str, str], set[int]] = {}
+    for day_type_id, attribute_id, interval, minimum in connection.execute(
+        """
+        SELECT day_type_id, attribute_id, interval_index, minimum_staff
+        FROM staffing_attribute_requirements
+        """
+    ):
+        if (
+            day_type_id not in day_types
+            or attribute_id not in attributes
+            or type(interval) is not int
+            or not 0 <= interval <= 47
+            or type(minimum) is not int
+            or not 0 <= minimum <= 99
+        ):
+            raise ValueError("属性別必要人員の区分・属性・区間または人数が不正です。")
+        attribute_intervals.setdefault((str(day_type_id), str(attribute_id)), set()).add(interval)
+    if any(intervals != set(range(48)) for intervals in attribute_intervals.values()):
+        raise ValueError("属性別必要人員は日区分・属性ごとに 48 区間を指定してください。")
+
+    date_override_ids: set[str] = set()
+    for calendar_day_id, raw in connection.execute(
+        "SELECT calendar_day_id, requirements_json FROM staffing_date_overrides"
+    ):
+        date_override_ids.add(str(calendar_day_id))
+        try:
+            values: object = json.loads(raw)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise ValueError("日付別必要人員の JSON が不正です。") from error
+        if not _is_object_list(values) or len(values) != 48:
+            raise ValueError("日付別必要人員は 48 区間すべて指定してください。")
+        for raw_item in values:
+            if not _is_object_list(raw_item) or len(raw_item) != 2:
+                raise ValueError("日付別必要人員の値または上限が不正です。")
+            pair = raw_item
+            if type(pair[0]) is not int or not 0 <= pair[0] <= 99:
+                raise ValueError("日付別必要人員の値または上限が不正です。")
+            if pair[1] is not None and (type(pair[1]) is not int or not pair[0] <= pair[1] <= 99):
+                raise ValueError("日付別必要人員の値または上限が不正です。")
+    for calendar_day_id, attribute_id, raw in connection.execute(
+        """
+        SELECT calendar_day_id, attribute_id, requirements_json
+        FROM staffing_date_attribute_overrides
+        """
+    ):
+        if calendar_day_id not in date_override_ids or attribute_id not in attributes:
+            raise ValueError("日付別属性必要人員が存在しない上書きまたは属性を参照しています。")
+        try:
+            values: object = json.loads(raw)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise ValueError("日付別属性必要人員の JSON が不正です。") from error
+        if not _is_object_list(values) or len(values) != 48:
+            raise ValueError("日付別属性必要人員は 0〜99 人の 48 区間で指定してください。")
+        for value in values:
+            if type(value) is not int or not 0 <= value <= 99:
+                raise ValueError("日付別属性必要人員は 0〜99 人の 48 区間で指定してください。")
+
+
+def _validate_support_slots(connection: sqlite3.Connection) -> None:
+    attributes = {str(row[0]) for row in connection.execute("SELECT attribute_id FROM attributes")}
+    for row in connection.execute(
+        """
+        SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+               source_name, staff_name, notes, status, created_at, updated_at
+        FROM support_slots
+        """
+    ):
+        (
+            slot_id,
+            slot_date,
+            start_time,
+            end_time,
+            staff_count,
+            source_name,
+            staff_name,
+            notes,
+            status,
+            created_at,
+            updated_at,
+        ) = row
+        if not isinstance(slot_id, str) or _UUID.fullmatch(slot_id) is None:
+            raise ValueError("受入応援枠の UUID が不正です。")
+        _validate_iso_date(slot_date, "受入応援枠の日付")
+        start = _validate_candidate_time(start_time, "受入応援枠の開始時刻")
+        end = (
+            1440
+            if end_time == "24:00"
+            else _validate_candidate_time(end_time, "受入応援枠の終了時刻")
+        )
+        if start >= end or start % 30 or end % 30:
+            raise ValueError("受入応援枠の時間帯は 30 分単位で開始 < 終了にしてください。")
+        if type(staff_count) is not int or not 1 <= staff_count <= 99:
+            raise ValueError("受入応援枠の人数は 1〜99 人にしてください。")
+        if (
+            not isinstance(source_name, str)
+            or not source_name.strip()
+            or source_name != source_name.strip()
+        ):
+            raise ValueError("受入応援枠の派遣元が不正です。")
+        if staff_name is not None and not isinstance(staff_name, str):
+            raise ValueError("受入応援枠の氏名が不正です。")
+        if not isinstance(notes, str) or status not in {"unconfirmed", "confirmed", "cancelled"}:
+            raise ValueError("受入応援枠の備考または状態が不正です。")
+        for timestamp in (created_at, updated_at):
+            if not isinstance(timestamp, str):
+                raise ValueError("受入応援枠の記録時刻が不正です。")
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError as error:
+                raise ValueError("受入応援枠の記録時刻が不正です。") from error
+            if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(parsed):
+                raise ValueError("受入応援枠の記録時刻は UTC にしてください。")
+    for slot_id, attribute_id in connection.execute(
+        "SELECT support_slot_id, attribute_id FROM support_slot_attributes"
+    ):
+        if (
+            not isinstance(slot_id, str)
+            or _UUID.fullmatch(slot_id) is None
+            or not isinstance(attribute_id, str)
+            or _UUID.fullmatch(attribute_id) is None
+            or attribute_id not in attributes
+        ):
+            raise ValueError("受入応援枠が不正な属性を参照しています。")
+
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
 
 
 def _validate_candidate_time(value: object, label: str) -> int:

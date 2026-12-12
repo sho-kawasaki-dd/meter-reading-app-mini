@@ -356,9 +356,14 @@ src/work_log_mini/weather_fetch/__init__.py
 src/work_log_mini/weather_fetch/jma_client.py
 src/shift_mini/__init__.py
 src/shift_mini/app.py
+src/shift_mini/core/calendar_contracts.py
+src/shift_mini/core/calendar_service.py
+src/shift_mini/core/support_contracts.py
+src/shift_mini/core/support_service.py
 src/shift_mini/core/common_settings.py
 src/shift_mini/core/__init__.py
 src/shift_mini/core/errors.py
+src/shift_mini/core/holiday_source.py
 src/shift_mini/core/master_contracts.py
 src/shift_mini/core/service.py
 src/shift_mini/db/__init__.py
@@ -370,6 +375,8 @@ src/shift_mini/db/repositories.py
 src/shift_mini/db/schema.sql
 src/shift_mini/db/schema_v1.sql
 src/shift_mini/runtime.py
+src/shift_mini/ui/calendar_pages.py
+src/shift_mini/ui/support_pages.py
 src/shift_mini/ui/master_pages.py
 src/shift_mini/ui/main_window.py
 src/shift_mini/ui/target_page.py
@@ -486,6 +493,8 @@ tests/meter_reading_mini/test_work_package_download_service.py
 tests/shift_mini/__init__.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_app.py
+tests/shift_mini/test_calendar.py
+tests/shift_mini/test_support_slots.py
 tests/shift_mini/test_database.py
 tests/shift_mini/test_masters.py
 tests/work_log_mini/__init__.py

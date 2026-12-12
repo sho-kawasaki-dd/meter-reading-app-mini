@@ -366,7 +366,7 @@ def test_validate_database_checks_seeded_table_invariants(tmp_path: Path) -> Non
     [
         ("DELETE FROM shift_settings", "シフト設定"),
         ("DELETE FROM monthly_conditions", "月間条件"),
-        ("UPDATE day_types SET is_active = 0 WHERE display_order = 0", "初期日区分"),
+        ("UPDATE day_types SET is_active = 0 WHERE display_order = 0", "有効な日区分"),
         ("UPDATE shift_types SET is_default_holiday = 0 WHERE name = '公休'", "既定の休日種別"),
         ("DELETE FROM constraint_rules WHERE rule_type = 'preference'", "初期制約ルール"),
         (
