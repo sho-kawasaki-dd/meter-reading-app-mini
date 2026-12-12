@@ -313,6 +313,15 @@ def test_pdf_runtime_resources_are_included_in_the_pyinstaller_spec() -> None:
     } == build_windows.REQUIRED_PDF_MODULES
 
 
+def test_distribution_rejects_missing_glib_zlib_dependency(tmp_path: Path) -> None:
+    _populate_distribution(tmp_path)
+    dependency = tmp_path / build_windows.INTERNAL / "libz-1.dll"
+    if dependency.exists():
+        dependency.unlink()
+    with pytest.raises(RuntimeError, match="実行時資産が不足"):
+        build_windows._validate_distribution(tmp_path)
+
+
 def test_distribution_rejects_missing_mail_repository(
     tmp_path: Path, archive_modules: set[str]
 ) -> None:

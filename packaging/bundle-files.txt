@@ -166,6 +166,7 @@ _internal/libpng16-16.dll
 _internal/libstdc++-6.dll
 _internal/libthai-0.dll
 _internal/libwinpthread-1.dll
+_internal/libz-1.dll
 _internal/pyphen/dictionaries/hyph_af_ZA.dic
 _internal/pyphen/dictionaries/hyph_as_IN.dic
 _internal/pyphen/dictionaries/hyph_be_BY.dic

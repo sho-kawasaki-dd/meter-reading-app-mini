@@ -9,6 +9,9 @@
 [`dependency-sources/manifest.json`](./dependency-sources/manifest.json) の
 `native_runtime` に記録しています。
 
+GLib 2.90.2-1 の `libgio-2.0-0.dll` は zlib 1.4-2 の `libz-1.dll` に依存するため、
+両方の zlib DLL を収録します。DLL ごとの対応ソースと版の照合は配布前に再確認します。
+
 ```powershell
 $env:WEASYPRINT_DLL_DIRECTORIES = 'C:\msys64\ucrt64\bin'
 uv run --locked python scripts/build_windows.py --output-root <新しい出力先>
