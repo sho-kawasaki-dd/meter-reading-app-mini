@@ -1,6 +1,6 @@
 # SH-Phase 1 アプリ骨格・マスタ 作業計画
 
-- 作成日: 2026-12-12 ／ 状態: 作業中 (PR ① A・B・C・D 完了、E の CI 確認中)
+- 作成日: 2026-12-12 ／ 状態: 作業中 (PR ① 完了)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3 章 (共通基盤との関係)・4 章 (マスタ・設定)・11 章 (SH-Phase 1)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
 - 着手条件: [BM-Phase 2](../building_manager/implemented/BM-Phase2_共通設定DB作業計画.md) の完了 (済)、[SH-Phase 0](implemented/SH-Phase0_技術検証計画.md) の条件付き Go (2026-12-12、PR #148 でマージ済み)。
 - 関連: [BM-Phase 3 業務日誌の基本](../building_manager/implemented/BM-Phase3_業務日誌基本作業計画.md) (アプリ追加・登録契約・複数 DB バックアップの前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中。シフト管理の同梱は範囲外)
@@ -224,7 +224,7 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通・検針・業務日誌・シフト管理) を確認する。
 - [x] Windows exe を新しい出力先へ再ビルドし、`build_windows.py` の検査 (シフト管理の非同梱を含む) と [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) が従来どおり成功することを確認する。
 - [x] 一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で開発実行し、シフト管理を開いて `shift/shift.db` が作られること、他アプリとの切替を人手で確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ② アプリ設定・雇用区分・属性
 
