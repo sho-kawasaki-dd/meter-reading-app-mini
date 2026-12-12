@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from building_manager_mini.core.application_contracts import LegacyRestoreDatabase
+from building_manager_mini.core.application_contracts import (
+    LegacyRestoreDatabase,
+    bundled_icon_path,
+)
 from building_manager_mini.core.backup_restore_service import LegacyRestoreContext
 from building_manager_mini.core.legacy_restore import LegacyRestoreSource
 from building_manager_mini.core.settings_contracts import CommonSettingsError
@@ -64,6 +67,9 @@ def test_shift_application_registration_is_lazy_and_loadable(tmp_path: Path) -> 
 
     assert registration.application_id == "shift"
     assert registration.display_name == "シフト管理"
+    assert registration.icon_path is not None
+    assert registration.icon_path == bundled_icon_path("shift.png")
+    assert registration.icon_path.is_file()
     assert registration.legacy_restore_database is None
     assert registration.database_migrations == {}
     assert set(registration.recovery_databases(tmp_path)) == {"shift"}

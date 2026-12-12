@@ -57,10 +57,11 @@ class ShiftTypesPage(QWidget):
         service: ShiftService,
         parent: QWidget | None = None,
         *,
-        open_constraint_rules: Callable[[], None] | None = None,
+        open_constraint_rules: Callable[[str | None], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._service = service
+        self._constraint_rules_opener = open_constraint_rules
         layout = QVBoxLayout(self)
         self.table = QTableWidget(0, 7, self)
         self.table.setHorizontalHeaderLabels(
@@ -90,10 +91,10 @@ class ShiftTypesPage(QWidget):
                 "必要人員は 30 分区間全体を覆う場合に算入します。"
             )
         )
-        self.qualification_rules_button = QPushButton("資格要件を制約ルールで確認", self)
+        self.qualification_rules_button = QPushButton("資格要件を編集", self)
         self.qualification_rules_button.setEnabled(open_constraint_rules is not None)
         if open_constraint_rules is not None:
-            self.qualification_rules_button.clicked.connect(open_constraint_rules)
+            self.qualification_rules_button.clicked.connect(self._open_qualification_rules)
         layout.addWidget(self.qualification_rules_button)
         self.intervals = QTableWidget(2, 48, self)
         self.intervals.setVerticalHeaderLabels(("開始日", "翌日"))
@@ -162,6 +163,10 @@ class ShiftTypesPage(QWidget):
         shift_type = self._selected_shift_type()
         self.edit_button.setEnabled(shift_type is not None)
         self.toggle_button.setEnabled(shift_type is not None)
+        self.qualification_rules_button.setEnabled(
+            self._constraint_rules_opener is not None
+            and (shift_type is None or shift_type.is_active)
+        )
         if shift_type is None:
             for row in range(2):
                 for column in range(48):
@@ -173,6 +178,12 @@ class ShiftTypesPage(QWidget):
                 item = QTableWidgetItem("算入" if included else "—")
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.intervals.setItem(row, column, item)
+
+    def _open_qualification_rules(self) -> None:
+        if self._constraint_rules_opener is None:
+            return
+        selected = self._selected_shift_type()
+        self._constraint_rules_opener(None if selected is None else selected.shift_type_id)
 
     def _add(self) -> None:
         shift_type = ShiftType(
@@ -311,13 +322,7 @@ class _ShiftTypeDialog(QDialog):
         ):
             form.addRow(label, control)
         layout.addLayout(form)
-        layout.addWidget(
-            QLabel(
-                "資格要件は制約ルールとして一元管理します。"
-                "制約ルールの編集画面は後続 PR で有効になります。",
-                self,
-            )
-        )
+        layout.addWidget(QLabel("資格要件は制約ルールとして一元管理します。", self))
         self.has_working_hours.toggled.connect(self._update_time_controls)
         self._update_time_controls()
 

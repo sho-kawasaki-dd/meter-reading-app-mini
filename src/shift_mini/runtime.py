@@ -16,6 +16,7 @@ from building_manager_mini.core.application_contracts import (
     ApplicationRuntime,
     BackupDatabase,
     RegisteredDatabase,
+    bundled_icon_path,
 )
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 from building_manager_mini.db.migrations import (
@@ -302,6 +303,7 @@ def register_application(
     return ApplicationRegistration(
         application_id=_APPLICATION_ID,
         display_name="シフト管理",
+        icon_path=bundled_icon_path("shift.png"),
         recovery_databases=shift_recovery_databases,
         backup_databases=shift_backup_databases,
         create_runtime=create_runtime,

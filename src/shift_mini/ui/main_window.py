@@ -4,6 +4,7 @@ from PySide6.QtWidgets import QLabel, QPushButton, QTabWidget, QVBoxLayout, QWid
 
 from shift_mini.core.service import ShiftService
 from shift_mini.ui.calendar_pages import ShiftCalendarPage, StaffingRequirementsPage
+from shift_mini.ui.constraint_pages import ConstraintRulesPage
 from shift_mini.ui.master_pages import (
     EmploymentAndAttributesPage,
     ShiftSettingsPage,
@@ -49,10 +50,11 @@ class ShiftMainWindow(QWidget):
         self.targets_page = ShiftTargetsPage(service, self.tabs)
         self.settings_page = ShiftSettingsPage(service, self.tabs)
         self.employment_page = EmploymentAndAttributesPage(service, self.tabs)
+        self.constraint_page = ConstraintRulesPage(service, self.tabs)
         self.shift_types_page = ShiftTypesPage(
             service,
             self.tabs,
-            open_constraint_rules=lambda: self.tabs.setCurrentIndex(_TAB_NAMES.index("制約ルール")),
+            open_constraint_rules=self._open_constraint_rules,
         )
         self.calendar_page = ShiftCalendarPage(service, self.tabs)
         self.staffing_page = StaffingRequirementsPage(service, self.tabs)
@@ -77,6 +79,8 @@ class ShiftMainWindow(QWidget):
                 page = self.staffing_page
             elif name == "受入応援枠":
                 page = self.support_page
+            elif name == "制約ルール":
+                page = self.constraint_page
             elif name == "設定":
                 page = QWidget(self.tabs)
                 page_layout = QVBoxLayout(page)
@@ -105,6 +109,7 @@ class ShiftMainWindow(QWidget):
         self.calendar_page.reload()
         self.staffing_page.reload()
         self.support_page.reload()
+        self.constraint_page.reload()
         self.setToolTip(f"業務タイムゾーン: {timezone}")
 
     def has_unsaved_changes(self) -> bool:
@@ -115,3 +120,7 @@ class ShiftMainWindow(QWidget):
             or self.staffing_page.has_unsaved_changes()
             or self.support_page.has_unsaved_changes()
         )
+
+    def _open_constraint_rules(self, shift_type_id: str | None) -> None:
+        self.constraint_page.open_for_shift_type(shift_type_id)
+        self.tabs.setCurrentWidget(self.constraint_page)

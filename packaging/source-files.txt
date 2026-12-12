@@ -22,7 +22,7 @@ docs/meter_reading/implemented/v0.2.3_raw_only読値の負数許容計画.md
 docs/meter_reading/ローカル検針管理アプリ開発計画書.md
 docs/meter_reading/implemented/v0.3.0_検針順路並び順設定計画.md
 docs/periodic_work/定期作業記録アプリ要件定義.md
-docs/shift/SH-Phase1_アプリ骨格・マスタ作業計画.md
+docs/shift/implemented/SH-Phase1_アプリ骨格・マスタ作業計画.md
 docs/shift/シフト管理アプリ要件定義.md
 docs/work_log/業務日誌開発計画書.md
 packaging/DISTRIBUTION_LICENSE.txt
@@ -358,6 +358,8 @@ src/shift_mini/__init__.py
 src/shift_mini/app.py
 src/shift_mini/core/calendar_contracts.py
 src/shift_mini/core/calendar_service.py
+src/shift_mini/core/constraint_contracts.py
+src/shift_mini/core/constraint_service.py
 src/shift_mini/core/support_contracts.py
 src/shift_mini/core/support_service.py
 src/shift_mini/core/common_settings.py
@@ -376,6 +378,7 @@ src/shift_mini/db/schema.sql
 src/shift_mini/db/schema_v1.sql
 src/shift_mini/runtime.py
 src/shift_mini/ui/calendar_pages.py
+src/shift_mini/ui/constraint_pages.py
 src/shift_mini/ui/support_pages.py
 src/shift_mini/ui/master_pages.py
 src/shift_mini/ui/main_window.py
@@ -494,6 +497,7 @@ tests/shift_mini/__init__.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_app.py
 tests/shift_mini/test_calendar.py
+tests/shift_mini/test_constraints.py
 tests/shift_mini/test_support_slots.py
 tests/shift_mini/test_database.py
 tests/shift_mini/test_masters.py

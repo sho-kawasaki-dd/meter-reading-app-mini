@@ -8,6 +8,8 @@ from decimal import Decimal, InvalidOperation
 
 from shift_mini.core.calendar_service import ShiftCalendarService
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
+from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
+from shift_mini.core.constraint_service import ShiftConstraintService
 from shift_mini.core.master_contracts import (
     Attribute,
     EmploymentCategory,
@@ -50,6 +52,13 @@ class ShiftService:
             master_repository,
             self.calendar,
             self.list_attributes,
+        )
+        self.constraints = ShiftConstraintService(
+            master_repository,
+            list_categories=self.list_employment_categories,
+            list_attributes=self.list_attributes,
+            list_targets=self.list_shift_targets,
+            list_shift_types=self.list_shift_types,
         )
 
     def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
@@ -458,6 +467,21 @@ class ShiftService:
                 and shift_type.credited_hours_start is not None
             )
         return shift_type.credited_hours_start is not None
+
+    def list_constraint_rules(self) -> tuple[ConstraintRule, ...]:
+        return self.constraints.list_rules()
+
+    def save_constraint_rule(self, rule: ConstraintRule, *, is_new: bool = False) -> str:
+        return self.constraints.save_rule(rule, is_new=is_new)
+
+    def move_constraint_rule(self, constraint_rule_id: str, direction: int) -> None:
+        self.constraints.move_rule(constraint_rule_id, direction)
+
+    def list_labor_law_warning_rules(self) -> tuple[LaborLawWarningRule, ...]:
+        return self.constraints.list_warning_rules()
+
+    def save_labor_law_warning_rules(self, rules: tuple[LaborLawWarningRule, ...]) -> None:
+        self.constraints.save_warning_rules(rules)
 
 
 def _validate_settings(settings: ShiftSettings) -> None:

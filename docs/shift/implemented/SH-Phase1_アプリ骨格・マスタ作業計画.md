@@ -1,9 +1,9 @@
 # SH-Phase 1 アプリ骨格・マスタ 作業計画
 
-- 作成日: 2026-12-12 ／ 状態: 作業中 (PR ①〜⑤ 完了)
-- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3 章 (共通基盤との関係)・4 章 (マスタ・設定)・11 章 (SH-Phase 1)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
-- 着手条件: [BM-Phase 2](../building_manager/implemented/BM-Phase2_共通設定DB作業計画.md) の完了 (済)、[SH-Phase 0](implemented/SH-Phase0_技術検証計画.md) の条件付き Go (2026-12-12、PR #148 でマージ済み)。
-- 関連: [BM-Phase 3 業務日誌の基本](../building_manager/implemented/BM-Phase3_業務日誌基本作業計画.md) (アプリ追加・登録契約・複数 DB バックアップの前例)、[BM-Phase 7 配布](../building_manager/BM-Phase7_配布作業計画.md) (実施中。シフト管理の同梱は範囲外)
+- 作成日: 2026-12-12 ／ 完了日: 2026-12-12 ／ 状態: 完了 (凍結)
+- 正本: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) (以下「要件定義」) 3 章 (共通基盤との関係)・4 章 (マスタ・設定)・11 章 (SH-Phase 1)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
+- 着手条件: [BM-Phase 2](../../building_manager/implemented/BM-Phase2_共通設定DB作業計画.md) の完了 (済)、[SH-Phase 0](SH-Phase0_技術検証計画.md) の条件付き Go (2026-12-12、PR #148 でマージ済み)。
+- 関連: [BM-Phase 3 業務日誌の基本](../../building_manager/implemented/BM-Phase3_業務日誌基本作業計画.md) (アプリ追加・登録契約・複数 DB バックアップの前例)、[BM-Phase 7 配布](../../building_manager/BM-Phase7_配布作業計画.md) (実施中。シフト管理の同梱は範囲外)
 - ブランチ: 4 章の PR ごとに `feature/sh-phase1-<内容>` を作る。本書は PR ① (`feature/sh-phase1-foundation`) の最初のコミットに含める。
 
 ## 1. 目的と今回決めた事項
@@ -18,7 +18,7 @@
 | U2 | シフト DB の版の方針 | 既存の規約どおりとする。SH-Phase 1 はマスタの表だけで v1 とし、SH-Phase 2 以降は表を追加するフェーズで版を上げ、移行ステップ・版別検査・旧版スキーマの凍結を追加する。 |
 | U3 | 受入応援枠 | SH-Phase 1 で、日付をキーとした登録・編集・削除・状態変更と、30 分区間別の基準必要人数・応援人数・自現場必要人数のプレビューまで実装する。対象月の確定後の変更履歴は SH-Phase 4 とする。 |
 | U4 | 初期勤務種類の時刻 | 拘束時間を持つ勤務種類は「時刻未設定」で初期登録し、利用者が時刻・計上時間を設定するまで割当・対象月の作成に使えない状態とする (使用可否の検査は SH-Phase 2 で行い、本フェーズは「要設定」の表示と設定完了の判定を提供する)。 |
-| U5 | アプリ選択画面のアイコン | 利用者が PNG を用意する。受け取るまでは `icon_path` を省略する (PR ⑥ で配置)。 |
+| U5 | アプリ選択画面のアイコン | 利用者が用意した PNG を `src/building_manager_mini/assets/shift.png` に配置し、開発実行のアプリ選択画面で使用する。配布ビルドへの同梱は SH-Phase 6 まで行わない。 |
 | U6 | 日付またぎ勤務の計上方式 (S9) | 初期値を設けない。本フェーズでは「未選択」を許し、SH-Phase 2 で最初の対象月を作成する前に選択を必須にする。 |
 | U7 | 週の起算曜日 | 初期値を日曜とする。 |
 | U8 | 勤務日数の換算値の最小単位 | 初期値を 0.5 日とする。 |
@@ -33,7 +33,7 @@
 | 項目 | 設計値 |
 | --- | --- |
 | 識別子 | アプリ ID・バックアップ識別名・`ui_settings.json` のアプリ設定キーはいずれも `shift`、表示名は「シフト管理」とする。 |
-| 保存先 | [paths.py](../../src/building_manager_mini/paths.py) の `AppPaths` に `shift_dir` (`<データルート>/shift`) と `shift_db_path` (`shift/shift.db`) を追加する。配布版 (U1) で空の `shift/` ディレクトリを作らないよう `ensure_dirs` には加えず、`common/` と同様にシフト DB の初回作成時 (および復元時) にディレクトリを作成する。シフト管理は保存先を計算しない。 |
+| 保存先 | [paths.py](../../../src/building_manager_mini/paths.py) の `AppPaths` に `shift_dir` (`<データルート>/shift`) と `shift_db_path` (`shift/shift.db`) を追加する。配布版 (U1) で空の `shift/` ディレクトリを作らないよう `ensure_dirs` には加えず、`common/` と同様にシフト DB の初回作成時 (および復元時) にディレクトリを作成する。シフト管理は保存先を計算しない。 |
 | 依存境界 | `shift_mini.core` は標準ライブラリと `building_manager_mini.core` の Qt 非依存モジュール (時刻補助・契約) に限り import できる。`jpholiday` を import するのは `shift_mini/core/holiday_source.py` だけとする。`building_manager_mini.db`・`ui`、`meter_reading_mini`、`work_log_mini` は import しない。共通 DB の参照実装は組み立て層 (`runtime.py`) で注入する。`solver/` は SH-Phase 3 で追加する。 |
 | マスタの削除 | 雇用区分・属性・勤務種類・日区分・制約ルールは物理削除の操作を設けず、無効化 (論理削除) と再有効化だけとする。名称は無効化済みを含めて一意とする (属性は種別ごとに一意、勤務種類は名称と略号をそれぞれ一意)。無効化した項目は新規の選択肢に出さず、既存の参照は維持して「無効」を表示する。 |
 | マスタ保存の操作者 | 要件定義は操作者の選択を確定・変更・出力 (3.3)・希望の入力者 (5.1) に求めており、マスタの保存では求めない。 |
@@ -93,7 +93,7 @@ src/shift_mini/
 tests/shift_mini/
 ```
 
-- 登録契約 ([application_contracts.py](../../src/building_manager_mini/core/application_contracts.py)) の拡張点のうち、`recovery_databases`・`backup_databases`・`create_runtime`・`initialize_application`・`screen_opener`・`leave_confirmation`・`shutdown`・`has_business_date_dependencies`・`reload_common_settings`・`prepare_common_settings`・`skip_automatic_backup` を実装する。`legacy_restore_database`・`database_migrations` (v1 のみのため) は持たない。登録関数は DB を開かない。
+- 登録契約 ([application_contracts.py](../../../src/building_manager_mini/core/application_contracts.py)) の拡張点のうち、`recovery_databases`・`backup_databases`・`create_runtime`・`initialize_application`・`screen_opener`・`leave_confirmation`・`shutdown`・`has_business_date_dependencies`・`reload_common_settings`・`prepare_common_settings`・`skip_automatic_backup` を実装する。`legacy_restore_database`・`database_migrations` (v1 のみのため) は持たない。登録関数は DB を開かない。
 - 共通 DB (担当者・業務タイムゾーン) は読取専用接続 (`mode=ro`・`PRAGMA query_only = ON`) で参照し、シフト管理の業務操作はシフト DB だけに書き込む。
 - 本フェーズの画面は、アプリ選択から開く「シフト管理」画面にマスタのタブ (対象者・雇用区分と属性・勤務種類・カレンダー・必要人員・受入応援枠・制約ルール・設定) を並べ、画面内 (上部バーおよび対象者・設定タブ) から共通設定 (`open_common_settings`)・バックアップ / 復元 (`open_backup_restore`) を開ける導線を設ける。編集は原則モーダルのダイアログで行い、保存ごとに 1 トランザクションとする。タブ内に未保存編集を持つ場合 (アプリ設定・必要人員等) のアプリ切替は既存の離脱確認 (`leave_confirmation`) に従う。
 
@@ -132,7 +132,7 @@ PR ① で v1 スキーマを一括で定義し、本フェーズの以降の PR
 - 30 分区間: 壁時計 0:00〜24:00 の 48 区間 (区間 `i` は `[i×30 分, (i+1)×30 分)`) で表す。勤務種類の稼働区間 (必要人員に数えない休憩 / 仮眠を除く) が区間全体を覆う場合だけ 1 人と数え、日付またぎ勤務は開始日の区間と翌日の区間に分けて返す関数を `core` に置く。勤務種類の画面の「充足に数えない時間帯」の表示と、SH-Phase 2 の評価器・SH-Phase 3 のソルバーの入力作成で同じ関数を使う。
 - 受入応援枠の正規化: 30 分単位の開始・終了を区間の集合に変換する。プレビューは日付ごとに、区間別の基準必要人数 (日区分または日付の上書き)・応援人数 (`中止` を除く。`未確定` は区別して表示)・自現場必要人数 `max(0, 基準 - 応援)` を、一般と属性別に返す。基準必要人数は上書きしない。
 - Decimal の変換: 計上時間 → 分、換算値 → 最小単位の整数を、割り切れない場合に例外とする関数を置き、入力検証・復元時の検査・後続フェーズの問題データ作成で共用する。
-- 現在時刻の取得・UTC への変換は [timeutil.py](../../src/building_manager_mini/core/timeutil.py) の共通の時刻補助を使う。
+- 現在時刻の取得・UTC への変換は [timeutil.py](../../../src/building_manager_mini/core/timeutil.py) の共通の時刻補助を使う。
 
 ### 3.4 初期の勤務種類
 
@@ -163,15 +163,15 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 - 候補の単体検査: 版別スキーマ・`user_version`、列の形式 (UUID・日付・`HH:MM`・plain decimal・列挙値)、Decimal の値域と整数単位への割り切れ、勤務種類の拘束時間・計上時間 (日付またぎ合計 24 時間以下、非またぎ・拘束なしは翌日分 `0`)・既定の休日種別が有効な種類にちょうど 1 件存在すること・休憩 / 仮眠の包含と重なり、パートの勤務可能時間帯 (1 分以上 24 時間以下・同曜日内の重複なし)、在籍期間 (開始 ≤ 終了)、役職 1 人 1 つ、受入応援枠の 30 分単位・時間帯・人数・状態・属性参照、必要人員の値域 (上限 ≥ 最低)、年度とカレンダーの全日の網羅・期間の重なりなし、月別値の雇用区分の型、制約ルールの種類ごとの引数と参照。
 - DB 間参照の検査 (`validate_against_common`): シフト対象者の全担当者 UUID が共通 DB 候補に存在すること。
 - シフト DB を含まない ZIP (BM-Phase 3 以降の 3 DB ZIP 等) の復元では、現行のシフト DB を置換せず、一時スナップショット上で単体検査・上記の DB 間参照検査・業務日依存データ (1.2 節) によるタイムゾーン変更可否の判定を行う。不整合またはタイムゾーンの変更を伴う場合は置換前に中止する。
-- DB 状態が異常な場合 (共通 DB がなくシフト DB だけがある等) は、既存の判定に従って業務画面と共通設定を開かず、復元専用にする。現行の [host_runner.py](../../src/building_manager_mini/ui/host_runner.py) の `restore_only_required_database_ids` 算出 (`"work-log"` の扱い・`is_file()` による存在確認) と [backup_restore_dialog.py](../../src/building_manager_mini/ui/backup_restore_dialog.py) の `!=` による完全一致比較では、未作成 DB を含む 4 DB ZIP や sidecar (`-wal` / `-shm` / `-journal`) のみ残存するケースが意図と食い違い得るため、PR ① で既存の異常時復元テストの前提と突き合わせたうえで、固定識別名を増やさず汎用な判定 (存在する DB と sidecar 残存 DB を必須に含める判定、および完全一致 / 包含の扱い) に整理してテストで確認する。
+- DB 状態が異常な場合 (共通 DB がなくシフト DB だけがある等) は、既存の判定に従って業務画面と共通設定を開かず、復元専用にする。現行の [host_runner.py](../../../src/building_manager_mini/ui/host_runner.py) の `restore_only_required_database_ids` 算出 (`"work-log"` の扱い・`is_file()` による存在確認) と [backup_restore_dialog.py](../../../src/building_manager_mini/ui/backup_restore_dialog.py) の `!=` による完全一致比較では、未作成 DB を含む 4 DB ZIP や sidecar (`-wal` / `-shm` / `-journal`) のみ残存するケースが意図と食い違い得るため、PR ① で既存の異常時復元テストの前提と突き合わせたうえで、固定識別名を増やさず汎用な判定 (存在する DB と sidecar 残存 DB を必須に含める判定、および完全一致 / 包含の扱い) に整理してテストで確認する。
 - PR ① では DB 初期化時に行が入る全表 (`shift_settings`・`employment_categories`・`monthly_conditions`・`day_types`・`shift_types`・`constraint_rules`・`constraint_rule_shift_types`・`labor_law_warning_rules`) を初期 DB が自己復元できるよう検査対象とし、初期状態で空の表 (属性・対象者・カレンダー・必要人員・受入応援枠等) に行を含む候補だけを「未対応」として拒否する。後続 PR で各表の検査に置き換える (BM-Phase 3 の写真と同じ方式)。
 
 ### 3.6 配布ビルドからの除外 (U1)
 
 - `pyproject.toml` の entry point (`shift = "shift_mini.app:register_application"`) と wheel の対象には `shift_mini` を加える (開発実行・テストで使うため)。
-- [building_manager_mini.spec](../../packaging/building_manager_mini.spec) は、リポジトリや仮想環境の `dist-info` を変更せず `WORKPATH` 配下に `shift` の行を除いた `entry_points.txt` の写しを作って同梱し、`excludes` に `shift_mini`・`jpholiday` を加える。hiddenimports・データファイルにシフト管理の資産を加えない。
-- [build_windows.py](../../scripts/build_windows.py) のビルド後検査で、同梱した `entry_points.txt` に `shift` がないこと (期待エントリ集合と一致すること)、`_internal` に `shift_mini`・`jpholiday` のファイルがないことに加え、`building-manager-mini.exe` 内の `PYZ.pyz` (`CArchiveReader`) にも `shift_mini`・`jpholiday` モジュールが含まれないことを確認する。[bundle-files.txt](../../packaging/bundle-files.txt)・第三者通知・対応ソースの資料は変更しない (SH-Phase 6 で追加する)。PR ⑤ で `jpholiday==1.0.3` を `pyproject.toml` に追加すると同梱 `METADATA` に `Requires-Dist` が記載されるが、`build_windows.py` は `Version` のみ検証しており実行コード・パッケージの除外 (U1) を妨げないため許容する。
-- [source-files.txt](../../packaging/source-files.txt) には `src/shift_mini/` と `tests/shift_mini/` の全ファイルを加える (対応ソースのスナップショットは許可リストにないソースを拒否するため)。
+- [building_manager_mini.spec](../../../packaging/building_manager_mini.spec) は、リポジトリや仮想環境の `dist-info` を変更せず `WORKPATH` 配下に `shift` の行を除いた `entry_points.txt` の写しを作って同梱し、`excludes` に `shift_mini`・`jpholiday` を加える。hiddenimports・データファイルにシフト管理の資産を加えない。
+- [build_windows.py](../../../scripts/build_windows.py) のビルド後検査で、同梱した `entry_points.txt` に `shift` がないこと (期待エントリ集合と一致すること)、`_internal` に `shift_mini`・`jpholiday` のファイルがないことに加え、`building-manager-mini.exe` 内の `PYZ.pyz` (`CArchiveReader`) にも `shift_mini`・`jpholiday` モジュールが含まれないことを確認する。[bundle-files.txt](../../../packaging/bundle-files.txt)・第三者通知・対応ソースの資料は変更しない (SH-Phase 6 で追加する)。PR ⑤ で `jpholiday==1.0.3` を `pyproject.toml` に追加すると同梱 `METADATA` に `Requires-Dist` が記載されるが、`build_windows.py` は `Version` のみ検証しており実行コード・パッケージの除外 (U1) を妨げないため許容する。
+- [source-files.txt](../../../packaging/source-files.txt) には `src/shift_mini/` と `tests/shift_mini/` の全ファイルを加える (対応ソースのスナップショットは許可リストにないソースを拒否するため)。
 
 ## 4. PR 分割と状況
 
@@ -182,7 +182,7 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 | ③ | `feature/sh-phase1-shift-types` | 勤務種類 (休憩 / 仮眠・30 分区間の表示・設定完了の判定) | 完了 |
 | ④ | `feature/sh-phase1-targets` | シフト対象者 (属性・月間条件の上書き・在籍期間・割当可能な勤務種類と選好・パートの勤務可能時間帯) | 完了 |
 | ⑤ | `feature/sh-phase1-calendar-staffing` | `jpholiday`、日区分・年度カレンダー・月別値、必要人員 (日区分・属性別・日付の上書き・上限) | 完了 |
-| ⑥ | `feature/sh-phase1-support-rules` | 受入応援枠とプレビュー、制約ルール、労働基準法の警告、アイコン、フェーズ完了確認 | 未着手 |
+| ⑥ | `feature/sh-phase1-support-rules` | 受入応援枠とプレビュー、制約ルール、労働基準法の警告、アイコン、フェーズ完了確認 | A・B と C の実装済み、受入確認待ち |
 
 ① は共通基盤の保存先・起動・バックアップに関わるため最初に単独で行う。② は ① の後、③ は ① の後に ② と並行できる。④ は ②・③ の後、⑤ は ② の後、⑥ は ③〜⑤ の後とする。各タスクは実装と対象テストの成功を確認してからチェックする。画面を変更する PR では対応する UI テストも追加・実行する (Windows では `QT_QPA_PLATFORM=offscreen` を指定しない)。
 
@@ -192,9 +192,9 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 
 - [x] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 1 着手)」に改め、11 章の SH-Phase 1 から本書へリンクする。
 - [x] `src/shift_mini/` (`app.py`・`runtime.py`・`core`・`db`・`ui`) と `tests/shift_mini/` を作る。`pyproject.toml` の entry point (`shift`)・wheel の対象・Ruff の first-party・Pyright の strict 対象 (`src/shift_mini/core`・`src/shift_mini/db`)・coverage の対象を更新する。
-- [x] [ci.yml](../../.github/workflows/ci.yml) に `*/shift_mini/core/*`・`*/shift_mini/db/*` のカバレッジ 90% ゲートを Windows・Ubuntu の両ジョブで追加する (ジョブ名は変えない)。
+- [x] [ci.yml](../../../.github/workflows/ci.yml) に `*/shift_mini/core/*`・`*/shift_mini/db/*` のカバレッジ 90% ゲートを Windows・Ubuntu の両ジョブで追加する (ジョブ名は変えない)。
 - [x] 層境界のテストを追加する: `ui → core → db` の一方向、`core`・`db` の PySide6 非依存、1.2 節の依存境界 (`jpholiday` は `holiday_source.py` だけ)、共通基盤・検針・業務日誌 → シフト管理の import 禁止、シフト管理 → 検針・業務日誌の import 禁止、時刻補助以外の現在時刻の直接取得の禁止、外部通信を行うモジュール (`socket`・`urllib`・`http` 等) の import 禁止。
-- [x] 3.6 節のとおり spec (`WORKPATH` 配下への `entry_points.txt` 写し生成と `excludes`) と `build_windows.py` の検査 (`entry_points.txt` の `shift` 不在、`_internal` および `PYZ.pyz` の `shift_mini`・`jpholiday` 不在) を更新し、`source-files.txt` に追加したファイルを登録する。[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に、配布用の `entry_points.txt` から `shift` が除かれることの検査を加える。
+- [x] 3.6 節のとおり spec (`WORKPATH` 配下への `entry_points.txt` 写し生成と `excludes`) と `build_windows.py` の検査 (`entry_points.txt` の `shift` 不在、`_internal` および `PYZ.pyz` の `shift_mini`・`jpholiday` 不在) を更新し、`source-files.txt` に追加したファイルを登録する。[test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py) に、配布用の `entry_points.txt` から `shift` が除かれることの検査を加える。
 
 #### B. 保存先・シフト DB v1
 
@@ -223,7 +223,7 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 #### E. 品質ゲート・PR
 
 - [x] Ruff の検査・整形確認、Pyright、`uv run pytest --cov` と各カバレッジゲート (共通・検針・業務日誌・シフト管理) を確認する。
-- [x] Windows exe を新しい出力先へ再ビルドし、`build_windows.py` の検査 (シフト管理の非同梱を含む) と [verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) が従来どおり成功することを確認する。
+- [x] Windows exe を新しい出力先へ再ビルドし、`build_windows.py` の検査 (シフト管理の非同梱を含む) と [verify_windows_exe.ps1](../../../scripts/verify_windows_exe.ps1) が従来どおり成功することを確認する。
 - [x] 一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で開発実行し、シフト管理を開いて `shift/shift.db` が作られること、他アプリとの切替を人手で確認する。
 - [x] 必須 CI の成功を確認する。
 
@@ -273,17 +273,25 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 
 #### B. 制約ルール・労働基準法の警告
 
-- [ ] 制約ルールの Service と画面: 4.5 節の全種類 (並び 4 種・資格・組合せ 2 種・平準化 2 種・選好) の追加・編集・並べ替え・有効 / 無効、対象 (全員・雇用区分・属性・個人)・必須 / 努力目標と優先度。種類ごとの引数の検証 (勤務種類・属性の参照、日数・人数の値域) をテストする。資格要件の勤務種類画面からの編集を有効にする。
-- [ ] 労働基準法の警告の設定画面: 警告ごとの有効 / 無効と基準値。「警告は法的な適合を保証しない」旨を表示する。
-- [ ] 候補検査に受入応援枠・制約ルール・警告ルールを加え、3.5 節の「未対応として拒否」を残していないことを確認する。
+- [x] 制約ルールの Service と画面: 4.5 節の全種類 (並び 4 種・資格・組合せ 2 種・平準化 2 種・選好) の追加・編集・並べ替え・有効 / 無効、対象 (全員・雇用区分・属性・個人)・必須 / 努力目標と優先度。種類ごとの引数の検証 (勤務種類・属性の参照、日数・人数の値域) をテストする。資格要件の勤務種類画面からの編集を有効にする。
+- [x] 労働基準法の警告の設定画面: 警告ごとの有効 / 無効と基準値。「警告は法的な適合を保証しない」旨を表示する。
+- [x] 候補検査に受入応援枠・制約ルール・警告ルールを加え、3.5 節の「未対応として拒否」を残していないことを確認する。
 
 #### C. アイコン・文書・フェーズ完了
 
-- [ ] 利用者から受け取った PNG を `src/building_manager_mini/assets/shift.png` に置き、`icon_path` を設定する。`source-files.txt` に加え、配布ビルドには同梱しない (SH-Phase 6)。
-- [ ] 確定した設計 (1.1・1.2 節、3.2〜3.6 節のうち要件定義の補足となる事項) を要件定義の該当章へ反映する。[共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) の保存先の注記 (`shift/shift.db`)、[README](../../README.md) (開発実行時だけ表示されること)、[.github/copilot-instructions.md](../../.github/copilot-instructions.md) のソース・テストの配置を更新する。
-- [ ] 一時保存先で全マスタの登録・編集・無効化と、4 DB の ZIP の作成・復元を人手で確認する。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲート、exe の再ビルドと `build_windows.py`・`verify_windows_exe.ps1` の成功、必須 CI の成功を確認する。
-- [ ] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンクと要件定義 11 章のリンク (本書を `source-files.txt` に記載している場合はそのパスも) を修正する。
+- [x] 利用者から受け取った PNG を `src/building_manager_mini/assets/shift.png` に置き、`icon_path` を設定する。`source-files.txt` に加え、配布ビルドには同梱しない (SH-Phase 6)。
+- [x] 確定した設計 (1.1・1.2 節、3.2〜3.6 節のうち要件定義の補足となる事項) を要件定義の該当章へ反映する。[共通基盤・業務日誌アプリ要件定義](../../building_manager/業務日誌アプリ要件定義.md) の保存先の注記 (`shift/shift.db`)、[README](../../../README.md) (開発実行時だけ表示されること)、[.github/copilot-instructions.md](../../../.github/copilot-instructions.md) のソース・テストの配置を更新する。
+- [x] 一時保存先で全マスタの登録・編集・無効化と、4 DB の ZIP の作成・復元を人手で確認する。
+- [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲート、exe の再ビルドと `build_windows.py`・`verify_windows_exe.ps1` の成功、必須 CI の成功を確認する。
+- [x] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンクと要件定義 11 章のリンク (本書を `source-files.txt` に記載している場合はそのパスも) を修正する。
+
+#### C のローカル検証記録 (2026-12-12)
+
+Ruff・Pyright・全テスト (3,794 件成功、1 件スキップ) と全 coverage ゲート (全体 90%、シフト `core/` 92%・`db/` 90%)、Windows exe の再ビルドは成功した。一時保存先 `C:\tmp\meter_shift_manual_20261212` で対象者・雇用区分・属性・勤務種類・年度カレンダー・必要人員・応援枠・制約ルール・設定の画面操作を確認し、雇用区分・属性・勤務種類・制約ルールの編集・有効/無効切替、共通担当者とシフト対象者の登録を確認した。共通・検針・シフト・業務日誌の 4 DB を利用者用 ZIP に収録し、復元候補のプレビューと実復元、再起動後の対象者表示まで確認した。`verify_windows_exe.ps1`、必須 CI は未確認のため、フェーズ完了・凍結移動は保留する。
+
+追加検証では、PDF 診断の DLL 不足を修正し、配布関連テスト 112 件と修正後 exe の PDF 診断が成功した。一方、自動保全 ZIP の再復元後の再起動を確認できず、`verify_windows_exe.ps1` は失敗した。初回の ZIP 復元と自動保全 ZIP の内容確認までは成功している。失敗した検証の一時データはスクリプトが保持しており、原因の特定と再検証が必要である。必須 CI とあわせて完了するまで、本書の凍結移動は保留する。
+
+再実行では、修正後 exe の `verify_windows_exe.ps1` が自動保全 ZIP の再復元を含む全項目で成功した。先の再起動確認失敗の原因は特定していない。PR #154 のコミット `577aa21` で Windows・Ubuntu の必須 CI がともに成功した。
 
 ## 5. 完了条件
 
@@ -297,7 +305,7 @@ DB の作成時 (v1 の初期化) に次を登録する。「未設定」は U4 
 
 - 配布版と開発版の差: 配布版はシフト DB を知らないため、開発実行と同じ保存先で配布版を使うと、配布版のバックアップにシフト DB が含まれず、配布版での復元後にシフト DB と共通 DB の整合が崩れうる。開発実行は必ず一時保存先で行う。
 - 登録アプリの増加: 共通基盤や既存テストに 2 アプリ (検針・業務日誌) を前提とした箇所が残っている可能性がある。PR ① で洗い出し、固定の識別名を追加するのではなく、登録契約による汎用の扱いへ寄せる。
-- 全体カバレッジ 90% ゲート: [ci.yml](../../.github/workflows/ci.yml) の全体ゲート (`uv run coverage report --fail-under=90`) には `shift_mini/ui/` も含まれる。PR ②〜⑥ で多数のマスタ画面・編集ダイアログを追加する際は、各 PR で対応する UI テストを十分に整備して全体カバレッジを維持する。
+- 全体カバレッジ 90% ゲート: [ci.yml](../../../.github/workflows/ci.yml) の全体ゲート (`uv run coverage report --fail-under=90`) には `shift_mini/ui/` も含まれる。PR ②〜⑥ で多数のマスタ画面・編集ダイアログを追加する際は、各 PR で対応する UI テストを十分に整備して全体カバレッジを維持する。
 - マスタの表の量: 表が多く、PR ① で v1 を一括定義した後に不足が見つかる可能性がある。各 PR の着手時にスキーマとの対応を確認し、変更が必要なら U2 に従って版を上げる (フェーズ内でも移行を省略しない)。
 - 祝日: `jpholiday` は将来年の春分の日・秋分の日を計算値で返す。未公表の値を確定として扱わず、警告と利用者の編集 (S7) で補う。
 - 計上方式の未選択: 本フェーズでは未選択のまま運用できるが、SH-Phase 2 で最初の対象月を作る前に選択が必要になる。選択後は月の作成で変更できなくなるため、画面で強調して案内する。
