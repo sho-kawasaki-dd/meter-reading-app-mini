@@ -368,9 +368,11 @@ src/shift_mini/db/integrity.py
 src/shift_mini/db/migrations.py
 src/shift_mini/db/repositories.py
 src/shift_mini/db/schema.sql
+src/shift_mini/db/schema_v1.sql
 src/shift_mini/runtime.py
 src/shift_mini/ui/master_pages.py
 src/shift_mini/ui/main_window.py
+src/shift_mini/ui/target_page.py
 src/shift_mini/ui/__init__.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py

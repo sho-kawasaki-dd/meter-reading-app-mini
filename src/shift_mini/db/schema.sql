@@ -45,6 +45,9 @@ CREATE TABLE monthly_conditions (
     part_method TEXT CHECK (part_method IN ('regular', 'requested_days_only')),
     part_monthly_hours_limit TEXT,
     part_weekly_hours_limit TEXT,
+    monthly_public_work_limit_mode TEXT CHECK (
+        monthly_public_work_limit_mode IN ('inherit', 'unlimited', 'fixed')
+    ),
     CHECK ((employment_category_id IS NOT NULL) != (shift_target_id IS NOT NULL))
 ) STRICT;
 

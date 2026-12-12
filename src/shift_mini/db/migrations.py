@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_SCHEMA_FILES = {1: "schema_v1.sql", 2: "schema.sql"}
+_QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
 
 class ShiftSchemaError(ValueError):
@@ -31,13 +33,21 @@ def _statements(sql: str) -> list[str]:
     return statements
 
 
-def _schema_sql() -> str:
-    return files("shift_mini.db").joinpath("schema.sql").read_text(encoding="utf-8")
+def _schema_sql(version: int = SCHEMA_VERSION) -> str:
+    schema_file = _SCHEMA_FILES.get(version)
+    if schema_file is None:
+        raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {version}")
+    return files("shift_mini.db").joinpath(schema_file).read_text(encoding="utf-8")
 
 
 def _schema_objects(connection: sqlite3.Connection) -> list[tuple[str, str, str, str]]:
     return [
-        (str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+        (
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            _QUOTED_TABLE_NAME.sub(r"\1 \2", str(row[3])),
+        )
         for row in connection.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "
             "WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name"
@@ -45,17 +55,18 @@ def _schema_objects(connection: sqlite3.Connection) -> list[tuple[str, str, str,
     ]
 
 
-def _expected_schema() -> list[tuple[str, str, str, str]]:
+def _expected_schema(version: int) -> list[tuple[str, str, str, str]]:
     connection = sqlite3.connect(":memory:", autocommit=True)
     try:
-        for statement in _statements(_schema_sql()):
+        for statement in _statements(_schema_sql(version)):
             connection.execute(statement)
         return _schema_objects(connection)
     finally:
         connection.close()
 
 
-SCHEMA_SPEC = _expected_schema()
+SCHEMA_SPECS = {version: _expected_schema(version) for version in _SCHEMA_FILES}
+SCHEMA_SPEC = SCHEMA_SPECS[SCHEMA_VERSION]
 _TABLE_PATTERN = re.compile(r"CREATE TABLE ([a-z_]+) \(")
 
 
@@ -67,14 +78,14 @@ def read_schema_version(connection: sqlite3.Connection) -> int:
 
 
 def validate_schema_version(connection: sqlite3.Connection, version: int) -> None:
-    if version != SCHEMA_VERSION:
+    if version not in SCHEMA_SPECS:
         raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {version}")
     actual_version = read_schema_version(connection)
     if actual_version != version:
         raise ShiftSchemaError(
             f"シフト DB のスキーマ版が一致しません: expected={version}, actual={actual_version}"
         )
-    if _schema_objects(connection) != SCHEMA_SPEC:
+    if _schema_objects(connection) != SCHEMA_SPECS[version]:
         raise ShiftSchemaError(f"シフト DB のスキーマが v{version} の定義と一致しません。")
     if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
         raise ShiftSchemaError("シフト DB の整合性検査に失敗しました。")
@@ -90,17 +101,65 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     if connection.in_transaction:
         raise ShiftSchemaError("シフト DB の初期化はトランザクション外で行ってください。")
     version = read_schema_version(connection)
-    if version != 0:
+    if version == SCHEMA_VERSION:
         validate_schema(connection)
         return
+    if version != 0 and version not in SCHEMA_SPECS:
+        raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {version}")
     with transaction(connection):
-        if read_schema_version(connection) != 0 or _schema_objects(connection):
-            raise ShiftSchemaError("版が未設定のシフト DB に既存スキーマがあります。")
-        for statement in _statements(_schema_sql()):
-            connection.execute(statement)
-        insert_initial_data(connection)
-        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        current_version = read_schema_version(connection)
+        if current_version == 0:
+            if _schema_objects(connection):
+                raise ShiftSchemaError("版が未設定のシフト DB に既存スキーマがあります。")
+            for statement in _statements(_schema_sql()):
+                connection.execute(statement)
+            insert_initial_data(connection)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        else:
+            while current_version < SCHEMA_VERSION:
+                validate_schema_version(connection, current_version)
+                if current_version == 1:
+                    _migrate_v1_to_v2(connection)
+                else:
+                    raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
+                current_version += 1
+                connection.execute(f"PRAGMA user_version = {current_version}")
+                validate_schema_version(connection, current_version)
         validate_schema(connection)
+
+
+def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+    create_statement = next(
+        statement
+        for statement in _statements(_schema_sql(2))
+        if statement.startswith("CREATE TABLE monthly_conditions (")
+    )
+    connection.execute(
+        create_statement.replace(
+            "CREATE TABLE monthly_conditions (",
+            "CREATE TABLE monthly_conditions_v2 (",
+            1,
+        )
+    )
+    connection.execute(
+        """
+        INSERT INTO monthly_conditions_v2
+        SELECT mc.*,
+               CASE
+                   WHEN mc.shift_target_id IS NULL THEN NULL
+                   WHEN (
+                       SELECT ec.condition_type
+                       FROM shift_targets st
+                       JOIN employment_categories ec USING (employment_category_id)
+                       WHERE st.shift_target_id = mc.shift_target_id
+                   ) = 'regular' THEN 'inherit'
+                   ELSE NULL
+               END
+        FROM monthly_conditions mc
+        """
+    )
+    connection.execute("DROP TABLE monthly_conditions")
+    connection.execute("ALTER TABLE monthly_conditions_v2 RENAME TO monthly_conditions")
 
 
 def open_database(path: Path) -> sqlite3.Connection:

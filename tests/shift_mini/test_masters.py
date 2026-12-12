@@ -18,8 +18,19 @@ from PySide6.QtWidgets import (
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.errors import ShiftConflictError
-from shift_mini.core.master_contracts import MonthlyConditions, ShiftType, ShiftTypeBreak
-from shift_mini.core.service import ShiftService
+from shift_mini.core.master_contracts import (
+    MonthlyConditions,
+    ShiftType,
+    ShiftTypeBreak,
+    TargetAvailability,
+    TargetMonthlyConditionOverrides,
+    TargetShiftTypePreference,
+)
+from shift_mini.core.service import (
+    ShiftService,
+    _validate_target_availability,
+    _validate_target_monthly_overrides,
+)
 from shift_mini.db import integrity as integrity_module
 from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
@@ -31,12 +42,17 @@ from shift_mini.ui.master_pages import (
     _ShiftTypeBreakDialog,
     _ShiftTypeDialog,
 )
+from shift_mini.ui.target_page import ShiftTargetsPage, _ShiftTargetDialog
 
 
 class _CommonSettings:
+    def __init__(self, staff: tuple[CommonStaff, ...] = ()) -> None:
+        self.staff = staff
+
     def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
-        del include_inactive
-        return ()
+        return (
+            self.staff if include_inactive else tuple(item for item in self.staff if item.is_active)
+        )
 
     def get_timezone(self) -> str:
         return "Asia/Tokyo"
@@ -199,6 +215,400 @@ def test_category_type_cannot_change_when_inactive_target_references_it(master_d
             display_order=category.display_order,
             is_active=category.is_active,
         )
+
+
+def test_target_save_updates_staff_snapshot_and_persists_assignments(master_database) -> None:
+    connection, _ = master_database
+    staff_id = str(uuid.uuid4())
+    common = _CommonSettings((CommonStaff(staff_id, "登録時氏名", True),))
+    service = ShiftService(common, SQLiteShiftMasterRepository(connection))
+    category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "regular"
+    )
+    position_id = service.save_attribute(
+        attribute_id=None,
+        attribute_type="position",
+        name="対象主任",
+        display_order=0,
+        is_active=True,
+    )
+    qualification_id = service.save_attribute(
+        attribute_id=None,
+        attribute_type="qualification",
+        name="対象資格",
+        display_order=0,
+        is_active=True,
+    )
+    shift_type = next(item for item in service.list_shift_types() if item.is_active)
+    target_id = service.save_shift_target(
+        target_id=None,
+        staff_id=staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date="2027-01-01",
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(position_id, qualification_id),
+        shift_type_preferences=(TargetShiftTypePreference(shift_type.shift_type_id, "preferred"),),
+        monthly_overrides=TargetMonthlyConditionOverrides(
+            condition_type="regular",
+            regular_hours_range_enabled=True,
+            regular_hours_min="100",
+            regular_hours_max="160",
+            public_work_auto_assignment=False,
+            monthly_public_work_limit_mode="unlimited",
+        ),
+        availability=(),
+    )
+    assert connection.execute(
+        "SELECT staff_name_snapshot FROM shift_targets WHERE shift_target_id = ?",
+        (target_id,),
+    ).fetchone() == ("登録時氏名",)
+    assert set(service.get_target_attributes(target_id)) == {position_id, qualification_id}
+    assert service.get_target_shift_type_preferences(target_id) == (
+        TargetShiftTypePreference(shift_type.shift_type_id, "preferred"),
+    )
+    assert service.get_target_monthly_overrides(target_id).regular_hours_min == "100"
+    assert (
+        service.get_target_monthly_overrides(target_id).monthly_public_work_limit_mode
+        == "unlimited"
+    )
+    with pytest.raises(ValueError, match="月間公出上限"):
+        service.save_shift_target(
+            target_id=target_id,
+            staff_id=staff_id,
+            employment_category_id=category.employment_category_id,
+            employment_start_date="2027-01-01",
+            employment_end_date=None,
+            display_order=0,
+            is_active=True,
+            attribute_ids=(position_id, qualification_id),
+            shift_type_preferences=(
+                TargetShiftTypePreference(shift_type.shift_type_id, "preferred"),
+            ),
+            monthly_overrides=TargetMonthlyConditionOverrides(
+                condition_type="regular",
+                monthly_public_work_limit_mode="fixed",
+            ),
+            availability=(),
+        )
+    service.save_shift_target(
+        target_id=target_id,
+        staff_id=staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date="2027-01-01",
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(position_id, qualification_id),
+        shift_type_preferences=(TargetShiftTypePreference(shift_type.shift_type_id, "preferred"),),
+        monthly_overrides=TargetMonthlyConditionOverrides(
+            condition_type="regular",
+            monthly_public_work_limit_mode="fixed",
+            monthly_public_work_limit=2,
+        ),
+        availability=(),
+    )
+    assert service.get_target_monthly_overrides(target_id).monthly_public_work_limit == 2
+    validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+
+    common.staff = (CommonStaff(staff_id, "現在の氏名", False),)
+    displayed = service.list_shift_targets()[0]
+    assert displayed.current_staff_name == "現在の氏名"
+    assert displayed.staff_is_active is False
+    assert displayed.staff_name_snapshot == "登録時氏名"
+    service.save_shift_target(
+        target_id=target_id,
+        staff_id=staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date="2027-01-01",
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(position_id, qualification_id),
+        shift_type_preferences=(TargetShiftTypePreference(shift_type.shift_type_id, "preferred"),),
+        monthly_overrides=TargetMonthlyConditionOverrides(
+            condition_type="regular",
+            regular_hours_range_enabled=True,
+            regular_hours_min="100",
+            regular_hours_max="160",
+            public_work_auto_assignment=False,
+        ),
+        availability=(),
+    )
+    assert connection.execute(
+        "SELECT staff_name_snapshot FROM shift_targets WHERE shift_target_id = ?",
+        (target_id,),
+    ).fetchone() == ("現在の氏名",)
+    validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+
+
+def test_target_availability_rejects_weekly_overlap_and_accepts_touching_ranges(
+    master_database,
+) -> None:
+    connection, _ = master_database
+    staff_id = str(uuid.uuid4())
+    common = _CommonSettings((CommonStaff(staff_id, "パート担当者", True),))
+    service = ShiftService(common, SQLiteShiftMasterRepository(connection))
+    category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "part"
+    )
+    first = TargetAvailability(str(uuid.uuid4()), 0, "22:00", "02:00", True, 0)
+    overlapping = TargetAvailability(str(uuid.uuid4()), 1, "01:00", "03:00", False, 1)
+
+    def save_target(availability: tuple[TargetAvailability, ...]) -> str:
+        return service.save_shift_target(
+            target_id=None,
+            staff_id=staff_id,
+            employment_category_id=category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=0,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides(condition_type="part"),
+            availability=availability,
+        )
+
+    with pytest.raises(ValueError, match="重複"):
+        save_target((first, overlapping))
+
+    touching = replace(overlapping, start_time="02:00")
+    target_id = save_target((first, touching))
+    assert len(service.get_target_availability(target_id)) == 2
+    validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+    connection.execute(
+        "UPDATE shift_target_availability SET start_time = '09:00', end_time = '17:00', "
+        "ends_next_day = 1 WHERE availability_id = ?",
+        (first.availability_id,),
+    )
+    with pytest.raises(ValueError, match="1 分以上 24 時間以下"):
+        validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"regular_hours_range_enabled": 1}, "上書き設定が不正"),
+        ({"part_method": "regular"}, "パート型"),
+        ({"regular_hours_min": "1"}, "使用設定と一緒"),
+        ({"regular_hours_range_enabled": False, "regular_hours_min": "1"}, "無効な"),
+        (
+            {
+                "regular_hours_range_enabled": True,
+                "regular_hours_min": "2",
+                "regular_hours_max": "1",
+            },
+            "下限を上限以下",
+        ),
+        (
+            {
+                "regular_hours_range_enabled": True,
+                "regular_hours_min": "bad",
+                "regular_hours_max": "2",
+            },
+            "下限",
+        ),
+        (
+            {"regular_days_range_enabled": True, "regular_days_min": -1, "regular_days_max": 2},
+            "0 以上の整数",
+        ),
+        (
+            {"regular_hours_target": "8"},
+            "使用設定と一緒",
+        ),
+        (
+            {"regular_hours_target_enabled": True},
+            "就業時間の目標",
+        ),
+        (
+            {
+                "regular_hours_target_enabled": False,
+                "regular_hours_target": "8",
+                "regular_hours_tolerance": "1",
+            },
+            "無効な",
+        ),
+        ({"fixed_days_off_enabled": True}, "固定公休数"),
+        (
+            {"fixed_days_off_enabled": True, "fixed_days_off": -1},
+            "0 以上の整数",
+        ),
+        (
+            {"fixed_days_off_enabled": False, "fixed_days_off": 1},
+            "無効な",
+        ),
+        ({"days_off_source": "bad"}, "参照方法"),
+        (
+            {"fixed_days_off_enabled": False, "days_off_source": "fixed"},
+            "参照する場合",
+        ),
+        ({"hours_target_source": "bad"}, "参照方法"),
+        (
+            {"regular_hours_target_enabled": False, "hours_target_source": "fixed"},
+            "就業時間目標方式",
+        ),
+        ({"condition_strength": "bad"}, "強制力"),
+        ({"public_work_auto_assignment": 1}, "自動割当"),
+        ({"monthly_public_work_limit_mode": "bad"}, "上限の上書き方法"),
+        ({"monthly_public_work_limit_mode": "fixed"}, "0 以上の整数"),
+        (
+            {"monthly_public_work_limit_mode": "unlimited", "monthly_public_work_limit": 1},
+            "数値",
+        ),
+    ],
+)
+def test_target_regular_monthly_override_validation(
+    changes: dict[str, object], message: str
+) -> None:
+    values = replace(TargetMonthlyConditionOverrides(condition_type="regular"), **changes)
+    with pytest.raises(ValueError, match=message):
+        _validate_target_monthly_overrides(values)
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        (
+            TargetMonthlyConditionOverrides(condition_type="part", regular_days_min=1),
+            "正社員型",
+        ),
+        (
+            TargetMonthlyConditionOverrides(condition_type="part", part_method="bad"),
+            "勤務方式",
+        ),
+        (
+            TargetMonthlyConditionOverrides(condition_type="part", part_monthly_hours_limit="-1"),
+            "0 以上",
+        ),
+        (
+            TargetMonthlyConditionOverrides(condition_type="other"),
+            "型が不正",
+        ),
+    ],
+)
+def test_target_part_monthly_override_validation(
+    values: TargetMonthlyConditionOverrides, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _validate_target_monthly_overrides(values)
+
+
+def test_target_save_rejects_invalid_staff_dates_and_order(master_database) -> None:
+    connection, _ = master_database
+    staff_id = str(uuid.uuid4())
+    common = _CommonSettings((CommonStaff(staff_id, "対象者", True),))
+    service = ShiftService(common, SQLiteShiftMasterRepository(connection))
+    category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "regular"
+    )
+
+    def save(
+        *,
+        staff: str = staff_id,
+        target: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        order: int = 0,
+        category_id: str = category.employment_category_id,
+        attributes: tuple[str, ...] = (),
+        preferences: tuple[TargetShiftTypePreference, ...] = (),
+        availability: tuple[TargetAvailability, ...] = (),
+    ) -> str:
+        return service.save_shift_target(
+            target_id=target,
+            staff_id=staff,
+            employment_category_id=category_id,
+            employment_start_date=start,
+            employment_end_date=end,
+            display_order=order,
+            is_active=True,
+            attribute_ids=attributes,
+            shift_type_preferences=preferences,
+            monthly_overrides=TargetMonthlyConditionOverrides(condition_type="regular"),
+            availability=availability,
+        )
+
+    with pytest.raises(ValueError, match="UUID"):
+        save(target="not-a-uuid")
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        save(start="2027-02-30")
+    with pytest.raises(ValueError, match="開始日は在籍終了日以前"):
+        save(start="2027-02-02", end="2027-02-01")
+    with pytest.raises(ValueError, match="表示順"):
+        save(order=-1)
+    with pytest.raises(ValueError, match="表示順"):
+        save(order=True)
+    with pytest.raises(ValueError, match="共通設定に担当者"):
+        save(staff=str(uuid.uuid4()))
+    with pytest.raises(ValueError, match="雇用区分が見つかりません"):
+        save(category_id=str(uuid.uuid4()))
+    with pytest.raises(ValueError, match="対象者が見つかりません"):
+        save(target=str(uuid.uuid4()))
+
+    attribute_id = service.save_attribute(
+        attribute_id=None,
+        attribute_type="qualification",
+        name="対象資格",
+        display_order=0,
+        is_active=True,
+    )
+    with pytest.raises(ValueError, match="重複して指定"):
+        save(attributes=(attribute_id, attribute_id))
+    with pytest.raises(ValueError, match="UUID"):
+        save(attributes=("not-a-uuid",))
+    shift_type = next(item for item in service.list_shift_types() if item.is_active)
+    preference = TargetShiftTypePreference(shift_type.shift_type_id, "normal")
+    with pytest.raises(ValueError, match="重複して指定"):
+        save(preferences=(preference, preference))
+    with pytest.raises(ValueError, match="選好が不正"):
+        save(preferences=(replace(preference, preference="bad"),))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="パート型"):
+        save(availability=(TargetAvailability(str(uuid.uuid4()), 0, "09:00", "10:00", False, 0),))
+    common.staff = (CommonStaff(staff_id, "無効担当者", False),)
+    with pytest.raises(ValueError, match="無効化された担当者"):
+        save()
+
+
+@pytest.mark.parametrize(
+    ("availability", "message"),
+    [
+        (
+            (
+                TargetAvailability("bad", 0, "09:00", "10:00", False, 0),
+                TargetAvailability("bad", 1, "11:00", "12:00", False, 0),
+            ),
+            "識別子が重複",
+        ),
+        ((TargetAvailability("bad", 0, "09:00", "10:00", False, 0),), "UUID"),
+        (
+            (TargetAvailability(str(uuid.uuid4()), 0, "09:00", "10:00", 1, 0),),  # type: ignore[arg-type]
+            "日付またぎ",
+        ),
+        (
+            (TargetAvailability(str(uuid.uuid4()), 7, "09:00", "10:00", False, 0),),
+            "曜日",
+        ),
+        (
+            (TargetAvailability(str(uuid.uuid4()), 0, "09:00", "10:00", False, -1),),
+            "表示順",
+        ),
+        (
+            (TargetAvailability(str(uuid.uuid4()), 0, "9:00", "10:00", False, 0),),
+            "HH:MM",
+        ),
+        (
+            (TargetAvailability(str(uuid.uuid4()), 0, "10:00", "10:00", False, 0),),
+            "1 分以上",
+        ),
+    ],
+)
+def test_target_availability_validation_rejects_invalid_rows(
+    availability: tuple[TargetAvailability, ...], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _validate_target_availability(availability)
 
 
 def test_attribute_uniqueness_is_scoped_by_type_and_logical_delete(master_database) -> None:
@@ -1280,3 +1690,50 @@ def test_master_pages_edit_settings_and_add_category(qtbot, master_database) -> 
     values = service.get_monthly_conditions(category.employment_category_id)
     assert values.regular_hours_min == "120"
     assert values.regular_hours_max == "180"
+
+
+def test_target_page_refresh_preserves_open_dialog_input(qtbot, master_database) -> None:
+    connection, _ = master_database
+    staff_id = str(uuid.uuid4())
+    common = _CommonSettings((CommonStaff(staff_id, "担当者・初期", True),))
+    service = ShiftService(common, SQLiteShiftMasterRepository(connection))
+    page = ShiftTargetsPage(service)
+    qtbot.addWidget(page)
+
+    def complete_target_dialog() -> None:
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, _ShiftTargetDialog)
+        dialog.start_date.setText("2027-04-01")
+        dialog.monthly_choices["monthly_public_work_limit_mode"].setCurrentIndex(
+            dialog.monthly_choices["monthly_public_work_limit_mode"].findData("unlimited")
+        )
+        common.staff = (CommonStaff(staff_id, "担当者・更新", True),)
+        page.reload()
+        assert dialog.start_date.text() == "2027-04-01"
+        assert "担当者・更新" in dialog.staff_status.text()
+        next(
+            button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
+        ).click()
+
+    QTimer.singleShot(0, complete_target_dialog)
+    page.add_button.click()
+    targets = service.list_shift_targets()
+    assert len(targets) == 1
+    assert targets[0].staff_name_snapshot == "担当者・更新"
+    assert targets[0].current_staff_name == "担当者・更新"
+    assert targets[0].employment_start_date == "2027-04-01"
+    assert (
+        service.get_target_monthly_overrides(
+            targets[0].shift_target_id
+        ).monthly_public_work_limit_mode
+        == "unlimited"
+    )
+
+    common.staff = (CommonStaff(staff_id, "担当者・更新", False),)
+    page.reload()
+    assert _table_item(page.table, 0, 4).text() == "担当者が無効"
+    page.table.selectRow(0)
+    page.toggle_button.click()
+    assert not service.list_shift_targets()[0].is_active
+    page.toggle_button.click()
+    assert service.list_shift_targets()[0].is_active
