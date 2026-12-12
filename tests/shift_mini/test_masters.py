@@ -6,7 +6,15 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLineEdit, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QLineEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+)
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.errors import ShiftConflictError
@@ -32,6 +40,12 @@ class _CommonSettings:
 
     def get_timezone(self) -> str:
         return "Asia/Tokyo"
+
+
+def _table_item(table: QTableWidget, row: int, column: int) -> QTableWidgetItem:
+    item = table.item(row, column)
+    assert item is not None
+    return item
 
 
 @pytest.fixture
@@ -675,14 +689,15 @@ def test_shift_types_page_shows_setup_status_and_staffing_intervals(
     row = next(
         index
         for index in range(page.table.rowCount())
-        if page.table.item(index, 0).data(Qt.ItemDataRole.UserRole) == day_shift.shift_type_id
+        if _table_item(page.table, index, 0).data(Qt.ItemDataRole.UserRole)
+        == day_shift.shift_type_id
     )
-    assert "要設定" in page.table.item(row, 0).text()
+    assert "要設定" in _table_item(page.table, row, 0).text()
     page.table.selectRow(row)
     qapp.processEvents()
     assert page.edit_button.isEnabled()
     assert all(
-        page.intervals.item(day, interval).text() == "—"
+        _table_item(page.intervals, day, interval).text() == "—"
         for day in range(2)
         for interval in range(48)
     )
@@ -1182,7 +1197,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
     row = next(
         index
         for index in range(page.table.rowCount())
-        if page.table.item(index, 0).data(Qt.ItemDataRole.UserRole) == created.shift_type_id
+        if _table_item(page.table, index, 0).data(Qt.ItemDataRole.UserRole) == created.shift_type_id
     )
     page.table.selectRow(row)
 
