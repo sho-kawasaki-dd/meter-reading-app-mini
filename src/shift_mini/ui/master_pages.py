@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable
+from dataclasses import replace
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -27,6 +29,8 @@ from shift_mini.core.master_contracts import (
     EmploymentCategory,
     MonthlyConditions,
     ShiftSettings,
+    ShiftType,
+    ShiftTypeBreak,
 )
 from shift_mini.core.service import ShiftService
 
@@ -39,6 +43,455 @@ _ATTRIBUTE_TYPES = (
     ("label", "区分ラベル"),
 )
 _WEEKDAYS = ("月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日")
+_SHIFT_TYPE_CATEGORIES = (
+    ("work", "勤務"),
+    ("after_night", "明け"),
+    ("day_off", "休日"),
+    ("leave", "休暇"),
+)
+
+
+class ShiftTypesPage(QWidget):
+    def __init__(
+        self,
+        service: ShiftService,
+        parent: QWidget | None = None,
+        *,
+        open_constraint_rules: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._service = service
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, 7, self)
+        self.table.setHorizontalHeaderLabels(
+            ("名称", "略号", "分類", "拘束時間", "換算値", "既定の休日", "状態")
+        )
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table)
+
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("勤務種類を追加", self)
+        self.edit_button = QPushButton("編集", self)
+        self.toggle_button = QPushButton("有効/無効を切替", self)
+        for button in (self.add_button, self.edit_button, self.toggle_button):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        self.edit_button.setEnabled(False)
+        self.toggle_button.setEnabled(False)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.add_button.clicked.connect(self._add)
+        self.edit_button.clicked.connect(self._edit)
+        self.toggle_button.clicked.connect(self._toggle)
+
+        layout.addWidget(
+            QLabel(
+                "勤務種類の設定が完了するまで「要設定」と表示します。"
+                "必要人員は 30 分区間全体を覆う場合に算入します。"
+            )
+        )
+        self.qualification_rules_button = QPushButton("資格要件を制約ルールで確認", self)
+        self.qualification_rules_button.setEnabled(open_constraint_rules is not None)
+        if open_constraint_rules is not None:
+            self.qualification_rules_button.clicked.connect(open_constraint_rules)
+        layout.addWidget(self.qualification_rules_button)
+        self.intervals = QTableWidget(2, 48, self)
+        self.intervals.setVerticalHeaderLabels(("開始日", "翌日"))
+        self.intervals.setHorizontalHeaderLabels(
+            tuple(f"{hour:02}:{minute:02}" for hour in range(24) for minute in (0, 30))
+        )
+        self.intervals.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.intervals.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.intervals.horizontalHeader().setDefaultSectionSize(54)
+        self.intervals.horizontalHeader().setMinimumSectionSize(40)
+        layout.addWidget(self.intervals)
+        self.reload()
+
+    def reload(self) -> None:
+        selected = self._selected_shift_type()
+        selected_id = selected.shift_type_id if selected else None
+        shift_types = self._service.list_shift_types()
+        self.table.setRowCount(len(shift_types))
+        for row, item in enumerate(shift_types):
+            if item.start_time is not None and item.end_time is not None:
+                duration = f"{item.start_time}〜{item.end_time}"
+                if item.ends_next_day:
+                    duration += " (翌日)"
+            else:
+                duration = "時刻未設定" if item.has_working_hours else "なし"
+            values = (
+                item.name,
+                item.abbreviation,
+                dict(_SHIFT_TYPE_CATEGORIES)[item.category],
+                duration,
+                item.conversion_value,
+                "はい" if item.is_default_holiday else "",
+                "有効" if item.is_active else "無効",
+            )
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, item.shift_type_id)
+                self.table.setItem(row, column, cell)
+            first_cell = self.table.item(row, 0)
+            if first_cell is not None and not self._service.is_shift_type_configured(item):
+                first_cell.setText(f"{item.name} (要設定)")
+        if selected_id is not None:
+            for row, item in enumerate(shift_types):
+                if item.shift_type_id == selected_id:
+                    self.table.selectRow(row)
+                    break
+        self._selection_changed()
+
+    def has_unsaved_changes(self) -> bool:
+        return False
+
+    def _selected_shift_type(self) -> ShiftType | None:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        cell = self.table.item(row, 0)
+        if cell is None:
+            return None
+        identifier = cell.data(Qt.ItemDataRole.UserRole)
+        return next(
+            (item for item in self._service.list_shift_types() if item.shift_type_id == identifier),
+            None,
+        )
+
+    def _selection_changed(self) -> None:
+        shift_type = self._selected_shift_type()
+        self.edit_button.setEnabled(shift_type is not None)
+        self.toggle_button.setEnabled(shift_type is not None)
+        if shift_type is None:
+            for row in range(2):
+                for column in range(48):
+                    self.intervals.setItem(row, column, QTableWidgetItem(""))
+            return
+        coverage = self._service.shift_type_staffing_intervals(shift_type)
+        for row, day in enumerate(coverage):
+            for column, included in enumerate(day):
+                item = QTableWidgetItem("算入" if included else "—")
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.intervals.setItem(row, column, item)
+
+    def _add(self) -> None:
+        shift_type = ShiftType(
+            shift_type_id=str(uuid.uuid4()),
+            name="",
+            abbreviation="",
+            category="work",
+            has_working_hours=True,
+            start_time=None,
+            end_time=None,
+            ends_next_day=False,
+            credited_hours_start=None,
+            credited_hours_next_day="0",
+            conversion_value="1",
+            counts_consecutive_days=False,
+            counts_as_legal_holiday=False,
+            counts_as_day_off=False,
+            counts_as_public_work=False,
+            is_default_holiday=False,
+            fixed_preference=False,
+            counts_for_staffing=False,
+            show_in_daily_report=False,
+            display_color="#FFFFFF",
+            display_order=len(self._service.list_shift_types()),
+            is_active=True,
+        )
+        self._show_dialog(shift_type, is_new=True)
+
+    def _edit(self) -> None:
+        shift_type = self._selected_shift_type()
+        if shift_type is not None:
+            self._show_dialog(shift_type, is_new=False)
+
+    def _show_dialog(self, shift_type: ShiftType, *, is_new: bool) -> None:
+        dialog = _ShiftTypeDialog(self._service, shift_type, is_new=is_new, parent=self)
+        if dialog.exec():
+            self.reload()
+
+    def _toggle(self) -> None:
+        selected = self._selected_shift_type()
+        if selected is None:
+            return
+        updated = replace(selected, is_active=not selected.is_active)
+        try:
+            self._service.save_shift_type(updated)
+            self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "勤務種類を保存できません", str(error))
+        except Exception:
+            logger.exception("勤務種類の状態変更に失敗しました。")
+            QMessageBox.critical(
+                self, "勤務種類を保存できません", "予期しないエラーが発生しました。"
+            )
+
+
+class _ShiftTypeDialog(QDialog):
+    def __init__(
+        self,
+        service: ShiftService,
+        shift_type: ShiftType,
+        *,
+        is_new: bool,
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._service = service
+        self._is_new = is_new
+        self._shift_type = shift_type
+        self._breaks = list(shift_type.breaks)
+        self.setWindowTitle("勤務種類")
+        self.resize(620, 760)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name = QLineEdit(shift_type.name, self)
+        self.abbreviation = QLineEdit(shift_type.abbreviation, self)
+        self.category = QComboBox(self)
+        for key, label in _SHIFT_TYPE_CATEGORIES:
+            self.category.addItem(label, key)
+        self.category.setCurrentIndex(self.category.findData(shift_type.category))
+        self.has_working_hours = QCheckBox("拘束時間を持つ", self)
+        self.has_working_hours.setChecked(shift_type.has_working_hours)
+        self.start_time = QLineEdit(shift_type.start_time or "", self)
+        self.end_time = QLineEdit(shift_type.end_time or "", self)
+        self.ends_next_day = QCheckBox("終了は翌日", self)
+        self.ends_next_day.setChecked(shift_type.ends_next_day)
+        self.credited_start = QLineEdit(shift_type.credited_hours_start or "", self)
+        self.credited_next_day = QLineEdit(shift_type.credited_hours_next_day, self)
+        self.conversion_value = QLineEdit(shift_type.conversion_value, self)
+        self.counts_consecutive_days = QCheckBox("連勤に数える", self)
+        self.counts_as_legal_holiday = QCheckBox("法定休日として数える", self)
+        self.counts_as_day_off = QCheckBox("公休数に数える", self)
+        self.counts_as_public_work = QCheckBox("公出として扱う", self)
+        self.is_default_holiday = QCheckBox("既定の休日種別", self)
+        self.fixed_preference = QCheckBox("固定希望に指定できる", self)
+        self.counts_for_staffing = QCheckBox("必要人員に数える", self)
+        self.show_in_daily_report = QCheckBox("日報に表示する", self)
+        self.display_color = QLineEdit(shift_type.display_color, self)
+        self.display_order = QSpinBox(self)
+        self.display_order.setRange(0, 9999)
+        self.display_order.setValue(shift_type.display_order)
+        self.is_active = QCheckBox("有効", self)
+        self.is_active.setChecked(shift_type.is_active)
+        for control, value in (
+            (self.counts_consecutive_days, shift_type.counts_consecutive_days),
+            (self.counts_as_legal_holiday, shift_type.counts_as_legal_holiday),
+            (self.counts_as_day_off, shift_type.counts_as_day_off),
+            (self.counts_as_public_work, shift_type.counts_as_public_work),
+            (self.is_default_holiday, shift_type.is_default_holiday),
+            (self.fixed_preference, shift_type.fixed_preference),
+            (self.counts_for_staffing, shift_type.counts_for_staffing),
+            (self.show_in_daily_report, shift_type.show_in_daily_report),
+        ):
+            control.setChecked(value)
+        for label, control in (
+            ("名称", self.name),
+            ("略号 (1〜2 文字)", self.abbreviation),
+            ("分類", self.category),
+            ("", self.has_working_hours),
+            ("開始時刻 (HH:MM)", self.start_time),
+            ("終了時刻 (HH:MM)", self.end_time),
+            ("", self.ends_next_day),
+            ("開始日分の計上時間", self.credited_start),
+            ("翌日分の計上時間", self.credited_next_day),
+            ("勤務日数換算値", self.conversion_value),
+            ("", self.counts_consecutive_days),
+            ("", self.counts_as_legal_holiday),
+            ("", self.counts_as_day_off),
+            ("", self.counts_as_public_work),
+            ("", self.is_default_holiday),
+            ("", self.fixed_preference),
+            ("", self.counts_for_staffing),
+            ("", self.show_in_daily_report),
+            ("表示色 (#RRGGBB)", self.display_color),
+            ("表示順", self.display_order),
+            ("", self.is_active),
+        ):
+            form.addRow(label, control)
+        layout.addLayout(form)
+        layout.addWidget(
+            QLabel(
+                "資格要件は制約ルールとして一元管理します。"
+                "制約ルールの編集画面は後続 PR で有効になります。",
+                self,
+            )
+        )
+        self.has_working_hours.toggled.connect(self._update_time_controls)
+        self._update_time_controls()
+
+        layout.addWidget(QLabel("休憩・仮眠", self))
+        self.break_table = QTableWidget(0, 5, self)
+        self.break_table.setHorizontalHeaderLabels(("種別", "時間帯", "必要人員", "順序", "ID"))
+        self.break_table.setColumnHidden(4, True)
+        self.break_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.break_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.break_table)
+        break_buttons = QHBoxLayout()
+        self.add_break_button = QPushButton("追加", self)
+        self.edit_break_button = QPushButton("編集", self)
+        self.remove_break_button = QPushButton("削除", self)
+        for button in (self.add_break_button, self.edit_break_button, self.remove_break_button):
+            break_buttons.addWidget(button)
+        layout.addLayout(break_buttons)
+        self.add_break_button.clicked.connect(self._add_break)
+        self.edit_break_button.clicked.connect(self._edit_break)
+        self.remove_break_button.clicked.connect(self._remove_break)
+        self.break_table.itemSelectionChanged.connect(self._update_break_buttons)
+        self._reload_breaks()
+
+        save = QPushButton("保存", self)
+        layout.addWidget(save)
+        save.clicked.connect(self._save)
+
+    def _save(self) -> None:
+        try:
+            self._service.save_shift_type(self.shift_type(), is_new=self._is_new)
+            self.accept()
+        except ValueError as error:
+            QMessageBox.warning(self, "勤務種類を保存できません", str(error))
+        except Exception:
+            logger.exception("勤務種類の保存に失敗しました。")
+            QMessageBox.critical(
+                self, "勤務種類を保存できません", "予期しないエラーが発生しました。"
+            )
+
+    def shift_type(self) -> ShiftType:
+        has_hours = self.has_working_hours.isChecked()
+        return ShiftType(
+            shift_type_id=self._shift_type.shift_type_id,
+            name=self.name.text(),
+            abbreviation=self.abbreviation.text(),
+            category=str(self.category.currentData()),
+            has_working_hours=has_hours,
+            start_time=(self.start_time.text() or None) if has_hours else None,
+            end_time=(self.end_time.text() or None) if has_hours else None,
+            ends_next_day=self.ends_next_day.isChecked() if has_hours else False,
+            credited_hours_start=self.credited_start.text() or None,
+            credited_hours_next_day=self.credited_next_day.text() if has_hours else "0",
+            conversion_value=self.conversion_value.text(),
+            counts_consecutive_days=self.counts_consecutive_days.isChecked(),
+            counts_as_legal_holiday=self.counts_as_legal_holiday.isChecked(),
+            counts_as_day_off=self.counts_as_day_off.isChecked(),
+            counts_as_public_work=self.counts_as_public_work.isChecked(),
+            is_default_holiday=self.is_default_holiday.isChecked(),
+            fixed_preference=self.fixed_preference.isChecked(),
+            counts_for_staffing=self.counts_for_staffing.isChecked(),
+            show_in_daily_report=self.show_in_daily_report.isChecked(),
+            display_color=self.display_color.text(),
+            display_order=self.display_order.value(),
+            is_active=self.is_active.isChecked(),
+            breaks=tuple(self._breaks),
+        )
+
+    def _update_time_controls(self) -> None:
+        has_hours = self.has_working_hours.isChecked()
+        for widget in (
+            self.start_time,
+            self.end_time,
+            self.ends_next_day,
+            self.credited_next_day,
+        ):
+            widget.setEnabled(has_hours)
+
+    def _reload_breaks(self) -> None:
+        self.break_table.setRowCount(len(self._breaks))
+        for row, item in enumerate(self._breaks):
+            values = (
+                "休憩" if item.break_type == "break" else "仮眠",
+                f"{'翌日 ' if item.start_next_day else ''}{item.start_time}〜"
+                f"{'翌日 ' if item.end_next_day else ''}{item.end_time}",
+                "はい" if item.counts_for_staffing else "いいえ",
+                str(item.display_order),
+                item.shift_type_break_id or "",
+            )
+            for column, value in enumerate(values):
+                self.break_table.setItem(row, column, QTableWidgetItem(value))
+        self._update_break_buttons()
+
+    def _selected_break(self) -> ShiftTypeBreak | None:
+        row = self.break_table.currentRow()
+        return self._breaks[row] if 0 <= row < len(self._breaks) else None
+
+    def _update_break_buttons(self) -> None:
+        selected = self._selected_break() is not None
+        self.edit_break_button.setEnabled(selected)
+        self.remove_break_button.setEnabled(selected)
+
+    def _add_break(self) -> None:
+        self._show_break_dialog(None)
+
+    def _edit_break(self) -> None:
+        self._show_break_dialog(self._selected_break())
+
+    def _show_break_dialog(self, selected: ShiftTypeBreak | None) -> None:
+        dialog = _ShiftTypeBreakDialog(selected, len(self._breaks), self)
+        if not dialog.exec():
+            return
+        value = dialog.shift_type_break()
+        if selected is None:
+            self._breaks.append(value)
+        else:
+            self._breaks[self._breaks.index(selected)] = value
+        self._reload_breaks()
+
+    def _remove_break(self) -> None:
+        selected = self._selected_break()
+        if selected is not None:
+            self._breaks.remove(selected)
+            self._reload_breaks()
+
+
+class _ShiftTypeBreakDialog(QDialog):
+    def __init__(self, item: ShiftTypeBreak | None, display_order: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._item = item
+        self.setWindowTitle("休憩・仮眠")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.break_type = QComboBox(self)
+        self.break_type.addItem("休憩", "break")
+        self.break_type.addItem("仮眠", "nap")
+        self.start_time = QLineEdit(item.start_time if item else "", self)
+        self.start_next_day = QCheckBox("開始は翌日", self)
+        self.start_next_day.setChecked(item.start_next_day if item else False)
+        self.end_time = QLineEdit(item.end_time if item else "", self)
+        self.end_next_day = QCheckBox("終了は翌日", self)
+        self.end_next_day.setChecked(item.end_next_day if item else False)
+        self.counts_for_staffing = QCheckBox("休憩・仮眠中も必要人員に数える", self)
+        self.counts_for_staffing.setChecked(item.counts_for_staffing if item else False)
+        self.display_order = QSpinBox(self)
+        self.display_order.setRange(0, 9999)
+        self.display_order.setValue(item.display_order if item else display_order)
+        if item is not None:
+            self.break_type.setCurrentIndex(self.break_type.findData(item.break_type))
+        for label, control in (
+            ("種別", self.break_type),
+            ("開始時刻 (HH:MM)", self.start_time),
+            ("", self.start_next_day),
+            ("終了時刻 (HH:MM)", self.end_time),
+            ("", self.end_next_day),
+            ("", self.counts_for_staffing),
+            ("表示順", self.display_order),
+        ):
+            form.addRow(label, control)
+        layout.addLayout(form)
+        save = QPushButton("保存", self)
+        layout.addWidget(save)
+        save.clicked.connect(self.accept)
+
+    def shift_type_break(self) -> ShiftTypeBreak:
+        return ShiftTypeBreak(
+            shift_type_break_id=(self._item.shift_type_break_id if self._item else None),
+            break_type=str(self.break_type.currentData()),
+            start_time=self.start_time.text(),
+            start_next_day=self.start_next_day.isChecked(),
+            end_time=self.end_time.text(),
+            end_next_day=self.end_next_day.isChecked(),
+            counts_for_staffing=self.counts_for_staffing.isChecked(),
+            display_order=self.display_order.value(),
+        )
 
 
 class ShiftSettingsPage(QWidget):

@@ -11,6 +11,8 @@ from shift_mini.core.master_contracts import (
     EmploymentCategory,
     MonthlyConditions,
     ShiftSettings,
+    ShiftType,
+    ShiftTypeBreak,
 )
 from shift_mini.db.connection import transaction
 
@@ -288,6 +290,166 @@ class SQLiteShiftMasterRepository:
                 attribute.display_order,
                 int(attribute.is_active),
             ),
+        )
+
+    def list_shift_types(self) -> tuple[ShiftType, ...]:
+        rows = self._connection.execute(
+            """
+            SELECT shift_type_id, name, abbreviation, category, has_working_hours,
+                   start_time, end_time, ends_next_day, credited_hours_start,
+                   credited_hours_next_day, conversion_value, counts_consecutive_days,
+                   counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
+                   is_default_holiday, fixed_preference, counts_for_staffing,
+                   show_in_daily_report, display_color, display_order, is_active
+            FROM shift_types ORDER BY display_order, name
+            """
+        )
+        return tuple(self._shift_type(row) for row in rows)
+
+    def save_shift_type(self, shift_type: ShiftType) -> None:
+        self._write_shift_type(shift_type, update=True)
+
+    def create_shift_type(self, shift_type: ShiftType) -> None:
+        self._write_shift_type(shift_type, update=False)
+
+    def clear_other_default_holiday_shift_types(self, shift_type_id: str) -> None:
+        self._connection.execute(
+            """
+            UPDATE shift_types SET is_default_holiday = 0
+            WHERE is_default_holiday = 1 AND shift_type_id != ?
+            """,
+            (shift_type_id,),
+        )
+
+    def _write_shift_type(self, shift_type: ShiftType, *, update: bool) -> None:
+        values = (
+            shift_type.name,
+            shift_type.abbreviation,
+            shift_type.category,
+            int(shift_type.has_working_hours),
+            shift_type.start_time,
+            shift_type.end_time,
+            int(shift_type.ends_next_day),
+            shift_type.credited_hours_start,
+            shift_type.credited_hours_next_day,
+            shift_type.conversion_value,
+            int(shift_type.counts_consecutive_days),
+            int(shift_type.counts_as_legal_holiday),
+            int(shift_type.counts_as_day_off),
+            int(shift_type.counts_as_public_work),
+            int(shift_type.is_default_holiday),
+            int(shift_type.fixed_preference),
+            int(shift_type.counts_for_staffing),
+            int(shift_type.show_in_daily_report),
+            shift_type.display_color,
+            shift_type.display_order,
+            int(shift_type.is_active),
+        )
+        if update:
+            self._connection.execute(
+                """
+                UPDATE shift_types SET
+                    name = ?, abbreviation = ?, category = ?, has_working_hours = ?,
+                    start_time = ?, end_time = ?, ends_next_day = ?,
+                    credited_hours_start = ?, credited_hours_next_day = ?,
+                    conversion_value = ?, counts_consecutive_days = ?,
+                    counts_as_legal_holiday = ?, counts_as_day_off = ?,
+                    counts_as_public_work = ?, is_default_holiday = ?,
+                    fixed_preference = ?, counts_for_staffing = ?,
+                    show_in_daily_report = ?, display_color = ?, display_order = ?,
+                    is_active = ?
+                WHERE shift_type_id = ?
+                """,
+                (*values, shift_type.shift_type_id),
+            )
+        else:
+            self._connection.execute(
+                """
+                INSERT INTO shift_types (
+                    shift_type_id, name, abbreviation, category, has_working_hours,
+                    start_time, end_time, ends_next_day, credited_hours_start,
+                    credited_hours_next_day, conversion_value, counts_consecutive_days,
+                    counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
+                    is_default_holiday, fixed_preference, counts_for_staffing,
+                    show_in_daily_report, display_color, display_order, is_active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (shift_type.shift_type_id, *values),
+            )
+        self._connection.execute(
+            "DELETE FROM shift_type_breaks WHERE shift_type_id = ?",
+            (shift_type.shift_type_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO shift_type_breaks (
+                shift_type_break_id, shift_type_id, break_type, start_time,
+                start_next_day, end_time, end_next_day, counts_for_staffing, display_order
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.shift_type_break_id or str(uuid.uuid4()),
+                    shift_type.shift_type_id,
+                    item.break_type,
+                    item.start_time,
+                    int(item.start_next_day),
+                    item.end_time,
+                    int(item.end_next_day),
+                    int(item.counts_for_staffing),
+                    item.display_order,
+                )
+                for item in shift_type.breaks
+            ],
+        )
+
+    def _shift_type(self, row: tuple[object, ...]) -> ShiftType:
+        identifier = str(row[0])
+        breaks = tuple(
+            ShiftTypeBreak(
+                shift_type_break_id=str(item[0]),
+                break_type=str(item[1]),
+                start_time=str(item[2]),
+                start_next_day=bool(item[3]),
+                end_time=str(item[4]),
+                end_next_day=bool(item[5]),
+                counts_for_staffing=bool(item[6]),
+                display_order=int(str(item[7])),
+            )
+            for item in self._connection.execute(
+                """
+                SELECT shift_type_break_id, break_type, start_time, start_next_day,
+                       end_time, end_next_day, counts_for_staffing, display_order
+                FROM shift_type_breaks WHERE shift_type_id = ?
+                ORDER BY display_order, start_time
+                """,
+                (identifier,),
+            )
+        )
+        return ShiftType(
+            shift_type_id=identifier,
+            name=str(row[1]),
+            abbreviation=str(row[2]),
+            category=str(row[3]),
+            has_working_hours=bool(row[4]),
+            start_time=None if row[5] is None else str(row[5]),
+            end_time=None if row[6] is None else str(row[6]),
+            ends_next_day=bool(row[7]),
+            credited_hours_start=None if row[8] is None else str(row[8]),
+            credited_hours_next_day=str(row[9]),
+            conversion_value=str(row[10]),
+            counts_consecutive_days=bool(row[11]),
+            counts_as_legal_holiday=bool(row[12]),
+            counts_as_day_off=bool(row[13]),
+            counts_as_public_work=bool(row[14]),
+            is_default_holiday=bool(row[15]),
+            fixed_preference=bool(row[16]),
+            counts_for_staffing=bool(row[17]),
+            show_in_daily_report=bool(row[18]),
+            display_color=str(row[19]),
+            display_order=int(str(row[20])),
+            is_active=bool(row[21]),
+            breaks=breaks,
         )
 
 
