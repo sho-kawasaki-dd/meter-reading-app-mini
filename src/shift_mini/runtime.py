@@ -33,6 +33,7 @@ from shift_mini.db.migrations import (
     open_database,
     validate_schema,
 )
+from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
 
 _APPLICATION_ID = "shift"
@@ -192,7 +193,10 @@ class ShiftRuntime:
             if shift.execute("PRAGMA query_only").fetchone() not in ((0,), None):
                 raise RuntimeError("シフト DB の接続が不正です。")
 
-            service = ShiftService(_CommonSettingsAdapter(SQLiteSettingsRepository(common)))
+            service = ShiftService(
+                _CommonSettingsAdapter(SQLiteSettingsRepository(common)),
+                SQLiteShiftMasterRepository(shift),
+            )
             page = self.dependencies.page_factory(
                 service,
                 self.open_common_settings,
