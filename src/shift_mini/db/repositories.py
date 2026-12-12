@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 
+from shift_mini.core.calendar_contracts import (
+    CalendarDay,
+    CalendarMonthValue,
+    CalendarWeekdayRule,
+    DayType,
+    FiscalYear,
+    StaffingAttributeRequirement,
+    StaffingDateOverride,
+    StaffingRequirement,
+)
 from shift_mini.core.errors import ShiftConflictError
 from shift_mini.core.master_contracts import (
     Attribute,
@@ -709,6 +720,420 @@ class SQLiteShiftMasterRepository:
             display_order=int(str(row[20])),
             is_active=bool(row[21]),
             breaks=breaks,
+        )
+
+    def list_day_types(self) -> tuple[DayType, ...]:
+        return tuple(
+            DayType(str(row[0]), str(row[1]), int(row[2]), bool(row[3]))
+            for row in self._connection.execute(
+                "SELECT day_type_id, name, display_order, is_active "
+                "FROM day_types ORDER BY display_order, name"
+            )
+        )
+
+    def save_day_type(self, day_type: DayType, *, is_new: bool) -> None:
+        if is_new:
+            self._connection.execute(
+                """
+                INSERT INTO day_types (day_type_id, name, display_order, is_active)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    day_type.day_type_id,
+                    day_type.name,
+                    day_type.display_order,
+                    int(day_type.is_active),
+                ),
+            )
+        else:
+            cursor = self._connection.execute(
+                """
+                UPDATE day_types SET name = ?, display_order = ?, is_active = ?
+                WHERE day_type_id = ?
+                """,
+                (
+                    day_type.name,
+                    day_type.display_order,
+                    int(day_type.is_active),
+                    day_type.day_type_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("日区分が見つかりません。")
+
+    def list_fiscal_years(self) -> tuple[FiscalYear, ...]:
+        return tuple(
+            FiscalYear(str(row[0]), int(row[1]), str(row[2]), str(row[3]), str(row[4]))
+            for row in self._connection.execute(
+                """
+                SELECT fiscal_year_id, identification_year, start_date, end_date, created_at
+                FROM fiscal_years ORDER BY start_date
+                """
+            )
+        )
+
+    def get_fiscal_year(self, fiscal_year_id: str) -> FiscalYear | None:
+        row = self._connection.execute(
+            """
+            SELECT fiscal_year_id, identification_year, start_date, end_date, created_at
+            FROM fiscal_years WHERE fiscal_year_id = ?
+            """,
+            (fiscal_year_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return FiscalYear(str(row[0]), int(row[1]), str(row[2]), str(row[3]), str(row[4]))
+
+    def create_fiscal_year(
+        self,
+        fiscal_year: FiscalYear,
+        rules: tuple[CalendarWeekdayRule, ...],
+        days: tuple[CalendarDay, ...],
+    ) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO fiscal_years (
+                fiscal_year_id, identification_year, start_date, end_date, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                fiscal_year.fiscal_year_id,
+                fiscal_year.identification_year,
+                fiscal_year.start_date,
+                fiscal_year.end_date,
+                fiscal_year.created_at,
+            ),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO calendar_weekday_rules (fiscal_year_id, rule_type, weekday, day_type_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (fiscal_year.fiscal_year_id, rule.rule_type, rule.weekday, rule.day_type_id)
+                for rule in rules
+            ],
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO calendar_days (
+                calendar_day_id, fiscal_year_id, calendar_date, day_type_id,
+                is_holiday, holiday_name, is_day_type_overridden
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    day.calendar_day_id,
+                    day.fiscal_year_id,
+                    day.calendar_date,
+                    day.day_type_id,
+                    int(day.is_holiday),
+                    day.holiday_name,
+                    int(day.is_day_type_overridden),
+                )
+                for day in days
+            ],
+        )
+
+    def list_calendar_rules(self, fiscal_year_id: str) -> tuple[CalendarWeekdayRule, ...]:
+        return tuple(
+            CalendarWeekdayRule(str(row[0]), int(row[1]), str(row[2]))
+            for row in self._connection.execute(
+                """
+                SELECT rule_type, weekday, day_type_id FROM calendar_weekday_rules
+                WHERE fiscal_year_id = ? ORDER BY rule_type, weekday
+                """,
+                (fiscal_year_id,),
+            )
+        )
+
+    def save_calendar_rules(
+        self, fiscal_year_id: str, rules: tuple[CalendarWeekdayRule, ...]
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM calendar_weekday_rules WHERE fiscal_year_id = ?",
+            (fiscal_year_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO calendar_weekday_rules (fiscal_year_id, rule_type, weekday, day_type_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            [(fiscal_year_id, rule.rule_type, rule.weekday, rule.day_type_id) for rule in rules],
+        )
+
+    def list_calendar_days(self, fiscal_year_id: str) -> tuple[CalendarDay, ...]:
+        return tuple(
+            CalendarDay(
+                str(row[0]),
+                str(row[1]),
+                str(row[2]),
+                str(row[3]),
+                bool(row[4]),
+                None if row[5] is None else str(row[5]),
+                bool(row[6]),
+            )
+            for row in self._connection.execute(
+                """
+                SELECT calendar_day_id, fiscal_year_id, calendar_date, day_type_id,
+                       is_holiday, holiday_name, is_day_type_overridden
+                FROM calendar_days WHERE fiscal_year_id = ? ORDER BY calendar_date
+                """,
+                (fiscal_year_id,),
+            )
+        )
+
+    def save_calendar_day(self, calendar_day: CalendarDay) -> None:
+        cursor = self._connection.execute(
+            """
+            UPDATE calendar_days SET day_type_id = ?, is_holiday = ?, holiday_name = ?,
+                                     is_day_type_overridden = ?
+            WHERE calendar_day_id = ?
+            """,
+            (
+                calendar_day.day_type_id,
+                int(calendar_day.is_holiday),
+                calendar_day.holiday_name,
+                int(calendar_day.is_day_type_overridden),
+                calendar_day.calendar_day_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("カレンダーの日付が見つかりません。")
+
+    def list_calendar_month_values(self, fiscal_year_id: str) -> tuple[CalendarMonthValue, ...]:
+        return tuple(
+            CalendarMonthValue(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
+            for row in self._connection.execute(
+                """
+                SELECT month, employment_category_id, prescribed_days_off, prescribed_work_hours
+                FROM calendar_monthly_values WHERE fiscal_year_id = ?
+                ORDER BY month, employment_category_id
+                """,
+                (fiscal_year_id,),
+            )
+        )
+
+    def save_calendar_month_value(
+        self,
+        fiscal_year_id: str,
+        value: CalendarMonthValue | None,
+        *,
+        month: int,
+        employment_category_id: str,
+    ) -> None:
+        if value is None:
+            self._connection.execute(
+                """
+                DELETE FROM calendar_monthly_values
+                WHERE fiscal_year_id = ? AND month = ? AND employment_category_id = ?
+                """,
+                (fiscal_year_id, month, employment_category_id),
+            )
+            return
+        self._connection.execute(
+            """
+            INSERT INTO calendar_monthly_values (
+                fiscal_year_id, month, employment_category_id,
+                prescribed_days_off, prescribed_work_hours
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(fiscal_year_id, month, employment_category_id) DO UPDATE SET
+                prescribed_days_off = excluded.prescribed_days_off,
+                prescribed_work_hours = excluded.prescribed_work_hours
+            """,
+            (
+                fiscal_year_id,
+                value.month,
+                value.employment_category_id,
+                value.prescribed_days_off,
+                value.prescribed_work_hours,
+            ),
+        )
+
+    def replace_calendar_month_values(
+        self, fiscal_year_id: str, values: tuple[CalendarMonthValue, ...]
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM calendar_monthly_values WHERE fiscal_year_id = ?",
+            (fiscal_year_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO calendar_monthly_values (
+                fiscal_year_id, month, employment_category_id,
+                prescribed_days_off, prescribed_work_hours
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    fiscal_year_id,
+                    item.month,
+                    item.employment_category_id,
+                    item.prescribed_days_off,
+                    item.prescribed_work_hours,
+                )
+                for item in values
+            ),
+        )
+
+    def list_staffing_requirements(self, day_type_id: str) -> tuple[StaffingRequirement, ...]:
+        return tuple(
+            StaffingRequirement(int(row[0]), int(row[1]), None if row[2] is None else int(row[2]))
+            for row in self._connection.execute(
+                """
+                SELECT interval_index, minimum_staff, maximum_staff
+                FROM staffing_requirements WHERE day_type_id = ? ORDER BY interval_index
+                """,
+                (day_type_id,),
+            )
+        )
+
+    def save_staffing_requirements(
+        self, day_type_id: str, requirements: tuple[StaffingRequirement, ...]
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM staffing_requirements WHERE day_type_id = ?",
+            (day_type_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO staffing_requirements (
+                day_type_id, interval_index, minimum_staff, maximum_staff
+            ) VALUES (?, ?, ?, ?)
+            """,
+            [
+                (
+                    day_type_id,
+                    item.interval_index,
+                    item.minimum_staff,
+                    item.maximum_staff,
+                )
+                for item in requirements
+            ],
+        )
+
+    def list_staffing_attribute_requirements(
+        self, day_type_id: str, attribute_id: str
+    ) -> tuple[StaffingAttributeRequirement, ...]:
+        return tuple(
+            StaffingAttributeRequirement(str(row[1]), int(row[0]), int(row[2]))
+            for row in self._connection.execute(
+                """
+                SELECT interval_index, attribute_id, minimum_staff
+                FROM staffing_attribute_requirements
+                WHERE day_type_id = ? AND attribute_id = ? ORDER BY interval_index
+                """,
+                (day_type_id, attribute_id),
+            )
+        )
+
+    def save_staffing_attribute_requirements(
+        self,
+        day_type_id: str,
+        attribute_id: str,
+        requirements: tuple[StaffingAttributeRequirement, ...],
+    ) -> None:
+        self._connection.execute(
+            """
+            DELETE FROM staffing_attribute_requirements
+            WHERE day_type_id = ? AND attribute_id = ?
+            """,
+            (day_type_id, attribute_id),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO staffing_attribute_requirements (
+                day_type_id, attribute_id, interval_index, minimum_staff
+            ) VALUES (?, ?, ?, ?)
+            """,
+            [
+                (day_type_id, attribute_id, item.interval_index, item.minimum_staff)
+                for item in requirements
+            ],
+        )
+
+    def list_staffing_date_overrides(self, fiscal_year_id: str) -> tuple[StaffingDateOverride, ...]:
+        output: list[StaffingDateOverride] = []
+        rows = self._connection.execute(
+            """
+            SELECT sdo.calendar_day_id, sdo.requirements_json
+            FROM staffing_date_overrides sdo
+            JOIN calendar_days cd USING (calendar_day_id)
+            WHERE cd.fiscal_year_id = ? ORDER BY cd.calendar_date
+            """,
+            (fiscal_year_id,),
+        )
+        for calendar_day_id, requirements_json in rows:
+            raw_requirements = json.loads(requirements_json)
+            requirements = tuple(
+                StaffingRequirement(index, int(item[0]), None if item[1] is None else int(item[1]))
+                for index, item in enumerate(raw_requirements)
+            )
+            attribute_requirements: list[StaffingAttributeRequirement] = []
+            for attribute_id, values_json in self._connection.execute(
+                """
+                SELECT attribute_id, requirements_json
+                FROM staffing_date_attribute_overrides WHERE calendar_day_id = ?
+                ORDER BY attribute_id
+                """,
+                (calendar_day_id,),
+            ):
+                for index, minimum in enumerate(json.loads(values_json)):
+                    attribute_requirements.append(
+                        StaffingAttributeRequirement(str(attribute_id), index, int(minimum))
+                    )
+            output.append(
+                StaffingDateOverride(
+                    str(calendar_day_id),
+                    requirements,
+                    tuple(attribute_requirements),
+                )
+            )
+        return tuple(output)
+
+    def save_staffing_date_override(
+        self,
+        calendar_day_id: str,
+        requirements: tuple[StaffingRequirement, ...],
+        attribute_requirements: tuple[StaffingAttributeRequirement, ...],
+    ) -> None:
+        serialized = json.dumps(
+            [[item.minimum_staff, item.maximum_staff] for item in requirements],
+            separators=(",", ":"),
+        )
+        self._connection.execute(
+            """
+            INSERT INTO staffing_date_overrides (calendar_day_id, requirements_json)
+            VALUES (?, ?)
+            ON CONFLICT(calendar_day_id) DO UPDATE SET
+                requirements_json = excluded.requirements_json
+            """,
+            (calendar_day_id, serialized),
+        )
+        self._connection.execute(
+            "DELETE FROM staffing_date_attribute_overrides WHERE calendar_day_id = ?",
+            (calendar_day_id,),
+        )
+        grouped: dict[str, list[int | None]] = {}
+        for item in attribute_requirements:
+            values = grouped.setdefault(item.attribute_id, [None] * 48)
+            values[item.interval_index] = item.minimum_staff
+        self._connection.executemany(
+            """
+            INSERT INTO staffing_date_attribute_overrides (
+                calendar_day_id, attribute_id, requirements_json
+            ) VALUES (?, ?, ?)
+            """,
+            [
+                (calendar_day_id, attribute_id, json.dumps(values, separators=(",", ":")))
+                for attribute_id, values in sorted(grouped.items())
+            ],
+        )
+
+    def delete_staffing_date_override(self, calendar_day_id: str) -> None:
+        self._connection.execute(
+            "DELETE FROM staffing_date_overrides WHERE calendar_day_id = ?",
+            (calendar_day_id,),
         )
 
 
