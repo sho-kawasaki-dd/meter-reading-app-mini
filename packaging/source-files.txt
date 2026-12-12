@@ -127,6 +127,7 @@ src/building_manager_mini/__init__.py
 src/building_manager_mini/__main__.py
 src/building_manager_mini/assets/building-manager-mini.ico
 src/building_manager_mini/assets/meter-reading.png
+src/building_manager_mini/assets/shift.png
 src/building_manager_mini/assets/work-log.png
 src/building_manager_mini/core/__init__.py
 src/building_manager_mini/core/application_contracts.py

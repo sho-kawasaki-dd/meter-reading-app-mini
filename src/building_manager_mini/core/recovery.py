@@ -4,6 +4,8 @@ from pathlib import Path
 
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
 
 class PendingRecoveryError(CommonSettingsError):
     pass

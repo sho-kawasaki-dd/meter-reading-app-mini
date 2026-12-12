@@ -28,8 +28,7 @@ from building_manager_mini.core.backup_restore_service import (
     RestoreDatabaseState,
     RestoreSession,
 )
-from building_manager_mini.core.recovery import PendingRecoveryError
-from building_manager_mini.db.migrations import SQLITE_SIDECARS
+from building_manager_mini.core.recovery import SQLITE_SIDECARS, PendingRecoveryError
 from building_manager_mini.installation_guard import (
     InstallationGuardError,
     create_installation_guard,

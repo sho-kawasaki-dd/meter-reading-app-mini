@@ -2294,7 +2294,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     if ($button.Current.IsEnabled) {
         throw '共通 DB が欠損した状態で ZIP 作成が有効です。'
     }
-    Assert-RestoreRejected $backup $backupPath '完全なバックアップ ZIP のみ復元できます。'
+    Assert-RestoreRejected $backup $commonOnlyBackup 'DB 異常時は必須 DB をすべて含むバックアップ ZIP のみ復元できます。'
     $restartedId = Restore-Bundle $backup $threeDbBackup $abnormalDirectory $threeDbPreview -WithoutAutomaticBackup
     Invoke-ProjectPython @('-c', $checkRestore, $abnormalDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')
     $abnormalBackups = Join-Path $abnormalDirectory 'backups'

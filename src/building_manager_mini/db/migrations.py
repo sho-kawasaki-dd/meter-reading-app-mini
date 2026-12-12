@@ -11,13 +11,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from building_manager_mini.core.recovery import SQLITE_SIDECARS
 from building_manager_mini.core.sender_address import normalize_sender_address
 from building_manager_mini.core.settings_contracts import CommonSettingsError
 
 SCHEMA_VERSION = 2
 MIN_SUPPORTED_SCHEMA_VERSION = 1
 DEFAULT_TIMEZONE = "Asia/Tokyo"
-SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
 class CommonSchemaError(CommonSettingsError):
