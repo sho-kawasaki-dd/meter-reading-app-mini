@@ -5,18 +5,24 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLineEdit, QPushButton
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.errors import ShiftConflictError
-from shift_mini.core.master_contracts import MonthlyConditions
+from shift_mini.core.master_contracts import MonthlyConditions, ShiftType, ShiftTypeBreak
 from shift_mini.core.service import ShiftService
 from shift_mini.db import integrity as integrity_module
 from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
-from shift_mini.ui.master_pages import EmploymentAndAttributesPage, ShiftSettingsPage
+from shift_mini.ui.master_pages import (
+    EmploymentAndAttributesPage,
+    ShiftSettingsPage,
+    ShiftTypesPage,
+    _ShiftTypeBreakDialog,
+    _ShiftTypeDialog,
+)
 
 
 class _CommonSettings:
@@ -257,6 +263,429 @@ def test_integrity_validates_supported_master_rows_and_conditional_values(master
     )
     with pytest.raises(ValueError, match="分単位"):
         validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+
+
+def _night_shift_type(
+    *,
+    shift_type_id: str | None = None,
+    abbreviation: str = "深",
+    breaks: tuple[ShiftTypeBreak, ...] = (),
+) -> ShiftType:
+    return ShiftType(
+        shift_type_id=shift_type_id or str(uuid.uuid4()),
+        name="深夜勤務",
+        abbreviation=abbreviation,
+        category="work",
+        has_working_hours=True,
+        start_time="21:00",
+        end_time="03:00",
+        ends_next_day=True,
+        credited_hours_start="4",
+        credited_hours_next_day="2",
+        conversion_value="0.5",
+        counts_consecutive_days=True,
+        counts_as_legal_holiday=False,
+        counts_as_day_off=False,
+        counts_as_public_work=False,
+        is_default_holiday=False,
+        fixed_preference=True,
+        counts_for_staffing=True,
+        show_in_daily_report=True,
+        display_color="#AABBCC",
+        display_order=20,
+        is_active=True,
+        breaks=breaks,
+    )
+
+
+def test_initial_shift_types_match_the_phase_plan(master_database) -> None:
+    _connection, service = master_database
+    expected = {
+        "日勤": (
+            "日",
+            "work",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+        ),
+        "宿直": (
+            "宿",
+            "work",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+        ),
+        "明休": (
+            "明",
+            "after_night",
+            False,
+            "0",
+            "1",
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ),
+        "明残": (
+            "残",
+            "after_night",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+        ),
+        "夜勤": (
+            "夜",
+            "work",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+        ),
+        "公休": (
+            "休",
+            "day_off",
+            False,
+            "0",
+            "0",
+            False,
+            True,
+            True,
+            False,
+            True,
+            False,
+            False,
+            False,
+        ),
+        "公出": ("出", "work", True, None, "1", True, False, True, True, False, False, True, True),
+        "有休": (
+            "有",
+            "leave",
+            False,
+            None,
+            "1",
+            False,
+            True,
+            False,
+            False,
+            False,
+            True,
+            False,
+            False,
+        ),
+        "半休・午前": (
+            "前",
+            "leave",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+            False,
+        ),
+        "半休・午後": (
+            "後",
+            "leave",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+            False,
+        ),
+        "特休": (
+            "特",
+            "leave",
+            False,
+            None,
+            "1",
+            False,
+            True,
+            False,
+            False,
+            False,
+            True,
+            False,
+            False,
+        ),
+        "研修": (
+            "研",
+            "work",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ),
+        "派遣応援": (
+            "派",
+            "work",
+            True,
+            None,
+            "1",
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ),
+    }
+    shift_types = service.list_shift_types()
+    assert tuple(item.name for item in shift_types) == tuple(expected)
+    for item in shift_types:
+        (
+            abbreviation,
+            category,
+            has_working_hours,
+            credited_hours_start,
+            conversion_value,
+            counts_consecutive_days,
+            counts_as_legal_holiday,
+            counts_as_day_off,
+            counts_as_public_work,
+            is_default_holiday,
+            fixed_preference,
+            counts_for_staffing,
+            show_in_daily_report,
+        ) = expected[item.name]
+        assert (
+            item.abbreviation,
+            item.category,
+            item.has_working_hours,
+            item.credited_hours_start,
+            item.conversion_value,
+            item.counts_consecutive_days,
+            item.counts_as_legal_holiday,
+            item.counts_as_day_off,
+            item.counts_as_public_work,
+            item.is_default_holiday,
+            item.fixed_preference,
+            item.counts_for_staffing,
+            item.show_in_daily_report,
+        ) == (
+            abbreviation,
+            category,
+            has_working_hours,
+            credited_hours_start,
+            conversion_value,
+            counts_consecutive_days,
+            counts_as_legal_holiday,
+            counts_as_day_off,
+            counts_as_public_work,
+            is_default_holiday,
+            fixed_preference,
+            counts_for_staffing,
+            show_in_daily_report,
+        )
+        assert item.is_active
+        assert item.breaks == ()
+    assert service.is_shift_type_configured(
+        next(item for item in shift_types if item.name == "明休")
+    )
+    assert not service.is_shift_type_configured(
+        next(item for item in shift_types if item.name == "有休")
+    )
+
+
+def test_shift_types_create_edit_default_switch_and_interval_calculation(master_database) -> None:
+    connection, service = master_database
+    break_item = ShiftTypeBreak(
+        shift_type_break_id=None,
+        break_type="break",
+        start_time="22:15",
+        start_next_day=False,
+        end_time="22:45",
+        end_next_day=False,
+        counts_for_staffing=False,
+        display_order=0,
+    )
+    counted_nap = ShiftTypeBreak(
+        shift_type_break_id=None,
+        break_type="nap",
+        start_time="00:15",
+        start_next_day=True,
+        end_time="00:45",
+        end_next_day=True,
+        counts_for_staffing=True,
+        display_order=1,
+    )
+    shift_type = _night_shift_type(breaks=(break_item, counted_nap))
+    service.save_shift_type(shift_type, is_new=True)
+
+    persisted = next(
+        item
+        for item in service.list_shift_types()
+        if item.shift_type_id == shift_type.shift_type_id
+    )
+    assert replace(persisted, breaks=shift_type.breaks) == shift_type
+    assert all(item.shift_type_break_id is not None for item in persisted.breaks)
+    assert service.is_shift_type_configured(persisted)
+    start_day, next_day = service.shift_type_staffing_intervals(persisted)
+    assert start_day[42] and start_day[43]
+    assert not start_day[44] and not start_day[45]
+    assert start_day[46] and start_day[47]
+    assert next_day[0] and next_day[1] and next_day[5]
+    assert not next_day[6]
+
+    default_holiday = next(item for item in service.list_shift_types() if item.is_default_holiday)
+    service.save_shift_type(replace(persisted, is_default_holiday=True))
+    changed = {item.name: item for item in service.list_shift_types()}
+    assert changed["深夜勤務"].is_default_holiday
+    assert not changed[default_holiday.name].is_default_holiday
+    with pytest.raises(ValueError, match="既定の休日種別"):
+        service.save_shift_type(replace(changed["深夜勤務"], is_active=False))
+    overnight = next(item for item in service.list_shift_types() if item.name == "宿直")
+    service.save_shift_type(replace(overnight, name="宿直勤務"))
+    validate_database(Path(connection.execute("PRAGMA database_list").fetchone()[2]))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"abbreviation": "深夜勤"}, "略号"),
+        ({"end_time": "22:00", "ends_next_day": True}, "拘束時間"),
+        ({"credited_hours_next_day": "21"}, "合計"),
+        (
+            {
+                "start_time": "08:00",
+                "end_time": "17:00",
+                "ends_next_day": False,
+                "credited_hours_next_day": "0.5",
+            },
+            "翌日分",
+        ),
+        ({"conversion_value": "0.25"}, "最小単位"),
+    ],
+)
+def test_shift_type_rejects_invalid_time_and_decimal_values(
+    master_database, changes: dict[str, object], message: str
+) -> None:
+    _connection, service = master_database
+    shift_type = replace(_night_shift_type(), **changes)
+    with pytest.raises(ValueError, match=message):
+        service.save_shift_type(shift_type, is_new=True)
+    assert all(item.name != shift_type.name for item in service.list_shift_types())
+
+
+def test_shift_type_rejects_overlapping_or_out_of_range_breaks(master_database) -> None:
+    _connection, service = master_database
+    first = ShiftTypeBreak(None, "break", "22:00", False, "23:00", False, False, 0)
+    overlap = ShiftTypeBreak(None, "nap", "22:30", False, "23:30", False, True, 1)
+    with pytest.raises(ValueError, match="重複"):
+        service.save_shift_type(_night_shift_type(breaks=(first, overlap)), is_new=True)
+
+    outside = ShiftTypeBreak(None, "break", "20:00", False, "20:30", False, False, 0)
+    with pytest.raises(ValueError, match="勤務時間内"):
+        service.save_shift_type(_night_shift_type(breaks=(outside,)), is_new=True)
+
+
+def test_integrity_rejects_break_outside_shift_hours(master_database) -> None:
+    connection, service = master_database
+    break_item = ShiftTypeBreak(None, "break", "22:00", False, "23:00", False, False, 0)
+    shift_type = _night_shift_type(breaks=(break_item,))
+    service.save_shift_type(shift_type, is_new=True)
+    connection.execute(
+        "UPDATE shift_type_breaks SET start_time = '20:00', end_time = '20:30' "
+        "WHERE shift_type_id = ?",
+        (shift_type.shift_type_id,),
+    )
+    path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+    with pytest.raises(ValueError, match="勤務時間内"):
+        validate_database(path)
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("UPDATE shift_types SET display_color = 'red' WHERE name = '日勤'", "表示色"),
+        ("UPDATE shift_types SET display_order = -1 WHERE name = '日勤'", "表示順"),
+        ("UPDATE shift_types SET abbreviation = ' ' WHERE name = '日勤'", "略号"),
+    ],
+)
+def test_integrity_rejects_invalid_shift_type_display_values(
+    master_database, statement: str, message: str
+) -> None:
+    connection, _service = master_database
+    connection.execute(statement)
+    path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+    with pytest.raises(ValueError, match=message):
+        validate_database(path)
+
+
+def test_shift_types_page_shows_setup_status_and_staffing_intervals(
+    master_database, qapp: QApplication
+) -> None:
+    _connection, service = master_database
+    page = ShiftTypesPage(service)
+    assert page.table.rowCount() == 13
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    row = next(
+        index
+        for index in range(page.table.rowCount())
+        if page.table.item(index, 0).data(Qt.ItemDataRole.UserRole) == day_shift.shift_type_id
+    )
+    assert "要設定" in page.table.item(row, 0).text()
+    page.table.selectRow(row)
+    qapp.processEvents()
+    assert page.edit_button.isEnabled()
+    assert all(
+        page.intervals.item(day, interval).text() == "—"
+        for day in range(2)
+        for interval in range(48)
+    )
 
 
 @pytest.mark.parametrize(
@@ -711,6 +1140,70 @@ def test_candidate_integrity_rejects_monthly_condition_without_category(master_d
     )
     with pytest.raises(ValueError, match="存在しない雇用区分"):
         integrity_module._validate_master_values(connection)
+
+
+def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master_database) -> None:
+    _connection, service = master_database
+    page = ShiftTypesPage(service)
+    qtbot.addWidget(page)
+
+    def complete_break_dialog() -> None:
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, _ShiftTypeBreakDialog)
+        dialog.start_time.setText("22:15")
+        dialog.end_time.setText("22:45")
+        next(
+            button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
+        ).click()
+
+    def complete_shift_type_dialog() -> None:
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, _ShiftTypeDialog)
+        dialog.name.setText("UI 深夜勤務")
+        dialog.abbreviation.setText("深")
+        dialog.start_time.setText("21:00")
+        dialog.end_time.setText("03:00")
+        dialog.ends_next_day.setChecked(True)
+        dialog.credited_start.setText("4")
+        dialog.credited_next_day.setText("2")
+        dialog.counts_for_staffing.setChecked(True)
+        QTimer.singleShot(0, complete_break_dialog)
+        dialog.add_break_button.click()
+        next(
+            button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
+        ).click()
+
+    QTimer.singleShot(0, complete_shift_type_dialog)
+    page.add_button.click()
+    created = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務")
+    assert len(created.breaks) == 1
+    assert created.breaks[0].start_time == "22:15"
+
+    row = next(
+        index
+        for index in range(page.table.rowCount())
+        if page.table.item(index, 0).data(Qt.ItemDataRole.UserRole) == created.shift_type_id
+    )
+    page.table.selectRow(row)
+
+    def complete_edit_dialog() -> None:
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, _ShiftTypeDialog)
+        dialog.name.setText("UI 深夜勤務・更新")
+        next(
+            button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
+        ).click()
+
+    QTimer.singleShot(0, complete_edit_dialog)
+    page.edit_button.click()
+    assert any(item.name == "UI 深夜勤務・更新" for item in service.list_shift_types())
+    page.toggle_button.click()
+    updated = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新")
+    assert not updated.is_active
+    page.toggle_button.click()
+    assert next(
+        item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新"
+    ).is_active
 
 
 def test_master_pages_edit_settings_and_add_category(qtbot, master_database) -> None:

@@ -387,8 +387,10 @@ def test_shift_page_exposes_skeleton_tabs_and_shared_settings_actions(
     ]
     page.common_settings_button.click()
     page.backup_restore_button.click()
+    page.shift_types_page.qualification_rules_button.click()
 
     assert requested == ["settings", "backup"]
+    assert page.tabs.currentWidget() is page.tab_pages["制約ルール"]
     runtime.shutdown()
 
 

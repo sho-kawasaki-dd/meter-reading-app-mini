@@ -3,7 +3,11 @@ from collections.abc import Callable
 from PySide6.QtWidgets import QLabel, QPushButton, QTabWidget, QVBoxLayout, QWidget
 
 from shift_mini.core.service import ShiftService
-from shift_mini.ui.master_pages import EmploymentAndAttributesPage, ShiftSettingsPage
+from shift_mini.ui.master_pages import (
+    EmploymentAndAttributesPage,
+    ShiftSettingsPage,
+    ShiftTypesPage,
+)
 
 _TAB_NAMES = (
     "対象者",
@@ -42,6 +46,11 @@ class ShiftMainWindow(QWidget):
         self.target_summary = QLabel(self)
         self.settings_page = ShiftSettingsPage(service, self.tabs)
         self.employment_page = EmploymentAndAttributesPage(service, self.tabs)
+        self.shift_types_page = ShiftTypesPage(
+            service,
+            self.tabs,
+            open_constraint_rules=lambda: self.tabs.setCurrentIndex(_TAB_NAMES.index("制約ルール")),
+        )
         self.tab_pages: dict[str, QWidget] = {}
         for name in _TAB_NAMES:
             if name == "対象者":
@@ -55,6 +64,8 @@ class ShiftMainWindow(QWidget):
                 page_layout.addStretch()
             elif name == "雇用区分と属性":
                 page = self.employment_page
+            elif name == "勤務種類":
+                page = self.shift_types_page
             elif name == "設定":
                 page = QWidget(self.tabs)
                 page_layout = QVBoxLayout(page)
@@ -84,6 +95,7 @@ class ShiftMainWindow(QWidget):
         if not self.settings_page.has_unsaved_changes():
             self.settings_page.reload()
         self.employment_page.reload()
+        self.shift_types_page.reload()
         self.setToolTip(f"業務タイムゾーン: {timezone}")
 
     def has_unsaved_changes(self) -> bool:

@@ -39,6 +39,45 @@ class Attribute:
 
 
 @dataclass(frozen=True, slots=True)
+class ShiftTypeBreak:
+    shift_type_break_id: str | None
+    break_type: str
+    start_time: str
+    start_next_day: bool
+    end_time: str
+    end_next_day: bool
+    counts_for_staffing: bool
+    display_order: int
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftType:
+    shift_type_id: str
+    name: str
+    abbreviation: str
+    category: str
+    has_working_hours: bool
+    start_time: str | None
+    end_time: str | None
+    ends_next_day: bool
+    credited_hours_start: str | None
+    credited_hours_next_day: str
+    conversion_value: str
+    counts_consecutive_days: bool
+    counts_as_legal_holiday: bool
+    counts_as_day_off: bool
+    counts_as_public_work: bool
+    is_default_holiday: bool
+    fixed_preference: bool
+    counts_for_staffing: bool
+    show_in_daily_report: bool
+    display_color: str
+    display_order: int
+    is_active: bool
+    breaks: tuple[ShiftTypeBreak, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MonthlyConditions:
     condition_type: str
     regular_hours_range_enabled: bool | None = None
@@ -90,3 +129,11 @@ class ShiftMasterRepository(Protocol):
     def save_attribute(self, attribute: Attribute) -> None: ...
 
     def create_attribute(self, attribute: Attribute) -> None: ...
+
+    def list_shift_types(self) -> tuple[ShiftType, ...]: ...
+
+    def save_shift_type(self, shift_type: ShiftType) -> None: ...
+
+    def create_shift_type(self, shift_type: ShiftType) -> None: ...
+
+    def clear_other_default_holiday_shift_types(self, shift_type_id: str) -> None: ...

@@ -13,10 +13,16 @@ from shift_mini.core.master_contracts import (
     MonthlyConditions,
     ShiftMasterRepository,
     ShiftSettings,
+    ShiftType,
+    ShiftTypeBreak,
 )
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_COLOR = re.compile(r"#[0-9A-Fa-f]{6}\Z")
+_SHIFT_CATEGORIES = frozenset({"work", "after_night", "day_off", "leave"})
+_BREAK_TYPES = frozenset({"break", "nap"})
 
 
 class ShiftService:
@@ -155,6 +161,68 @@ class ShiftService:
                     raise ValueError("属性が見つかりません。")
                 self._masters.save_attribute(value)
         return identifier
+
+    def list_shift_types(self) -> tuple[ShiftType, ...]:
+        return self._masters.list_shift_types()
+
+    def save_shift_type(self, shift_type: ShiftType, *, is_new: bool = False) -> str:
+        with self._masters.transaction():
+            _validate_shift_type(shift_type, self._masters.get_settings().conversion_unit)
+            normalized = _normalize_shift_type(shift_type)
+            existing = next(
+                (
+                    item
+                    for item in self._masters.list_shift_types()
+                    if item.shift_type_id == normalized.shift_type_id
+                ),
+                None,
+            )
+            if is_new and existing is not None:
+                raise ValueError("勤務種類の識別子が既に使われています。")
+            if not is_new and existing is None:
+                raise ValueError("勤務種類が見つかりません。")
+            other_default = any(
+                item.is_default_holiday
+                and item.is_active
+                and item.shift_type_id != normalized.shift_type_id
+                for item in self._masters.list_shift_types()
+            )
+            if normalized.is_default_holiday:
+                if not normalized.is_active:
+                    raise ValueError("既定の休日種別は有効にしてください。")
+                self._masters.clear_other_default_holiday_shift_types(normalized.shift_type_id)
+            elif (
+                existing is not None
+                and existing.is_default_holiday
+                and existing.is_active
+                and not other_default
+            ):
+                raise ValueError("既定の休日種別は無効化または解除できません。")
+            if is_new:
+                self._masters.create_shift_type(normalized)
+            else:
+                self._masters.save_shift_type(normalized)
+            active_defaults = sum(
+                item.is_default_holiday and item.is_active
+                for item in self._masters.list_shift_types()
+            )
+            if active_defaults != 1:
+                raise ValueError("有効な既定の休日種別を 1 件にしてください。")
+        return normalized.shift_type_id
+
+    def shift_type_staffing_intervals(
+        self, shift_type: ShiftType
+    ) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
+        return shift_type_staffing_intervals(shift_type)
+
+    def is_shift_type_configured(self, shift_type: ShiftType) -> bool:
+        if shift_type.has_working_hours:
+            return (
+                shift_type.start_time is not None
+                and shift_type.end_time is not None
+                and shift_type.credited_hours_start is not None
+            )
+        return shift_type.credited_hours_start is not None
 
 
 def _validate_settings(settings: ShiftSettings) -> None:
@@ -355,3 +423,202 @@ def _validate_uuid(value: str) -> None:
             raise ValueError
     except ValueError as error:
         raise ValueError("識別子が正しい UUID ではありません。") from error
+
+
+def _validate_shift_type(shift_type: ShiftType, conversion_unit: str) -> None:
+    _validate_uuid(shift_type.shift_type_id)
+    _validate_name(shift_type.name)
+    if not shift_type.abbreviation or len(shift_type.abbreviation) > 2:
+        raise ValueError("略号は 1〜2 文字にしてください。")
+    if shift_type.abbreviation.strip() != shift_type.abbreviation:
+        raise ValueError("略号の前後に空白は使用できません。")
+    if shift_type.category not in _SHIFT_CATEGORIES:
+        raise ValueError("勤務種類の分類が不正です。")
+    for value, label in (
+        (shift_type.has_working_hours, "拘束時間を持つ"),
+        (shift_type.ends_next_day, "翌日終了"),
+        (shift_type.counts_consecutive_days, "連勤に数える"),
+        (shift_type.counts_as_legal_holiday, "法定休日として数える"),
+        (shift_type.counts_as_day_off, "公休数に数える"),
+        (shift_type.counts_as_public_work, "公出として扱う"),
+        (shift_type.is_default_holiday, "既定の休日種別"),
+        (shift_type.fixed_preference, "固定希望に指定できる"),
+        (shift_type.counts_for_staffing, "必要人員に数える"),
+        (shift_type.show_in_daily_report, "日報に表示する"),
+        (shift_type.is_active, "有効状態"),
+    ):
+        if type(value) is not bool:
+            raise ValueError(f"{label}の値が不正です。")
+    if type(shift_type.display_order) is not int or shift_type.display_order < 0:
+        raise ValueError("表示順は 0 以上の整数にしてください。")
+    if _COLOR.fullmatch(shift_type.display_color) is None:
+        raise ValueError("表示色は #RRGGBB 形式にしてください。")
+    conversion = _decimal_value(shift_type.conversion_value, "勤務日数換算値")
+    unit = Decimal(conversion_unit)
+    if conversion > 2 or conversion % unit != 0:
+        raise ValueError("勤務日数換算値は 0〜2 の範囲で最小単位の倍数にしてください。")
+    next_day_credit = _decimal_value(shift_type.credited_hours_next_day, "翌日分の計上時間")
+    if next_day_credit > 24:
+        raise ValueError("翌日分の計上時間は 24 時間以下にしてください。")
+
+    if not shift_type.has_working_hours:
+        if (
+            shift_type.start_time is not None
+            or shift_type.end_time is not None
+            or shift_type.ends_next_day
+            or next_day_credit != 0
+        ):
+            raise ValueError("拘束時間なしの勤務種類に時刻・翌日分は設定できません。")
+        if shift_type.breaks:
+            raise ValueError("拘束時間なしの勤務種類に休憩・仮眠は設定できません。")
+        if (
+            shift_type.credited_hours_start is not None
+            and _decimal_value(shift_type.credited_hours_start, "計上時間") > 24
+        ):
+            raise ValueError("計上時間は 24 時間以下にしてください。")
+        return
+
+    if (shift_type.start_time is None) != (shift_type.end_time is None):
+        raise ValueError("開始・終了時刻は両方設定するか、両方未設定にしてください。")
+    if shift_type.start_time is None:
+        if shift_type.credited_hours_start is not None or shift_type.ends_next_day:
+            raise ValueError("時刻未設定の場合は計上時間と翌日終了を未設定にしてください。")
+        if next_day_credit != 0 or shift_type.breaks:
+            raise ValueError("時刻未設定の場合は翌日分と休憩・仮眠を設定できません。")
+        return
+
+    if (
+        _TIME.fullmatch(shift_type.start_time) is None
+        or _TIME.fullmatch(shift_type.end_time or "") is None
+    ):
+        raise ValueError("勤務時刻は HH:MM (00:00〜23:59) で入力してください。")
+    work_start = _minutes(shift_type.start_time)
+    work_end = _minutes(shift_type.end_time or "") + (1440 if shift_type.ends_next_day else 0)
+    duration = work_end - work_start
+    if not 1 <= duration <= 1440:
+        raise ValueError("拘束時間は 1 分以上 24 時間以下にしてください。")
+    if shift_type.credited_hours_start is None:
+        raise ValueError("開始日分の計上時間を入力してください。")
+    start_credit = _decimal_value(shift_type.credited_hours_start, "開始日分の計上時間")
+    if start_credit > 24:
+        raise ValueError("開始日分の計上時間は 24 時間以下にしてください。")
+    if shift_type.ends_next_day:
+        if start_credit + next_day_credit > 24:
+            raise ValueError("日付またぎ勤務の計上時間の合計は 24 時間以下にしてください。")
+    elif next_day_credit != 0:
+        raise ValueError("日付またぎでない勤務の翌日分は 0 にしてください。")
+
+    _validate_shift_type_breaks(shift_type.breaks, work_start, work_end)
+
+
+def _validate_shift_type_breaks(
+    breaks: tuple[ShiftTypeBreak, ...], work_start: int, work_end: int
+) -> None:
+    intervals: list[tuple[int, int]] = []
+    seen_ids: set[str] = set()
+    for item in breaks:
+        if item.break_type not in _BREAK_TYPES:
+            raise ValueError("休憩・仮眠の種別が不正です。")
+        for value, label in (
+            (item.start_next_day, "開始日の翌日フラグ"),
+            (item.end_next_day, "終了日の翌日フラグ"),
+            (item.counts_for_staffing, "必要人員に数える"),
+        ):
+            if type(value) is not bool:
+                raise ValueError(f"休憩・仮眠の{label}が不正です。")
+        if type(item.display_order) is not int or item.display_order < 0:
+            raise ValueError("休憩・仮眠の表示順は 0 以上の整数にしてください。")
+        if item.shift_type_break_id is not None:
+            _validate_uuid(item.shift_type_break_id)
+            if item.shift_type_break_id in seen_ids:
+                raise ValueError("休憩・仮眠の識別子が重複しています。")
+            seen_ids.add(item.shift_type_break_id)
+        if _TIME.fullmatch(item.start_time) is None or _TIME.fullmatch(item.end_time) is None:
+            raise ValueError("休憩・仮眠の時刻は HH:MM (00:00〜23:59) で入力してください。")
+        start = _minutes(item.start_time) + (1440 if item.start_next_day else 0)
+        end = _minutes(item.end_time) + (1440 if item.end_next_day else 0)
+        if not work_start <= start < end <= work_end:
+            raise ValueError("休憩・仮眠は勤務時間内に設定してください。")
+        intervals.append((start, end))
+    intervals.sort()
+    if any(
+        current[0] < previous[1]
+        for previous, current in zip(intervals, intervals[1:], strict=False)
+    ):
+        raise ValueError("休憩・仮眠の時間帯は重複できません。")
+
+
+def _normalize_shift_type(shift_type: ShiftType) -> ShiftType:
+    start_credit = (
+        _format_decimal(shift_type.credited_hours_start)
+        if shift_type.credited_hours_start is not None
+        else None
+    )
+    return replace(
+        shift_type,
+        credited_hours_start=start_credit,
+        credited_hours_next_day=_format_decimal(shift_type.credited_hours_next_day),
+        conversion_value=_format_decimal(shift_type.conversion_value),
+        breaks=tuple(
+            replace(
+                item,
+                shift_type_break_id=item.shift_type_break_id or str(uuid.uuid4()),
+            )
+            for item in shift_type.breaks
+        ),
+    )
+
+
+def _decimal_value(value: str, label: str) -> Decimal:
+    if _PLAIN_DECIMAL.fullmatch(value) is None:
+        raise ValueError(f"{label}は通常の十進数表記で入力してください。")
+    try:
+        number = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError(f"{label}は数値で入力してください。") from error
+    if not number.is_finite() or number < 0 or number * 60 != (number * 60).to_integral_value():
+        raise ValueError(f"{label}は 0 以上で分単位に割り切れる数値にしてください。")
+    return number
+
+
+def _minutes(value: str) -> int:
+    hours, minutes = value.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def shift_type_staffing_intervals(
+    shift_type: ShiftType,
+) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
+    empty = (False,) * 48
+    if (
+        not shift_type.has_working_hours
+        or not shift_type.counts_for_staffing
+        or shift_type.start_time is None
+        or shift_type.end_time is None
+    ):
+        return empty, empty
+    work_start = _minutes(shift_type.start_time)
+    work_end = _minutes(shift_type.end_time) + (1440 if shift_type.ends_next_day else 0)
+    excluded = tuple(
+        (
+            _minutes(item.start_time) + (1440 if item.start_next_day else 0),
+            _minutes(item.end_time) + (1440 if item.end_next_day else 0),
+        )
+        for item in shift_type.breaks
+        if not item.counts_for_staffing
+    )
+    days: list[tuple[bool, ...]] = []
+    for day in range(2):
+        covered: list[bool] = []
+        for index in range(48):
+            start = day * 1440 + index * 30
+            end = start + 30
+            covered.append(
+                work_start <= start
+                and end <= work_end
+                and not any(
+                    break_start < end and start < break_end for break_start, break_end in excluded
+                )
+            )
+        days.append(tuple(covered))
+    return days[0], days[1]

@@ -24,7 +24,6 @@ _SEEDED_TABLES = frozenset(
 )
 _UNIMPLEMENTED_TABLES = frozenset(
     {
-        "shift_type_breaks",
         "shift_targets",
         "shift_target_attributes",
         "shift_target_shift_types",
@@ -45,6 +44,7 @@ _UNIMPLEMENTED_TABLES = frozenset(
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _NONNEGATIVE_INTEGER = re.compile(r"(?:0|[1-9][0-9]*)\Z")
+_COLOR = re.compile(r"#[0-9A-Fa-f]{6}\Z")
 
 
 def _validate_seeded_data(connection: sqlite3.Connection) -> None:
@@ -66,7 +66,7 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         raise ValueError("雇用区分の月間条件が不正です。")
     if connection.execute("SELECT COUNT(*) FROM day_types WHERE is_active = 1").fetchone() != (2,):
         raise ValueError("初期日区分が不正です。")
-    if connection.execute("SELECT COUNT(*) FROM shift_types").fetchone() != (13,):
+    if connection.execute("SELECT COUNT(*) FROM shift_types").fetchone()[0] < 13:
         raise ValueError("初期勤務種類が不正です。")
     if connection.execute(
         "SELECT COUNT(*) FROM shift_types WHERE is_default_holiday = 1 AND is_active = 1"
@@ -88,14 +88,16 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         for (value,) in connection.execute(f"SELECT {columns[0]} FROM {table}"):
             if not isinstance(value, str) or _UUID.fullmatch(value) is None:
                 raise ValueError(f"{table} の UUID が不正です。")
-    if connection.execute(
+    sequence_references = connection.execute(
         """
-        SELECT COUNT(*) FROM constraint_rule_shift_types crst
-        JOIN shift_types st ON st.shift_type_id = crst.shift_type_id
-        WHERE (crst.role = 'previous' AND st.name IN ('宿直', '夜勤'))
-           OR (crst.role = 'following' AND st.name IN ('明休', '明残', '日勤'))
+        SELECT COUNT(*),
+               SUM(CASE WHEN crst.role IN ('previous', 'following') THEN 1 ELSE 0 END)
+        FROM constraint_rule_shift_types crst
+        JOIN constraint_rules cr USING (constraint_rule_id)
+        WHERE cr.rule_type = 'sequence'
         """
-    ).fetchone() != (5,):
+    ).fetchone()
+    if sequence_references[0] < 5 or sequence_references[0] != sequence_references[1]:
         raise ValueError("初期制約ルールの勤務種類参照が不正です。")
     _validate_master_values(connection)
 
@@ -152,6 +154,7 @@ def _validate_master_values(connection: sqlite3.Connection) -> None:
                 raise ValueError("パートの勤務方式が不正です。")
         else:
             raise ValueError("月間条件が存在しない雇用区分を参照しています。")
+    _validate_shift_type_values(connection)
 
 
 def _validate_candidate_regular_conditions(row: tuple[object, ...]) -> None:
@@ -191,6 +194,147 @@ def _validate_candidate_regular_conditions(row: tuple[object, ...]) -> None:
         raise ValueError("月間公出上限は 0 以上の整数にしてください。")
     if any(value is not None for value in row[17:20]):
         raise ValueError("正社員型の月間条件にパート型の項目があります。")
+
+
+def _validate_shift_type_values(connection: sqlite3.Connection) -> None:
+    settings = connection.execute(
+        "SELECT conversion_unit FROM shift_settings WHERE singleton = 1"
+    ).fetchone()
+    if settings is None:
+        raise ValueError("シフト設定がありません。")
+    conversion_unit = Decimal(str(settings[0]))
+    for row in connection.execute(
+        "SELECT abbreviation, category, display_color, display_order FROM shift_types"
+    ):
+        abbreviation, category, display_color, display_order = row
+        if (
+            not isinstance(abbreviation, str)
+            or not 1 <= len(abbreviation) <= 2
+            or abbreviation.strip() != abbreviation
+        ):
+            raise ValueError("勤務種類の略号が不正です。")
+        if category not in {"work", "after_night", "day_off", "leave"}:
+            raise ValueError("勤務種類の分類が不正です。")
+        if not isinstance(display_color, str) or _COLOR.fullmatch(display_color) is None:
+            raise ValueError("勤務種類の表示色が不正です。")
+        if type(display_order) is not int or display_order < 0:
+            raise ValueError("勤務種類の表示順が不正です。")
+    shift_types = {
+        str(row[0]): row
+        for row in connection.execute(
+            """
+            SELECT shift_type_id, has_working_hours, start_time, end_time, ends_next_day,
+                   credited_hours_start, credited_hours_next_day, conversion_value
+            FROM shift_types
+            """
+        )
+    }
+    for shift_type_id, row in shift_types.items():
+        if _UUID.fullmatch(shift_type_id) is None:
+            raise ValueError("勤務種類の UUID が不正です。")
+        conversion = _validate_plain_decimal(row[7], "勤務日数換算値")
+        if conversion > 2 or conversion % conversion_unit != 0:
+            raise ValueError("勤務日数換算値が範囲外または最小単位の倍数ではありません。")
+        _validate_candidate_shift_hours(row)
+        _validate_candidate_shift_breaks(connection, shift_type_id, row)
+
+
+def _validate_candidate_shift_hours(row: tuple[object, ...]) -> None:
+    has_hours, start_time, end_time, ends_next_day, credited_start, credited_next = row[1:7]
+    next_credit = _validate_hours(credited_next, "翌日分の計上時間")
+    if next_credit > 24:
+        raise ValueError("翌日分の計上時間が 24 時間を超えています。")
+    if has_hours == 0:
+        if start_time is not None or end_time is not None or ends_next_day != 0 or next_credit != 0:
+            raise ValueError("拘束時間なしの勤務種類に時刻・翌日分があります。")
+        if credited_start is not None and _validate_hours(credited_start, "計上時間") > 24:
+            raise ValueError("計上時間が 24 時間を超えています。")
+        return
+    if (start_time is None) != (end_time is None):
+        raise ValueError("勤務種類の開始・終了時刻が不完全です。")
+    if start_time is None:
+        if credited_start is not None or ends_next_day != 0 or next_credit != 0:
+            raise ValueError("時刻未設定の勤務種類に計上時間が設定されています。")
+        return
+    start = _validate_candidate_time(start_time, "勤務開始時刻")
+    end = _validate_candidate_time(end_time, "勤務終了時刻")
+    duration = end + (1440 if ends_next_day == 1 else 0) - start
+    if not 1 <= duration <= 1440:
+        raise ValueError("勤務拘束時間が 1 分以上 24 時間以下ではありません。")
+    start_credit = _validate_hours(credited_start, "開始日分の計上時間")
+    if start_credit > 24:
+        raise ValueError("開始日分の計上時間が 24 時間を超えています。")
+    if ends_next_day == 1:
+        if start_credit + next_credit > 24:
+            raise ValueError("日付またぎ勤務の計上時間の合計が 24 時間を超えています。")
+    elif next_credit != 0:
+        raise ValueError("日付またぎでない勤務の翌日分が 0 ではありません。")
+
+
+def _validate_candidate_shift_breaks(
+    connection: sqlite3.Connection,
+    shift_type_id: str,
+    shift_type: tuple[object, ...],
+) -> None:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT shift_type_break_id, break_type, start_time, start_next_day,
+                   end_time, end_next_day, counts_for_staffing, display_order
+            FROM shift_type_breaks WHERE shift_type_id = ?
+            ORDER BY start_next_day, start_time
+            """,
+            (shift_type_id,),
+        )
+    )
+    if not rows:
+        return
+    if shift_type[1] != 1 or shift_type[2] is None or shift_type[3] is None:
+        raise ValueError("勤務時刻が未設定の勤務種類に休憩・仮眠があります。")
+    work_start = _validate_candidate_time(shift_type[2], "勤務開始時刻")
+    work_end = _validate_candidate_time(shift_type[3], "勤務終了時刻") + (
+        1440 if shift_type[4] == 1 else 0
+    )
+    intervals: list[tuple[int, int]] = []
+    for item in rows:
+        if not isinstance(item[0], str) or _UUID.fullmatch(item[0]) is None:
+            raise ValueError("休憩・仮眠の UUID が不正です。")
+        if item[1] not in {"break", "nap"} or item[6] not in {0, 1}:
+            raise ValueError("休憩・仮眠の項目が不正です。")
+        if type(item[7]) is not int or item[7] < 0:
+            raise ValueError("休憩・仮眠の表示順が不正です。")
+        start = _validate_candidate_time(item[2], "休憩・仮眠の開始時刻") + (
+            1440 if item[3] == 1 else 0
+        )
+        end = _validate_candidate_time(item[4], "休憩・仮眠の終了時刻") + (
+            1440 if item[5] == 1 else 0
+        )
+        if not work_start <= start < end <= work_end:
+            raise ValueError("休憩・仮眠が勤務時間内にありません。")
+        intervals.append((start, end))
+    intervals.sort()
+    if any(
+        current[0] < previous[1]
+        for previous, current in zip(intervals, intervals[1:], strict=False)
+    ):
+        raise ValueError("休憩・仮眠の時間帯が重複しています。")
+
+
+def _validate_candidate_time(value: object, label: str) -> int:
+    pattern = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+        raise ValueError(f"{label}が HH:MM 形式ではありません。")
+    hours, minutes = value.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _validate_plain_decimal(value: object, label: str) -> Decimal:
+    if not isinstance(value, str) or _PLAIN_DECIMAL.fullmatch(value) is None:
+        raise ValueError(f"{label}が通常の十進数表記ではありません。")
+    number = Decimal(value)
+    if not number.is_finite() or number < 0:
+        raise ValueError(f"{label}が不正です。")
+    return number
 
 
 def _validate_hours(value: object, label: str) -> Decimal:
