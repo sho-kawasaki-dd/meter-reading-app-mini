@@ -16,6 +16,7 @@ from shift_mini.core.calendar_contracts import (
     StaffingDateOverride,
     StaffingRequirement,
 )
+from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
 from shift_mini.core.errors import ShiftConflictError
 from shift_mini.core.master_contracts import (
     Attribute,
@@ -1255,6 +1256,139 @@ class SQLiteShiftMasterRepository:
         self._connection.execute(
             "DELETE FROM support_slots WHERE support_slot_id = ?",
             (support_slot_id,),
+        )
+
+    def list_constraint_rules(self) -> tuple[ConstraintRule, ...]:
+        rules: list[ConstraintRule] = []
+        for row in self._connection.execute(
+            """
+            SELECT constraint_rule_id, rule_type, target_scope, target_id, strength,
+                   priority, is_active, display_order, argument_integer
+            FROM constraint_rules ORDER BY display_order, constraint_rule_id
+            """
+        ):
+            identifier = str(row[0])
+            shift_refs = tuple(
+                (str(role), str(shift_type_id))
+                for role, shift_type_id in self._connection.execute(
+                    """
+                    SELECT role, shift_type_id FROM constraint_rule_shift_types
+                    WHERE constraint_rule_id = ? ORDER BY role, shift_type_id
+                    """,
+                    (identifier,),
+                )
+            )
+            attribute_refs = tuple(
+                (str(role), str(attribute_id))
+                for role, attribute_id in self._connection.execute(
+                    """
+                    SELECT role, attribute_id FROM constraint_rule_attributes
+                    WHERE constraint_rule_id = ? ORDER BY role, attribute_id
+                    """,
+                    (identifier,),
+                )
+            )
+            rules.append(
+                ConstraintRule(
+                    identifier,
+                    str(row[1]),
+                    str(row[2]),
+                    None if row[3] is None else str(row[3]),
+                    str(row[4]),
+                    None if row[5] is None else int(row[5]),
+                    bool(row[6]),
+                    int(row[7]),
+                    None if row[8] is None else int(row[8]),
+                    shift_refs,
+                    attribute_refs,
+                )
+            )
+        return tuple(rules)
+
+    def save_constraint_rule(self, rule: ConstraintRule, *, is_new: bool) -> None:
+        values = (
+            rule.rule_type,
+            rule.target_scope,
+            rule.target_id,
+            rule.strength,
+            rule.priority,
+            int(rule.is_active),
+            rule.display_order,
+            rule.argument_integer,
+        )
+        if is_new:
+            self._connection.execute(
+                """
+                INSERT INTO constraint_rules (
+                    constraint_rule_id, rule_type, target_scope, target_id, strength,
+                    priority, is_active, display_order, argument_integer, argument_decimal
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (rule.constraint_rule_id, *values),
+            )
+        else:
+            self._connection.execute(
+                """
+                UPDATE constraint_rules
+                SET rule_type = ?, target_scope = ?, target_id = ?, strength = ?,
+                    priority = ?, is_active = ?, display_order = ?, argument_integer = ?,
+                    argument_decimal = NULL
+                WHERE constraint_rule_id = ?
+                """,
+                (*values, rule.constraint_rule_id),
+            )
+        self._connection.execute(
+            "DELETE FROM constraint_rule_shift_types WHERE constraint_rule_id = ?",
+            (rule.constraint_rule_id,),
+        )
+        self._connection.execute(
+            "DELETE FROM constraint_rule_attributes WHERE constraint_rule_id = ?",
+            (rule.constraint_rule_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO constraint_rule_shift_types
+            (constraint_rule_id, shift_type_id, role) VALUES (?, ?, ?)
+            """,
+            (
+                (rule.constraint_rule_id, shift_type_id, role)
+                for role, shift_type_id in rule.shift_type_refs
+            ),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO constraint_rule_attributes
+            (constraint_rule_id, attribute_id, role) VALUES (?, ?, ?)
+            """,
+            (
+                (rule.constraint_rule_id, attribute_id, role)
+                for role, attribute_id in rule.attribute_refs
+            ),
+        )
+
+    def list_labor_law_warning_rules(self) -> tuple[LaborLawWarningRule, ...]:
+        return tuple(
+            LaborLawWarningRule(
+                str(row[0]),
+                bool(row[1]),
+                None if row[2] is None else str(row[2]),
+            )
+            for row in self._connection.execute(
+                """
+                SELECT rule_type, is_active, threshold_decimal
+                FROM labor_law_warning_rules ORDER BY rule_type
+                """
+            )
+        )
+
+    def save_labor_law_warning_rules(self, rules: tuple[LaborLawWarningRule, ...]) -> None:
+        self._connection.executemany(
+            """
+            UPDATE labor_law_warning_rules
+            SET is_active = ?, threshold_decimal = ?
+            WHERE rule_type = ?
+            """,
+            ((int(rule.is_active), rule.threshold_decimal, rule.rule_type) for rule in rules),
         )
 
 

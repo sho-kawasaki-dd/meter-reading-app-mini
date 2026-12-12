@@ -24,11 +24,6 @@ _SEEDED_TABLES = frozenset(
         "labor_law_warning_rules",
     }
 )
-_UNIMPLEMENTED_TABLES = frozenset(
-    {
-        "constraint_rule_attributes",
-    }
-)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _NONNEGATIVE_INTEGER = re.compile(r"(?:0|[1-9][0-9]*)\Z")
@@ -62,7 +57,7 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         "SELECT COUNT(*) FROM shift_types WHERE is_default_holiday = 1 AND is_active = 1"
     ).fetchone() != (1,):
         raise ValueError("既定の休日種別が 1 件ではありません。")
-    if connection.execute("SELECT COUNT(*) FROM constraint_rules").fetchone() != (5,):
+    if connection.execute("SELECT COUNT(*) FROM constraint_rules").fetchone()[0] < 5:
         raise ValueError("初期制約ルールが不正です。")
     if connection.execute("SELECT COUNT(*) FROM labor_law_warning_rules").fetchone() != (3,):
         raise ValueError("初期労働基準法警告が不正です。")
@@ -78,21 +73,12 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
         for (value,) in connection.execute(f"SELECT {columns[0]} FROM {table}"):
             if not isinstance(value, str) or _UUID.fullmatch(value) is None:
                 raise ValueError(f"{table} の UUID が不正です。")
-    sequence_references = connection.execute(
-        """
-        SELECT COUNT(*),
-               SUM(CASE WHEN crst.role IN ('previous', 'following') THEN 1 ELSE 0 END)
-        FROM constraint_rule_shift_types crst
-        JOIN constraint_rules cr USING (constraint_rule_id)
-        WHERE cr.rule_type = 'sequence'
-        """
-    ).fetchone()
-    if sequence_references[0] < 5 or sequence_references[0] != sequence_references[1]:
-        raise ValueError("初期制約ルールの勤務種類参照が不正です。")
     _validate_master_values(connection)
     _validate_target_values(connection)
     _validate_calendar_and_staffing_data(connection)
     _validate_support_slots(connection)
+    _validate_constraint_data(connection)
+    _validate_warning_rules(connection)
 
 
 def _validate_master_values(connection: sqlite3.Connection) -> None:
@@ -863,6 +849,225 @@ def _validate_support_slots(connection: sqlite3.Connection) -> None:
             raise ValueError("受入応援枠が不正な属性を参照しています。")
 
 
+def _validate_constraint_data(connection: sqlite3.Connection) -> None:
+    categories = {
+        str(row[0])
+        for row in connection.execute("SELECT employment_category_id FROM employment_categories")
+    }
+    has_regular_category = connection.execute(
+        "SELECT EXISTS(SELECT 1 FROM employment_categories WHERE condition_type = 'regular')"
+    ).fetchone() == (1,)
+    targets = {
+        str(row[0]) for row in connection.execute("SELECT shift_target_id FROM shift_targets")
+    }
+    attribute_types = {
+        str(attribute_id): str(attribute_type)
+        for attribute_id, attribute_type in connection.execute(
+            "SELECT attribute_id, attribute_type FROM attributes"
+        )
+    }
+    shift_types = {
+        str(row[0]) for row in connection.execute("SELECT shift_type_id FROM shift_types")
+    }
+    rules: dict[str, tuple[object, ...]] = {}
+    for row in connection.execute(
+        """
+        SELECT constraint_rule_id, rule_type, target_scope, target_id, strength, priority,
+               is_active, display_order, argument_integer, argument_decimal
+        FROM constraint_rules
+        """
+    ):
+        identifier = row[0]
+        if not isinstance(identifier, str) or _UUID.fullmatch(identifier) is None:
+            raise ValueError("制約ルールの UUID が不正です。")
+        rules[identifier] = row
+
+    shift_refs: dict[str, dict[str, list[str]]] = {}
+    for rule_id, shift_type_id, role in connection.execute(
+        """
+        SELECT constraint_rule_id, shift_type_id, role FROM constraint_rule_shift_types
+        """
+    ):
+        if rule_id not in rules or shift_type_id not in shift_types or not isinstance(role, str):
+            raise ValueError("制約ルールが不正な勤務種類参照を持っています。")
+        if _UUID.fullmatch(shift_type_id) is None:
+            raise ValueError("制約ルールの勤務種類 UUID が不正です。")
+        shift_refs.setdefault(str(rule_id), {}).setdefault(role, []).append(str(shift_type_id))
+
+    attribute_refs: dict[str, dict[str, list[str]]] = {}
+    for rule_id, attribute_id, role in connection.execute(
+        """
+        SELECT constraint_rule_id, attribute_id, role FROM constraint_rule_attributes
+        """
+    ):
+        if rule_id not in rules or attribute_id not in attribute_types or not isinstance(role, str):
+            raise ValueError("制約ルールが不正な属性参照を持っています。")
+        if _UUID.fullmatch(attribute_id) is None:
+            raise ValueError("制約ルールの属性 UUID が不正です。")
+        attribute_refs.setdefault(str(rule_id), {}).setdefault(role, []).append(str(attribute_id))
+
+    for identifier, row in rules.items():
+        (
+            _,
+            rule_type,
+            target_scope,
+            target_id,
+            strength,
+            priority,
+            is_active,
+            display_order,
+            argument_integer,
+            argument_decimal,
+        ) = row
+        if rule_type not in {
+            "max_consecutive_days",
+            "sequence",
+            "sequence_forbidden",
+            "max_consecutive_shift_type",
+            "qualification",
+            "combination_exclude",
+            "combination_include",
+            "work_hours_balance",
+            "preference_fulfillment_balance",
+            "preference",
+        }:
+            raise ValueError("制約ルールの種類が不正です。")
+        if target_scope not in {"all", "employment_category", "attribute", "individual"}:
+            raise ValueError("制約ルールの対象が不正です。")
+        legacy_nullable_target = (
+            target_scope == "employment_category"
+            and target_id is None
+            and rule_type in {"work_hours_balance", "preference_fulfillment_balance"}
+            and strength == "preferred"
+            and has_regular_category
+        )
+        if (
+            target_scope == "all"
+            and target_id is not None
+            or target_scope == "employment_category"
+            and target_id not in categories
+            and not legacy_nullable_target
+            or target_scope == "attribute"
+            and target_id not in attribute_types
+            or target_scope == "individual"
+            and target_id not in targets
+        ):
+            raise ValueError("制約ルールが存在しない対象を参照しています。")
+        if target_id is not None and (
+            not isinstance(target_id, str) or _UUID.fullmatch(target_id) is None
+        ):
+            raise ValueError("制約ルールの対象 UUID が不正です。")
+        if strength == "required":
+            valid_strength = priority is None
+        else:
+            valid_strength = (
+                strength == "preferred" and type(priority) is int and 1 <= priority <= 3
+            )
+        if (
+            not valid_strength
+            or type(is_active) is not int
+            or is_active not in {0, 1}
+            or type(display_order) is not int
+            or display_order < 0
+            or argument_decimal is not None
+        ):
+            raise ValueError("制約ルールの状態・優先度・引数が不正です。")
+
+        shifts = shift_refs.get(identifier, {})
+        attrs = attribute_refs.get(identifier, {})
+        if rule_type == "max_consecutive_days":
+            _validate_rule_integer(argument_integer)
+            _require_candidate_refs(shifts, attrs)
+        elif rule_type in {"sequence", "sequence_forbidden"}:
+            if (
+                set(shifts) != {"previous", "following"}
+                or len(shifts["previous"]) != 1
+                or not shifts["following"]
+                or attrs
+                or argument_integer is not None
+            ):
+                raise ValueError("制約ルールの勤務種類参照 (続き) が不正です。")
+        elif rule_type == "max_consecutive_shift_type":
+            _validate_rule_integer(argument_integer)
+            if set(shifts) != {"shift_type"} or len(shifts["shift_type"]) != 1 or attrs:
+                raise ValueError("制約ルールの勤務種類参照が不正です。")
+        elif rule_type == "qualification":
+            _require_candidate_roles(shifts, {"shift_type": 1})
+            _require_candidate_roles(attrs, {"attribute": 1})
+            if (
+                argument_integer is not None
+                or attribute_types[attrs["attribute"][0]] != "qualification"
+            ):
+                raise ValueError("資格要件の引数が不正です。")
+        elif rule_type == "combination_exclude":
+            _validate_rule_integer(argument_integer)
+            if set(attrs) != {"member"} or len(attrs["member"]) < 2 or shifts:
+                raise ValueError("制約ルールの同席禁止参照が不正です。")
+        elif rule_type == "combination_include":
+            if (
+                shifts
+                or set(attrs) != {"source", "required"}
+                or len(attrs["source"]) != 1
+                or len(attrs["required"]) != 1
+                or attrs["source"][0] == attrs["required"][0]
+                or argument_integer is not None
+            ):
+                raise ValueError("制約ルールの同席必須参照が不正です。")
+        elif shifts or attrs or argument_integer is not None:
+            raise ValueError("制約ルールに不要な参照または引数があります。")
+
+
+def _require_candidate_refs(
+    shifts: dict[str, list[str]],
+    attrs: dict[str, list[str]],
+) -> None:
+    if shifts or attrs:
+        raise ValueError("制約ルールに不要な勤務種類または属性参照があります。")
+
+
+def _require_candidate_roles(
+    refs: dict[str, list[str]],
+    expected: dict[str, int],
+) -> None:
+    if set(refs) != set(expected) or any(
+        len(refs[role]) != count for role, count in expected.items()
+    ):
+        raise ValueError("制約ルールの勤務種類参照または属性参照の数・役割が不正です。")
+
+
+def _validate_rule_integer(value: object) -> None:
+    if type(value) is not int or not 1 <= value <= 99:
+        raise ValueError("制約ルールの日数・人数は 1〜99 の整数にしてください。")
+
+
+def _validate_warning_rules(connection: sqlite3.Connection) -> None:
+    expected = {
+        "variable_working_hours_total",
+        "weekly_legal_holiday",
+        "part_weekly_hours",
+    }
+    rows = {
+        str(rule_type): (is_active, threshold)
+        for rule_type, is_active, threshold in connection.execute(
+            """
+            SELECT rule_type, is_active, threshold_decimal FROM labor_law_warning_rules
+            """
+        )
+    }
+    if set(rows) != expected:
+        raise ValueError("初期労働基準法警告が不正です。")
+    for rule_type, (is_active, threshold) in rows.items():
+        if type(is_active) is not int or is_active not in {0, 1}:
+            raise ValueError("労働基準法警告の有効状態が不正です。")
+        if rule_type == "weekly_legal_holiday":
+            if threshold is not None:
+                raise ValueError("週の法定休日警告の基準値が不正です。")
+            continue
+        hours = _validate_hours(threshold, "労働基準法警告の基準値")
+        if hours <= 0 or hours > 168:
+            raise ValueError("労働基準法警告の基準値が範囲外です。")
+
+
 def _is_object_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
@@ -921,16 +1126,9 @@ def _validate_candidate_base(connection: sqlite3.Connection) -> None:
     _validate_seeded_data(connection)
 
 
-def _reject_unimplemented_data(connection: sqlite3.Connection) -> None:
-    for table in sorted(_UNIMPLEMENTED_TABLES):
-        if connection.execute(f"SELECT EXISTS(SELECT 1 FROM {table})").fetchone() != (0,):
-            raise ValueError(f"未対応の表にデータがあります: {table}")
-
-
 def validate_database(path: Path) -> None:
     with closing(connect_readonly(path)) as connection:
         _validate_candidate_base(connection)
-        _reject_unimplemented_data(connection)
 
 
 def validate_against_common(candidate_path: Path, common_path: Path) -> None:
@@ -949,4 +1147,3 @@ def validate_against_common(candidate_path: Path, common_path: Path) -> None:
                 raise ValueError(
                     f"共通 DB に存在しない担当者 UUID を参照しています: {', '.join(missing)}"
                 )
-        _reject_unimplemented_data(candidate)

@@ -126,13 +126,14 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
         INSERT INTO constraint_rules (
             constraint_rule_id, rule_type, target_scope, target_id, strength,
             priority, is_active, display_order, argument_integer, argument_decimal
-        ) VALUES (?, ?, ?, NULL, ?, ?, 1, ?, NULL, NULL)
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL)
         """,
         [
             (
                 rules["hours_balance"],
                 "work_hours_balance",
                 "employment_category",
+                categories["regular"],
                 "preferred",
                 2,
                 0,
@@ -141,13 +142,14 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
                 rules["preference_balance"],
                 "preference_fulfillment_balance",
                 "employment_category",
+                categories["regular"],
                 "preferred",
                 2,
                 1,
             ),
-            (rules["preference"], "preference", "all", "preferred", 1, 2),
-            (rules["overnight_followup"], "sequence", "all", "required", None, 3),
-            (rules["night_to_day"], "sequence", "all", "required", None, 4),
+            (rules["preference"], "preference", "all", None, "preferred", 1, 2),
+            (rules["overnight_followup"], "sequence", "all", None, "required", None, 3),
+            (rules["night_to_day"], "sequence", "all", None, "required", None, 4),
         ],
     )
     connection.executemany(

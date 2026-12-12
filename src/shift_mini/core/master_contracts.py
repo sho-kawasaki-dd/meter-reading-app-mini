@@ -14,6 +14,7 @@ from shift_mini.core.calendar_contracts import (
     StaffingDateOverride,
     StaffingRequirement,
 )
+from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
 from shift_mini.core.support_contracts import SupportSlot
 
 
@@ -314,3 +315,11 @@ class ShiftMasterRepository(Protocol):
     def save_support_slot(self, slot: SupportSlot, *, is_new: bool) -> None: ...
 
     def delete_support_slot(self, support_slot_id: str) -> None: ...
+
+    def list_constraint_rules(self) -> tuple[ConstraintRule, ...]: ...
+
+    def save_constraint_rule(self, rule: ConstraintRule, *, is_new: bool) -> None: ...
+
+    def list_labor_law_warning_rules(self) -> tuple[LaborLawWarningRule, ...]: ...
+
+    def save_labor_law_warning_rules(self, rules: tuple[LaborLawWarningRule, ...]) -> None: ...
