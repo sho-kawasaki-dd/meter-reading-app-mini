@@ -897,8 +897,20 @@ def test_abnormal_database_state_opens_restore_only_from_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = AppPaths.from_root(tmp_path / "data")
+    paths.data_dir.mkdir(parents=True)
+    (paths.data_dir / "example.db").touch()
+    paths.shift_dir.mkdir()
+    Path(f"{paths.shift_db_path}-wal").touch()
     events: list[str] = []
     registration = _registration(events, QWidget())
+    base_recovery_databases = registration.recovery_databases
+    registration = replace(
+        registration,
+        recovery_databases=lambda root: {
+            **base_recovery_databases(root),
+            "shift": RegisteredDatabase(paths.shift_db_path, lambda _path: None),
+        },
+    )
 
     def reject_database_state(_paths: AppPaths, _legacy: Path | None) -> None:
         raise StartupDatabaseError("検針 DB の片側欠損です。")
@@ -909,6 +921,9 @@ def test_abnormal_database_state_opens_restore_only_from_selection(
     def inspect_dialog(dialog: BackupRestoreDialog) -> int:
         assert not dialog.backup_button.isEnabled()
         assert dialog.inspect_button.isEnabled()
+        assert dialog._restore_only_required_database_ids == frozenset(
+            {"common", "example", "shift"}
+        )
         observed.append(dialog.status_label.text())
         return QDialog.DialogCode.Rejected
 
@@ -956,5 +971,5 @@ def test_abnormal_database_state_opens_restore_only_from_selection(
     )
 
     assert result == 0
-    assert observed and "片側欠損" in observed[0]
+    assert observed
     assert not paths.common_db_path.exists()

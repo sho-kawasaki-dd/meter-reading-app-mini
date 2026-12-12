@@ -1,0 +1,305 @@
+CREATE TABLE shift_settings (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    fiscal_year_start_month INTEGER NOT NULL CHECK (fiscal_year_start_month BETWEEN 1 AND 12),
+    week_start_day INTEGER NOT NULL CHECK (week_start_day BETWEEN 0 AND 6),
+    accounting_method TEXT CHECK (accounting_method IN ('start_day', 'split')),
+    legal_holiday_mode TEXT NOT NULL CHECK (legal_holiday_mode IN ('weekly_one', 'four_in_four_weeks')),
+    four_week_start_date TEXT,
+    conversion_unit TEXT NOT NULL CHECK (conversion_unit IN ('0.5', '1')),
+    solver_time_limit_seconds INTEGER NOT NULL CHECK (solver_time_limit_seconds > 0),
+    solver_worker_limit INTEGER NOT NULL CHECK (solver_worker_limit > 0),
+    preference_weight_high INTEGER NOT NULL CHECK (preference_weight_high > 0),
+    preference_weight_medium INTEGER NOT NULL CHECK (preference_weight_medium > 0),
+    preference_weight_low INTEGER NOT NULL CHECK (preference_weight_low > 0),
+    CHECK (legal_holiday_mode != 'four_in_four_weeks' OR four_week_start_date IS NOT NULL)
+) STRICT;
+
+CREATE TABLE employment_categories (
+    employment_category_id TEXT NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0 AND trim(name) = name),
+    condition_type TEXT NOT NULL CHECK (condition_type IN ('regular', 'part')),
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1))
+) STRICT;
+
+CREATE TABLE monthly_conditions (
+    monthly_condition_id TEXT NOT NULL PRIMARY KEY,
+    employment_category_id TEXT UNIQUE REFERENCES employment_categories(employment_category_id),
+    shift_target_id TEXT UNIQUE REFERENCES shift_targets(shift_target_id),
+    regular_hours_range_enabled INTEGER CHECK (regular_hours_range_enabled IN (0, 1)),
+    regular_hours_min TEXT,
+    regular_hours_max TEXT,
+    regular_hours_target_enabled INTEGER CHECK (regular_hours_target_enabled IN (0, 1)),
+    regular_hours_target TEXT,
+    regular_hours_tolerance TEXT,
+    regular_days_range_enabled INTEGER CHECK (regular_days_range_enabled IN (0, 1)),
+    regular_days_min TEXT,
+    regular_days_max TEXT,
+    fixed_days_off_enabled INTEGER CHECK (fixed_days_off_enabled IN (0, 1)),
+    fixed_days_off TEXT,
+    days_off_source TEXT CHECK (days_off_source IN ('calendar', 'fixed')),
+    hours_target_source TEXT CHECK (hours_target_source IN ('calendar', 'fixed')),
+    condition_strength TEXT CHECK (condition_strength IN ('required', 'preferred')),
+    public_work_auto_assignment INTEGER CHECK (public_work_auto_assignment IN (0, 1)),
+    monthly_public_work_limit INTEGER CHECK (monthly_public_work_limit IS NULL OR monthly_public_work_limit >= 0),
+    part_method TEXT CHECK (part_method IN ('regular', 'requested_days_only')),
+    part_monthly_hours_limit TEXT,
+    part_weekly_hours_limit TEXT,
+    CHECK ((employment_category_id IS NOT NULL) != (shift_target_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE attributes (
+    attribute_id TEXT NOT NULL PRIMARY KEY,
+    attribute_type TEXT NOT NULL CHECK (attribute_type IN ('position', 'qualification', 'label')),
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0 AND trim(name) = name),
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    UNIQUE (attribute_type, name)
+) STRICT;
+
+CREATE TABLE shift_types (
+    shift_type_id TEXT NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0 AND trim(name) = name),
+    abbreviation TEXT NOT NULL UNIQUE CHECK (length(abbreviation) BETWEEN 1 AND 2),
+    category TEXT NOT NULL CHECK (category IN ('work', 'after_night', 'day_off', 'leave')),
+    has_working_hours INTEGER NOT NULL CHECK (has_working_hours IN (0, 1)),
+    start_time TEXT,
+    end_time TEXT,
+    ends_next_day INTEGER NOT NULL CHECK (ends_next_day IN (0, 1)),
+    credited_hours_start TEXT,
+    credited_hours_next_day TEXT NOT NULL DEFAULT '0',
+    conversion_value TEXT NOT NULL,
+    counts_consecutive_days INTEGER NOT NULL CHECK (counts_consecutive_days IN (0, 1)),
+    counts_as_legal_holiday INTEGER NOT NULL CHECK (counts_as_legal_holiday IN (0, 1)),
+    counts_as_day_off INTEGER NOT NULL CHECK (counts_as_day_off IN (0, 1)),
+    counts_as_public_work INTEGER NOT NULL CHECK (counts_as_public_work IN (0, 1)),
+    is_default_holiday INTEGER NOT NULL CHECK (is_default_holiday IN (0, 1)),
+    fixed_preference INTEGER NOT NULL CHECK (fixed_preference IN (0, 1)),
+    counts_for_staffing INTEGER NOT NULL CHECK (counts_for_staffing IN (0, 1)),
+    show_in_daily_report INTEGER NOT NULL CHECK (show_in_daily_report IN (0, 1)),
+    display_color TEXT NOT NULL,
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    CHECK (
+        (has_working_hours = 1 AND start_time IS NOT NULL AND end_time IS NOT NULL
+            AND credited_hours_start IS NOT NULL)
+        OR
+        (has_working_hours = 0 AND start_time IS NULL AND end_time IS NULL
+            AND ends_next_day = 0 AND credited_hours_next_day = '0')
+        OR
+        (has_working_hours = 1 AND start_time IS NULL AND end_time IS NULL
+            AND credited_hours_start IS NULL)
+    )
+) STRICT;
+CREATE UNIQUE INDEX one_active_default_holiday_shift_type
+    ON shift_types(is_default_holiday) WHERE is_default_holiday = 1 AND is_active = 1;
+
+CREATE TABLE shift_type_breaks (
+    shift_type_break_id TEXT NOT NULL PRIMARY KEY,
+    shift_type_id TEXT NOT NULL REFERENCES shift_types(shift_type_id),
+    break_type TEXT NOT NULL CHECK (break_type IN ('break', 'nap')),
+    start_time TEXT NOT NULL,
+    start_next_day INTEGER NOT NULL CHECK (start_next_day IN (0, 1)),
+    end_time TEXT NOT NULL,
+    end_next_day INTEGER NOT NULL CHECK (end_next_day IN (0, 1)),
+    counts_for_staffing INTEGER NOT NULL CHECK (counts_for_staffing IN (0, 1)),
+    display_order INTEGER NOT NULL,
+    CHECK (end_next_day >= start_next_day)
+) STRICT;
+
+CREATE TABLE shift_targets (
+    shift_target_id TEXT NOT NULL PRIMARY KEY,
+    staff_id TEXT NOT NULL UNIQUE,
+    staff_name_snapshot TEXT NOT NULL CHECK (length(trim(staff_name_snapshot)) > 0),
+    employment_category_id TEXT NOT NULL REFERENCES employment_categories(employment_category_id),
+    employment_start_date TEXT,
+    employment_end_date TEXT,
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    CHECK (employment_start_date IS NULL OR employment_end_date IS NULL
+        OR employment_start_date <= employment_end_date)
+) STRICT;
+
+CREATE TABLE shift_target_attributes (
+    shift_target_id TEXT NOT NULL REFERENCES shift_targets(shift_target_id),
+    attribute_id TEXT NOT NULL REFERENCES attributes(attribute_id),
+    PRIMARY KEY (shift_target_id, attribute_id)
+) STRICT;
+
+CREATE TRIGGER one_position_per_shift_target_insert
+BEFORE INSERT ON shift_target_attributes
+WHEN (SELECT attribute_type FROM attributes WHERE attribute_id = NEW.attribute_id) = 'position'
+ AND EXISTS (
+    SELECT 1
+    FROM shift_target_attributes existing
+    JOIN attributes existing_attribute USING (attribute_id)
+    WHERE existing.shift_target_id = NEW.shift_target_id
+      AND existing_attribute.attribute_type = 'position'
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'shift target may have only one position');
+END;
+
+CREATE TRIGGER one_position_per_shift_target_update
+BEFORE UPDATE OF shift_target_id, attribute_id ON shift_target_attributes
+WHEN (SELECT attribute_type FROM attributes WHERE attribute_id = NEW.attribute_id) = 'position'
+ AND EXISTS (
+    SELECT 1
+    FROM shift_target_attributes existing
+    JOIN attributes existing_attribute USING (attribute_id)
+    WHERE existing.shift_target_id = NEW.shift_target_id
+      AND existing_attribute.attribute_type = 'position'
+      AND existing.rowid != OLD.rowid
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'shift target may have only one position');
+END;
+
+CREATE TABLE shift_target_shift_types (
+    shift_target_id TEXT NOT NULL REFERENCES shift_targets(shift_target_id),
+    shift_type_id TEXT NOT NULL REFERENCES shift_types(shift_type_id),
+    preference TEXT NOT NULL CHECK (preference IN ('preferred', 'normal', 'avoid')),
+    PRIMARY KEY (shift_target_id, shift_type_id)
+) STRICT;
+
+CREATE TABLE shift_target_availability (
+    availability_id TEXT NOT NULL PRIMARY KEY,
+    shift_target_id TEXT NOT NULL REFERENCES shift_targets(shift_target_id),
+    weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    ends_next_day INTEGER NOT NULL CHECK (ends_next_day IN (0, 1)),
+    display_order INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE day_types (
+    day_type_id TEXT NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0 AND trim(name) = name),
+    display_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1))
+) STRICT;
+
+CREATE TABLE fiscal_years (
+    fiscal_year_id TEXT NOT NULL PRIMARY KEY,
+    identification_year INTEGER NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (start_date, end_date),
+    CHECK (start_date <= end_date)
+) STRICT;
+
+CREATE TABLE calendar_weekday_rules (
+    fiscal_year_id TEXT NOT NULL REFERENCES fiscal_years(fiscal_year_id),
+    rule_type TEXT NOT NULL CHECK (rule_type IN ('weekday', 'holiday')),
+    weekday INTEGER NOT NULL,
+    day_type_id TEXT NOT NULL REFERENCES day_types(day_type_id),
+    PRIMARY KEY (fiscal_year_id, rule_type, weekday),
+    CHECK ((rule_type = 'weekday' AND weekday BETWEEN 0 AND 6)
+        OR (rule_type = 'holiday' AND weekday = -1))
+) STRICT;
+
+CREATE TABLE calendar_days (
+    calendar_day_id TEXT NOT NULL PRIMARY KEY,
+    fiscal_year_id TEXT NOT NULL REFERENCES fiscal_years(fiscal_year_id),
+    calendar_date TEXT NOT NULL UNIQUE,
+    day_type_id TEXT NOT NULL REFERENCES day_types(day_type_id),
+    is_holiday INTEGER NOT NULL CHECK (is_holiday IN (0, 1)),
+    holiday_name TEXT,
+    is_day_type_overridden INTEGER NOT NULL CHECK (is_day_type_overridden IN (0, 1))
+) STRICT;
+
+CREATE TABLE calendar_monthly_values (
+    fiscal_year_id TEXT NOT NULL REFERENCES fiscal_years(fiscal_year_id),
+    month INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+    employment_category_id TEXT NOT NULL REFERENCES employment_categories(employment_category_id),
+    prescribed_days_off INTEGER NOT NULL CHECK (prescribed_days_off >= 0),
+    prescribed_work_hours TEXT NOT NULL,
+    PRIMARY KEY (fiscal_year_id, month, employment_category_id)
+) STRICT;
+
+CREATE TABLE staffing_requirements (
+    day_type_id TEXT NOT NULL REFERENCES day_types(day_type_id),
+    interval_index INTEGER NOT NULL CHECK (interval_index BETWEEN 0 AND 47),
+    minimum_staff INTEGER NOT NULL CHECK (minimum_staff BETWEEN 0 AND 99),
+    maximum_staff INTEGER CHECK (maximum_staff BETWEEN minimum_staff AND 99),
+    PRIMARY KEY (day_type_id, interval_index)
+) STRICT;
+
+CREATE TABLE staffing_attribute_requirements (
+    day_type_id TEXT NOT NULL REFERENCES day_types(day_type_id),
+    attribute_id TEXT NOT NULL REFERENCES attributes(attribute_id),
+    interval_index INTEGER NOT NULL CHECK (interval_index BETWEEN 0 AND 47),
+    minimum_staff INTEGER NOT NULL CHECK (minimum_staff BETWEEN 0 AND 99),
+    PRIMARY KEY (day_type_id, attribute_id, interval_index)
+) STRICT;
+
+CREATE TABLE staffing_date_overrides (
+    calendar_day_id TEXT NOT NULL PRIMARY KEY REFERENCES calendar_days(calendar_day_id),
+    requirements_json TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE staffing_date_attribute_overrides (
+    calendar_day_id TEXT NOT NULL REFERENCES calendar_days(calendar_day_id),
+    attribute_id TEXT NOT NULL REFERENCES attributes(attribute_id),
+    requirements_json TEXT NOT NULL,
+    PRIMARY KEY (calendar_day_id, attribute_id)
+) STRICT;
+
+CREATE TABLE support_slots (
+    support_slot_id TEXT NOT NULL PRIMARY KEY,
+    slot_date TEXT NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    staff_count INTEGER NOT NULL CHECK (staff_count BETWEEN 1 AND 99),
+    source_name TEXT NOT NULL CHECK (length(trim(source_name)) > 0),
+    staff_name TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('unconfirmed', 'confirmed', 'cancelled')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (start_time < end_time)
+) STRICT;
+
+CREATE TABLE support_slot_attributes (
+    support_slot_id TEXT NOT NULL REFERENCES support_slots(support_slot_id),
+    attribute_id TEXT NOT NULL REFERENCES attributes(attribute_id),
+    PRIMARY KEY (support_slot_id, attribute_id)
+) STRICT;
+
+CREATE TABLE constraint_rules (
+    constraint_rule_id TEXT NOT NULL PRIMARY KEY,
+    rule_type TEXT NOT NULL,
+    target_scope TEXT NOT NULL CHECK (target_scope IN ('all', 'employment_category', 'attribute', 'individual')),
+    target_id TEXT,
+    strength TEXT NOT NULL CHECK (strength IN ('required', 'preferred')),
+    priority INTEGER CHECK (priority BETWEEN 1 AND 3),
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    display_order INTEGER NOT NULL,
+    argument_integer INTEGER,
+    argument_decimal TEXT,
+    CHECK ((strength = 'required' AND priority IS NULL)
+        OR (strength = 'preferred' AND priority IS NOT NULL))
+) STRICT;
+
+CREATE TABLE constraint_rule_shift_types (
+    constraint_rule_id TEXT NOT NULL REFERENCES constraint_rules(constraint_rule_id),
+    shift_type_id TEXT NOT NULL REFERENCES shift_types(shift_type_id),
+    role TEXT NOT NULL,
+    PRIMARY KEY (constraint_rule_id, role, shift_type_id)
+) STRICT;
+
+CREATE TABLE constraint_rule_attributes (
+    constraint_rule_id TEXT NOT NULL REFERENCES constraint_rules(constraint_rule_id),
+    attribute_id TEXT NOT NULL REFERENCES attributes(attribute_id),
+    role TEXT NOT NULL,
+    PRIMARY KEY (constraint_rule_id, role, attribute_id)
+) STRICT;
+
+CREATE TABLE labor_law_warning_rules (
+    rule_type TEXT NOT NULL PRIMARY KEY CHECK (
+        rule_type IN ('variable_working_hours_total', 'weekly_legal_holiday', 'part_weekly_hours')
+    ),
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    threshold_decimal TEXT
+) STRICT;

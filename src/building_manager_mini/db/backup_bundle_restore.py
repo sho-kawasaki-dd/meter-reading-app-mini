@@ -214,9 +214,18 @@ def _required_space(
     if margin_bytes < 0 or not 0 <= margin_ratio < 1:
         raise ValueError("空き容量の安全マージン設定が不正です。")
 
-    extraction = sum(item.size for item in manifest.databases)
-    current_sizes = {key: _database_size(database.path) for key, database in databases.items()}
     included_ids = {item.database_id for item in manifest.databases}
+    extraction = sum(item.size for item in manifest.databases)
+    current_sizes: dict[str, int] = {}
+    for identifier, database in databases.items():
+        if identifier in included_ids and not _file_exists(database.path):
+            current_sizes[identifier] = sum(
+                _regular_file(sidecar).st_size
+                for suffix in _SIDECARS
+                if _file_exists(sidecar := Path(f"{database.path}{suffix}"))
+            )
+        else:
+            current_sizes[identifier] = _database_size(database.path)
     preserved_snapshots = sum(
         size for identifier, size in current_sizes.items() if identifier not in included_ids
     )

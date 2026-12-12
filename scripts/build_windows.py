@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import importlib.machinery
 import os
 import platform
@@ -32,6 +33,14 @@ APP_ENTRY_POINTS = INTERNAL / f"building_manager_mini-{APP_VERSION}.dist-info" /
 APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
+APPLICATION_ENTRY_POINT_GROUP = "building_manager_mini.application"
+EXPECTED_APPLICATION_ENTRY_POINTS = {
+    name.strip(): target.strip()
+    for name, target in (
+        METER_READING_ENTRY_POINT.split("=", maxsplit=1),
+        WORK_LOG_ENTRY_POINT.split("=", maxsplit=1),
+    )
+}
 WORK_LOG_SCHEMA = Path("db") / "schema.sql"
 WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 WORK_LOG_SCHEMA_V4 = Path("db") / "schema_v4.sql"
@@ -148,18 +157,41 @@ def _validate_executable(path: Path) -> None:
         raise RuntimeError(f"実行可能ファイルが Windows x64 用ではありません: {path}")
 
 
+def without_shift_application_entry_point(entry_points: str) -> str:
+    lines: list[str] = []
+    current_group = ""
+    removed = 0
+    for line in entry_points.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current_group = stripped[1:-1].strip()
+        if current_group == APPLICATION_ENTRY_POINT_GROUP and "=" in line:
+            name = line.partition("=")[0].strip().casefold()
+            if name == "shift":
+                removed += 1
+                continue
+        lines.append(line)
+    if removed != 1:
+        raise RuntimeError("開発用の shift アプリ登録を metadata から一意に特定できません。")
+    return "".join(lines)
+
+
 def _validate_distribution(directory: Path) -> None:
     missing = [name for name in REQUIRED_FILES if not (directory / name).is_file()]
     if missing:
         raise RuntimeError(f"実行時資産が不足しています: {', '.join(map(str, missing))}")
 
-    entry_points = (directory / APP_ENTRY_POINTS).read_text(encoding="utf-8")
-    if (
-        "[building_manager_mini.application]" not in entry_points
-        or METER_READING_ENTRY_POINT not in entry_points
-        or WORK_LOG_ENTRY_POINT not in entry_points
-    ):
-        raise RuntimeError("検針アプリの起動登録が実行時メタデータにありません。")
+    entry_points = configparser.ConfigParser(interpolation=None)
+    entry_points.read_string((directory / APP_ENTRY_POINTS).read_text(encoding="utf-8"))
+    application_entry_points = (
+        dict(entry_points.items(APPLICATION_ENTRY_POINT_GROUP))
+        if entry_points.has_section(APPLICATION_ENTRY_POINT_GROUP)
+        else {}
+    )
+    if application_entry_points != EXPECTED_APPLICATION_ENTRY_POINTS:
+        raise RuntimeError(
+            "配布用アプリ起動登録が不正です。shift を含めず、検針・業務日誌だけを登録してください。"
+        )
 
     metadata_directory = directory / APP_METADATA.parent
     metadata_files = {path.name for path in metadata_directory.iterdir()}
@@ -172,6 +204,28 @@ def _validate_distribution(directory: Path) -> None:
     executable = directory / f"{APP_NAME}.exe"
     _validate_executable(executable)
     modules = set(CArchiveReader(str(executable)).open_embedded_archive("PYZ.pyz").toc)
+    excluded_modules = sorted(
+        module
+        for module in modules
+        if module == "shift_mini"
+        or module.startswith("shift_mini.")
+        or module == "jpholiday"
+        or module.startswith("jpholiday.")
+    )
+    if excluded_modules:
+        raise RuntimeError(f"シフト管理モジュールが PYZ.pyz に含まれています: {excluded_modules}")
+    internal = directory / INTERNAL
+    excluded_paths = sorted(
+        path
+        for path in internal.rglob("*")
+        if path.is_file()
+        and any(
+            part.casefold() in {"shift_mini", "jpholiday"}
+            for part in path.relative_to(internal).parts
+        )
+    )
+    if excluded_paths:
+        raise RuntimeError(f"シフト管理資産が _internal に含まれています: {excluded_paths}")
     missing_modules = sorted(REQUIRED_BACKUP_MODULES - modules)
     removed_modules = sorted(REMOVED_BACKUP_MODULES & modules)
     if missing_modules or removed_modules:

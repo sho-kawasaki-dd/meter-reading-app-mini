@@ -201,8 +201,7 @@ class BackupRestoreDialog(QDialog):
         source_kind = classify_restore_source(source)
         if self._restore_only and source_kind == "legacy_database":
             raise BackupBundleError(
-                "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
-                "完全なバックアップ ZIP のみ復元できます。"
+                "DB 異常時は必須 DB をすべて含むバックアップ ZIP のみ復元できます。"
             )
         if source_kind == "legacy_database":
             wizard = LegacyRestoreDialog(
@@ -233,13 +232,13 @@ class BackupRestoreDialog(QDialog):
             self._set_busy(False)
         if self._restore_only and (
             self._restore_only_required_database_ids is None
-            or set(session.preview.replacement_database_ids)
-            != set(self._restore_only_required_database_ids)
+            or not self._restore_only_required_database_ids.issubset(
+                session.preview.replacement_database_ids
+            )
         ):
             self._service.discard_preview(session)
             raise BackupBundleError(
-                "DB 異常時は共通 DB・業務日誌 DB と既存の登録アプリ DB を含む "
-                "完全なバックアップ ZIP のみ復元できます。"
+                "DB 異常時は必須 DB をすべて含むバックアップ ZIP のみ復元できます。"
             )
         self._session = session
         preview = session.preview

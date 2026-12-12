@@ -51,6 +51,8 @@ from meter_reading_mini.runtime import (
     read_meter_series_id,
     validate_meter_backup_against_common,
 )
+from shift_mini.db.migrations import open_database as open_shift_database
+from shift_mini.runtime import shift_backup_databases
 from tests.work_log_mini.test_integrity import _create_common
 from tests.work_log_mini.test_mail_service import FakeComposer, _ready_mail, _recipient
 from tests.work_log_mini.test_output_service import CLIENT_ID, STAFF_ID, CommonSettings, Renderer
@@ -115,6 +117,8 @@ def _environment(
     with_meter: bool = True,
     with_work_log: bool = False,
     register_work_log: bool = False,
+    with_shift: bool = False,
+    register_shift: bool = False,
 ):
     data_root = tmp_path / "data"
     paths = AppPaths.from_root(data_root)
@@ -124,9 +128,14 @@ def _environment(
         _create_example(paths.db_path)
     if with_work_log:
         create_work_log_database(paths.work_log_db_path)
+    if with_shift:
+        with closing(open_shift_database(paths.shift_db_path)):
+            pass
     applications = {"meter-reading": _example_database(paths.db_path)}
     if with_work_log or register_work_log:
         applications.update(work_log_backup_databases(data_root))
+    if with_shift or register_shift:
+        applications.update(shift_backup_databases(data_root))
     databases = register_backup_databases(
         paths,
         applications,
@@ -684,6 +693,48 @@ def test_common_only_bundle_reports_absent_meter_database_as_not_replaced(
         assert not meter_preview.will_replace
         assert meter_preview.source_schema_version == 0
         assert meter_preview.record_counts == ()
+
+
+def test_common_only_restore_preserves_registered_shift_database(tmp_path: Path) -> None:
+    paths, databases = _environment(
+        tmp_path, with_meter=False, with_shift=True, register_shift=True
+    )
+    source = tmp_path / "common-only.zip"
+    _create_bundle(source, {"common": databases["common"]})
+    before = paths.shift_db_path.read_bytes()
+
+    with _prepare(source, databases, paths.data_dir) as prepared:
+        assert prepared.preview.replacement_database_ids == ("common",)
+        assert "shift" in prepared.preview.preserved_database_ids
+
+    assert paths.shift_db_path.read_bytes() == before
+
+
+def test_common_only_restore_blocks_timezone_change_when_shift_has_date_dependencies(
+    tmp_path: Path,
+) -> None:
+    paths, databases = _environment(
+        tmp_path, with_meter=False, with_shift=True, register_shift=True
+    )
+    source_common_path = tmp_path / "different-timezone.db"
+    create_database(source_common_path)
+    with closing(sqlite3.connect(source_common_path, autocommit=True)) as connection:
+        connection.execute(
+            "UPDATE common_settings SET timezone = 'America/New_York' WHERE singleton = 1"
+        )
+    source = tmp_path / "timezone-change.zip"
+    _create_bundle(source, {"common": common_backup_database(source_common_path)})
+    before = paths.shift_db_path.read_bytes()
+
+    with pytest.raises(BackupBundleError, match="業務タイムゾーン"):
+        _prepare(
+            source,
+            databases,
+            paths.data_dir,
+            dependencies={"shift": lambda: True},
+        )
+
+    assert paths.shift_db_path.read_bytes() == before
 
 
 def test_orphan_sidecar_is_rejected_before_candidate_creation(tmp_path: Path) -> None:

@@ -481,6 +481,34 @@ def test_distribution_requires_the_meter_reading_entry_point_metadata(tmp_path: 
 
 
 @pytest.mark.parametrize(
+    ("location", "forbidden_name", "message"),
+    [
+        ("archive", "shift_mini.app", "PYZ.pyz"),
+        ("archive", "jpholiday", "PYZ.pyz"),
+        ("internal", "shift_mini", "_internal"),
+        ("internal", "jpholiday", "_internal"),
+    ],
+)
+def test_distribution_rejects_shift_modules_and_assets(
+    tmp_path: Path,
+    archive_modules: set[str],
+    location: str,
+    forbidden_name: str,
+    message: str,
+) -> None:
+    _populate_distribution(tmp_path)
+    if location == "archive":
+        archive_modules.add(forbidden_name)
+    else:
+        asset = tmp_path / build_windows.INTERNAL / forbidden_name / "unexpected.pyc"
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"unexpected")
+
+    with pytest.raises(RuntimeError, match=message):
+        build_windows._validate_distribution(tmp_path)
+
+
+@pytest.mark.parametrize(
     ("content", "message"),
     [
         (b"not an executable", "形式が不正"),

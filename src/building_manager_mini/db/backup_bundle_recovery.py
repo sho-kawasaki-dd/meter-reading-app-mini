@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -140,6 +141,17 @@ def _require_checkpointed_database(path: Path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(f"{path}{suffix}")
         if sidecar.exists():
+            if not path.exists():
+                try:
+                    info = sidecar.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise BackupBundleError(
+                        f"DB の関連ファイルが通常の単独ファイルではありません: {sidecar}"
+                    )
+                sidecar.unlink()
+                continue
             raise BackupBundleError(f"DB の関連ファイルが残っているため置換できません: {sidecar}")
 
 

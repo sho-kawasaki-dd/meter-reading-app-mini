@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 import os
 
 from PyInstaller.utils.hooks import (
@@ -9,6 +10,9 @@ from PyInstaller.utils.hooks import (
 )
 
 root = Path(SPECPATH).parent
+sys.path.insert(0, str(root / "scripts"))
+from build_windows import without_shift_application_entry_point
+
 package = root / "src" / "meter_reading_mini"
 common_package = root / "src" / "building_manager_mini"
 work_log_package = root / "src" / "work_log_mini"
@@ -108,10 +112,21 @@ if len(application_metadata) != 1:
     raise RuntimeError("building-manager-mini の配布メタデータを一つに特定できません。")
 application_metadata_source, application_metadata_destination = application_metadata[0]
 application_metadata_files = {"entry_points.txt", "METADATA"}
+filtered_metadata_directory = Path(workpath) / "shift-filtered-metadata"
+filtered_metadata_directory.mkdir(parents=True, exist_ok=True)
+filtered_entry_points = filtered_metadata_directory / "entry_points.txt"
+filtered_entry_points.write_text(
+    without_shift_application_entry_point(
+        (Path(application_metadata_source) / "entry_points.txt").read_text(encoding="utf-8")
+    ),
+    encoding="utf-8",
+)
 for name in sorted(application_metadata_files):
     source = Path(application_metadata_source) / name
     if not source.is_file():
         raise RuntimeError(f"アプリの配布メタデータがありません: {source}")
+    if name == "entry_points.txt":
+        source = filtered_entry_points
     datas.append((str(source), application_metadata_destination))
 
 analysis = Analysis(
@@ -136,7 +151,7 @@ analysis = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    excludes=["shift_mini", "jpholiday"],
     noarchive=False,
 )
 analysis.binaries += collect_dynamic_libs("PIL") + pango_binaries

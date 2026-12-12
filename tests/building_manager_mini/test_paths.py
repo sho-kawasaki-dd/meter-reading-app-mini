@@ -16,6 +16,8 @@ def test_paths_resolve_to_the_shared_directory_layout(tmp_path: Path) -> None:
     assert resolved.db_path == resolved.data_dir / "meter_reading" / "meter_reading.db"
     assert resolved.work_log_db_path == resolved.data_dir / "work_log" / "work_log.db"
     assert resolved.work_log_outbox_dir == resolved.data_dir / "work_log" / "outbox"
+    assert resolved.shift_dir == resolved.data_dir / "shift"
+    assert resolved.shift_db_path == resolved.shift_dir / "shift.db"
     assert resolved.backup_root == resolved.data_dir / "backups"
     assert resolved.backup_dir == resolved.backup_root / "meter_reading"
     assert resolved.safety_backup_root == resolved.backup_root / "safety"
@@ -112,3 +114,5 @@ def test_ensure_dirs_does_not_create_reserved_application_databases(tmp_path: Pa
     assert not resolved.recovery_pending_path.parent.exists()
     assert not resolved.common_db_path.exists()
     assert not resolved.work_log_db_path.exists()
+    assert not resolved.shift_dir.exists()
+    assert not resolved.shift_db_path.exists()

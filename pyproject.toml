@@ -21,6 +21,7 @@ dependencies = [
 [project.entry-points."building_manager_mini.application"]
 meter-reading = "meter_reading_mini.app:register_application"
 work-log = "work_log_mini.app:register_application"
+shift = "shift_mini.app:register_application"
 
 [dependency-groups]
 dev = [
@@ -35,7 +36,12 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/building_manager_mini", "src/meter_reading_mini", "src/work_log_mini"]
+packages = [
+    "src/building_manager_mini",
+    "src/meter_reading_mini",
+    "src/work_log_mini",
+    "src/shift_mini",
+]
 
 [tool.ruff]
 line-length = 100
@@ -45,7 +51,12 @@ target-version = "py313"
 select = ["E", "W", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["building_manager_mini", "meter_reading_mini", "work_log_mini"]
+known-first-party = [
+    "building_manager_mini",
+    "meter_reading_mini",
+    "work_log_mini",
+    "shift_mini",
+]
 
 [tool.pyright]
 pythonVersion = "3.13"
@@ -59,6 +70,8 @@ strict = [
     "src/work_log_mini/core",
     "src/work_log_mini/db",
     "src/work_log_mini/weather_fetch",
+    "src/shift_mini/core",
+    "src/shift_mini/db",
 ]
 
 [tool.pytest.ini_options]
@@ -74,7 +87,7 @@ addopts = [
 markers = ["perf: 時間のかかる性能計測テスト"]
 
 [tool.coverage.run]
-source = ["building_manager_mini", "meter_reading_mini", "work_log_mini"]
+source = ["building_manager_mini", "meter_reading_mini", "work_log_mini", "shift_mini"]
 branch = false
 
 [tool.coverage.report]

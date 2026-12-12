@@ -28,7 +28,7 @@ from building_manager_mini.core.backup_restore_service import (
     RestoreDatabaseState,
     RestoreSession,
 )
-from building_manager_mini.core.recovery import PendingRecoveryError
+from building_manager_mini.core.recovery import SQLITE_SIDECARS, PendingRecoveryError
 from building_manager_mini.installation_guard import (
     InstallationGuardError,
     create_installation_guard,
@@ -85,6 +85,16 @@ logger = logging.getLogger(__name__)
 STARTUP_SUCCESS = 0
 STARTUP_FAILURE = 1
 STARTUP_LOCKED = 2
+
+
+def _database_artifacts_exist(path: Path) -> bool:
+    for candidate in (path, *(Path(f"{path}{suffix}") for suffix in SQLITE_SIDECARS)):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 class DirectoryEnsurer(Protocol):
@@ -416,13 +426,18 @@ def run_host(
                         )
 
                     def inspect_registered_database_state() -> StartupDatabaseState:
-                        return validate_registered_database_state(
-                            resolved_paths,
-                            tuple(registrations),
-                            recovery_databases,
-                            collect_registered_backup_databases(),
-                            application_migrations,
-                        )
+                        try:
+                            return validate_registered_database_state(
+                                resolved_paths,
+                                tuple(registrations),
+                                recovery_databases,
+                                collect_registered_backup_databases(),
+                                application_migrations,
+                            )
+                        except OSError as error:
+                            raise StartupDatabaseError(
+                                f"登録 DB または関連ファイルの状態を検査できません: {error}"
+                            ) from error
 
                     def validate_registered_database_set() -> None:
                         inspect_registered_database_state()
@@ -658,13 +673,11 @@ def run_host(
                         restore_only_required_database_ids: frozenset[str] | None = None
                         if restore_only_reason is not None:
                             required_ids = {"common"}
-                            if "work-log" in recovery_databases:
-                                required_ids.add("work-log")
                             required_ids.update(
                                 identifier
                                 for identifier, database in recovery_databases.items()
-                                if identifier not in {"common", "work-log"}
-                                and database.path.is_file()
+                                if identifier != "common"
+                                and _database_artifacts_exist(database.path)
                             )
                             restore_only_required_database_ids = frozenset(required_ids)
 

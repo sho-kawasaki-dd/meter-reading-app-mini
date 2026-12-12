@@ -11,11 +11,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import pytest
 
 from building_manager_mini.core.application_contracts import BackupDatabase
+from building_manager_mini.db import backup_bundle as backup_bundle_module
 from building_manager_mini.db import migrations as common_migrations
 from building_manager_mini.db.backup_bundle import (
     common_backup_database,
@@ -30,6 +31,10 @@ from meter_reading_mini.db.connection import connect
 from meter_reading_mini.db.migrations import SCHEMA_VERSION
 from meter_reading_mini.db.migrations import open_database as open_meter_database
 from meter_reading_mini.runtime import meter_backup_databases
+from shift_mini.db.connection import connect as connect_shift
+from shift_mini.db.connection import transaction as shift_transaction
+from shift_mini.db.migrations import open_database as open_shift_database
+from shift_mini.runtime import shift_backup_databases
 from tests.meter_reading_mini.test_initial_migration import (
     _create_v6_database,
     _migrate_current,
@@ -66,6 +71,7 @@ from building_manager_mini.ui.backup_restore_dialog import (
 from building_manager_mini.ui.host_runner import HostDependencies
 from meter_reading_mini.runtime import MeterRuntimeDependencies, register_application
 from work_log_mini.runtime import register_application as register_work_log_application
+from shift_mini.runtime import register_application as register_shift_application
 
 KILL_EXIT_CODE = 77
 mode = os.environ["BM_MODE"]
@@ -100,7 +106,13 @@ if kill_point == "applying":
 
     backup_bundle_recovery.mark_operation_applying = mark_operation_applying
 
-if kill_point in {"common_replaced", "meter_replaced", "work_log_replaced", "recovery_midway"}:
+if kill_point in {
+    "common_replaced",
+    "meter_replaced",
+    "work_log_replaced",
+    "shift_replaced",
+    "recovery_midway",
+}:
     original_replace = os.replace
 
     def replace_database(source, destination):
@@ -112,6 +124,8 @@ if kill_point in {"common_replaced", "meter_replaced", "work_log_replaced", "rec
             kill("meter_replaced")
         if kill_point == "work_log_replaced" and destination == paths.work_log_db_path:
             kill("work_log_replaced")
+        if kill_point == "shift_replaced" and destination == paths.shift_db_path:
+            kill("shift_replaced")
         if kill_point == "recovery_midway" and destination == paths.common_db_path:
             kill("recovery_midway")
         return result
@@ -219,6 +233,8 @@ registration = register_application(
 registrations = (registration,)
 if os.environ.get("BM_INCLUDE_WORK_LOG") == "1":
     registrations += (register_work_log_application(),)
+if os.environ.get("BM_INCLUDE_SHIFT") == "1":
+    registrations += (register_shift_application(),)
 if os.environ.get("BM_EXTRA_DEPENDENCY") == "1":
     original_backup_databases = registration.backup_databases
 
@@ -297,6 +313,18 @@ class ThreeDatabaseState:
     current_dumps: dict[Path, list[str]]
 
 
+@dataclass(frozen=True)
+class FourDatabaseState:
+    paths: AppPaths
+    bundle_path: Path
+    backup_dumps: dict[Path, list[str]]
+    current_dumps: dict[Path, list[str]]
+
+
+class _DiskUsage(NamedTuple):
+    free: int
+
+
 def _dump(path: Path) -> list[str]:
     with closing(
         sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, autocommit=True)
@@ -313,7 +341,12 @@ def _sidecars(path: Path) -> list[Path]:
 
 
 def _close_test_databases(paths: AppPaths) -> None:
-    for database in (paths.common_db_path, paths.db_path, paths.work_log_db_path):
+    for database in (
+        paths.common_db_path,
+        paths.db_path,
+        paths.work_log_db_path,
+        paths.shift_db_path,
+    ):
         if not database.exists():
             continue
         with closing(sqlite3.connect(database, autocommit=True)) as connection:
@@ -324,11 +357,13 @@ def _close_test_databases(paths: AppPaths) -> None:
 
 
 def _registered_databases(
-    paths: AppPaths, *, include_work_log: bool = False
+    paths: AppPaths, *, include_work_log: bool = False, include_shift: bool = False
 ) -> dict[str, BackupDatabase]:
     applications = dict(meter_backup_databases(paths.data_dir))
     if include_work_log:
         applications.update(work_log_backup_databases(paths.data_dir))
+    if include_shift:
+        applications.update(shift_backup_databases(paths.data_dir))
     return register_backup_databases(paths, applications)
 
 
@@ -405,6 +440,53 @@ def _prepare_three_database_state(data_dir: Path, bundle_path: Path) -> ThreeDat
     }
     _close_test_databases(paths)
     return ThreeDatabaseState(paths, bundle_path, backup_dumps, current_dumps)
+
+
+def _prepare_four_database_state(data_dir: Path, bundle_path: Path) -> FourDatabaseState:
+    pair = _prepare_pair(data_dir, bundle_path)
+    paths = pair.paths
+    create_work_log_database(paths.work_log_db_path)
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 12")
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        shift.execute("UPDATE shift_settings SET week_start_day = 0")
+
+    backup_paths = (
+        paths.common_db_path,
+        paths.db_path,
+        paths.work_log_db_path,
+        paths.shift_db_path,
+    )
+    backup_dumps = {path: _dump(path) for path in backup_paths}
+    bundle_path.unlink()
+    create_backup_bundle(
+        bundle_path,
+        _registered_databases(paths, include_work_log=True, include_shift=True),
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: _NOW,
+    )
+
+    _mutate_common(paths)
+    with closing(connect(paths.db_path)) as meter:
+        meter.execute(
+            "UPDATE meter_app_settings SET setting_value = ? "
+            "WHERE setting_key = 'test.restore.marker'",
+            ("changed-after-backup",),
+        )
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 30")
+    with closing(connect_shift(paths.shift_db_path)) as shift, shift_transaction(shift):
+        shift.execute("UPDATE shift_settings SET week_start_day = 1")
+    current_dumps = {path: _dump(path) for path in backup_paths}
+    _close_test_databases(paths)
+    return FourDatabaseState(paths, bundle_path, backup_dumps, current_dumps)
 
 
 def _replace_with_common_v1(path: Path) -> None:
@@ -487,6 +569,7 @@ def _run(
     legacy_restore: bool = False,
     legacy_options: dict[str, str] | None = None,
     include_work_log: bool = False,
+    include_shift: bool = False,
 ) -> ChildResult:
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir(exist_ok=True)
@@ -510,6 +593,7 @@ def _run(
             "BM_MARKER_DIR": str(marker_dir),
             "BM_RESTORE_KIND": "legacy" if legacy_restore else "bundle",
             "BM_INCLUDE_WORK_LOG": "1" if include_work_log else "0",
+            "BM_INCLUDE_SHIFT": "1" if include_shift else "0",
             "PYTHONIOENCODING": "utf-8",
         }
     )
@@ -970,6 +1054,58 @@ def test_killed_three_database_restore_is_recovered_as_a_complete_set(
     _assert_clean_sidecars(paths)
 
 
+def test_killed_four_database_restore_after_shift_replacement_recovers_before_startup(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_four_database_state(tmp_path / "data", tmp_path / "four-database.zip")
+    paths = state.paths
+
+    killed = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        kill_point="shift_replaced",
+        include_work_log=True,
+        include_shift=True,
+    )
+
+    assert killed.returncode == KILL_EXIT_CODE, killed.stderr
+    expected_partial = state.current_dumps.copy()
+    for path in (paths.common_db_path, paths.db_path, paths.shift_db_path):
+        expected_partial[path] = state.backup_dumps[path]
+    assert {path: _dump(path) for path in state.current_dumps} == expected_partial
+    assert paths.recovery_pending_path.exists()
+    _close_test_databases(paths)
+
+    recovery_killed = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="startup",
+        kill_point="recovery_midway",
+        include_work_log=True,
+        include_shift=True,
+    )
+    assert recovery_killed.returncode == KILL_EXIT_CODE, recovery_killed.stderr
+    assert not recovery_killed.application_created
+    assert paths.recovery_pending_path.exists()
+
+    restarted = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="startup",
+        include_work_log=True,
+        include_shift=True,
+    )
+    assert restarted.returncode == 0, restarted.stderr
+    assert restarted.application_created
+    assert not restarted.restore_dialog_opened
+    assert not paths.recovery_pending_path.exists()
+    _close_test_databases(paths)
+    assert {path: _dump(path) for path in state.current_dumps} == state.current_dumps
+    _assert_clean_sidecars(paths)
+
+
 def test_missing_common_database_restores_three_database_bundle_with_safety_copy(
     tmp_path: Path,
 ) -> None:
@@ -1091,6 +1227,187 @@ def test_bundle_restore_round_trip_and_automatic_backup_restore(tmp_path: Path) 
     assert automatic_restore.returncode == 0, automatic_restore.stderr
     _assert_clean_sidecars(paths)
     assert (_dump(paths.common_db_path), _dump(paths.db_path)) == current
+
+
+def test_four_database_backup_round_trip_estimate_and_automatic_restore(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_four_database_state(tmp_path / "data", tmp_path / "initial.zip")
+    paths = state.paths
+    databases = _registered_databases(paths, include_work_log=True, include_shift=True)
+    output = tmp_path / "estimated-four-database.zip"
+    snapshot_bytes = sum(
+        backup_bundle_module.database_size(database.path) for database in databases.values()
+    )
+    validation_snapshot_bytes = backup_bundle_module.database_size(paths.common_db_path)
+    archive_overhead = max(
+        backup_bundle_module._ARCHIVE_OVERHEAD_BYTES
+        + backup_bundle_module._ARCHIVE_ENTRY_OVERHEAD_BYTES * (len(databases) + 1),
+        snapshot_bytes // 100,
+    )
+    required_bytes = snapshot_bytes + validation_snapshot_bytes + snapshot_bytes + archive_overhead
+    expected_free = required_bytes + max(1024 * 1024, int(required_bytes * 0.1))
+    checked: list[Path] = []
+
+    manifest = create_backup_bundle(
+        output,
+        databases,
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: _NOW,
+        disk_usage=lambda path: checked.append(path) or _DiskUsage(expected_free),
+    )
+    assert checked == [output.parent]
+    assert {item.database_id for item in manifest.databases} == {
+        "common",
+        "meter-reading",
+        "shift",
+        "work-log",
+    }
+    with closing(open_database(paths.common_db_path)) as common, transaction(common):
+        SQLiteSettingsRepository(common).set_timezone("Europe/London")
+    with closing(connect(paths.db_path)) as meter:
+        meter.execute(
+            "UPDATE meter_app_settings SET setting_value = ? "
+            "WHERE setting_key = 'test.restore.marker'",
+            ("changed-again",),
+        )
+    with (
+        closing(connect_work_log(paths.work_log_db_path)) as work_log,
+        work_log_transaction(work_log),
+    ):
+        work_log.execute("UPDATE work_log_settings SET max_photo_count = 40")
+    with closing(connect_shift(paths.shift_db_path)) as shift, shift_transaction(shift):
+        shift.execute("UPDATE shift_settings SET week_start_day = 2")
+    before_restore = {
+        path: _dump(path)
+        for path in (
+            paths.common_db_path,
+            paths.db_path,
+            paths.work_log_db_path,
+            paths.shift_db_path,
+        )
+    }
+    _close_test_databases(paths)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=output,
+        include_work_log=True,
+        include_shift=True,
+    )
+    assert restored.returncode == 0, restored.stderr
+    assert restored.restore_dialog_opened
+    _close_test_databases(paths)
+    assert {path: _dump(path) for path in state.current_dumps} == state.current_dumps
+    automatic_backups = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(automatic_backups) == 1
+    assert {
+        item.database_id for item in inspect_bundle_archive(automatic_backups[0]).databases
+    } == {"common", "meter-reading", "shift", "work-log"}
+    _close_test_databases(paths)
+
+    automatic_restore = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=automatic_backups[0],
+        include_work_log=True,
+        include_shift=True,
+    )
+    assert automatic_restore.returncode == 0, automatic_restore.stderr
+    _close_test_databases(paths)
+    assert {path: _dump(path) for path in before_restore} == before_restore
+    _assert_clean_sidecars(paths)
+
+
+@pytest.mark.parametrize("include_work_log", [False, True])
+def test_restore_without_shift_database_preserves_current_shift_database(
+    tmp_path: Path, include_work_log: bool
+) -> None:
+    if include_work_log:
+        state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    else:
+        pair = _prepare_pair(tmp_path / "data", tmp_path / "two-database.zip")
+        state = ThreeDatabaseState(
+            pair.paths,
+            pair.bundle_path,
+            {
+                pair.paths.common_db_path: pair.common_dump,
+                pair.paths.db_path: pair.meter_dump,
+            },
+            {},
+        )
+    paths = state.paths
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        shift.execute("UPDATE shift_settings SET week_start_day = 0")
+    shift_before = _dump(paths.shift_db_path)
+    _close_test_databases(paths)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        include_work_log=include_work_log,
+        include_shift=True,
+    )
+
+    assert restored.returncode == 0, restored.stderr
+    _close_test_databases(paths)
+    assert _dump(paths.shift_db_path) == shift_before
+
+
+def test_restore_only_bundle_cleans_orphan_shift_sidecar_and_restores_all_databases(
+    tmp_path: Path,
+) -> None:
+    state = _prepare_four_database_state(tmp_path / "data", tmp_path / "four-database.zip")
+    paths = state.paths
+    paths.common_db_path.unlink()
+    paths.shift_db_path.unlink()
+    orphan_sidecar = Path(f"{paths.shift_db_path}-wal")
+    orphan_sidecar.write_bytes(b"orphan")
+    _close_test_databases(paths)
+
+    restored = _run(
+        tmp_path,
+        paths.data_dir,
+        mode="restore",
+        bundle_path=state.bundle_path,
+        include_work_log=True,
+        include_shift=True,
+    )
+
+    assert restored.returncode == 0, restored.stderr
+    assert restored.restore_dialog_opened
+    assert paths.common_db_path.is_file()
+    assert paths.shift_db_path.is_file()
+    assert not orphan_sidecar.exists()
+    _close_test_databases(paths)
+    assert {path: _dump(path) for path in state.backup_dumps} == state.backup_dumps
+
+
+def test_uncreated_shift_database_is_not_added_to_backup_bundle(tmp_path: Path) -> None:
+    state = _prepare_three_database_state(tmp_path / "data", tmp_path / "three-database.zip")
+    paths = state.paths
+    assert not paths.shift_db_path.exists()
+    bundle_path = tmp_path / "with-uncreated-shift-registration.zip"
+
+    manifest = create_backup_bundle(
+        bundle_path,
+        _registered_databases(paths, include_work_log=True, include_shift=True),
+        kind="user",
+        app_version="0.3.0",
+        now=lambda: _NOW,
+    )
+
+    assert {item.database_id for item in manifest.databases} == {
+        "common",
+        "meter-reading",
+        "work-log",
+    }
 
 
 @pytest.mark.parametrize("with_meter", [False, True])
