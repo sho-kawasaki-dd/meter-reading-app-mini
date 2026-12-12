@@ -21,6 +21,7 @@ from shift_mini.core.master_contracts import (
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
 )
+from shift_mini.core.support_service import ShiftSupportService
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
@@ -44,6 +45,11 @@ class ShiftService:
             list_employment_categories=self.list_employment_categories,
             list_attributes=self.list_attributes,
             timezone=self.timezone,
+        )
+        self.support_slots = ShiftSupportService(
+            master_repository,
+            self.calendar,
+            self.list_attributes,
         )
 
     def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:

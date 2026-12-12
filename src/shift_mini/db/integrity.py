@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TypeGuard
@@ -26,8 +26,6 @@ _SEEDED_TABLES = frozenset(
 )
 _UNIMPLEMENTED_TABLES = frozenset(
     {
-        "support_slots",
-        "support_slot_attributes",
         "constraint_rule_attributes",
     }
 )
@@ -94,6 +92,7 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
     _validate_master_values(connection)
     _validate_target_values(connection)
     _validate_calendar_and_staffing_data(connection)
+    _validate_support_slots(connection)
 
 
 def _validate_master_values(connection: sqlite3.Connection) -> None:
@@ -795,6 +794,73 @@ def _validate_staffing_data(
         for value in values:
             if type(value) is not int or not 0 <= value <= 99:
                 raise ValueError("日付別属性必要人員は 0〜99 人の 48 区間で指定してください。")
+
+
+def _validate_support_slots(connection: sqlite3.Connection) -> None:
+    attributes = {str(row[0]) for row in connection.execute("SELECT attribute_id FROM attributes")}
+    for row in connection.execute(
+        """
+        SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+               source_name, staff_name, notes, status, created_at, updated_at
+        FROM support_slots
+        """
+    ):
+        (
+            slot_id,
+            slot_date,
+            start_time,
+            end_time,
+            staff_count,
+            source_name,
+            staff_name,
+            notes,
+            status,
+            created_at,
+            updated_at,
+        ) = row
+        if not isinstance(slot_id, str) or _UUID.fullmatch(slot_id) is None:
+            raise ValueError("受入応援枠の UUID が不正です。")
+        _validate_iso_date(slot_date, "受入応援枠の日付")
+        start = _validate_candidate_time(start_time, "受入応援枠の開始時刻")
+        end = (
+            1440
+            if end_time == "24:00"
+            else _validate_candidate_time(end_time, "受入応援枠の終了時刻")
+        )
+        if start >= end or start % 30 or end % 30:
+            raise ValueError("受入応援枠の時間帯は 30 分単位で開始 < 終了にしてください。")
+        if type(staff_count) is not int or not 1 <= staff_count <= 99:
+            raise ValueError("受入応援枠の人数は 1〜99 人にしてください。")
+        if (
+            not isinstance(source_name, str)
+            or not source_name.strip()
+            or source_name != source_name.strip()
+        ):
+            raise ValueError("受入応援枠の派遣元が不正です。")
+        if staff_name is not None and not isinstance(staff_name, str):
+            raise ValueError("受入応援枠の氏名が不正です。")
+        if not isinstance(notes, str) or status not in {"unconfirmed", "confirmed", "cancelled"}:
+            raise ValueError("受入応援枠の備考または状態が不正です。")
+        for timestamp in (created_at, updated_at):
+            if not isinstance(timestamp, str):
+                raise ValueError("受入応援枠の記録時刻が不正です。")
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError as error:
+                raise ValueError("受入応援枠の記録時刻が不正です。") from error
+            if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(parsed):
+                raise ValueError("受入応援枠の記録時刻は UTC にしてください。")
+    for slot_id, attribute_id in connection.execute(
+        "SELECT support_slot_id, attribute_id FROM support_slot_attributes"
+    ):
+        if (
+            not isinstance(slot_id, str)
+            or _UUID.fullmatch(slot_id) is None
+            or not isinstance(attribute_id, str)
+            or _UUID.fullmatch(attribute_id) is None
+            or attribute_id not in attributes
+        ):
+            raise ValueError("受入応援枠が不正な属性を参照しています。")
 
 
 def _is_object_list(value: object) -> TypeGuard[list[object]]:

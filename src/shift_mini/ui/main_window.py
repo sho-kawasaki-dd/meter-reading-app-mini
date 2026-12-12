@@ -9,6 +9,7 @@ from shift_mini.ui.master_pages import (
     ShiftSettingsPage,
     ShiftTypesPage,
 )
+from shift_mini.ui.support_pages import SupportSlotsPage
 from shift_mini.ui.target_page import ShiftTargetsPage
 
 _TAB_NAMES = (
@@ -55,6 +56,7 @@ class ShiftMainWindow(QWidget):
         )
         self.calendar_page = ShiftCalendarPage(service, self.tabs)
         self.staffing_page = StaffingRequirementsPage(service, self.tabs)
+        self.support_page = SupportSlotsPage(service, self.tabs)
         self.tab_pages: dict[str, QWidget] = {}
         for name in _TAB_NAMES:
             if name == "対象者":
@@ -73,6 +75,8 @@ class ShiftMainWindow(QWidget):
                 page = self.calendar_page
             elif name == "必要人員":
                 page = self.staffing_page
+            elif name == "受入応援枠":
+                page = self.support_page
             elif name == "設定":
                 page = QWidget(self.tabs)
                 page_layout = QVBoxLayout(page)
@@ -100,6 +104,7 @@ class ShiftMainWindow(QWidget):
         self.shift_types_page.reload()
         self.calendar_page.reload()
         self.staffing_page.reload()
+        self.support_page.reload()
         self.setToolTip(f"業務タイムゾーン: {timezone}")
 
     def has_unsaved_changes(self) -> bool:
@@ -108,4 +113,5 @@ class ShiftMainWindow(QWidget):
             or self.settings_page.has_unsaved_changes()
             or self.calendar_page.has_unsaved_changes()
             or self.staffing_page.has_unsaved_changes()
+            or self.support_page.has_unsaved_changes()
         )

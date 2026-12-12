@@ -14,6 +14,7 @@ from shift_mini.core.calendar_contracts import (
     StaffingDateOverride,
     StaffingRequirement,
 )
+from shift_mini.core.support_contracts import SupportSlot
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,3 +306,11 @@ class ShiftMasterRepository(Protocol):
     ) -> None: ...
 
     def delete_staffing_date_override(self, calendar_day_id: str) -> None: ...
+
+    def list_support_slots(self, start_date: str, end_date: str) -> tuple[SupportSlot, ...]: ...
+
+    def get_support_slot(self, support_slot_id: str) -> SupportSlot | None: ...
+
+    def save_support_slot(self, slot: SupportSlot, *, is_new: bool) -> None: ...
+
+    def delete_support_slot(self, support_slot_id: str) -> None: ...

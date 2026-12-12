@@ -29,6 +29,7 @@ from shift_mini.core.master_contracts import (
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
 )
+from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.db.connection import transaction
 
 
@@ -1134,6 +1135,126 @@ class SQLiteShiftMasterRepository:
         self._connection.execute(
             "DELETE FROM staffing_date_overrides WHERE calendar_day_id = ?",
             (calendar_day_id,),
+        )
+
+    def list_support_slots(self, start_date: str, end_date: str) -> tuple[SupportSlot, ...]:
+        identifiers = tuple(
+            str(row[0])
+            for row in self._connection.execute(
+                """
+                SELECT support_slot_id FROM support_slots
+                WHERE slot_date >= ? AND slot_date < ?
+                ORDER BY slot_date, start_time, source_name, support_slot_id
+                """,
+                (start_date, end_date),
+            )
+        )
+        return tuple(
+            slot
+            for identifier in identifiers
+            if (slot := self.get_support_slot(identifier)) is not None
+        )
+
+    def get_support_slot(self, support_slot_id: str) -> SupportSlot | None:
+        row = self._connection.execute(
+            """
+            SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+                   source_name, staff_name, notes, status, created_at, updated_at
+            FROM support_slots WHERE support_slot_id = ?
+            """,
+            (support_slot_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        attributes = tuple(
+            str(attribute_id)
+            for (attribute_id,) in self._connection.execute(
+                """
+                SELECT attribute_id FROM support_slot_attributes
+                WHERE support_slot_id = ? ORDER BY attribute_id
+                """,
+                (support_slot_id,),
+            )
+        )
+        return SupportSlot(
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]),
+            int(row[4]),
+            str(row[5]),
+            None if row[6] is None else str(row[6]),
+            str(row[7]),
+            str(row[8]),
+            attributes,
+            str(row[9]),
+            str(row[10]),
+        )
+
+    def save_support_slot(self, slot: SupportSlot, *, is_new: bool) -> None:
+        if is_new:
+            self._connection.execute(
+                """
+                INSERT INTO support_slots (
+                    support_slot_id, slot_date, start_time, end_time, staff_count,
+                    source_name, staff_name, notes, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    slot.support_slot_id,
+                    slot.slot_date,
+                    slot.start_time,
+                    slot.end_time,
+                    slot.staff_count,
+                    slot.source_name,
+                    slot.staff_name,
+                    slot.notes,
+                    slot.status,
+                    slot.created_at,
+                    slot.updated_at,
+                ),
+            )
+        else:
+            self._connection.execute(
+                """
+                UPDATE support_slots
+                SET slot_date = ?, start_time = ?, end_time = ?, staff_count = ?,
+                    source_name = ?, staff_name = ?, notes = ?, status = ?, updated_at = ?
+                WHERE support_slot_id = ?
+                """,
+                (
+                    slot.slot_date,
+                    slot.start_time,
+                    slot.end_time,
+                    slot.staff_count,
+                    slot.source_name,
+                    slot.staff_name,
+                    slot.notes,
+                    slot.status,
+                    slot.updated_at,
+                    slot.support_slot_id,
+                ),
+            )
+        self._connection.execute(
+            "DELETE FROM support_slot_attributes WHERE support_slot_id = ?",
+            (slot.support_slot_id,),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO support_slot_attributes (support_slot_id, attribute_id)
+            VALUES (?, ?)
+            """,
+            ((slot.support_slot_id, attribute_id) for attribute_id in slot.attribute_ids),
+        )
+
+    def delete_support_slot(self, support_slot_id: str) -> None:
+        self._connection.execute(
+            "DELETE FROM support_slot_attributes WHERE support_slot_id = ?",
+            (support_slot_id,),
+        )
+        self._connection.execute(
+            "DELETE FROM support_slots WHERE support_slot_id = ?",
+            (support_slot_id,),
         )
 
 
