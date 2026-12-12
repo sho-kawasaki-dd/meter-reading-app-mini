@@ -6,7 +6,7 @@
 - 共通基盤の正本は [業務日誌アプリ要件定義](../docs/building_manager/業務日誌アプリ要件定義.md) の 3 章・8 章、業務日誌の正本は [業務日誌開発計画書](../docs/work_log/業務日誌開発計画書.md) です。共通基盤の現行仕様は前者と BM-Phase の完了済み計画書を参照します。
 - [旧企画書](../docs/meter_reading/archive/オフライン対応・Wi-Fi同期型_検針システム企画書_v4.md) は旧サーバー・Android 構成の参考記録として変更しません。旧アーキテクチャを新構成へ持ち込みません。
 - 現状と実行手順は [README](../README.md) を参照します。同梱資産を完成済みアプリと扱いません。
-- 現在のプロジェクト基点はリポジトリ直下です。共通基盤は `src/building_manager_mini/`、検針アプリは `src/meter_reading_mini/`、テストは `tests/building_manager_mini/` と `tests/meter_reading_mini/` に配置し、開発計画書・作業用計画書は `docs/<アプリ>/` にあります。
+- 現在のプロジェクト基点はリポジトリ直下です。共通基盤は `src/building_manager_mini/`、検針アプリは `src/meter_reading_mini/`、シフト管理アプリは `src/shift_mini/`、テストは `tests/building_manager_mini/`・`tests/meter_reading_mini/`・`tests/shift_mini/` に配置し、開発計画書・作業用計画書は `docs/<アプリ>/` にあります。
 - ルート配置への移行は完了しています。ソース・設定・文書・コマンドを変更するときは、リポジトリルートを基準に関連するパスも一緒に更新します。
 - UI テキスト・ドキュメント・コミットメッセージ・コード内コメントは日本語を使用します。
 

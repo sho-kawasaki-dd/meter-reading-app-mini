@@ -105,8 +105,10 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
     bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
     assert "src/building_manager_mini/assets/building-manager-mini.ico" in snapshot
+    assert "src/building_manager_mini/assets/shift.png" in snapshot
     assert "packaging/windows_launcher.cs" in snapshot
     assert "_internal/building_manager_mini/assets/building-manager-mini.ico" in bundle_files
+    assert "_internal/building_manager_mini/assets/shift.png" not in bundle_files
     assert "building-manager-mini.exe" in bundle_files
     assert not any("meter-reading-mini.exe" in name for name in bundle_files)
     assert {
