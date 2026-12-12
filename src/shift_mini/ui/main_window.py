@@ -8,6 +8,7 @@ from shift_mini.ui.master_pages import (
     ShiftSettingsPage,
     ShiftTypesPage,
 )
+from shift_mini.ui.target_page import ShiftTargetsPage
 
 _TAB_NAMES = (
     "対象者",
@@ -43,7 +44,7 @@ class ShiftMainWindow(QWidget):
         layout.addWidget(self.backup_restore_button)
 
         self.tabs = QTabWidget(self)
-        self.target_summary = QLabel(self)
+        self.targets_page = ShiftTargetsPage(service, self.tabs)
         self.settings_page = ShiftSettingsPage(service, self.tabs)
         self.employment_page = EmploymentAndAttributesPage(service, self.tabs)
         self.shift_types_page = ShiftTypesPage(
@@ -54,14 +55,13 @@ class ShiftMainWindow(QWidget):
         self.tab_pages: dict[str, QWidget] = {}
         for name in _TAB_NAMES:
             if name == "対象者":
-                page = QWidget(self.tabs)
-                page_layout = QVBoxLayout(page)
-                label = self.target_summary
-                page_layout.addWidget(label)
+                page = self.targets_page
                 target_common_button = QPushButton("共通設定を開く", page)
                 target_common_button.clicked.connect(open_common_settings)
-                page_layout.addWidget(target_common_button)
-                page_layout.addStretch()
+                target_layout = page.layout()
+                if target_layout is None:
+                    raise RuntimeError("対象者画面のレイアウトがありません。")
+                target_layout.addWidget(target_common_button)
             elif name == "雇用区分と属性":
                 page = self.employment_page
             elif name == "勤務種類":
@@ -85,13 +85,8 @@ class ShiftMainWindow(QWidget):
         self.reload()
 
     def reload(self) -> None:
-        active_staff_count = len(self._service.list_staff())
-        staff_count = len(self._service.list_staff(include_inactive=True))
         timezone = self._service.timezone()
-        self.target_summary.setText(
-            f"対象者管理は後続 PR で実装します。有効な担当者 {active_staff_count} 名、"
-            f"登録担当者 {staff_count} 名を参照できます。"
-        )
+        self.targets_page.reload()
         if not self.settings_page.has_unsaved_changes():
             self.settings_page.reload()
         self.employment_page.reload()

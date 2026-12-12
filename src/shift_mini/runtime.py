@@ -62,9 +62,8 @@ def _read_schema_version(path: Path) -> int:
 
 
 def _migrate_candidate(path: Path) -> None:
-    version = _read_schema_version(path)
-    if version != SCHEMA_VERSION:
-        raise ValueError(f"シフト DB のスキーマ版が未対応です: {version}")
+    with closing(open_database(path)):
+        pass
 
 
 def _create_page(

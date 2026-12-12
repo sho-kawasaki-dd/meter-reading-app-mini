@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from shift_mini.db import connection as connection_module
+from shift_mini.db import integrity as integrity_module
 from shift_mini.db import migrations
 from shift_mini.db.connection import connect, connect_readonly, transaction
 from shift_mini.db.integrity import validate_against_common, validate_database
@@ -62,7 +63,7 @@ class _ConnectionProxy:
         self.connection.close()
 
 
-def test_open_database_creates_v1_schema_and_initial_data(tmp_path: Path) -> None:
+def test_open_database_creates_current_schema_and_initial_data(tmp_path: Path) -> None:
     path = tmp_path / "shift" / "shift.db"
 
     with closing(open_database(path)) as connection:
@@ -72,6 +73,11 @@ def test_open_database_creates_v1_schema_and_initial_data(tmp_path: Path) -> Non
         assert connection.execute("SELECT COUNT(*) FROM shift_settings").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM employment_categories").fetchone() == (2,)
         assert connection.execute("SELECT COUNT(*) FROM monthly_conditions").fetchone() == (2,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM monthly_conditions "
+            "WHERE employment_category_id IS NOT NULL "
+            "AND monthly_public_work_limit_mode IS NULL"
+        ).fetchone() == (2,)
         assert connection.execute("SELECT COUNT(*) FROM day_types").fetchone() == (2,)
         assert connection.execute("SELECT COUNT(*) FROM shift_types").fetchone() == (13,)
         assert connection.execute("SELECT COUNT(*) FROM constraint_rules").fetchone() == (5,)
@@ -90,6 +96,85 @@ def test_open_database_creates_v1_schema_and_initial_data(tmp_path: Path) -> Non
         validate_schema(connection)
 
     validate_database(path)
+
+
+def test_v1_schema_migrates_target_limit_mode_atomically(tmp_path: Path) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(1)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        category_id = connection.execute(
+            "SELECT employment_category_id FROM employment_categories "
+            "WHERE condition_type = 'regular'"
+        ).fetchone()[0]
+        target_id = str(uuid.uuid4())
+        connection.execute(
+            """
+            INSERT INTO shift_targets (
+                shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                employment_start_date, employment_end_date, display_order, is_active
+            ) VALUES (?, ?, '移行対象者', ?, NULL, NULL, 0, 1)
+            """,
+            (target_id, str(uuid.uuid4()), category_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO monthly_conditions (
+                monthly_condition_id, employment_category_id, shift_target_id,
+                regular_hours_range_enabled, regular_hours_min, regular_hours_max
+            ) VALUES (?, NULL, ?, 1, '120', '180')
+            """,
+            (str(uuid.uuid4()), target_id),
+        )
+        connection.execute("PRAGMA user_version = 1")
+
+    with closing(open_database(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute(
+            "SELECT staff_name_snapshot FROM shift_targets WHERE shift_target_id = ?",
+            (target_id,),
+        ).fetchone() == ("移行対象者",)
+        assert connection.execute(
+            "SELECT regular_hours_min, regular_hours_max, monthly_public_work_limit_mode "
+            "FROM monthly_conditions WHERE shift_target_id = ?",
+            (target_id,),
+        ).fetchone() == ("120", "180", "inherit")
+        validate_schema(connection)
+    validate_database(path)
+
+
+def test_v1_schema_migration_rolls_back_partial_rebuild(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(1)):
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 1")
+    migrate = migrations._migrate_v1_to_v2
+
+    def fail_after_rebuild(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("migration failure")
+
+    monkeypatch.setattr(migrations, "_migrate_v1_to_v2", fail_after_rebuild)
+    with pytest.raises(RuntimeError, match="migration failure"):
+        open_database(path)
+
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+        assert (
+            connection.execute("PRAGMA table_info(monthly_conditions)").fetchall()[-1][1]
+            == "part_weekly_hours_limit"
+        )
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'monthly_conditions_v2'"
+            ).fetchone()
+            is None
+        )
+        validate_schema_version(connection, 1)
 
 
 def test_database_creation_and_readonly_connection(tmp_path: Path) -> None:
@@ -337,6 +422,7 @@ def test_validate_against_common_rejects_missing_staff_reference(tmp_path: Path)
     common_path = tmp_path / "common.db"
     absent_staff_id = str(uuid.uuid4())
     with closing(open_database(shift_path)) as connection:
+        target_id = str(uuid.uuid4())
         connection.execute(
             """
             INSERT INTO shift_targets (
@@ -345,13 +431,19 @@ def test_validate_against_common_rejects_missing_staff_reference(tmp_path: Path)
             ) VALUES (?, ?, '担当者', ?, NULL, NULL, 0, 1)
             """,
             (
-                str(uuid.uuid4()),
+                target_id,
                 absent_staff_id,
                 connection.execute(
                     "SELECT employment_category_id FROM employment_categories "
                     "WHERE condition_type = 'regular'"
                 ).fetchone()[0],
             ),
+        )
+        connection.execute(
+            "INSERT INTO monthly_conditions "
+            "(monthly_condition_id, employment_category_id, shift_target_id, "
+            "monthly_public_work_limit_mode) VALUES (?, NULL, ?, 'inherit')",
+            (str(uuid.uuid4()), target_id),
         )
     with closing(sqlite3.connect(common_path, autocommit=True)) as common:
         common.execute("CREATE TABLE staff (staff_id TEXT PRIMARY KEY)")
@@ -361,7 +453,7 @@ def test_validate_against_common_rejects_missing_staff_reference(tmp_path: Path)
         validate_against_common(shift_path, common_path)
 
 
-def test_validate_against_common_rejects_valid_but_unimplemented_target_data(
+def test_validate_against_common_accepts_valid_target_data(
     tmp_path: Path,
 ) -> None:
     shift_path = tmp_path / "shift.db"
@@ -372,6 +464,7 @@ def test_validate_against_common_rejects_valid_but_unimplemented_target_data(
             "SELECT employment_category_id FROM employment_categories "
             "WHERE condition_type = 'regular'"
         ).fetchone()[0]
+        target_id = str(uuid.uuid4())
         connection.execute(
             """
             INSERT INTO shift_targets (
@@ -379,23 +472,265 @@ def test_validate_against_common_rejects_valid_but_unimplemented_target_data(
                 employment_start_date, employment_end_date, display_order, is_active
             ) VALUES (?, ?, '担当者', ?, NULL, NULL, 0, 1)
             """,
-            (str(uuid.uuid4()), staff_id, category_id),
+            (target_id, staff_id, category_id),
+        )
+        connection.execute(
+            "INSERT INTO monthly_conditions "
+            "(monthly_condition_id, employment_category_id, shift_target_id, "
+            "monthly_public_work_limit_mode) VALUES (?, NULL, ?, 'inherit')",
+            (str(uuid.uuid4()), target_id),
         )
     with closing(sqlite3.connect(common_path, autocommit=True)) as common:
         common.execute("CREATE TABLE staff (staff_id TEXT PRIMARY KEY)")
         common.execute("INSERT INTO staff VALUES (?)", (staff_id,))
 
-    with pytest.raises(ValueError, match="未対応の表"):
-        validate_against_common(shift_path, common_path)
+    validate_against_common(shift_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({18: "regular"}, "正社員型"),
+        ({3: "1"}, "使用設定と一緒"),
+        ({2: 0, 3: "1"}, "無効な"),
+        ({2: 2}, "設定が不正"),
+        ({2: 1, 3: "bad", 4: "2"}, "通常の十進数"),
+        ({2: 1, 3: "3", 4: "2"}, "下限"),
+        ({8: 1, 9: "bad", 10: "2"}, "整数"),
+        ({6: "8"}, "使用設定と一緒"),
+        ({5: 1}, "目標がありません"),
+        ({5: 0, 6: "8"}, "無効な"),
+        ({5: 2}, "設定が不正"),
+        ({12: 1}, "使用設定と一緒"),
+        ({11: 1}, "固定公休数"),
+        ({11: 0, 12: 1}, "無効な"),
+        ({11: 2}, "設定が不正"),
+        ({13: "invalid"}, "参照方法"),
+        ({14: "invalid"}, "参照方法"),
+        ({13: "fixed", 11: 0}, "矛盾"),
+        ({14: "fixed", 5: 0}, "矛盾"),
+        ({15: "invalid"}, "強制力"),
+        ({16: 2}, "自動割当"),
+        ({21: "invalid"}, "上書き方法"),
+        ({21: "fixed"}, "月間公出上限"),
+        ({17: 1}, "数値"),
+        ({21: "fixed", 17: "-1"}, "0 以上"),
+    ],
+)
+def test_candidate_target_monthly_conditions_reject_invalid_regular_values(
+    changes: dict[int, object], message: str
+) -> None:
+    row: list[object] = [
+        str(uuid.uuid4()),
+        "regular",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "inherit",
+    ]
+    for index, value in changes.items():
+        row[index] = value
+    with pytest.raises(ValueError, match=message):
+        integrity_module._validate_candidate_target_monthly_conditions(tuple(row))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({1: 1, 2: "3", 3: "2"}, "下限"),
+        ({1: 0, 2: "1"}, "無効な"),
+        ({4: 1}, "目標がありません"),
+        ({4: 0, 5: "1"}, "無効な"),
+        ({7: 1, 8: "3", 9: "2"}, "下限"),
+        ({10: 1}, "固定公休数"),
+        ({10: 0, 11: 1}, "無効な"),
+        ({12: "fixed", 10: 0}, "矛盾"),
+        ({13: "fixed", 4: 0}, "矛盾"),
+    ],
+)
+def test_candidate_regular_conditions_reject_invalid_rows(
+    changes: dict[int, object], message: str
+) -> None:
+    row: list[object] = [
+        str(uuid.uuid4()),
+        0,
+        None,
+        None,
+        0,
+        None,
+        None,
+        0,
+        None,
+        None,
+        0,
+        None,
+        "calendar",
+        "calendar",
+        "preferred",
+        0,
+        None,
+    ]
+    for index, value in changes.items():
+        row[index] = value
+    with pytest.raises(ValueError, match=message):
+        integrity_module._validate_candidate_regular_conditions(tuple(row))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({2: "1"}, "正社員型"),
+        ({21: "inherit"}, "正社員型"),
+        ({18: "bad"}, "勤務方式"),
+        ({19: "1.01"}, "分単位"),
+        ({20: "-1"}, "0 以上"),
+    ],
+)
+def test_candidate_part_monthly_conditions_reject_invalid_rows(
+    changes: dict[int, object], message: str
+) -> None:
+    row: list[object] = [
+        str(uuid.uuid4()),
+        "part",
+        *([None] * 19),
+        None,
+    ]
+    for index, value in changes.items():
+        row[index] = value
+    with pytest.raises(ValueError, match=message):
+        integrity_module._validate_candidate_target_monthly_conditions(tuple(row))
+
+
+@pytest.mark.parametrize(
+    ("statement", "parameters", "message"),
+    [
+        ("UPDATE shift_targets SET shift_target_id = 'bad'", (), "対象者の UUID"),
+        ("UPDATE shift_targets SET staff_id = 'bad'", (), "担当者 UUID"),
+        ("UPDATE shift_targets SET staff_name_snapshot = ' '", (), "氏名の写し"),
+        (
+            "UPDATE shift_targets SET employment_start_date = '2027-02-30'",
+            (),
+            "在籍開始日",
+        ),
+        (
+            "UPDATE shift_targets SET employment_start_date = '2027-02-02', "
+            "employment_end_date = '2027-02-01'",
+            (),
+            "在籍期間",
+        ),
+        ("UPDATE shift_targets SET employment_category_id = 'missing'", (), "存在しない雇用区分"),
+        ("UPDATE shift_targets SET display_order = -1", (), "表示順"),
+        ("UPDATE shift_targets SET is_active = 2", (), "表示順または状態"),
+    ],
+)
+def test_candidate_target_values_reject_invalid_target_rows(
+    tmp_path: Path, statement: str, parameters: tuple[object, ...], message: str
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(open_database(path)) as connection:
+        category_id = connection.execute(
+            "SELECT employment_category_id FROM employment_categories "
+            "WHERE condition_type = 'regular'"
+        ).fetchone()[0]
+        target_id = str(uuid.uuid4())
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            """
+            INSERT INTO shift_targets (
+                shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                employment_start_date, employment_end_date, display_order, is_active
+            ) VALUES (?, ?, '担当者', ?, NULL, NULL, 0, 1)
+            """,
+            (target_id, str(uuid.uuid4()), category_id),
+        )
+        connection.execute(
+            "INSERT INTO monthly_conditions "
+            "(monthly_condition_id, employment_category_id, shift_target_id, "
+            "monthly_public_work_limit_mode) VALUES (?, NULL, ?, 'inherit')",
+            (str(uuid.uuid4()), target_id),
+        )
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(statement, parameters)
+        with pytest.raises(ValueError, match=message):
+            integrity_module._validate_target_values(connection)
+
+
+def test_candidate_target_values_validate_attribute_and_shift_type_links(tmp_path: Path) -> None:
+    path = tmp_path / "shift.db"
+    with closing(open_database(path)) as connection:
+        category_id = connection.execute(
+            "SELECT employment_category_id FROM employment_categories "
+            "WHERE condition_type = 'regular'"
+        ).fetchone()[0]
+        target_id = str(uuid.uuid4())
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            """
+            INSERT INTO shift_targets (
+                shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                employment_start_date, employment_end_date, display_order, is_active
+            ) VALUES (?, ?, '担当者', ?, NULL, NULL, 0, 1)
+            """,
+            (target_id, str(uuid.uuid4()), category_id),
+        )
+        connection.execute(
+            "INSERT INTO monthly_conditions "
+            "(monthly_condition_id, employment_category_id, shift_target_id, "
+            "monthly_public_work_limit_mode) VALUES (?, NULL, ?, 'inherit')",
+            (str(uuid.uuid4()), target_id),
+        )
+        attribute_id = str(uuid.uuid4())
+        connection.execute(
+            "INSERT INTO attributes VALUES (?, 'qualification', '資格テスト', 0, 1)",
+            (attribute_id,),
+        )
+        connection.execute(
+            "INSERT INTO shift_target_attributes VALUES ('bad-target', ?)", (attribute_id,)
+        )
+        with pytest.raises(ValueError, match="存在しない対象者"):
+            integrity_module._validate_target_values(connection)
+
+        connection.execute("DELETE FROM shift_target_attributes")
+        connection.execute(
+            "INSERT INTO attributes VALUES ('bad', 'qualification', '不正 UUID', 0, 1)"
+        )
+        connection.execute("INSERT INTO shift_target_attributes VALUES (?, 'bad')", (target_id,))
+        with pytest.raises(ValueError, match="対象者属性の UUID"):
+            integrity_module._validate_target_values(connection)
+
+        connection.execute("DELETE FROM shift_target_attributes")
+        connection.execute(
+            "INSERT INTO shift_target_shift_types VALUES (?, 'bad', 'unexpected')",
+            (target_id,),
+        )
+        with pytest.raises(ValueError, match="勤務種類設定が不正"):
+            integrity_module._validate_target_values(connection)
 
 
 def test_validate_schema_rejects_wrong_version_and_modified_schema(tmp_path: Path) -> None:
     path = tmp_path / "shift.db"
     with closing(open_database(path)) as connection:
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute("PRAGMA user_version = 3")
         with pytest.raises(ShiftSchemaError, match="未対応"):
-            validate_schema_version(connection, 2)
-        connection.execute("PRAGMA user_version = 1")
+            validate_schema_version(connection, 3)
+        connection.execute("PRAGMA user_version = 2")
         connection.execute("DROP INDEX one_active_default_holiday_shift_type")
         with pytest.raises(ShiftSchemaError, match="一致しません"):
             validate_schema(connection)
@@ -443,8 +778,8 @@ def test_initialize_schema_rejects_nested_and_unsupported_database(
     ):
         migrations.initialize_schema(connection)
     with closing(connect(path)) as connection:
-        connection.execute("PRAGMA user_version = 2")
-        with pytest.raises(ShiftSchemaError, match="一致しません"):
+        connection.execute("PRAGMA user_version = 3")
+        with pytest.raises(ShiftSchemaError, match="未対応"):
             migrations.initialize_schema(connection)
 
 
@@ -453,7 +788,7 @@ def test_open_database_readonly_closes_connection_when_schema_is_invalid(
 ) -> None:
     path = tmp_path / "shift.db"
     with closing(open_database(path)) as connection:
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute("PRAGMA user_version = 3")
 
     with pytest.raises(ShiftSchemaError, match="一致しません"):
         open_database_readonly(path)

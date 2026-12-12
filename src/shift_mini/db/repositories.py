@@ -11,8 +11,12 @@ from shift_mini.core.master_contracts import (
     EmploymentCategory,
     MonthlyConditions,
     ShiftSettings,
+    ShiftTarget,
     ShiftType,
     ShiftTypeBreak,
+    TargetAvailability,
+    TargetMonthlyConditionOverrides,
+    TargetShiftTypePreference,
 )
 from shift_mini.db.connection import transaction
 
@@ -289,6 +293,261 @@ class SQLiteShiftMasterRepository:
                 attribute.name,
                 attribute.display_order,
                 int(attribute.is_active),
+            ),
+        )
+
+    def list_shift_targets(self) -> tuple[ShiftTarget, ...]:
+        rows = self._connection.execute(
+            """
+            SELECT shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                   employment_start_date, employment_end_date, display_order, is_active
+            FROM shift_targets ORDER BY display_order, staff_name_snapshot
+            """
+        )
+        return tuple(
+            ShiftTarget(
+                str(row[0]),
+                str(row[1]),
+                str(row[2]),
+                str(row[3]),
+                None if row[4] is None else str(row[4]),
+                None if row[5] is None else str(row[5]),
+                int(row[6]),
+                bool(row[7]),
+            )
+            for row in rows
+        )
+
+    def save_shift_target(self, target: ShiftTarget, *, is_new: bool) -> None:
+        values = (
+            target.staff_id,
+            target.staff_name_snapshot,
+            target.employment_category_id,
+            target.employment_start_date,
+            target.employment_end_date,
+            target.display_order,
+            int(target.is_active),
+        )
+        if is_new:
+            self._connection.execute(
+                """
+                INSERT INTO shift_targets (
+                    shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                    employment_start_date, employment_end_date, display_order, is_active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (target.shift_target_id, *values),
+            )
+            self._connection.execute(
+                """
+                INSERT INTO monthly_conditions (
+                    monthly_condition_id, employment_category_id, shift_target_id,
+                    days_off_source, hours_target_source, condition_strength,
+                    public_work_auto_assignment, monthly_public_work_limit_mode
+                ) VALUES (?, NULL, ?, NULL, NULL, NULL, NULL, 'inherit')
+                """,
+                (str(uuid.uuid4()), target.shift_target_id),
+            )
+        else:
+            self._connection.execute(
+                """
+                UPDATE shift_targets SET staff_name_snapshot = ?, employment_category_id = ?,
+                    employment_start_date = ?, employment_end_date = ?, display_order = ?,
+                    is_active = ?
+                WHERE shift_target_id = ?
+                """,
+                (*values[1:], target.shift_target_id),
+            )
+
+    def set_shift_target_active(
+        self, target_id: str, is_active: bool, staff_name_snapshot: str
+    ) -> None:
+        self._connection.execute(
+            """
+            UPDATE shift_targets SET is_active = ?, staff_name_snapshot = ?
+            WHERE shift_target_id = ?
+            """,
+            (int(is_active), staff_name_snapshot, target_id),
+        )
+
+    def list_target_attributes(self, target_id: str) -> tuple[str, ...]:
+        return tuple(
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT attribute_id FROM shift_target_attributes WHERE shift_target_id = ?",
+                (target_id,),
+            )
+        )
+
+    def save_target_attributes(self, target_id: str, attribute_ids: tuple[str, ...]) -> None:
+        self._connection.execute(
+            "DELETE FROM shift_target_attributes WHERE shift_target_id = ?", (target_id,)
+        )
+        self._connection.executemany(
+            "INSERT INTO shift_target_attributes (shift_target_id, attribute_id) VALUES (?, ?)",
+            [(target_id, attribute_id) for attribute_id in attribute_ids],
+        )
+
+    def list_target_shift_types(self, target_id: str) -> tuple[TargetShiftTypePreference, ...]:
+        return tuple(
+            TargetShiftTypePreference(str(row[0]), str(row[1]))
+            for row in self._connection.execute(
+                """
+                SELECT shift_type_id, preference FROM shift_target_shift_types
+                WHERE shift_target_id = ? ORDER BY shift_type_id
+                """,
+                (target_id,),
+            )
+        )
+
+    def save_target_shift_types(
+        self,
+        target_id: str,
+        preferences: tuple[TargetShiftTypePreference, ...],
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM shift_target_shift_types WHERE shift_target_id = ?", (target_id,)
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO shift_target_shift_types (shift_target_id, shift_type_id, preference)
+            VALUES (?, ?, ?)
+            """,
+            [(target_id, item.shift_type_id, item.preference) for item in preferences],
+        )
+
+    def list_target_availability(self, target_id: str) -> tuple[TargetAvailability, ...]:
+        return tuple(
+            TargetAvailability(
+                str(row[0]),
+                int(row[1]),
+                str(row[2]),
+                str(row[3]),
+                bool(row[4]),
+                int(row[5]),
+            )
+            for row in self._connection.execute(
+                """
+                SELECT availability_id, weekday, start_time, end_time, ends_next_day,
+                       display_order
+                FROM shift_target_availability
+                WHERE shift_target_id = ? ORDER BY weekday, display_order, start_time
+                """,
+                (target_id,),
+            )
+        )
+
+    def save_target_availability(
+        self, target_id: str, availability: tuple[TargetAvailability, ...]
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM shift_target_availability WHERE shift_target_id = ?", (target_id,)
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO shift_target_availability (
+                availability_id, shift_target_id, weekday, start_time, end_time,
+                ends_next_day, display_order
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.availability_id,
+                    target_id,
+                    item.weekday,
+                    item.start_time,
+                    item.end_time,
+                    int(item.ends_next_day),
+                    item.display_order,
+                )
+                for item in availability
+            ],
+        )
+
+    def get_target_monthly_overrides(self, target_id: str) -> TargetMonthlyConditionOverrides:
+        row = self._connection.execute(
+            """
+            SELECT ec.condition_type, mc.regular_hours_range_enabled, mc.regular_hours_min,
+                   mc.regular_hours_max, mc.regular_hours_target_enabled,
+                   mc.regular_hours_target, mc.regular_hours_tolerance,
+                   mc.regular_days_range_enabled, mc.regular_days_min, mc.regular_days_max,
+                   mc.fixed_days_off_enabled, mc.fixed_days_off, mc.days_off_source,
+                   mc.hours_target_source, mc.condition_strength,
+                   mc.public_work_auto_assignment, mc.monthly_public_work_limit,
+                   mc.part_method, mc.part_monthly_hours_limit, mc.part_weekly_hours_limit,
+                   mc.monthly_public_work_limit_mode
+            FROM shift_targets st
+            JOIN employment_categories ec USING (employment_category_id)
+            JOIN monthly_conditions mc USING (shift_target_id)
+            WHERE st.shift_target_id = ?
+            """,
+            (target_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("対象者または月間条件の上書きが見つかりません。")
+        return TargetMonthlyConditionOverrides(
+            condition_type=str(row[0]),
+            regular_hours_range_enabled=None if row[1] is None else bool(row[1]),
+            regular_hours_min=row[2],
+            regular_hours_max=row[3],
+            regular_hours_target_enabled=None if row[4] is None else bool(row[4]),
+            regular_hours_target=row[5],
+            regular_hours_tolerance=row[6],
+            regular_days_range_enabled=None if row[7] is None else bool(row[7]),
+            regular_days_min=None if row[8] is None else int(row[8]),
+            regular_days_max=None if row[9] is None else int(row[9]),
+            fixed_days_off_enabled=None if row[10] is None else bool(row[10]),
+            fixed_days_off=None if row[11] is None else int(row[11]),
+            days_off_source=None if row[12] is None else str(row[12]),
+            hours_target_source=None if row[13] is None else str(row[13]),
+            condition_strength=None if row[14] is None else str(row[14]),
+            public_work_auto_assignment=None if row[15] is None else bool(row[15]),
+            monthly_public_work_limit=None if row[16] is None else int(row[16]),
+            monthly_public_work_limit_mode=None if row[20] is None else str(row[20]),
+            part_method=None if row[17] is None else str(row[17]),
+            part_monthly_hours_limit=None if row[18] is None else str(row[18]),
+            part_weekly_hours_limit=None if row[19] is None else str(row[19]),
+        )
+
+    def save_target_monthly_overrides(
+        self, target_id: str, values: TargetMonthlyConditionOverrides
+    ) -> None:
+        self._connection.execute(
+            """
+            UPDATE monthly_conditions SET
+                regular_hours_range_enabled = ?, regular_hours_min = ?, regular_hours_max = ?,
+                regular_hours_target_enabled = ?, regular_hours_target = ?,
+                regular_hours_tolerance = ?, regular_days_range_enabled = ?,
+                regular_days_min = ?, regular_days_max = ?, fixed_days_off_enabled = ?,
+                fixed_days_off = ?, days_off_source = ?, hours_target_source = ?,
+                condition_strength = ?, public_work_auto_assignment = ?,
+                monthly_public_work_limit = ?, part_method = ?,
+                part_monthly_hours_limit = ?, part_weekly_hours_limit = ?,
+                monthly_public_work_limit_mode = ?
+            WHERE shift_target_id = ?
+            """,
+            (
+                _optional_bool(values.regular_hours_range_enabled),
+                values.regular_hours_min,
+                values.regular_hours_max,
+                _optional_bool(values.regular_hours_target_enabled),
+                values.regular_hours_target,
+                values.regular_hours_tolerance,
+                _optional_bool(values.regular_days_range_enabled),
+                None if values.regular_days_min is None else str(values.regular_days_min),
+                None if values.regular_days_max is None else str(values.regular_days_max),
+                _optional_bool(values.fixed_days_off_enabled),
+                None if values.fixed_days_off is None else str(values.fixed_days_off),
+                values.days_off_source,
+                values.hours_target_source,
+                values.condition_strength,
+                _optional_bool(values.public_work_auto_assignment),
+                values.monthly_public_work_limit,
+                values.part_method,
+                values.part_monthly_hours_limit,
+                values.part_weekly_hours_limit,
+                values.monthly_public_work_limit_mode,
+                target_id,
             ),
         )
 

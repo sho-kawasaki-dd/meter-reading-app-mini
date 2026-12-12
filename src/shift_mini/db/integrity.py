@@ -24,10 +24,6 @@ _SEEDED_TABLES = frozenset(
 )
 _UNIMPLEMENTED_TABLES = frozenset(
     {
-        "shift_targets",
-        "shift_target_attributes",
-        "shift_target_shift_types",
-        "shift_target_availability",
         "fiscal_years",
         "calendar_weekday_rules",
         "calendar_days",
@@ -100,6 +96,7 @@ def _validate_seeded_data(connection: sqlite3.Connection) -> None:
     if sequence_references[0] < 5 or sequence_references[0] != sequence_references[1]:
         raise ValueError("初期制約ルールの勤務種類参照が不正です。")
     _validate_master_values(connection)
+    _validate_target_values(connection)
 
 
 def _validate_master_values(connection: sqlite3.Connection) -> None:
@@ -127,10 +124,12 @@ def _validate_master_values(connection: sqlite3.Connection) -> None:
                regular_days_max, fixed_days_off_enabled, fixed_days_off, days_off_source,
                hours_target_source, condition_strength, public_work_auto_assignment,
                monthly_public_work_limit, part_method, part_monthly_hours_limit,
-               part_weekly_hours_limit
+               part_weekly_hours_limit, monthly_public_work_limit_mode
         FROM monthly_conditions WHERE employment_category_id IS NOT NULL
         """
     ):
+        if row[20] is not None:
+            raise ValueError("雇用区分の月間条件に個人用の公出上限方法があります。")
         category_id = str(row[0])
         condition_type = categories.get(category_id)
         if condition_type == "regular":
@@ -155,6 +154,245 @@ def _validate_master_values(connection: sqlite3.Connection) -> None:
         else:
             raise ValueError("月間条件が存在しない雇用区分を参照しています。")
     _validate_shift_type_values(connection)
+
+
+def _validate_target_values(connection: sqlite3.Connection) -> None:
+    target_rows = tuple(
+        connection.execute(
+            """
+            SELECT shift_target_id, staff_id, staff_name_snapshot, employment_category_id,
+                   employment_start_date, employment_end_date, display_order, is_active
+            FROM shift_targets
+            """
+        )
+    )
+    category_types = {
+        str(row[0]): str(row[1])
+        for row in connection.execute(
+            "SELECT employment_category_id, condition_type FROM employment_categories"
+        )
+    }
+    if connection.execute(
+        "SELECT COUNT(*) FROM monthly_conditions WHERE shift_target_id IS NOT NULL"
+    ).fetchone() != (len(target_rows),):
+        raise ValueError("対象者の月間条件上書きが不正です。")
+    target_ids: set[str] = set()
+    for row in target_rows:
+        target_id, staff_id, snapshot, category_id, start_date, end_date, order, active = row
+        if not isinstance(target_id, str) or _UUID.fullmatch(target_id) is None:
+            raise ValueError("対象者の UUID が不正です。")
+        if not isinstance(staff_id, str) or _UUID.fullmatch(staff_id) is None:
+            raise ValueError("対象者の担当者 UUID が不正です。")
+        target_ids.add(target_id)
+        if not isinstance(snapshot, str) or not snapshot.strip():
+            raise ValueError("対象者の氏名の写しが不正です。")
+        if category_id not in category_types:
+            raise ValueError("対象者が存在しない雇用区分を参照しています。")
+        if start_date is not None:
+            _validate_iso_date(start_date, "在籍開始日")
+        if end_date is not None:
+            _validate_iso_date(end_date, "在籍終了日")
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise ValueError("在籍期間の開始日が終了日を超えています。")
+        if type(order) is not int or order < 0 or active not in {0, 1}:
+            raise ValueError("対象者の表示順または状態が不正です。")
+
+    for row in connection.execute(
+        """
+        SELECT st.shift_target_id, ec.condition_type, mc.regular_hours_range_enabled,
+               mc.regular_hours_min, mc.regular_hours_max,
+               mc.regular_hours_target_enabled, mc.regular_hours_target,
+               mc.regular_hours_tolerance, mc.regular_days_range_enabled,
+               mc.regular_days_min, mc.regular_days_max, mc.fixed_days_off_enabled,
+               mc.fixed_days_off, mc.days_off_source, mc.hours_target_source,
+               mc.condition_strength, mc.public_work_auto_assignment,
+               mc.monthly_public_work_limit, mc.part_method,
+               mc.part_monthly_hours_limit, mc.part_weekly_hours_limit,
+               mc.monthly_public_work_limit_mode
+        FROM shift_targets st
+        JOIN employment_categories ec USING (employment_category_id)
+        JOIN monthly_conditions mc USING (shift_target_id)
+        """
+    ):
+        _validate_candidate_target_monthly_conditions(row)
+
+    positions: dict[str, int] = {}
+    for target_id, attribute_id, attribute_type in connection.execute(
+        """
+        SELECT sta.shift_target_id, sta.attribute_id, a.attribute_type
+        FROM shift_target_attributes sta JOIN attributes a USING (attribute_id)
+        """
+    ):
+        if target_id not in target_ids:
+            raise ValueError("対象者属性が存在しない対象者を参照しています。")
+        if _UUID.fullmatch(attribute_id) is None:
+            raise ValueError("対象者属性の UUID が不正です。")
+        if attribute_type == "position":
+            positions[target_id] = positions.get(target_id, 0) + 1
+            if positions[target_id] > 1:
+                raise ValueError("対象者に複数の役職が設定されています。")
+
+    for target_id, shift_type_id, preference in connection.execute(
+        """
+        SELECT shift_target_id, shift_type_id, preference FROM shift_target_shift_types
+        """
+    ):
+        if target_id not in target_ids:
+            raise ValueError("対象者の勤務種類設定が存在しない対象者を参照しています。")
+        if _UUID.fullmatch(shift_type_id) is None or preference not in {
+            "preferred",
+            "normal",
+            "avoid",
+        }:
+            raise ValueError("対象者の勤務種類設定が不正です。")
+
+    availability_by_target: dict[str, list[tuple[int, int]]] = {}
+    for row in connection.execute(
+        """
+        SELECT sta.availability_id, sta.shift_target_id, sta.weekday, sta.start_time,
+               sta.end_time, sta.ends_next_day, sta.display_order,
+               ec.condition_type, mc.part_method, defaults.part_method
+        FROM shift_target_availability sta
+        JOIN shift_targets st USING (shift_target_id)
+        JOIN employment_categories ec USING (employment_category_id)
+        JOIN monthly_conditions mc ON mc.shift_target_id = st.shift_target_id
+        JOIN monthly_conditions defaults
+          ON defaults.employment_category_id = st.employment_category_id
+        """
+    ):
+        (
+            availability_id,
+            target_id,
+            weekday,
+            start_time,
+            end_time,
+            ends_next_day,
+            display_order,
+            condition_type,
+            override_method,
+            default_method,
+        ) = row
+        if _UUID.fullmatch(availability_id) is None:
+            raise ValueError("勤務可能時間帯の UUID が不正です。")
+        if condition_type != "part" or (override_method or default_method) != "regular":
+            raise ValueError("常設の勤務可能時間帯がパートの常設方式以外にあります。")
+        if type(weekday) is not int or not 0 <= weekday <= 6:
+            raise ValueError("勤務可能時間帯の曜日が不正です。")
+        if type(display_order) is not int or display_order < 0:
+            raise ValueError("勤務可能時間帯の表示順が不正です。")
+        if ends_next_day not in {0, 1}:
+            raise ValueError("勤務可能時間帯の日付またぎ設定が不正です。")
+        start = _validate_candidate_time(start_time, "勤務可能時間帯の開始時刻")
+        end = _validate_candidate_time(end_time, "勤務可能時間帯の終了時刻")
+        duration = end + (1440 if ends_next_day else 0) - start
+        if not 1 <= duration <= 1440:
+            raise ValueError("勤務可能時間帯は 1 分以上 24 時間以下にしてください。")
+        interval_start = weekday * 1440 + start
+        interval_end = interval_start + duration
+        week_minutes = 7 * 1440
+        segments = (
+            [(interval_start, interval_end)]
+            if interval_end <= week_minutes
+            else [(interval_start, week_minutes), (0, interval_end - week_minutes)]
+        )
+        availability_by_target.setdefault(target_id, []).extend(segments)
+    for intervals in availability_by_target.values():
+        intervals.sort()
+        if any(
+            current[0] < previous[1]
+            for previous, current in zip(intervals, intervals[1:], strict=False)
+        ):
+            raise ValueError("対象者の勤務可能時間帯が重複しています。")
+
+
+def _validate_candidate_target_monthly_conditions(row: tuple[object, ...]) -> None:
+    condition_type = row[1]
+    if condition_type == "regular":
+        if any(value is not None for value in row[18:21]):
+            raise ValueError("正社員型の対象者にパート型の月間条件上書きがあります。")
+        _validate_candidate_optional_range(
+            row[2], row[3], row[4], "就業時間の下限・上限", hours=True
+        )
+        _validate_candidate_optional_range(
+            row[8], row[9], row[10], "就業日数の下限・上限", hours=False
+        )
+        if row[5] is None:
+            if row[6] is not None or row[7] is not None:
+                raise ValueError("就業時間目標は使用設定と一緒に上書きしてください。")
+        elif row[5] == 1:
+            _validate_hours(row[6], "就業時間の目標")
+            _validate_hours(row[7], "就業時間の許容幅")
+        elif row[5] == 0:
+            if row[6] is not None or row[7] is not None:
+                raise ValueError("無効な就業時間目標の上書き値があります。")
+        else:
+            raise ValueError("就業時間目標の上書き設定が不正です。")
+        if row[11] is None:
+            if row[12] is not None:
+                raise ValueError("固定公休数は使用設定と一緒に上書きしてください。")
+        elif row[11] == 1:
+            _validate_nonnegative_integer(row[12], "固定公休数")
+        elif row[11] == 0:
+            if row[12] is not None:
+                raise ValueError("無効な固定公休数の上書き値があります。")
+        else:
+            raise ValueError("固定公休数の上書き設定が不正です。")
+        if row[13] not in {None, "calendar", "fixed"}:
+            raise ValueError("公休数の参照方法が不正です。")
+        if row[14] not in {None, "calendar", "fixed"}:
+            raise ValueError("就業時間目標の参照方法が不正です。")
+        if row[13] == "fixed" and row[11] == 0:
+            raise ValueError("固定公休数を参照する上書きが矛盾しています。")
+        if row[14] == "fixed" and row[5] == 0:
+            raise ValueError("固定就業時間を参照する上書きが矛盾しています。")
+        if row[15] not in {None, "required", "preferred"}:
+            raise ValueError("月間条件の強制力が不正です。")
+        if row[16] not in {None, 0, 1}:
+            raise ValueError("公出の自動割当の上書きが不正です。")
+        if row[21] not in {"inherit", "unlimited", "fixed"}:
+            raise ValueError("個人の月間公出上限の上書き方法が不正です。")
+        if row[21] == "fixed":
+            _validate_nonnegative_integer(row[17], "月間公出上限")
+        elif row[17] is not None:
+            raise ValueError("継承または上限なしの公出上限に数値があります。")
+    elif condition_type == "part":
+        if any(value is not None for value in row[2:18]) or row[21] is not None:
+            raise ValueError("パート型の対象者に正社員型の月間条件上書きがあります。")
+        if row[18] not in {None, "regular", "requested_days_only"}:
+            raise ValueError("パートの勤務方式が不正です。")
+        for value, label in ((row[19], "月間上限時間"), (row[20], "週間上限時間")):
+            if value is not None:
+                _validate_hours(value, label)
+    else:
+        raise ValueError("対象者の月間条件が雇用区分と一致しません。")
+
+
+def _validate_candidate_optional_range(
+    enabled: object,
+    minimum: object,
+    maximum: object,
+    label: str,
+    *,
+    hours: bool,
+) -> None:
+    if enabled is None:
+        if minimum is not None or maximum is not None:
+            raise ValueError(f"{label}は使用設定と一緒に上書きしてください。")
+        return
+    if enabled == 0:
+        if minimum is not None or maximum is not None:
+            raise ValueError(f"無効な{label}の上書き値があります。")
+        return
+    if enabled != 1:
+        raise ValueError(f"{label}の上書き設定が不正です。")
+    if hours:
+        low = _validate_hours(minimum, f"{label}の下限")
+        high = _validate_hours(maximum, f"{label}の上限")
+    else:
+        low = Decimal(_validate_nonnegative_integer(minimum, f"{label}の下限"))
+        high = Decimal(_validate_nonnegative_integer(maximum, f"{label}の上限"))
+    if low > high:
+        raise ValueError(f"{label}の下限が上限を超えています。")
 
 
 def _validate_candidate_regular_conditions(row: tuple[object, ...]) -> None:

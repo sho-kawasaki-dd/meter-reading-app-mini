@@ -101,6 +101,61 @@ class MonthlyConditions:
     part_weekly_hours_limit: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ShiftTarget:
+    shift_target_id: str
+    staff_id: str
+    staff_name_snapshot: str
+    employment_category_id: str
+    employment_start_date: str | None
+    employment_end_date: str | None
+    display_order: int
+    is_active: bool
+    current_staff_name: str | None = None
+    staff_is_active: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TargetMonthlyConditionOverrides:
+    condition_type: str
+    regular_hours_range_enabled: bool | None = None
+    regular_hours_min: str | None = None
+    regular_hours_max: str | None = None
+    regular_hours_target_enabled: bool | None = None
+    regular_hours_target: str | None = None
+    regular_hours_tolerance: str | None = None
+    regular_days_range_enabled: bool | None = None
+    regular_days_min: int | None = None
+    regular_days_max: int | None = None
+    fixed_days_off_enabled: bool | None = None
+    fixed_days_off: int | None = None
+    days_off_source: str | None = None
+    hours_target_source: str | None = None
+    condition_strength: str | None = None
+    public_work_auto_assignment: bool | None = None
+    monthly_public_work_limit: int | None = None
+    monthly_public_work_limit_mode: str | None = None
+    part_method: str | None = None
+    part_monthly_hours_limit: str | None = None
+    part_weekly_hours_limit: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TargetShiftTypePreference:
+    shift_type_id: str
+    preference: str
+
+
+@dataclass(frozen=True, slots=True)
+class TargetAvailability:
+    availability_id: str
+    weekday: int
+    start_time: str
+    end_time: str
+    ends_next_day: bool
+    display_order: int
+
+
 class ShiftMasterRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
@@ -137,3 +192,35 @@ class ShiftMasterRepository(Protocol):
     def create_shift_type(self, shift_type: ShiftType) -> None: ...
 
     def clear_other_default_holiday_shift_types(self, shift_type_id: str) -> None: ...
+
+    def list_shift_targets(self) -> tuple[ShiftTarget, ...]: ...
+
+    def save_shift_target(self, target: ShiftTarget, *, is_new: bool) -> None: ...
+
+    def set_shift_target_active(
+        self, target_id: str, is_active: bool, staff_name_snapshot: str
+    ) -> None: ...
+
+    def list_target_attributes(self, target_id: str) -> tuple[str, ...]: ...
+
+    def save_target_attributes(self, target_id: str, attribute_ids: tuple[str, ...]) -> None: ...
+
+    def list_target_shift_types(self, target_id: str) -> tuple[TargetShiftTypePreference, ...]: ...
+
+    def save_target_shift_types(
+        self,
+        target_id: str,
+        preferences: tuple[TargetShiftTypePreference, ...],
+    ) -> None: ...
+
+    def list_target_availability(self, target_id: str) -> tuple[TargetAvailability, ...]: ...
+
+    def save_target_availability(
+        self, target_id: str, availability: tuple[TargetAvailability, ...]
+    ) -> None: ...
+
+    def get_target_monthly_overrides(self, target_id: str) -> TargetMonthlyConditionOverrides: ...
+
+    def save_target_monthly_overrides(
+        self, target_id: str, values: TargetMonthlyConditionOverrides
+    ) -> None: ...
