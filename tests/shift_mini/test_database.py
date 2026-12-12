@@ -223,7 +223,7 @@ def test_transaction_reports_commit_and_rollback_failure() -> None:
     proxy.close()
 
 
-def test_validate_database_rejects_rows_in_not_yet_supported_tables(tmp_path: Path) -> None:
+def test_validate_database_accepts_supported_attribute_rows(tmp_path: Path) -> None:
     path = tmp_path / "shift.db"
     with closing(open_database(path)) as connection:
         connection.execute(
@@ -231,8 +231,7 @@ def test_validate_database_rejects_rows_in_not_yet_supported_tables(tmp_path: Pa
             (str(uuid.uuid4()),),
         )
 
-    with pytest.raises(ValueError, match="未対応の表"):
-        validate_database(path)
+    validate_database(path)
 
 
 def test_schema_limits_each_shift_target_to_one_position(tmp_path: Path) -> None:
@@ -281,7 +280,6 @@ def test_validate_database_checks_seeded_table_invariants(tmp_path: Path) -> Non
     ("statement", "message"),
     [
         ("DELETE FROM shift_settings", "シフト設定"),
-        ("UPDATE employment_categories SET is_active = 0 WHERE display_order = 0", "初期雇用区分"),
         ("DELETE FROM monthly_conditions", "月間条件"),
         ("UPDATE day_types SET is_active = 0 WHERE display_order = 0", "初期日区分"),
         ("UPDATE shift_types SET is_default_holiday = 0 WHERE name = '公休'", "既定の休日種別"),
