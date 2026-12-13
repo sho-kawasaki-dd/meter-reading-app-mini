@@ -18,6 +18,7 @@ from shift_mini.core.month_contracts import (
     ShiftRequest,
 )
 from shift_mini.core.month_service import ShiftMonthService
+from shift_mini.core.month_snapshot import snapshot_json, snapshot_sha256
 from shift_mini.core.service import ShiftService
 from shift_mini.db import connection as connection_module
 from shift_mini.db import integrity as integrity_module
@@ -387,12 +388,8 @@ def test_month_repository_round_trip_and_cascade(tmp_path: Path) -> None:
         assert repository.list_targets(month.shift_month_id) == (target,)
         assert repository.list_requests(target.shift_month_target_id) == (request,)
         assert repository.list_assignments(target.shift_month_target_id) == (assignment,)
-        with pytest.raises(ValueError, match="shift_assignments.*未対応"):
-            validate_database(path)
         with repository.transaction():
             repository.delete_request(request.shift_request_id)
-        with pytest.raises(ValueError, match="shift_assignments.*未対応"):
-            validate_database(path)
         with repository.transaction():
             repository.delete_assignment(target.shift_month_target_id, assignment.assignment_date)
         with pytest.raises(ValueError, match="SHA-256"):
@@ -404,6 +401,105 @@ def test_month_repository_round_trip_and_cascade(tmp_path: Path) -> None:
         assert not repository.list_targets(month.shift_month_id)
         assert not repository.list_requests(target.shift_month_target_id)
         assert not repository.list_assignments(target.shift_month_target_id)
+
+
+def test_candidate_validation_accepts_valid_assignments_and_rejects_invalid_ones(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "shift.db"
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(path)) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        repository = SQLiteMonthRepository(connection)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        service = ShiftMonthService(repository, masters, common)
+        assert len(service.list_months()) == 1
+        target = service.list_targets(month_id)[0]
+        shift_type_id = service.get_snapshot(month_id).shift_types[0].shift_type_id
+        assignment = ShiftAssignment(
+            target.shift_month_target_id, "2027-04-01", shift_type_id, False, "2027-04-01T00:00:00Z"
+        )
+
+        with repository.transaction():
+            repository.save_assignment(assignment)
+        with pytest.raises(ValueError, match="準備中の月に割当"):
+            validate_database(path)
+
+        with repository.transaction():
+            repository.delete_assignment(target.shift_month_target_id, assignment.assignment_date)
+        service.start_drafting(month_id)
+        service.save_assignments(
+            month_id,
+            ((target.shift_month_target_id, assignment.assignment_date),),
+            shift_type_id,
+        )
+        validate_database(path)
+
+        with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+            connection.execute(
+                "INSERT INTO shift_assignments VALUES (?, ?, NULL, 1, ?)",
+                (target.shift_month_target_id, "2027-04-02", "2027-04-01T00:00:00Z"),
+            )
+
+        snapshot_before = service.get_snapshot(month_id)
+        target_before = snapshot_before.targets[0]
+        snapshot_after = replace(
+            snapshot_before,
+            targets=(replace(target_before, employment_start_date="2027-04-02"),),
+        )
+        month_row = next(item for item in service.list_months() if item.shift_month_id == month_id)
+        payload = snapshot_json(snapshot_after)
+        with repository.transaction():
+            repository.save_month(
+                replace(
+                    month_row,
+                    snapshot_json=payload,
+                    snapshot_sha256=snapshot_sha256(payload),
+                )
+            )
+        with pytest.raises(ValueError, match="割当日が対象者の在籍期間外"):
+            validate_database(path)
+        with repository.transaction():
+            repository.save_month(month_row)
+
+        snapshot_type_ids = {item.shift_type_id for item in snapshot_before.shift_types}
+        unconfigured_type = next(
+            item
+            for item in masters.list_shift_types()
+            if item.shift_type_id not in snapshot_type_ids
+        )
+        connection.execute(
+            "UPDATE shift_assignments SET shift_type_id = ? WHERE shift_month_target_id = ?",
+            (unconfigured_type.shift_type_id, target.shift_month_target_id),
+        )
+        with pytest.raises(ValueError, match="割当の勤務種類が写しにありません"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_assignments SET shift_type_id = ? WHERE shift_month_target_id = ?",
+            (shift_type_id, target.shift_month_target_id),
+        )
+
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            "UPDATE shift_assignments SET is_fixed = 2 WHERE shift_month_target_id = ?",
+            (target.shift_month_target_id,),
+        )
+        connection.execute("PRAGMA ignore_check_constraints = OFF")
+        with pytest.raises(ValueError, match="固定フラグ"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_assignments SET is_fixed = 0 WHERE shift_month_target_id = ?",
+            (target.shift_month_target_id,),
+        )
+
+        connection.execute(
+            "UPDATE shift_assignments SET assignment_date = '2027-05-01' "
+            "WHERE shift_month_target_id = ?",
+            (target.shift_month_target_id,),
+        )
+        with pytest.raises(ValueError, match="割当日が対象月外"):
+            validate_database(path)
 
 
 def test_database_creation_and_readonly_connection(tmp_path: Path) -> None:

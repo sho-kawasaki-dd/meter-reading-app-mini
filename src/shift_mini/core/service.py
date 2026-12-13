@@ -11,6 +11,7 @@ from shift_mini.core.calendar_service import ShiftCalendarService
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
 from shift_mini.core.constraint_service import ShiftConstraintService
+from shift_mini.core.evaluator import EvaluationResult, evaluate
 from shift_mini.core.master_contracts import (
     Attribute,
     EmploymentCategory,
@@ -27,6 +28,7 @@ from shift_mini.core.master_contracts import (
 )
 from shift_mini.core.month_contracts import MonthRepository
 from shift_mini.core.month_service import ShiftMonthService
+from shift_mini.core.problem import build_problem
 from shift_mini.core.staffing import shift_type_staffing_intervals
 from shift_mini.core.support_service import ShiftSupportService
 
@@ -84,6 +86,43 @@ class ShiftService:
 
     def timezone(self) -> str:
         return self._common_settings.get_timezone()
+
+    def evaluate_month(self, shift_month_id: str) -> EvaluationResult:
+        months = self.months
+        if months is None:
+            raise RuntimeError("月間シフトの実行情報がありません。")
+        month = next(
+            (item for item in months.list_months() if item.shift_month_id == shift_month_id),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        targets = months.list_targets(shift_month_id)
+        requests = tuple(
+            request
+            for target in targets
+            for request in months.list_requests(target.shift_month_target_id)
+        )
+        assignments = tuple(
+            assignment
+            for target in targets
+            for assignment in months.list_assignments(target.shift_month_target_id)
+        )
+        inactive_staff_ids = frozenset(
+            item.staff_id
+            for item in self._common_settings.list_staff(include_inactive=True)
+            if not item.is_active
+        )
+        problem = build_problem(
+            month,
+            targets,
+            requests,
+            assignments,
+            self.support_slots.list_month(month.target_month),
+            timezone_name=self.timezone(),
+            inactive_staff_ids=inactive_staff_ids,
+        )
+        return evaluate(problem)
 
     def get_last_request_staff_id(self) -> str | None:
         if self._last_request_staff_id is not None and not any(

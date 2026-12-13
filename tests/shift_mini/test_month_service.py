@@ -167,6 +167,160 @@ def test_delete_rejects_non_editable_month(tmp_path: Path, monkeypatch: pytest.M
             ShiftMonthService(repository).preview_refresh(month.shift_month_id)
 
 
+def test_manual_assignment_lifecycle_and_atomic_batch_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        staff = (
+            CommonStaff(str(uuid4()), "在籍途中", True),
+            CommonStaff(str(uuid4()), "全月", True),
+        )
+        common = _Common(staff)
+        masters = SQLiteShiftMasterRepository(connection)
+        repository = SQLiteMonthRepository(connection)
+        service = ShiftService(common, masters, repository)
+        service.save_settings(replace(service.get_settings(), accounting_method="split"))
+        fiscal_year = service.calendar.create_fiscal_year(2027)
+        category = next(
+            item
+            for item in service.list_employment_categories()
+            if item.condition_type == "regular"
+        )
+        service.calendar.save_calendar_month_value(
+            fiscal_year.fiscal_year_id, 4, category.employment_category_id, 8, "160"
+        )
+        target_ids = tuple(
+            service.save_shift_target(
+                target_id=None,
+                staff_id=staff[index].staff_id,
+                employment_category_id=category.employment_category_id,
+                employment_start_date="2027-04-02" if index == 0 else None,
+                employment_end_date="2027-04-30",
+                display_order=index,
+                is_active=True,
+                attribute_ids=(),
+                shift_type_preferences=(),
+                monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+                availability=(),
+            )
+            for index in range(2)
+        )
+        month_service = service.months
+        assert month_service is not None
+        month_id = month_service.create_month("2027-04", target_ids)
+        targets = month_service.list_targets(month_id)
+        snapshot = month_service.get_snapshot(month_id)
+        holiday_type = next(item for item in snapshot.shift_types if item.is_default_holiday)
+        other_type = next(
+            item
+            for item in snapshot.shift_types
+            if item.shift_type_id != holiday_type.shift_type_id
+        )
+        cells = ((targets[0].shift_month_target_id, "2027-04-02"),)
+
+        with pytest.raises(ValueError, match="作成中"):
+            month_service.save_assignments(month_id, cells, other_type.shift_type_id)
+        month_service.start_drafting(month_id)
+        assert month_service.list_months()[0].status == "drafting"
+        assert month_service.list_months()[0].drafting_started_at is not None
+        assert all(
+            not month_service.list_assignments(target.shift_month_target_id) for target in targets
+        )
+        with pytest.raises(ValueError, match="作成中"):
+            month_service.start_drafting(month_id)
+        with pytest.raises(ValueError, match="写し"):
+            month_service.save_assignments(month_id, cells, str(uuid4()))
+        with pytest.raises(ValueError, match="在籍期間内"):
+            month_service.save_assignments(
+                month_id,
+                ((targets[0].shift_month_target_id, "2027-04-01"),),
+                other_type.shift_type_id,
+            )
+        with pytest.raises(ValueError, match="対象月内"):
+            month_service.save_assignments(
+                month_id,
+                ((targets[0].shift_month_target_id, "2027-05-01"),),
+                other_type.shift_type_id,
+            )
+
+        changed = month_service.save_assignments(
+            month_id,
+            (
+                (targets[0].shift_month_target_id, "2027-04-01"),
+                (targets[0].shift_month_target_id, "2027-04-02"),
+            ),
+            other_type.shift_type_id,
+            skip_outside_employment=True,
+        )
+        assert changed == 1
+        assert month_service.list_assignments(targets[0].shift_month_target_id)[
+            0
+        ].assignment_date == ("2027-04-02")
+        with pytest.raises(ValueError, match="割当のないセル"):
+            month_service.save_assignments(
+                month_id, ((targets[0].shift_month_target_id, "2027-04-03"),), None, is_fixed=True
+            )
+
+        existing_cell = (targets[1].shift_month_target_id, "2027-04-01")
+        month_service.save_assignments(month_id, (existing_cell,), other_type.shift_type_id)
+        month_service.save_assignments(month_id, (existing_cell,), None, is_fixed=True)
+        assert month_service.list_assignments(targets[1].shift_month_target_id)[0].is_fixed
+        month_service.save_assignments(month_id, (existing_cell,), holiday_type.shift_type_id)
+        assert month_service.list_assignments(targets[1].shift_month_target_id)[0].is_fixed
+        assert month_service.list_assignments(targets[1].shift_month_target_id)[
+            0
+        ].shift_type_id == (holiday_type.shift_type_id)
+
+        clear_cell = (targets[1].shift_month_target_id, "2027-04-02")
+        month_service.save_assignments(month_id, (clear_cell,), other_type.shift_type_id)
+        month_service.save_assignments(month_id, (clear_cell,), None, is_fixed=True)
+        month_service.save_assignments(month_id, (clear_cell,), None, is_fixed=False)
+        assert not month_service.list_assignments(targets[1].shift_month_target_id)[1].is_fixed
+        month_service.save_assignments(month_id, (clear_cell,), None)
+        assert all(
+            item.assignment_date != clear_cell[1]
+            for item in month_service.list_assignments(targets[1].shift_month_target_id)
+        )
+
+        assert month_service.fill_default_holiday(month_id) == 57
+        assignments = month_service.list_assignments(targets[1].shift_month_target_id)
+        assert len(assignments) == 30
+        assert assignments[0].assignment_date == "2027-04-01"
+        assert assignments[0].shift_type_id == holiday_type.shift_type_id
+        assert assignments[0].is_fixed
+
+        save_assignment = repository.save_assignment
+        writes = 0
+
+        def fail_second_write(assignment: ShiftAssignment) -> None:
+            nonlocal writes
+            writes += 1
+            save_assignment(assignment)
+            if writes == 2:
+                raise RuntimeError("割当一括保存失敗")
+
+        before = tuple(
+            month_service.list_assignments(target.shift_month_target_id) for target in targets
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "save_assignment", fail_second_write)
+            with pytest.raises(RuntimeError, match="一括保存"):
+                month_service.save_assignments(
+                    month_id,
+                    (
+                        (targets[0].shift_month_target_id, "2027-04-03"),
+                        (targets[1].shift_month_target_id, "2027-04-02"),
+                    ),
+                    other_type.shift_type_id,
+                )
+        assert (
+            tuple(
+                month_service.list_assignments(target.shift_month_target_id) for target in targets
+            )
+            == before
+        )
+
+
 def test_refresh_previews_and_atomically_clears_affected_cells(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

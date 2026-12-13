@@ -1158,8 +1158,6 @@ def _validate_candidate_base(
         raise ValueError(f"シフト DB の外部キー参照が不正です: {foreign_key_error}")
     _validate_seeded_data(connection, version[0])
     if version[0] >= 3:
-        if connection.execute("SELECT EXISTS(SELECT 1 FROM shift_assignments)").fetchone() == (1,):
-            raise ValueError("shift_assignments のデータは現在の候補検査では未対応です。")
         _validate_months(connection)
 
 
@@ -1250,12 +1248,21 @@ def _validate_months(connection: sqlite3.Connection) -> None:
         }
         if targets_by_month.pop(month_id, set()) != snapshot_targets:
             raise ValueError("月の対象者と写しが一致しません。")
+        month_target_rows = target_rows_by_month.pop(month_id, {})
         _validate_month_requests(
             connection,
             month_id,
             target_month,
             snapshot,
-            target_rows_by_month.pop(month_id, {}),
+            month_target_rows,
+        )
+        _validate_month_assignments(
+            connection,
+            month_id,
+            target_month,
+            status,
+            snapshot,
+            month_target_rows,
         )
     if targets_by_month:
         raise ValueError("月の対象者が存在しない月を参照しています。")
@@ -1399,6 +1406,54 @@ def _validate_month_requests(
 
     for requests in request_sets.values():
         _validate_candidate_request_combinations(requests)
+
+
+def _validate_month_assignments(
+    connection: sqlite3.Connection,
+    month_id: str,
+    target_month: str,
+    status: str,
+    snapshot: MonthSnapshot,
+    target_row_targets: dict[str, str],
+) -> None:
+    snapshot_targets = {item.shift_target_id: item for item in snapshot.targets}
+    shift_types = {item.shift_type_id for item in snapshot.shift_types}
+    rows = connection.execute(
+        """
+        SELECT assignment.shift_month_target_id, assignment.assignment_date,
+               assignment.shift_type_id, assignment.is_fixed
+        FROM shift_assignments AS assignment
+        JOIN shift_month_targets AS target
+          ON target.shift_month_target_id = assignment.shift_month_target_id
+        WHERE target.shift_month_id = ?
+        ORDER BY assignment.shift_month_target_id, assignment.assignment_date
+        """,
+        (month_id,),
+    )
+    for target_row_id, assignment_date, shift_type_id, is_fixed in rows:
+        target = snapshot_targets.get(target_row_targets.get(target_row_id, ""))
+        if target is None:
+            raise ValueError("割当の対象者が写しにありません。")
+        if not isinstance(assignment_date, str):
+            raise ValueError("割当日が不正です。")
+        _validate_iso_date(assignment_date, "割当日")
+        assignment_day = date.fromisoformat(assignment_date)
+        first = date.fromisoformat(f"{target_month}-01")
+        if assignment_day.year != first.year or assignment_day.month != first.month:
+            raise ValueError("割当日が対象月外です。")
+        if (
+            target.employment_start_date is not None
+            and assignment_date < target.employment_start_date
+        ) or (
+            target.employment_end_date is not None and assignment_date > target.employment_end_date
+        ):
+            raise ValueError("割当日が対象者の在籍期間外です。")
+        if not isinstance(shift_type_id, str) or shift_type_id not in shift_types:
+            raise ValueError("割当の勤務種類が写しにありません。")
+        if type(is_fixed) is not int or is_fixed not in {0, 1}:
+            raise ValueError("割当の固定フラグが不正です。")
+        if status == "preparing":
+            raise ValueError("準備中の月に割当があります。")
 
 
 def _request_time_minutes(value: str, label: str) -> int:

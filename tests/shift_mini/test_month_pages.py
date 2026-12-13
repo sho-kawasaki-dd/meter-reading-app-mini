@@ -5,8 +5,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from PySide6.QtCore import QDate, Qt, QTime
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
+from PySide6.QtCore import QDate, QEvent, Qt, QTime
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMessageBox,
+    QTableWidgetSelectionRange,
+    QWidget,
+)
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
@@ -267,6 +274,148 @@ def test_request_grid_marks_dates_outside_employment_as_not_editable(
     assert outside is not None and outside.text() == "対象外"
     assert outside.flags() & Qt.ItemFlag.ItemIsEnabled == Qt.ItemFlag(0)
     assert inside is not None and inside.flags() & Qt.ItemFlag.ItemIsEnabled
+
+
+def test_manual_shift_grid_start_edit_evaluate_and_navigate(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection, service, _, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    month_service = service.months
+    assert month_service is not None
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(
+            day_shift,
+            abbreviation="日勤",
+            start_time="09:00",
+            end_time="17:00",
+            credited_hours_start="8.5",
+            credited_hours_next_day="0",
+        )
+    )
+    month_id = month_service.create_month("2027-04", target_ids)
+    page.reload()
+    assert page.status_label.text() == "準備中"
+    assert page.start_drafting_button.isEnabled()
+    assert not page.assign_button.isEnabled()
+    target = month_service.list_targets(month_id)[0]
+    month_service.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-01",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff[0].staff_id,
+    )
+    page.reload()
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    page._start_drafting()
+    assert page.status_label.text() == "作成中"
+    assert page.assignment_grid.isEnabled()
+    assert page.assignment_grid.date_at(1) == "2027-04-01"
+
+    snapshot = month_service.get_snapshot(month_id)
+    selected_shift = next(item for item in snapshot.shift_types if item.abbreviation == "日勤")
+    page.assignment_grid.setRangeSelected(QTableWidgetSelectionRange(0, 1, 0, 2), True)
+    page.assignment_shift_type_combo.setCurrentIndex(
+        page.assignment_shift_type_combo.findData(selected_shift.shift_type_id)
+    )
+    page._assign_selected_cells()
+    page.assignment_grid.setCurrentCell(0, 1)
+    page.assignment_grid.setRangeSelected(QTableWidgetSelectionRange(0, 1, 0, 1), True)
+    page._fix_selected_assignments()
+    first_cell = page.assignment_grid.item(0, 1)
+    assert first_cell is not None
+    assert "日勤" in first_cell.text() and "◆" in first_cell.text() and "希" in first_cell.text()
+    assert "固定" in first_cell.toolTip() and "希望あり" in first_cell.toolTip()
+    assert first_cell.background().color().name() == selected_shift.display_color.lower()
+
+    page.assignment_grid.setCurrentCell(0, 3)
+    for character in selected_shift.abbreviation:
+        key_event = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_unknown,
+            Qt.KeyboardModifier.NoModifier,
+            character,
+        )
+        QApplication.sendEvent(page.assignment_grid, key_event)
+    assert any(
+        item.assignment_date == "2027-04-03"
+        for item in month_service.list_assignments(target.shift_month_target_id)
+    )
+
+    evaluation = page._evaluation
+    assert evaluation is not None
+    assert page.issue_table.rowCount() > 0
+    issue_index, issue = next(
+        (index, item)
+        for index, item in enumerate(evaluation.issues)
+        if item.target_id is not None and item.date is not None
+    )
+    page.issue_category_filter.setCurrentIndex(page.issue_category_filter.findData(issue.category))
+    issue_row = next(
+        row
+        for row in range(page.issue_table.rowCount())
+        if (
+            (item := page.issue_table.item(row, 0)) is not None
+            and item.data(Qt.ItemDataRole.UserRole) == issue_index
+        )
+    )
+    page.issue_table.cellClicked.emit(issue_row, 0)
+    assert page.tabs.currentIndex() == 2
+    assert page.assignment_grid.date_at(page.assignment_grid.currentColumn()) == issue.date
+    assert "法的な適合を保証しません" in page.labor_law_note.text()
+
+    connection.execute(
+        "UPDATE shift_types SET is_active = 0 WHERE shift_type_id = ?",
+        (selected_shift.shift_type_id,),
+    )
+    page._refresh_month()
+    assert not month_service.list_assignments(target.shift_month_target_id)
+    refreshed_cell = page.assignment_grid.item(0, 3)
+    assert refreshed_cell is not None and selected_shift.abbreviation not in refreshed_cell.text()
+    assert page._evaluation is not None
+    assert not any(
+        item.target_id == target.shift_target_id
+        and item.date == "2027-04-03"
+        and item.category == "required"
+        for item in page._evaluation.issues
+    )
+
+    removed_target_id = target.shift_month_target_id
+    page.targets_table.selectRow(0)
+    page._remove_target()
+    assert len(month_service.list_targets(month_id)) == 1
+    assert page.assignment_grid.rowCount() == 1
+    assert all(
+        item.target_id != target.shift_target_id
+        for item in (page._evaluation.issues if page._evaluation is not None else ())
+    )
+    assert removed_target_id not in {
+        row[0]
+        for row in connection.execute(
+            "SELECT shift_month_target_id FROM shift_assignments"
+        ).fetchall()
+    }
+    window.close()
 
 
 def test_common_reload_updates_request_staff_without_losing_editor_input(

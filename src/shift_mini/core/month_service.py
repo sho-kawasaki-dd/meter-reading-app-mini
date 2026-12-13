@@ -18,6 +18,7 @@ from shift_mini.core.master_contracts import (
 )
 from shift_mini.core.month_contracts import (
     MonthRepository,
+    ShiftAssignment,
     ShiftMonth,
     ShiftMonthTarget,
     ShiftRequest,
@@ -383,6 +384,147 @@ class ShiftMonthService:
 
     def list_requests(self, shift_month_target_id: str) -> tuple[ShiftRequest, ...]:
         return self._repository.list_requests(shift_month_target_id)
+
+    def list_assignments(self, shift_month_target_id: str) -> tuple[ShiftAssignment, ...]:
+        return self._repository.list_assignments(shift_month_target_id)
+
+    def start_drafting(self, shift_month_id: str) -> None:
+        with self._repository.transaction():
+            month = self._require_editable_month(shift_month_id)
+            if month.status != "preparing":
+                raise ValueError("準備中の対象月だけ作成中にできます。")
+            if any(
+                self._repository.list_assignments(target.shift_month_target_id)
+                for target in self._repository.list_targets(shift_month_id)
+            ):
+                raise ValueError("準備中の対象月に割当があるため、作成を開始できません。")
+            now = _timestamp()
+            self._repository.save_month(
+                replace(
+                    month,
+                    status="drafting",
+                    drafting_started_at=now,
+                    updated_at=now,
+                )
+            )
+
+    def save_assignments(
+        self,
+        shift_month_id: str,
+        cells: tuple[tuple[str, str], ...],
+        shift_type_id: str | None,
+        *,
+        is_fixed: bool | None = None,
+        skip_outside_employment: bool = False,
+    ) -> int:
+        if not cells:
+            raise ValueError("割当を編集するセルを選択してください。")
+        if len(set(cells)) != len(cells):
+            raise ValueError("割当セルが重複しています。")
+        if is_fixed is not None and type(is_fixed) is not bool:
+            raise ValueError("固定状態が不正です。")
+        if type(skip_outside_employment) is not bool:
+            raise ValueError("在籍期間外の日付の扱いが不正です。")
+
+        with self._repository.transaction():
+            month = self._require_drafting_month(shift_month_id)
+            snapshot = self._read_snapshot(month)
+            shift_types = {item.shift_type_id for item in snapshot.shift_types}
+            if shift_type_id is not None and shift_type_id not in shift_types:
+                raise ValueError("写しに含まれる勤務種類を選択してください。")
+
+            target_rows = {
+                item.shift_month_target_id: item
+                for item in self._repository.list_targets(shift_month_id)
+            }
+            snapshot_targets = {item.shift_target_id: item for item in snapshot.targets}
+            assignments_by_target = {
+                target_id: {
+                    item.assignment_date: item
+                    for item in self._repository.list_assignments(target_id)
+                }
+                for target_id in target_rows
+            }
+            now = _timestamp()
+            changed = 0
+            first, last = _month_bounds(month.target_month)
+            for target_row_id, assignment_date in cells:
+                target_row = target_rows.get(target_row_id)
+                if target_row is None:
+                    raise ValueError("月の対象者が見つかりません。")
+                target = snapshot_targets.get(target_row.shift_target_id)
+                if target is None:
+                    raise ValueError("月の対象者と写しが一致しません。")
+                try:
+                    day = date.fromisoformat(assignment_date)
+                except ValueError as error:
+                    raise ValueError("割当日は YYYY-MM-DD 形式で指定してください。") from error
+                if day.isoformat() != assignment_date or not first <= day <= last:
+                    raise ValueError("割当日は対象月内の日付を指定してください。")
+                if not _date_in_employment(assignment_date, target):
+                    if skip_outside_employment:
+                        continue
+                    raise ValueError("割当日は対象者の在籍期間内の日付を指定してください。")
+
+                existing = assignments_by_target[target_row_id].get(assignment_date)
+                if is_fixed is not None:
+                    if existing is None:
+                        raise ValueError("割当のないセルは固定できません。")
+                    self._repository.save_assignment(
+                        replace(existing, is_fixed=is_fixed, updated_at=now)
+                    )
+                elif shift_type_id is None:
+                    self._repository.delete_assignment(target_row_id, assignment_date)
+                else:
+                    self._repository.save_assignment(
+                        ShiftAssignment(
+                            target_row_id,
+                            assignment_date,
+                            shift_type_id,
+                            existing.is_fixed if existing is not None else False,
+                            now,
+                        )
+                    )
+                changed += 1
+        return changed
+
+    def fill_default_holiday(self, shift_month_id: str) -> int:
+        with self._repository.transaction():
+            month = self._require_drafting_month(shift_month_id)
+            snapshot = self._read_snapshot(month)
+            holiday_types = [item for item in snapshot.shift_types if item.is_default_holiday]
+            if len(holiday_types) != 1:
+                raise ValueError("写しに既定の休日が 1 種類ありません。")
+            holiday_type_id = holiday_types[0].shift_type_id
+            snapshot_targets = {item.shift_target_id: item for item in snapshot.targets}
+            calendar_dates = tuple(item.calendar_date for item in snapshot.calendar_days)
+            targets = self._repository.list_targets(shift_month_id)
+            now = _timestamp()
+            count = 0
+            for target_row in targets:
+                target = snapshot_targets.get(target_row.shift_target_id)
+                if target is None:
+                    raise ValueError("月の対象者と写しが一致しません。")
+                existing_dates = {
+                    item.assignment_date
+                    for item in self._repository.list_assignments(target_row.shift_month_target_id)
+                }
+                for assignment_date in calendar_dates:
+                    if assignment_date in existing_dates or not _date_in_employment(
+                        assignment_date, target
+                    ):
+                        continue
+                    self._repository.save_assignment(
+                        ShiftAssignment(
+                            target_row.shift_month_target_id,
+                            assignment_date,
+                            holiday_type_id,
+                            False,
+                            now,
+                        )
+                    )
+                    count += 1
+        return count
 
     def save_target_notes(
         self, shift_month_id: str, shift_month_target_id: str, notes: str
@@ -1115,4 +1257,10 @@ class ShiftMonthService:
             raise ValueError("対象月が見つかりません。")
         if month.status not in {"preparing", "drafting"}:
             raise ValueError("準備中・作成中の対象月だけを変更できます。")
+        return month
+
+    def _require_drafting_month(self, shift_month_id: str) -> ShiftMonth:
+        month = self._require_editable_month(shift_month_id)
+        if month.status != "drafting":
+            raise ValueError("割当は作成中の対象月だけ編集できます。")
         return month
