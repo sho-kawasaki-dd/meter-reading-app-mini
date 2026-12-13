@@ -1127,3 +1127,157 @@ def test_candidate_validation_checks_request_dates_combinations_and_inputter(
         )
     with pytest.raises(ValueError, match="存在しない担当者 UUID"):
         validate_against_common(shift_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("UPDATE shift_month_targets SET staff_name_snapshot = ' '", "月の対象者"),
+        ("UPDATE shift_months SET shift_month_id = 'invalid'", "月の UUID"),
+        ("UPDATE shift_months SET target_month = 'invalid'", "対象月の形式"),
+        ("UPDATE shift_months SET target_month = '0000-01'", "実在する年月"),
+        ("UPDATE shift_months SET target_month = '2027-05'", "正規化された写し"),
+        ("UPDATE shift_months SET status = 'invalid'", "月の状態"),
+        ("UPDATE shift_months SET snapshot_sha256 = 'a'", "SHA-256"),
+    ],
+)
+def test_candidate_validation_rejects_corrupt_month_fields(
+    tmp_path: Path, statement: str, message: str
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        _insert_valid_month(connection, str(uuid.uuid4()))
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(statement)
+        with pytest.raises(ValueError, match=message):
+            integrity_module._validate_months(connection)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"shift_request_id": "invalid"}, "識別子"),
+        ({"request_date": "2027-04-31"}, "希望日"),
+        ({"request_date": "2027-05-01"}, "対象月外"),
+        ({"entered_by_staff_id": "invalid"}, "入力者"),
+        ({"entered_by_name_snapshot": " "}, "入力者"),
+        ({"entered_at": "invalid"}, "入力時刻"),
+        ({"entered_at": "2027-04-01T00:00:00"}, "UTC"),
+        ({"entered_at": "2027-04-01T00:00:00+09:00"}, "UTC"),
+        ({"ends_next_day": 2}, "終了日"),
+        ({"request_type": "invalid"}, "種類"),
+        ({"shift_type_id": "invalid"}, "写しにありません"),
+        ({"priority": "invalid"}, "優先度"),
+        ({"priority": None}, "優先度の列"),
+        ({"request_type": "fixed_leave", "priority": None}, "勤務種類の列"),
+        ({"request_type": "part_available", "priority": None}, "希望日のみ方式"),
+        ({"start_time": "09:00"}, "不要な時間列"),
+        (
+            {"request_type": "unavailable", "priority": None, "start_time": "09:00"},
+            "開始・終了時刻",
+        ),
+        (
+            {
+                "request_type": "unavailable",
+                "priority": None,
+                "start_time": "25:00",
+                "end_time": "10:00",
+            },
+            "HH:MM",
+        ),
+        (
+            {
+                "request_type": "unavailable",
+                "priority": None,
+                "start_time": "10:00",
+                "end_time": "09:00",
+            },
+            "1 分以上 24 時間以下",
+        ),
+    ],
+)
+def test_candidate_validation_rejects_corrupt_request_fields(
+    tmp_path: Path, changes: dict[str, object], message: str
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        staff_id = str(uuid.uuid4())
+        month_id = _insert_valid_month(connection, staff_id)
+        repository = SQLiteMonthRepository(connection)
+        target = repository.list_targets(month_id)[0]
+        request = ShiftRequest(
+            str(uuid.uuid4()),
+            target.shift_month_target_id,
+            "2027-04-04",
+            "day_off",
+            None,
+            None,
+            None,
+            False,
+            "high",
+            staff_id,
+            "入力担当者",
+            "2026-01-01T00:00:00Z",
+        )
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("PRAGMA foreign_keys = OFF")
+        repository.save_request(replace(request, **changes))
+        with pytest.raises(ValueError, match=message):
+            integrity_module._validate_months(connection)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        (("fixed_leave", None, None, False), ("day_off", None, None, False), "固定希望"),
+        (("day_off", None, None, False), ("shift_type_want", None, None, False), "休み希望"),
+        (
+            ("shift_type_want", None, None, False),
+            ("shift_type_avoid", None, None, False),
+            "希望と回避",
+        ),
+        (("unavailable", None, None, False), ("unavailable", "09:00", "10:00", False), "終日"),
+        (
+            ("unavailable", "22:00", "02:00", True),
+            ("unavailable", "01:00", "03:00", False),
+            "時間帯が重複",
+        ),
+    ],
+)
+def test_candidate_validation_rejects_conflicting_requests(
+    tmp_path: Path,
+    first: tuple[str, str | None, str | None, bool],
+    second: tuple[str, str | None, str | None, bool],
+    message: str,
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(open_database(path)) as connection:
+        staff_id = str(uuid.uuid4())
+        connection.execute("UPDATE shift_types SET fixed_preference = 1 WHERE name = '公休'")
+        month_id = _insert_valid_month(connection, staff_id)
+        repository = SQLiteMonthRepository(connection)
+        target = repository.list_targets(month_id)[0]
+        shift_type_id = connection.execute(
+            "SELECT shift_type_id FROM shift_types WHERE name = '公休'"
+        ).fetchone()
+        assert shift_type_id is not None
+        for index, (kind, start, end, next_day) in enumerate((first, second)):
+            repository.save_request(
+                ShiftRequest(
+                    str(uuid.uuid4()),
+                    target.shift_month_target_id,
+                    "2027-04-05" if next_day is False and index == 1 and first[3] else "2027-04-04",
+                    kind,
+                    shift_type_id[0]
+                    if kind in {"fixed_leave", "shift_type_want", "shift_type_avoid"}
+                    else None,
+                    start,
+                    end,
+                    next_day,
+                    "high" if kind in {"day_off", "shift_type_want", "shift_type_avoid"} else None,
+                    staff_id,
+                    "入力担当者",
+                    "2026-01-01T00:00:00Z",
+                )
+            )
+    with pytest.raises(ValueError, match=message):
+        validate_database(path)
