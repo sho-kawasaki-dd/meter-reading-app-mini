@@ -22,9 +22,15 @@ from PySide6.QtWidgets import (
 )
 
 from shift_mini.core.master_contracts import ShiftTarget
-from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget
+from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_service import MonthPreparationError
 from shift_mini.core.service import ShiftService
+from shift_mini.ui.month_grid import MonthPersonDayGrid
+from shift_mini.ui.request_dialogs import (
+    MonthTargetNotesDialog,
+    RequestDraft,
+    RequestsForDayDialog,
+)
 
 logger = logging.getLogger(__name__)
 _MONTH_STATUSES = {"preparing": "準備中", "drafting": "作成中"}
@@ -70,9 +76,28 @@ class ShiftMonthsPage(QWidget):
         self.targets_table.setHorizontalHeaderLabels(("対象者", "警告", "備考"))
         self.targets_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.targets_table.horizontalHeader().setStretchLastSection(True)
-        self.tabs.addTab(self.targets_table, _SUBTABS[0])
+        target_page = QWidget(self.tabs)
+        target_layout = QVBoxLayout(target_page)
+        target_layout.addWidget(self.targets_table)
+        self.edit_notes_button = QPushButton("備考を編集", target_page)
+        target_layout.addWidget(self.edit_notes_button)
+        self.tabs.addTab(target_page, _SUBTABS[0])
+        request_page = QWidget(self.tabs)
+        request_layout = QVBoxLayout(request_page)
+        request_controls = QHBoxLayout()
+        request_controls.addWidget(QLabel("入力者", request_page))
+        self.request_staff_combo = QComboBox(request_page)
+        request_controls.addWidget(self.request_staff_combo)
+        request_controls.addStretch()
+        request_layout.addLayout(request_controls)
+        request_layout.addWidget(
+            QLabel("セルを選択してダブルクリックすると希望を編集できます。", request_page)
+        )
+        self.request_grid = MonthPersonDayGrid(request_page)
+        request_layout.addWidget(self.request_grid)
+        self.tabs.addTab(request_page, _SUBTABS[1])
         self.placeholder_pages: dict[str, QLabel] = {}
-        for title in _SUBTABS[1:]:
+        for title in _SUBTABS[2:]:
             page = QWidget(self.tabs)
             page_layout = QVBoxLayout(page)
             message = QLabel(f"「{title}」は後続 PR で実装します。", page)
@@ -89,17 +114,22 @@ class ShiftMonthsPage(QWidget):
         self.refresh_button.clicked.connect(self._refresh_month)
         self.month_combo.currentIndexChanged.connect(self._month_changed)
         self.targets_table.itemSelectionChanged.connect(self._selection_changed)
+        self.edit_notes_button.clicked.connect(self._edit_notes)
+        self.request_staff_combo.currentIndexChanged.connect(self._request_staff_changed)
+        self.request_grid.cellDoubleClicked.connect(self._edit_requests_for_cell)
         self._update_enabled()
         self.reload()
 
     def reload(self) -> None:
         month_service = self._service.months
+        self._reload_request_staff()
         if month_service is None:
             self._months = ()
             self._targets = ()
             self.month_combo.clear()
             self.status_label.setText("月間シフトの実行情報がありません。")
             self.warning_label.clear()
+            self.request_grid.clear_month()
             self._update_enabled()
             return
 
@@ -167,6 +197,7 @@ class ShiftMonthsPage(QWidget):
         if month is None or month_service is None:
             self.status_label.setText("対象月がありません。")
             self.warning_label.clear()
+            self.request_grid.clear_month()
             self._update_enabled()
             return
         try:
@@ -174,10 +205,12 @@ class ShiftMonthsPage(QWidget):
             self.status_label.setText(_MONTH_STATUSES.get(month.status, "未対応"))
             self._show_targets()
             self._show_warnings(month)
+            self._show_requests(month)
         except Exception:
             logger.exception("対象月の詳細を読み込めませんでした。")
             self.status_label.setText("対象月の詳細を読み込めません。")
             self.warning_label.clear()
+            self.request_grid.clear_month()
             QMessageBox.critical(
                 self, "対象月を表示できません", "対象月の詳細を読み込めませんでした。"
             )
@@ -208,6 +241,104 @@ class ShiftMonthsPage(QWidget):
                 if warning:
                     item.setToolTip("共通担当者が無効、または見つかりません。")
         self._selection_changed()
+
+    def _show_requests(self, month: ShiftMonth) -> None:
+        month_service = self._service.months
+        if month_service is None:
+            self.request_grid.clear_month()
+            return
+        snapshot = month_service.get_snapshot(month.shift_month_id)
+        staff_by_id = {
+            staff.staff_id: staff for staff in self._service.list_staff(include_inactive=True)
+        }
+        shift_types = {item.shift_type_id: item for item in snapshot.shift_types}
+        request_labels = {
+            "fixed_leave": "固定",
+            "unavailable": "勤務不可",
+            "part_available": "勤務可能",
+            "day_off": "休み",
+            "shift_type_want": "希望",
+            "shift_type_avoid": "回避",
+        }
+        cell_texts: dict[tuple[str, str], str] = {}
+        for target in self._targets:
+            for request in month_service.list_requests(target.shift_month_target_id):
+                details = [request_labels[request.request_type]]
+                shift_type = shift_types.get(request.shift_type_id or "")
+                if shift_type is not None:
+                    details.append(shift_type.abbreviation)
+                elif request.request_type == "unavailable" and request.start_time is None:
+                    details.append("終日")
+                elif request.start_time is not None:
+                    details.append(f"{request.start_time}〜{request.end_time}")
+                    if request.ends_next_day:
+                        details.append("翌日")
+                if request.priority is not None:
+                    details.append({"high": "高", "medium": "中", "low": "低"}[request.priority])
+                key = (target.shift_month_target_id, request.request_date)
+                cell_texts[key] = "\n".join(
+                    filter(
+                        None,
+                        (
+                            cell_texts.get(key),
+                            " ".join(details),
+                        ),
+                    )
+                )
+        self.request_grid.set_month(
+            self._targets,
+            snapshot.calendar_days,
+            {item.day_type_id: item.name for item in snapshot.day_types},
+            {
+                target.shift_month_target_id: (
+                    staff_by_id[target.staff_id].display_name
+                    if target.staff_id in staff_by_id
+                    else target.staff_name_snapshot
+                )
+                for target in self._targets
+            },
+            {
+                target_row.shift_month_target_id: (
+                    snapshot_target.employment_start_date,
+                    snapshot_target.employment_end_date,
+                )
+                for target_row in self._targets
+                for snapshot_target in snapshot.targets
+                if snapshot_target.shift_target_id == target_row.shift_target_id
+            },
+            cell_texts,
+        )
+
+    def _reload_request_staff(self) -> None:
+        current_id = self.request_staff_combo.currentData()
+        selected_id = current_id if isinstance(current_id, str) else None
+        available = self._service.list_staff()
+        available_ids = {item.staff_id for item in available}
+        preferred_id = (
+            selected_id
+            if selected_id in available_ids
+            else self._service.get_last_request_staff_id()
+        )
+        self.request_staff_combo.blockSignals(True)
+        self.request_staff_combo.clear()
+        for staff in available:
+            self.request_staff_combo.addItem(staff.display_name, staff.staff_id)
+        self.request_staff_combo.setCurrentIndex(self.request_staff_combo.findData(preferred_id))
+        self.request_staff_combo.blockSignals(False)
+
+    def _request_staff_changed(self, *_args: object) -> None:
+        staff_id = self.request_staff_combo.currentData()
+        if not isinstance(staff_id, str):
+            return
+        try:
+            self._service.set_last_request_staff_id(staff_id)
+        except ValueError as error:
+            QMessageBox.warning(self, "入力者を選択できません", str(error))
+            self._reload_request_staff()
+        except Exception:
+            logger.exception("希望の入力者の記憶に失敗しました。")
+            QMessageBox.critical(self, "入力者を記憶できません", "設定を保存できませんでした。")
+            self._reload_request_staff()
 
     def _show_warnings(self, month: ShiftMonth) -> None:
         month_service = self._service.months
@@ -247,6 +378,7 @@ class ShiftMonthsPage(QWidget):
         self.add_target_button.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
         self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
+        self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
         self.month_combo.setEnabled(available and bool(self._months))
 
     def _selection_changed(self) -> None:
@@ -257,6 +389,100 @@ class ShiftMonthsPage(QWidget):
             and month.status in {"preparing", "drafting"}
             and self._selected_target() is not None
         )
+        self.edit_notes_button.setEnabled(
+            self._service.months is not None
+            and month is not None
+            and month.status in {"preparing", "drafting"}
+            and self._selected_target() is not None
+        )
+
+    def _edit_notes(self) -> None:
+        month_service = self._service.months
+        month = self._selected_month()
+        target = self._selected_target()
+        if month_service is None or month is None or target is None:
+            return
+        dialog = MonthTargetNotesDialog(target, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            month_service.save_target_notes(
+                month.shift_month_id, target.shift_month_target_id, dialog.value()
+            )
+            self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "備考を保存できません", str(error))
+        except Exception:
+            logger.exception("月の備考保存に失敗しました。")
+            QMessageBox.critical(self, "備考を保存できません", "予期しないエラーが発生しました。")
+
+    def _edit_requests_for_cell(self, row: int, column: int) -> None:
+        month_service = self._service.months
+        month = self._selected_month()
+        staff_id = self.request_staff_combo.currentData()
+        target_id = self.request_grid.target_id_at(row)
+        request_date = self.request_grid.date_at(column)
+        if (
+            month_service is None
+            or month is None
+            or target_id is None
+            or request_date is None
+            or month.status not in {"preparing", "drafting"}
+        ):
+            return
+        if not isinstance(staff_id, str):
+            QMessageBox.warning(self, "希望を編集できません", "入力者を選択してください。")
+            return
+        target = next(
+            (item for item in self._targets if item.shift_month_target_id == target_id), None
+        )
+        if target is None:
+            return
+        try:
+            snapshot = month_service.get_snapshot(month.shift_month_id)
+            actor_id = staff_id
+
+            def save_request(draft: RequestDraft, request_id: str | None) -> str:
+                return month_service.save_request(
+                    month.shift_month_id,
+                    target_id,
+                    request_date=draft.request_date,
+                    request_type=draft.request_type,
+                    shift_type_id=draft.shift_type_id,
+                    start_time=draft.start_time,
+                    end_time=draft.end_time,
+                    ends_next_day=draft.ends_next_day,
+                    priority=draft.priority,
+                    entered_by_staff_id=actor_id,
+                    request_id=request_id,
+                )
+
+            def list_day_requests() -> tuple[ShiftRequest, ...]:
+                return tuple(
+                    request
+                    for request in month_service.list_requests(target_id)
+                    if request.request_date == request_date
+                )
+
+            dialog = RequestsForDayDialog(
+                target,
+                request_date,
+                list_day_requests(),
+                snapshot.shift_types,
+                save_request,
+                lambda request_id: month_service.delete_request(
+                    month.shift_month_id, target_id, request_id
+                ),
+                list_day_requests,
+                self,
+            )
+            dialog.exec()
+            self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "希望を表示できません", str(error))
+        except Exception:
+            logger.exception("希望の編集画面を開けませんでした。")
+            QMessageBox.critical(self, "希望を表示できません", "希望を読み込めませんでした。")
 
     def _create_month(self) -> None:
         month_service = self._service.months

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -43,9 +44,16 @@ class ShiftService:
         common_settings: CommonSettingsReader,
         master_repository: ShiftMasterRepository,
         month_repository: MonthRepository | None = None,
+        *,
+        last_request_staff_id: str | None = None,
+        save_last_request_staff_id: Callable[[str | None], None] | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
+        self._last_request_staff_id = last_request_staff_id
+        self._save_last_request_staff_id = (
+            save_last_request_staff_id or _ignore_request_staff_selection
+        )
         self.months = (
             None
             if month_repository is None
@@ -76,6 +84,30 @@ class ShiftService:
 
     def timezone(self) -> str:
         return self._common_settings.get_timezone()
+
+    def get_last_request_staff_id(self) -> str | None:
+        if self._last_request_staff_id is not None and not any(
+            item.staff_id == self._last_request_staff_id and item.is_active
+            for item in self._common_settings.list_staff(include_inactive=True)
+        ):
+            self._save_last_request_staff_id(None)
+            self._last_request_staff_id = None
+        return self._last_request_staff_id
+
+    def set_last_request_staff_id(self, staff_id: str) -> None:
+        _validate_uuid(staff_id)
+        staff = next(
+            (
+                item
+                for item in self._common_settings.list_staff(include_inactive=True)
+                if item.staff_id == staff_id and item.is_active
+            ),
+            None,
+        )
+        if staff is None:
+            raise ValueError("希望の入力者には有効な担当者を選択してください。")
+        self._save_last_request_staff_id(staff.staff_id)
+        self._last_request_staff_id = staff.staff_id
 
     def list_shift_targets(self) -> tuple[ShiftTarget, ...]:
         staff_by_id = {
@@ -900,6 +932,10 @@ def _validate_uuid(value: str) -> None:
             raise ValueError
     except ValueError as error:
         raise ValueError("識別子が正しい UUID ではありません。") from error
+
+
+def _ignore_request_staff_selection(_staff_id: str | None) -> None:
+    return
 
 
 def _validate_shift_type(shift_type: ShiftType, conversion_unit: str) -> None:

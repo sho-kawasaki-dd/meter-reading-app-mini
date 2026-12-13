@@ -28,6 +28,7 @@ from building_manager_mini.entrypoint import (
     load_registered_applications,
 )
 from building_manager_mini.paths import AppPaths
+from building_manager_mini.settings import load_ui_settings, set_application_settings
 from building_manager_mini.settings_context import open_settings_service
 from building_manager_mini.startup import (
     StartupDatabaseState,
@@ -184,7 +185,8 @@ def test_runtime_opens_databases_only_once_and_reloads_same_page(
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
-    _insert_staff(paths, "有効担当者")
+    staff_id = _insert_staff(paths, "有効担当者")
+    set_application_settings(paths.ui_settings_path, "shift", {"last_request_staff_id": staff_id})
     opened: list[tuple[str, Path]] = []
     pages: list[tuple[_ReloadablePage, ShiftService]] = []
 
@@ -220,6 +222,19 @@ def test_runtime_opens_databases_only_once_and_reloads_same_page(
     assert isinstance(page, _ReloadablePage)
     assert paths.shift_db_path.is_file()
     assert pages[0][1].list_staff()[0].display_name == "有効担当者"
+    assert pages[0][1].get_last_request_staff_id() == staff_id
+    pages[0][1].set_last_request_staff_id(staff_id)
+    assert (
+        load_ui_settings(paths.ui_settings_path).applications["shift"]["last_request_staff_id"]
+        == staff_id
+    )
+    with closing(sqlite3.connect(paths.common_db_path, autocommit=True)) as common:
+        common.execute("UPDATE staff SET is_active = 0 WHERE staff_id = ?", (staff_id,))
+    assert pages[0][1].get_last_request_staff_id() is None
+    assert (
+        "last_request_staff_id"
+        not in load_ui_settings(paths.ui_settings_path).applications["shift"]
+    )
     assert pages[0][1].timezone() == "Asia/Tokyo"
     assert opened == [
         ("common", paths.common_db_path),

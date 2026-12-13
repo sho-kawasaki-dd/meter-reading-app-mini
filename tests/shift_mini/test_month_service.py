@@ -992,3 +992,221 @@ def test_prepare_month_prerequisites_and_monthly_values(
             "UPDATE shift_types SET is_default_holiday = 0 WHERE is_default_holiday = 1"
         )
         check_error("勤務種類", (target_id,))
+
+
+def test_request_service_validates_and_records_request_editor(tmp_path: Path) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        primary = CommonStaff(str(uuid4()), "入力者甲", True)
+        editor = CommonStaff(str(uuid4()), "入力者乙", True)
+        common = _Common((primary, editor))
+        masters = SQLiteShiftMasterRepository(connection)
+        service = ShiftService(common, masters, SQLiteMonthRepository(connection))
+        service.save_settings(replace(service.get_settings(), accounting_method="split"))
+        service.calendar.create_fiscal_year(2027)
+        category = next(
+            item
+            for item in service.list_employment_categories()
+            if item.condition_type == "regular"
+        )
+        target_id = service.save_shift_target(
+            target_id=None,
+            staff_id=primary.staff_id,
+            employment_category_id=category.employment_category_id,
+            employment_start_date="2027-04-02",
+            employment_end_date="2027-04-29",
+            display_order=0,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        connection.execute("UPDATE shift_types SET fixed_preference = 1 WHERE name = '公休'")
+        month_service = service.months
+        assert month_service is not None
+        month_id = month_service.create_month("2027-04", (target_id,))
+        month_target = month_service.list_targets(month_id)[0]
+        snapshot = month_service.get_snapshot(month_id)
+        fixed_type = next(item for item in snapshot.shift_types if item.fixed_preference)
+        regular_type = next(item for item in snapshot.shift_types if not item.fixed_preference)
+
+        whole_day_id = month_service.save_request(
+            month_id,
+            month_target.shift_month_target_id,
+            request_date="2027-04-05",
+            request_type="unavailable",
+            shift_type_id=None,
+            start_time=None,
+            end_time=None,
+            ends_next_day=False,
+            priority=None,
+            entered_by_staff_id=primary.staff_id,
+        )
+        whole_day = next(
+            item
+            for item in month_service.list_requests(month_target.shift_month_target_id)
+            if item.shift_request_id == whole_day_id
+        )
+        assert (whole_day.start_time, whole_day.end_time, whole_day.ends_next_day) == (
+            None,
+            None,
+            False,
+        )
+        assert whole_day.entered_by_name_snapshot == primary.display_name
+        assert whole_day.entered_at.endswith("Z")
+
+        preference_id = month_service.save_request(
+            month_id,
+            month_target.shift_month_target_id,
+            request_date="2027-04-10",
+            request_type="day_off",
+            shift_type_id=None,
+            start_time=None,
+            end_time=None,
+            ends_next_day=False,
+            priority="high",
+            entered_by_staff_id=primary.staff_id,
+        )
+        updated_id = month_service.save_request(
+            month_id,
+            month_target.shift_month_target_id,
+            request_date="2027-04-10",
+            request_type="shift_type_want",
+            shift_type_id=regular_type.shift_type_id,
+            start_time=None,
+            end_time=None,
+            ends_next_day=False,
+            priority="medium",
+            entered_by_staff_id=editor.staff_id,
+            request_id=preference_id,
+        )
+        assert updated_id == preference_id
+        updated = next(
+            item
+            for item in month_service.list_requests(month_target.shift_month_target_id)
+            if item.shift_request_id == preference_id
+        )
+        assert updated.request_type == "shift_type_want"
+        assert updated.entered_by_staff_id == editor.staff_id
+        assert updated.entered_by_name_snapshot == editor.display_name
+        assert updated.priority == "medium"
+
+        fixed_id = month_service.save_request(
+            month_id,
+            month_target.shift_month_target_id,
+            request_date="2027-04-11",
+            request_type="fixed_leave",
+            shift_type_id=fixed_type.shift_type_id,
+            start_time=None,
+            end_time=None,
+            ends_next_day=False,
+            priority=None,
+            entered_by_staff_id=primary.staff_id,
+        )
+        assert fixed_id
+        with pytest.raises(ValueError, match="固定希望"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-11",
+                request_type="day_off",
+                shift_type_id=None,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority="high",
+                entered_by_staff_id=primary.staff_id,
+            )
+        with pytest.raises(ValueError, match="固定希望"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-12",
+                request_type="fixed_leave",
+                shift_type_id=regular_type.shift_type_id,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority=None,
+                entered_by_staff_id=primary.staff_id,
+            )
+
+        overnight_id = month_service.save_request(
+            month_id,
+            month_target.shift_month_target_id,
+            request_date="2027-04-07",
+            request_type="unavailable",
+            shift_type_id=None,
+            start_time="23:00",
+            end_time="01:00",
+            ends_next_day=True,
+            priority=None,
+            entered_by_staff_id=primary.staff_id,
+        )
+        assert overnight_id
+        with pytest.raises(ValueError, match="重複"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-08",
+                request_type="unavailable",
+                shift_type_id=None,
+                start_time="00:30",
+                end_time="01:00",
+                ends_next_day=False,
+                priority=None,
+                entered_by_staff_id=primary.staff_id,
+            )
+        with pytest.raises(ValueError, match="対象者の在籍期間"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-01",
+                request_type="day_off",
+                shift_type_id=None,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority="high",
+                entered_by_staff_id=primary.staff_id,
+            )
+        with pytest.raises(ValueError, match="対象月内"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-05-01",
+                request_type="day_off",
+                shift_type_id=None,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority="high",
+                entered_by_staff_id=primary.staff_id,
+            )
+        with pytest.raises(ValueError, match="希望日のみ"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-15",
+                request_type="part_available",
+                shift_type_id=None,
+                start_time="09:00",
+                end_time="17:00",
+                ends_next_day=False,
+                priority=None,
+                entered_by_staff_id=primary.staff_id,
+            )
+        with pytest.raises(ValueError, match="有効な担当者"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-15",
+                request_type="day_off",
+                shift_type_id=None,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority="high",
+                entered_by_staff_id=str(uuid4()),
+            )
+        assert len(month_service.list_requests(month_target.shift_month_target_id)) == 4

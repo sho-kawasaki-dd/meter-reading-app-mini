@@ -25,6 +25,7 @@ from building_manager_mini.db.migrations import (
 )
 from building_manager_mini.db.settings_repository import SQLiteSettingsRepository
 from building_manager_mini.paths import AppPaths
+from building_manager_mini.settings import load_ui_settings, set_application_settings
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.service import ShiftService
 from shift_mini.db.connection import connect_readonly
@@ -205,6 +206,10 @@ class ShiftRuntime:
                 _CommonSettingsAdapter(SQLiteSettingsRepository(common)),
                 SQLiteShiftMasterRepository(shift),
                 SQLiteMonthRepository(shift),
+                last_request_staff_id=_last_request_staff_id(self.paths),
+                save_last_request_staff_id=lambda staff_id: _save_last_request_staff_id(
+                    self.paths, staff_id
+                ),
             )
             page = self.dependencies.page_factory(
                 service,
@@ -345,3 +350,21 @@ def prepare_common_settings(paths: AppPaths, legacy_path: Path | None) -> None:
         return
     with closing(open_common_database_readonly(paths.common_db_path)):
         pass
+
+
+def _last_request_staff_id(paths: AppPaths) -> str | None:
+    value = (
+        load_ui_settings(paths.ui_settings_path)
+        .applications.get(_APPLICATION_ID, {})
+        .get("last_request_staff_id")
+    )
+    return value if isinstance(value, str) else None
+
+
+def _save_last_request_staff_id(paths: AppPaths, staff_id: str | None) -> None:
+    values = dict(load_ui_settings(paths.ui_settings_path).applications.get(_APPLICATION_ID, {}))
+    if staff_id is None:
+        values.pop("last_request_staff_id", None)
+    else:
+        values["last_request_staff_id"] = staff_id
+    set_application_settings(paths.ui_settings_path, _APPLICATION_ID, values)
