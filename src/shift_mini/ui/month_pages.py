@@ -46,6 +46,11 @@ _ISSUE_CATEGORIES = {
     "effort": "努力目標",
     "warning": "警告",
 }
+_ATTRIBUTE_TYPE_LABELS = {
+    "position": "役職",
+    "qualification": "資格",
+    "label": "区分ラベル",
+}
 
 
 class _ShiftAssignmentGrid(MonthPersonDayGrid):
@@ -60,11 +65,14 @@ class _ShiftAssignmentGrid(MonthPersonDayGrid):
 
 
 class ShiftMonthsPage(QWidget):
+    open_support_requested = Signal(str)
+
     def __init__(self, service: ShiftService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._service = service
         self._months: tuple[ShiftMonth, ...] = ()
         self._targets: tuple[ShiftMonthTarget, ...] = ()
+        self._snapshot: MonthSnapshot | None = None
         layout = QVBoxLayout(self)
 
         controls = QHBoxLayout()
@@ -151,15 +159,70 @@ class ShiftMonthsPage(QWidget):
         assignment_layout.addWidget(self.assignment_grid)
         self.tabs.addTab(assignment_page, _SUBTABS[2])
 
-        self.placeholder_pages: dict[str, QLabel] = {}
-        for title in _SUBTABS[3:5]:
-            page = QWidget(self.tabs)
-            page_layout = QVBoxLayout(page)
-            message = QLabel(f"「{title}」は後続 PR で実装します。", page)
-            message.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            page_layout.addWidget(message)
-            self.placeholder_pages[title] = message
-            self.tabs.addTab(page, title)
+        staffing_page = QWidget(self.tabs)
+        staffing_layout = QVBoxLayout(staffing_page)
+        staffing_controls = QHBoxLayout()
+        staffing_controls.addWidget(QLabel("日付", staffing_page))
+        self.staffing_date_edit = QDateEdit(staffing_page)
+        self.staffing_date_edit.setCalendarPopup(True)
+        self.staffing_date_edit.setDisplayFormat("yyyy-MM-dd")
+        staffing_controls.addWidget(self.staffing_date_edit)
+        self.open_support_button = QPushButton("受入応援枠を開く", staffing_page)
+        staffing_controls.addWidget(self.open_support_button)
+        staffing_controls.addStretch()
+        staffing_layout.addLayout(staffing_controls)
+        self.staffing_table = QTableWidget(0, 12, staffing_page)
+        self.staffing_table.setHorizontalHeaderLabels(
+            (
+                "対象",
+                "区間",
+                "基準最低人数",
+                "基準上限人数",
+                "確定応援",
+                "未確定応援",
+                "自現場必要",
+                "割当",
+                "不足",
+                "過剰",
+                "中止枠",
+                "不足の区分",
+            )
+        )
+        self.staffing_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.staffing_table.horizontalHeader().setStretchLastSection(True)
+        self.staffing_table.setMaximumHeight(300)
+        staffing_layout.addWidget(self.staffing_table)
+        staffing_layout.addWidget(QLabel("対象月の受入応援枠", staffing_page))
+        self.support_slot_table = QTableWidget(0, 6, staffing_page)
+        self.support_slot_table.setHorizontalHeaderLabels(
+            ("日付", "時間帯", "派遣元", "人数", "属性", "状態")
+        )
+        self.support_slot_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.support_slot_table.horizontalHeader().setStretchLastSection(True)
+        self.support_slot_table.setMaximumHeight(180)
+        staffing_layout.addWidget(self.support_slot_table)
+        self.tabs.addTab(staffing_page, _SUBTABS[3])
+
+        summary_page = QWidget(self.tabs)
+        summary_layout = QVBoxLayout(summary_page)
+        summary_layout.addWidget(QLabel("対象者別集計", summary_page))
+        self.individual_summary_table = QTableWidget(0, 6, summary_page)
+        self.individual_summary_table.setHorizontalHeaderLabels(
+            ("対象者", "就業時間", "就業日数", "公休数", "公出数", "希望充足率")
+        )
+        self.individual_summary_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.individual_summary_table.horizontalHeader().setStretchLastSection(True)
+        self.individual_summary_table.setMaximumHeight(300)
+        summary_layout.addWidget(self.individual_summary_table)
+        summary_layout.addWidget(QLabel("平準化と評価対象外", summary_page))
+        self.balance_summary_table = QTableWidget(0, 4, summary_page)
+        self.balance_summary_table.setHorizontalHeaderLabels(
+            ("指標", "範囲", "評価値", "除外者・理由")
+        )
+        self.balance_summary_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.balance_summary_table.horizontalHeader().setStretchLastSection(True)
+        summary_layout.addWidget(self.balance_summary_table)
+        self.tabs.addTab(summary_page, _SUBTABS[4])
 
         issue_page = QWidget(self.tabs)
         issue_layout = QVBoxLayout(issue_page)
@@ -226,6 +289,8 @@ class ShiftMonthsPage(QWidget):
         self.issue_table.cellClicked.connect(self._navigate_to_issue)
         self._update_enabled()
         self.reload()
+        self.staffing_date_edit.dateChanged.connect(self._show_staffing_review)
+        self.open_support_button.clicked.connect(self._open_support_page)
 
     def reload(self) -> None:
         month_service = self._service.months
@@ -304,27 +369,31 @@ class ShiftMonthsPage(QWidget):
         if month is None or month_service is None:
             self.status_label.setText("対象月がありません。")
             self.warning_label.clear()
+            self._snapshot = None
             self.request_grid.clear_month()
             self.assignment_grid.clear_month()
             self.issue_table.setRowCount(0)
             self._evaluation = None
+            self._refresh_review_views()
             self._update_enabled()
             return
         try:
             self._targets = month_service.list_targets(month.shift_month_id)
             self.status_label.setText(_MONTH_STATUSES.get(month.status, "未対応"))
             self._show_targets()
-            self._show_warnings(month)
             self._show_requests(month)
             self._show_assignments(month)
+            self._show_warnings(month)
         except Exception:
             logger.exception("対象月の詳細を読み込めませんでした。")
             self.status_label.setText("対象月の詳細を読み込めません。")
             self.warning_label.clear()
+            self._snapshot = None
             self.request_grid.clear_month()
             self.assignment_grid.clear_month()
             self.issue_table.setRowCount(0)
             self._evaluation = None
+            self._refresh_review_views()
             QMessageBox.critical(
                 self, "対象月を表示できません", "対象月の詳細を読み込めませんでした。"
             )
@@ -430,6 +499,19 @@ class ShiftMonthsPage(QWidget):
             self._evaluation = None
             return
         snapshot = month_service.get_snapshot(month.shift_month_id)
+        self._snapshot = snapshot
+        first_date = QDate.fromString(
+            snapshot.calendar_days[0].calendar_date, Qt.DateFormat.ISODate
+        )
+        last_date = QDate.fromString(
+            snapshot.calendar_days[-1].calendar_date, Qt.DateFormat.ISODate
+        )
+        selected_date = self.staffing_date_edit.date()
+        self.staffing_date_edit.blockSignals(True)
+        self.staffing_date_edit.setDateRange(first_date, last_date)
+        if not first_date <= selected_date <= last_date:
+            self.staffing_date_edit.setDate(first_date)
+        self.staffing_date_edit.blockSignals(False)
         self._shift_types_by_id = {item.shift_type_id: item for item in snapshot.shift_types}
         self.assignment_shift_type_combo.blockSignals(True)
         self.assignment_shift_type_combo.clear()
@@ -541,6 +623,170 @@ class ShiftMonthsPage(QWidget):
         if self._evaluation is not None:
             self._highlight_issue_cells()
         self._filter_issues()
+        self._refresh_review_views()
+
+    def _refresh_review_views(self) -> None:
+        self._show_staffing_review()
+        self._show_summary_review()
+
+    def _show_staffing_review(self, *_args: object) -> None:
+        self.staffing_table.setRowCount(0)
+        month = self._selected_month()
+        if month is None:
+            self.support_slot_table.setRowCount(0)
+            return
+
+        attributes = (
+            {}
+            if self._snapshot is None
+            else {
+                item.attribute_id: (
+                    f"{_ATTRIBUTE_TYPE_LABELS.get(item.attribute_type, item.attribute_type)}: "
+                    f"{item.name}"
+                )
+                for item in self._snapshot.attributes
+            }
+        )
+        date_text = self.staffing_date_edit.date().toString(Qt.DateFormat.ISODate)
+        points = (
+            ()
+            if self._evaluation is None
+            else tuple(item for item in self._evaluation.staffing if item.date == date_text)
+        )
+        self.staffing_table.setRowCount(len(points))
+        for row, point in enumerate(points):
+            start_minute = point.interval_index * 30
+            end_minute = start_minute + 30
+            target_label = (
+                "一般"
+                if point.attribute_id is None
+                else attributes.get(point.attribute_id, point.attribute_id)
+            )
+            shortage_reason = (
+                {
+                    "unconfirmed_support": "未確定応援を含めても不足",
+                    "cancelled_support": "中止枠あり",
+                    "shortage": "通常不足",
+                }.get(point.shortage_source or "", "")
+                if point.shortage
+                else ""
+            )
+            values = (
+                target_label,
+                (
+                    f"{start_minute // 60:02}:{start_minute % 60:02}〜"
+                    f"{end_minute // 60:02}:{end_minute % 60:02}"
+                ),
+                str(point.minimum_staff),
+                "—" if point.maximum_staff is None else str(point.maximum_staff),
+                str(point.confirmed_support),
+                str(point.unconfirmed_support),
+                str(point.own_required),
+                str(point.assigned_staff),
+                str(point.shortage),
+                str(point.excess),
+                str(point.cancelled_support),
+                shortage_reason or "—",
+            )
+            for column, value in enumerate(values):
+                self.staffing_table.setItem(row, column, QTableWidgetItem(value))
+
+        try:
+            slots = self._service.support_slots.list_month(month.target_month)
+        except Exception:
+            logger.exception("受入応援枠の一覧を読み込めませんでした。")
+            self.support_slot_table.setRowCount(0)
+            QMessageBox.critical(self, "受入応援枠を表示できません", "一覧を読み込めませんでした。")
+            return
+        self.support_slot_table.setRowCount(len(slots))
+        attribute_names = {
+            item.attribute_id: item.name
+            for item in (() if self._snapshot is None else self._snapshot.attributes)
+        }
+        for row, slot in enumerate(slots):
+            values = (
+                slot.slot_date,
+                f"{slot.start_time}〜{slot.end_time}",
+                slot.source_name,
+                str(slot.staff_count),
+                "、".join(
+                    attribute_names.get(identifier, identifier) for identifier in slot.attribute_ids
+                ),
+                _support_status_label(slot.status),
+            )
+            for column, value in enumerate(values):
+                self.support_slot_table.setItem(row, column, QTableWidgetItem(value))
+
+    def _show_summary_review(self) -> None:
+        self.individual_summary_table.setRowCount(0)
+        self.balance_summary_table.setRowCount(0)
+        if self._evaluation is None:
+            return
+
+        conversion_unit = (
+            2 if self._snapshot is None or self._snapshot.settings.conversion_unit == "1" else 1
+        )
+        self.individual_summary_table.setRowCount(len(self._evaluation.individuals))
+        for row, summary in enumerate(self._evaluation.individuals):
+            target_name = self._issue_targets.get(summary.target_id, ("", summary.target_id))[1]
+            preference_rate = (
+                "—"
+                if summary.preference_fulfillment_per_mille is None
+                else f"{_format_per_mille(summary.preference_fulfillment_per_mille)}"
+                f" ({summary.fulfilled_preference_weight}/{summary.total_preference_weight})"
+            )
+            values = (
+                target_name,
+                _format_minutes(summary.work_minutes),
+                _format_workday_units(summary.workday_units, conversion_unit),
+                str(summary.days_off),
+                str(summary.public_work_days),
+                preference_rate,
+            )
+            for column, value in enumerate(values):
+                self.individual_summary_table.setItem(row, column, QTableWidgetItem(value))
+
+        if not self._evaluation.balances:
+            self.balance_summary_table.setRowCount(1)
+            self.balance_summary_table.setItem(0, 0, QTableWidgetItem("平準化ルールがありません。"))
+            return
+
+        display_names = {
+            target_id: name for target_id, (_row_id, name) in self._issue_targets.items()
+        }
+        self.balance_summary_table.setRowCount(len(self._evaluation.balances))
+        for row, balance in enumerate(self._evaluation.balances):
+            metric_label = {
+                "work_hours_balance": "就業時間の平準化",
+                "preference_fulfillment_balance": "希望充足率の平準化",
+            }.get(balance.metric, balance.metric)
+            range_text = (
+                "—"
+                if balance.range_per_mille is None
+                else _format_per_mille(balance.range_per_mille)
+            )
+            values_text = (
+                "、".join(
+                    f"{display_names.get(item.target_id, item.target_id)} "
+                    f"{_format_per_mille(item.per_mille)}"
+                    for item in balance.values
+                )
+                or "—"
+            )
+            excluded_text = (
+                "、".join(
+                    f"{display_names.get(item.target_id, item.target_id)}: {item.reason}"
+                    for item in balance.excluded
+                )
+                or "—"
+            )
+            for column, value in enumerate((metric_label, range_text, values_text, excluded_text)):
+                self.balance_summary_table.setItem(row, column, QTableWidgetItem(value))
+
+    def _open_support_page(self) -> None:
+        month = self._selected_month()
+        if month is not None:
+            self.open_support_requested.emit(month.target_month)
 
     def _update_issue_filters(self, snapshot: MonthSnapshot) -> None:
         issues = () if self._evaluation is None else self._evaluation.issues
@@ -889,16 +1135,22 @@ class ShiftMonthsPage(QWidget):
         year, month_number = (int(value) for value in month.target_month.split("-"))
         previous = date(year, month_number, 1) - timedelta(days=1)
         prior_month = f"{previous.year:04d}-{previous.month:02d}"
-        if not any(
+        has_confirmed_previous = any(
             item.target_month == prior_month and item.status == "confirmed"
             for item in month_service.list_months()
-        ):
+        )
+        if not has_confirmed_previous:
             warnings.append("前月の確定版がありません。")
+            warnings.append("前月末日からの勤務の翌日分は算入されていません。")
         if any(
             slot.status == "unconfirmed"
             for slot in self._service.support_slots.list_month(month.target_month)
         ):
-            warnings.append("未確定の受入応援枠を含みます。")
+            warnings.append("未確定の受入応援を必要人員に算入しています。")
+        if self._evaluation is not None and any(
+            "サマータイムの影響" in item.message for item in self._evaluation.warnings
+        ):
+            warnings.append("勤務時間にサマータイムの影響があります。")
         self.warning_label.setText("　".join(f"⚠ {warning}" for warning in warnings))
 
     def _update_enabled(self) -> None:
@@ -914,6 +1166,8 @@ class ShiftMonthsPage(QWidget):
         self.refresh_button.setEnabled(editable)
         self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
         self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
+        self.staffing_date_edit.setEnabled(month is not None)
+        self.open_support_button.setEnabled(month is not None)
         drafting = available and month is not None and month.status == "drafting"
         for widget in (
             self.assignment_shift_type_combo,
@@ -1332,3 +1586,26 @@ class _MonthTargetDialog(QDialog):
     def selected_target_id(self) -> str | None:
         value = self.target_combo.currentData()
         return None if value is None else str(value)
+
+
+def _format_minutes(value: int) -> str:
+    hours, minutes = divmod(value, 60)
+    return f"{hours}時間{minutes:02}分"
+
+
+def _format_workday_units(value: int, conversion_unit: int) -> str:
+    whole, half = divmod(value * conversion_unit, 2)
+    return f"{whole}.5" if half else str(whole)
+
+
+def _format_per_mille(value: int) -> str:
+    whole, tenth = divmod(value, 10)
+    return f"{whole}.{tenth}%"
+
+
+def _support_status_label(value: str) -> str:
+    return {
+        "confirmed": "確定",
+        "unconfirmed": "未確定",
+        "cancelled": "中止",
+    }.get(value, value)

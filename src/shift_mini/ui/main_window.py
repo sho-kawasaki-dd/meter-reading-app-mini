@@ -1,5 +1,6 @@
 from collections.abc import Callable
 
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import QLabel, QPushButton, QTabWidget, QVBoxLayout, QWidget
 
 from shift_mini.core.service import ShiftService
@@ -102,6 +103,8 @@ class ShiftMainWindow(QWidget):
             self.tab_pages[name] = page
             self.tabs.addTab(page, name)
         layout.addWidget(self.tabs)
+        self.months_page.open_support_requested.connect(self._open_support_for_month)
+        self.tabs.currentChanged.connect(self._main_tab_changed)
         self.reload()
 
     def reload(self) -> None:
@@ -130,3 +133,12 @@ class ShiftMainWindow(QWidget):
     def _open_constraint_rules(self, shift_type_id: str | None) -> None:
         self.constraint_page.open_for_shift_type(shift_type_id)
         self.tabs.setCurrentWidget(self.constraint_page)
+
+    def _open_support_for_month(self, target_month: str) -> None:
+        self.support_page.month_edit.setDate(QDate.fromString(f"{target_month}-01", "yyyy-MM-dd"))
+        self.support_page.reload()
+        self.tabs.setCurrentWidget(self.support_page)
+
+    def _main_tab_changed(self, _index: int) -> None:
+        if self.tabs.currentWidget() is self.months_page:
+            self.months_page.reload()
