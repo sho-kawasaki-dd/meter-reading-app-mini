@@ -369,6 +369,7 @@ src/shift_mini/core/errors.py
 src/shift_mini/core/holiday_source.py
 src/shift_mini/core/master_contracts.py
 src/shift_mini/core/month_contracts.py
+src/shift_mini/core/month_service.py
 src/shift_mini/core/service.py
 src/shift_mini/db/__init__.py
 src/shift_mini/db/bootstrap_seeds.py
@@ -505,6 +506,7 @@ tests/shift_mini/test_constraints.py
 tests/shift_mini/test_support_slots.py
 tests/shift_mini/test_database.py
 tests/shift_mini/test_masters.py
+tests/shift_mini/test_month_service.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py
