@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 2
-_SCHEMA_FILES = {1: "schema_v1.sql", 2: "schema.sql"}
+SCHEMA_VERSION = 3
+_SCHEMA_FILES = {1: "schema_v1.sql", 2: "schema_v2.sql", 3: "schema.sql"}
 _QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
 
@@ -120,6 +120,8 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 validate_schema_version(connection, current_version)
                 if current_version == 1:
                     _migrate_v1_to_v2(connection)
+                elif current_version == 2:
+                    _migrate_v2_to_v3(connection)
                 else:
                     raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
                 current_version += 1
@@ -152,7 +154,9 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
                        FROM shift_targets st
                        JOIN employment_categories ec USING (employment_category_id)
                        WHERE st.shift_target_id = mc.shift_target_id
-                   ) = 'regular' THEN 'inherit'
+                   ) = 'regular' THEN
+                       CASE WHEN mc.monthly_public_work_limit IS NULL
+                            THEN 'inherit' ELSE 'fixed' END
                    ELSE NULL
                END
         FROM monthly_conditions mc
@@ -160,6 +164,38 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     )
     connection.execute("DROP TABLE monthly_conditions")
     connection.execute("ALTER TABLE monthly_conditions_v2 RENAME TO monthly_conditions")
+
+
+def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    new_tables = {"shift_months", "shift_month_targets", "shift_requests", "shift_assignments"}
+    for statement in _statements(_schema_sql(3)):
+        match = _TABLE_PATTERN.match(statement)
+        if match is not None and match.group(1) in new_tables:
+            connection.execute(statement)
+    connection.execute(
+        """
+        UPDATE constraint_rules SET rule_type = 'sequence_forbidden'
+        WHERE rule_type = 'sequence' AND target_scope = 'all' AND target_id IS NULL
+          AND strength = 'required' AND priority IS NULL AND is_active = 1
+          AND display_order = 4 AND argument_integer IS NULL AND argument_decimal IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM constraint_rule_attributes a
+              WHERE a.constraint_rule_id = constraint_rules.constraint_rule_id
+          )
+          AND (SELECT COUNT(*) FROM constraint_rule_shift_types r
+               WHERE r.constraint_rule_id = constraint_rules.constraint_rule_id) = 2
+          AND EXISTS (
+              SELECT 1 FROM constraint_rule_shift_types r JOIN shift_types s USING (shift_type_id)
+              WHERE r.constraint_rule_id = constraint_rules.constraint_rule_id
+                AND r.role = 'previous' AND s.name = '夜勤'
+          )
+          AND EXISTS (
+              SELECT 1 FROM constraint_rule_shift_types r JOIN shift_types s USING (shift_type_id)
+              WHERE r.constraint_rule_id = constraint_rules.constraint_rule_id
+                AND r.role = 'following' AND s.name = '日勤'
+          )
+        """
+    )
 
 
 def open_database(path: Path) -> sqlite3.Connection:

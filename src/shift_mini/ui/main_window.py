@@ -10,10 +10,12 @@ from shift_mini.ui.master_pages import (
     ShiftSettingsPage,
     ShiftTypesPage,
 )
+from shift_mini.ui.month_pages import ShiftMonthsPage
 from shift_mini.ui.support_pages import SupportSlotsPage
 from shift_mini.ui.target_page import ShiftTargetsPage
 
 _TAB_NAMES = (
+    "月間シフト",
     "対象者",
     "雇用区分と属性",
     "勤務種類",
@@ -47,6 +49,7 @@ class ShiftMainWindow(QWidget):
         layout.addWidget(self.backup_restore_button)
 
         self.tabs = QTabWidget(self)
+        self.months_page = ShiftMonthsPage(service, self.tabs)
         self.targets_page = ShiftTargetsPage(service, self.tabs)
         self.settings_page = ShiftSettingsPage(service, self.tabs)
         self.employment_page = EmploymentAndAttributesPage(service, self.tabs)
@@ -61,7 +64,9 @@ class ShiftMainWindow(QWidget):
         self.support_page = SupportSlotsPage(service, self.tabs)
         self.tab_pages: dict[str, QWidget] = {}
         for name in _TAB_NAMES:
-            if name == "対象者":
+            if name == "月間シフト":
+                page = self.months_page
+            elif name == "対象者":
                 page = self.targets_page
                 target_common_button = QPushButton("共通設定を開く", page)
                 target_common_button.clicked.connect(open_common_settings)
@@ -101,6 +106,7 @@ class ShiftMainWindow(QWidget):
 
     def reload(self) -> None:
         timezone = self._service.timezone()
+        self.months_page.reload()
         self.targets_page.reload()
         if not self.settings_page.has_unsaved_changes():
             self.settings_page.reload()

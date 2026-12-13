@@ -156,7 +156,7 @@ class ShiftConstraintService:
                     raise ValueError("制約ルールが存在しない属性を参照しています。")
                 if not item.is_active and identifier not in prior_attribute_ids:
                     raise ValueError("無効な属性は新しい制約ルールに指定できません。")
-            _validate_rule_shape(rule, attributes, set(shift_types))
+            validate_rule_shape(rule, attributes, set(shift_types))
             self._repository.save_constraint_rule(rule, is_new=is_new)
         return rule.constraint_rule_id
 
@@ -261,11 +261,13 @@ def _validate_active_target(
         raise ValueError("無効な対象は新しい制約ルールに指定できません。")
 
 
-def _validate_rule_shape(
+def validate_rule_shape(
     rule: ConstraintRule,
     attributes: dict[str, Attribute],
     shift_types: set[str],
 ) -> None:
+    if rule.rule_type not in _RULE_TYPES:
+        raise ValueError("制約ルールの種類が不正です。")
     shifts: dict[str, list[str]] = {}
     attrs: dict[str, list[str]] = {}
     for role, identifier in rule.shift_type_refs:
@@ -307,8 +309,8 @@ def _validate_rule_shape(
         ):
             raise ValueError("資格要件には勤務種類と属性を 1 つずつ指定してください。")
     elif rule.rule_type == "combination_exclude":
-        if len(attrs.get("member", ())) < 2 or set(attrs) != {"member"} or shifts:
-            raise ValueError("同席禁止には属性を 2 つ以上指定してください。")
+        if not attrs.get("member") or set(attrs) != {"member"} or shifts:
+            raise ValueError("同席禁止には属性を 1 つ以上指定してください。")
         _require_integer(integer)
     elif rule.rule_type == "combination_include":
         if (

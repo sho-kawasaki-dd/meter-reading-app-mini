@@ -306,3 +306,76 @@ CREATE TABLE labor_law_warning_rules (
     is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
     threshold_decimal TEXT
 ) STRICT;
+
+CREATE TABLE shift_months (
+    shift_month_id TEXT NOT NULL PRIMARY KEY,
+    target_month TEXT NOT NULL UNIQUE CHECK (
+        target_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
+        AND substr(target_month, 6, 2) BETWEEN '01' AND '12'
+    ),
+    status TEXT NOT NULL CHECK (status IN ('preparing', 'drafting')),
+    snapshot_json TEXT NOT NULL,
+    snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version = 1),
+    snapshot_sha256 TEXT NOT NULL CHECK (
+        length(snapshot_sha256) = 64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    snapshot_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    drafting_started_at TEXT,
+    CHECK ((status = 'preparing' AND drafting_started_at IS NULL)
+        OR (status = 'drafting' AND drafting_started_at IS NOT NULL))
+) STRICT;
+
+CREATE TABLE shift_month_targets (
+    shift_month_target_id TEXT NOT NULL PRIMARY KEY,
+    shift_month_id TEXT NOT NULL REFERENCES shift_months(shift_month_id) ON DELETE CASCADE,
+    shift_target_id TEXT NOT NULL REFERENCES shift_targets(shift_target_id),
+    staff_id TEXT NOT NULL,
+    staff_name_snapshot TEXT NOT NULL CHECK (length(trim(staff_name_snapshot)) > 0),
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL,
+    UNIQUE (shift_month_id, shift_target_id)
+) STRICT;
+
+CREATE TABLE shift_requests (
+    shift_request_id TEXT NOT NULL PRIMARY KEY,
+    shift_month_target_id TEXT NOT NULL REFERENCES shift_month_targets(shift_month_target_id) ON DELETE CASCADE,
+    request_date TEXT NOT NULL,
+    request_type TEXT NOT NULL CHECK (request_type IN (
+        'fixed_leave', 'unavailable', 'part_available', 'day_off',
+        'shift_type_want', 'shift_type_avoid'
+    )),
+    shift_type_id TEXT REFERENCES shift_types(shift_type_id),
+    start_time TEXT,
+    end_time TEXT,
+    ends_next_day INTEGER NOT NULL CHECK (ends_next_day IN (0, 1)),
+    priority TEXT CHECK (priority IN ('high', 'medium', 'low')),
+    entered_by_staff_id TEXT NOT NULL,
+    entered_by_name_snapshot TEXT NOT NULL CHECK (length(trim(entered_by_name_snapshot)) > 0),
+    entered_at TEXT NOT NULL,
+    CHECK ((request_type IN ('fixed_leave', 'shift_type_want', 'shift_type_avoid')
+        AND shift_type_id IS NOT NULL)
+        OR (request_type NOT IN ('fixed_leave', 'shift_type_want', 'shift_type_avoid')
+        AND shift_type_id IS NULL)),
+    CHECK ((request_type IN ('day_off', 'shift_type_want', 'shift_type_avoid')
+        AND priority IS NOT NULL)
+        OR (request_type NOT IN ('day_off', 'shift_type_want', 'shift_type_avoid')
+        AND priority IS NULL)),
+    CHECK ((request_type = 'unavailable' AND start_time IS NULL AND end_time IS NULL
+            AND ends_next_day = 0)
+        OR (request_type IN ('unavailable', 'part_available')
+            AND start_time IS NOT NULL AND end_time IS NOT NULL)
+        OR (request_type NOT IN ('unavailable', 'part_available')
+            AND start_time IS NULL AND end_time IS NULL AND ends_next_day = 0))
+) STRICT;
+
+CREATE TABLE shift_assignments (
+    shift_month_target_id TEXT NOT NULL REFERENCES shift_month_targets(shift_month_target_id) ON DELETE CASCADE,
+    assignment_date TEXT NOT NULL,
+    shift_type_id TEXT NOT NULL REFERENCES shift_types(shift_type_id),
+    is_fixed INTEGER NOT NULL CHECK (is_fixed IN (0, 1)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (shift_month_target_id, assignment_date)
+) STRICT;

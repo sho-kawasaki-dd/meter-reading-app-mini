@@ -72,7 +72,8 @@ class ConstraintRulesPage(QWidget):
         rules_layout.addWidget(
             QLabel(
                 "制約の評価・割当への適用は SH-Phase 2 以降で行います。"
-                "資格要件は勤務種類と属性を 1 つずつ指定します。",
+                "資格要件は勤務種類と属性を 1 つずつ指定します。"
+                "同席禁止は指定属性のいずれかに一致する人数が最大人数を超えると違反です。",
                 self.rules_page,
             )
         )

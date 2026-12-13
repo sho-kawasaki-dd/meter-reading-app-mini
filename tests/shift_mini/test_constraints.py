@@ -169,6 +169,19 @@ def test_constraint_rule_types_are_saved_and_candidate_integrity_checks_referenc
     validate_database(path)
 
 
+def test_combination_exclude_accepts_one_attribute(constraint_database, qapp) -> None:
+    _connection, path, service, _target_id, _qualification_id, labels = constraint_database
+    rule = _rule("combination_exclude", argument=2, attribute_refs=(("member", labels[0]),))
+    page = ConstraintRulesPage(service)
+    dialog = _ConstraintRuleDialog(service, rule, is_new=False, parent=page)
+    assert dialog.value().attribute_refs == rule.attribute_refs
+    service.save_constraint_rule(dialog.value(), is_new=True)
+    assert rule in service.list_constraint_rules()
+    validate_database(path)
+    with pytest.raises(ValueError, match="属性を 1 つ以上"):
+        service.save_constraint_rule(_rule("combination_exclude", argument=2), is_new=True)
+
+
 @pytest.mark.parametrize(
     ("rule", "message"),
     (

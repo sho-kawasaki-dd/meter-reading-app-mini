@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication, QWidget
 
 from building_manager_mini.core.application_contracts import (
+    ApplicationDatabaseMigration,
     ApplicationRegistration,
     ApplicationRuntime,
     BackupDatabase,
@@ -27,13 +28,18 @@ from building_manager_mini.paths import AppPaths
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.service import ShiftService
 from shift_mini.db.connection import connect_readonly
-from shift_mini.db.integrity import validate_against_common, validate_database
+from shift_mini.db.integrity import (
+    validate_against_common,
+    validate_database,
+    validate_database_version,
+)
 from shift_mini.db.migrations import (
     SCHEMA_VERSION,
     ShiftSchemaError,
     open_database,
     validate_schema,
 )
+from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
 
@@ -134,7 +140,9 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
                 )
             validate_schema(connection)
             return connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM fiscal_years UNION ALL SELECT 1 FROM support_slots)"
+                "SELECT EXISTS(SELECT 1 FROM fiscal_years "
+                "UNION ALL SELECT 1 FROM support_slots "
+                "UNION ALL SELECT 1 FROM shift_months)"
             ).fetchone() == (1,)
     except (OSError, sqlite3.Error, ShiftSchemaError) as error:
         raise CommonSettingsError(
@@ -196,6 +204,7 @@ class ShiftRuntime:
             service = ShiftService(
                 _CommonSettingsAdapter(SQLiteSettingsRepository(common)),
                 SQLiteShiftMasterRepository(shift),
+                SQLiteMonthRepository(shift),
             )
             page = self.dependencies.page_factory(
                 service,
@@ -317,6 +326,16 @@ def register_application(
             paths, legacy_path
         ),
         skip_automatic_backup=lambda _paths, _snapshots: False,
+        database_migrations={
+            _APPLICATION_ID: ApplicationDatabaseMigration(
+                current_version=SCHEMA_VERSION,
+                supported_legacy_versions=frozenset({1, 2}),
+                read_schema_version=_read_schema_version,
+                validate_schema_version=validate_database_version,
+                validate_against_common=validate_against_common,
+                migrate=_migrate_candidate,
+            )
+        },
     )
 
 

@@ -22,7 +22,10 @@ from shift_mini.core.master_contracts import (
     TargetAvailability,
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
+    is_shift_type_configured,
 )
+from shift_mini.core.month_contracts import MonthRepository
+from shift_mini.core.month_service import ShiftMonthService
 from shift_mini.core.support_service import ShiftSupportService
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
@@ -38,9 +41,15 @@ class ShiftService:
         self,
         common_settings: CommonSettingsReader,
         master_repository: ShiftMasterRepository,
+        month_repository: MonthRepository | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
+        self.months = (
+            None
+            if month_repository is None
+            else ShiftMonthService(month_repository, master_repository, common_settings)
+        )
         self.calendar = ShiftCalendarService(
             master_repository,
             get_settings=self.get_settings,
@@ -287,6 +296,9 @@ class ShiftService:
     def get_settings(self) -> ShiftSettings:
         return self._masters.get_settings()
 
+    def has_months(self) -> bool:
+        return self._masters.has_months()
+
     def save_settings(self, settings: ShiftSettings) -> None:
         _validate_settings(settings)
         with self._masters.transaction():
@@ -296,6 +308,11 @@ class ShiftService:
                 and self._masters.has_fiscal_years()
             ):
                 raise ValueError("年度カレンダーがある場合、年度開始月は変更できません。")
+            if (
+                settings.accounting_method != current.accounting_method
+                and self._masters.has_months()
+            ):
+                raise ValueError("対象月がある場合、日付またぎ勤務の計上方式は変更できません。")
             if settings.conversion_unit != current.conversion_unit:
                 for value in self._masters.shift_conversion_values():
                     if Decimal(value) % Decimal(settings.conversion_unit) != 0:
@@ -460,13 +477,7 @@ class ShiftService:
         return shift_type_staffing_intervals(shift_type)
 
     def is_shift_type_configured(self, shift_type: ShiftType) -> bool:
-        if shift_type.has_working_hours:
-            return (
-                shift_type.start_time is not None
-                and shift_type.end_time is not None
-                and shift_type.credited_hours_start is not None
-            )
-        return shift_type.credited_hours_start is not None
+        return is_shift_type_configured(shift_type)
 
     def list_constraint_rules(self) -> tuple[ConstraintRule, ...]:
         return self.constraints.list_rules()

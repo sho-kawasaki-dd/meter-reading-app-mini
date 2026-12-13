@@ -90,6 +90,16 @@ class ShiftType:
     breaks: tuple[ShiftTypeBreak, ...] = ()
 
 
+def is_shift_type_configured(shift_type: ShiftType) -> bool:
+    if shift_type.has_working_hours:
+        return (
+            shift_type.start_time is not None
+            and shift_type.end_time is not None
+            and shift_type.credited_hours_start is not None
+        )
+    return shift_type.credited_hours_start is not None
+
+
 @dataclass(frozen=True, slots=True)
 class MonthlyConditions:
     condition_type: str
@@ -177,6 +187,8 @@ class ShiftMasterRepository(Protocol):
     def save_settings(self, settings: ShiftSettings) -> None: ...
 
     def has_fiscal_years(self) -> bool: ...
+
+    def has_months(self) -> bool: ...
 
     def shift_conversion_values(self) -> tuple[str, ...]: ...
 

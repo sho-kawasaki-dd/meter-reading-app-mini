@@ -532,9 +532,8 @@ class ShiftSettingsPage(QWidget):
         form.addRow("4 週 4 日の起算日", self.four_week_start_date)
         form.addRow("勤務日数換算値の最小単位", self.conversion_unit)
         layout.addLayout(form)
-        layout.addWidget(
-            QLabel("計上方式は未選択にできます。最初の対象月を作成した後は変更できません。")
-        )
+        self.accounting_method_notice = QLabel(self)
+        layout.addWidget(self.accounting_method_notice)
         self.timezone_summary = QLabel(self)
         layout.addWidget(self.timezone_summary)
         self.save_button = QPushButton("設定を保存", self)
@@ -553,8 +552,15 @@ class ShiftSettingsPage(QWidget):
     def reload(self) -> None:
         self._settings = self._service.get_settings()
         self.timezone_summary.setText(f"業務タイムゾーン: {self._service.timezone()}")
+        has_months = self._service.has_months()
         self.fiscal_year_start_month.setValue(self._settings.fiscal_year_start_month)
         self.week_start_day.setCurrentIndex(self._settings.week_start_day)
+        self.accounting_method.setEnabled(not has_months)
+        self.accounting_method_notice.setText(
+            "対象月があるため、日付またぎ勤務の計上方式は変更できません。"
+            if has_months
+            else "計上方式は未選択にできます。最初の対象月を作成した後は変更できません。"
+        )
         self.accounting_method.setCurrentIndex(
             self.accounting_method.findData(self._settings.accounting_method)
         )
