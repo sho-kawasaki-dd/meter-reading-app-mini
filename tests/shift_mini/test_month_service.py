@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -7,12 +8,18 @@ from uuid import uuid4
 
 import pytest
 
-from shift_mini.core.calendar_contracts import CalendarMonthValue
+from shift_mini.core.calendar_contracts import (
+    CalendarMonthValue,
+    StaffingAttributeRequirement,
+    StaffingRequirement,
+)
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.master_contracts import (
     MonthlyConditions,
     ShiftTarget,
     TargetMonthlyConditionOverrides,
+    TargetShiftTypePreference,
 )
 from shift_mini.core.month_contracts import (
     ShiftAssignment,
@@ -26,7 +33,13 @@ from shift_mini.core.month_service import (
     eligible_month_targets,
     prepare_month,
 )
-from shift_mini.core.month_snapshot import resolve_monthly_conditions
+from shift_mini.core.month_snapshot import (
+    build_month_snapshot,
+    parse_month_snapshot,
+    resolve_monthly_conditions,
+    snapshot_json,
+    snapshot_sha256,
+)
 from shift_mini.core.service import ShiftService
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
@@ -268,7 +281,9 @@ def test_month_candidates_require_active_staff_and_overlapping_employment() -> N
             eligible_month_targets(invalid, (target,), (active,))
 
 
-def test_prepare_month_prerequisites_and_monthly_values(tmp_path: Path) -> None:
+def test_prepare_month_prerequisites_and_monthly_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with closing(open_database(tmp_path / "shift.db")) as connection:
         staff = CommonStaff(str(uuid4()), "担当者", True)
         common = _Common((staff,))
@@ -320,6 +335,197 @@ def test_prepare_month_prerequisites_and_monthly_values(tmp_path: Path) -> None:
         assert any(item.name == "日勤" for item in preview.unconfigured_shift_types)
         assert preview.targets[0].target.shift_target_id == target_id
 
+        attribute_id = service.save_attribute(
+            attribute_id=None,
+            attribute_type="qualification",
+            name="資格",
+            display_order=0,
+            is_active=True,
+        )
+        day = preview.days[0]
+        service.calendar.save_staffing_requirements(
+            day.day_type_id,
+            tuple(StaffingRequirement(index, 2, 4) for index in range(48)),
+        )
+        service.calendar.save_staffing_attribute_requirements(
+            day.day_type_id,
+            attribute_id,
+            tuple(StaffingAttributeRequirement(attribute_id, index, 1) for index in range(48)),
+        )
+        staffing_inactive_id = service.save_attribute(
+            attribute_id=None,
+            attribute_type="qualification",
+            name="無効化済み必要資格",
+            display_order=2,
+            is_active=True,
+        )
+        service.calendar.save_staffing_attribute_requirements(
+            day.day_type_id,
+            staffing_inactive_id,
+            tuple(
+                StaffingAttributeRequirement(staffing_inactive_id, index, 1) for index in range(48)
+            ),
+        )
+        service.save_attribute(
+            attribute_id=staffing_inactive_id,
+            attribute_type="qualification",
+            name="無効化済み必要資格",
+            display_order=2,
+            is_active=False,
+        )
+        service.calendar.save_staffing_date_override(
+            day.calendar_day_id,
+            tuple(StaffingRequirement(index, 3, 5) for index in range(48)),
+            tuple(StaffingAttributeRequirement(attribute_id, index, 2) for index in range(48)),
+        )
+        inactive_attribute_id = service.save_attribute(
+            attribute_id=None,
+            attribute_type="label",
+            name="既存の属性",
+            display_order=1,
+            is_active=True,
+        )
+        holiday_type = next(item for item in service.list_shift_types() if item.is_default_holiday)
+        incomplete_type = next(item for item in service.list_shift_types() if item.name == "日勤")
+        service.save_shift_target(
+            target_id=target_id,
+            staff_id=staff.staff_id,
+            employment_category_id=category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=0,
+            is_active=True,
+            attribute_ids=(inactive_attribute_id,),
+            shift_type_preferences=(
+                TargetShiftTypePreference(holiday_type.shift_type_id, "normal"),
+                TargetShiftTypePreference(incomplete_type.shift_type_id, "avoid"),
+            ),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        service.save_attribute(
+            attribute_id=inactive_attribute_id,
+            attribute_type="label",
+            name="既存の属性",
+            display_order=1,
+            is_active=False,
+        )
+        service.save_employment_category(
+            category_id=category.employment_category_id,
+            name=category.name,
+            condition_type=category.condition_type,
+            display_order=category.display_order,
+            is_active=False,
+        )
+        sequence = ConstraintRule(
+            str(uuid4()),
+            "sequence",
+            "all",
+            None,
+            "required",
+            None,
+            True,
+            90,
+            None,
+            (
+                ("previous", holiday_type.shift_type_id),
+                ("following", holiday_type.shift_type_id),
+                ("following", incomplete_type.shift_type_id),
+            ),
+        )
+        individual = ConstraintRule(
+            str(uuid4()),
+            "max_consecutive_days",
+            "individual",
+            target_id,
+            "required",
+            None,
+            True,
+            91,
+            5,
+        )
+        service.save_constraint_rule(sequence, is_new=True)
+        service.save_constraint_rule(individual, is_new=True)
+        result = build_month_snapshot(
+            masters,
+            preview.target_month,
+            preview.days,
+            preview.shift_types,
+            tuple((item.target, item.conditions, staff.display_name) for item in preview.targets),
+        )
+        snapshot = result.snapshot
+        assert snapshot.calendar_days[0].requirements[0].minimum_staff == 3
+        assert (
+            next(
+                item.minimum_staff
+                for item in snapshot.calendar_days[0].attribute_requirements
+                if item.attribute_id == attribute_id and item.interval_index == 0
+            )
+            == 2
+        )
+        assert any(
+            item.attribute_id == inactive_attribute_id and not item.is_active
+            for item in snapshot.attributes
+        )
+        assert any(
+            item.attribute_id == staffing_inactive_id and not item.is_active
+            for item in snapshot.attributes
+        )
+        assert (
+            next(
+                item.minimum_staff
+                for item in snapshot.calendar_days[1].attribute_requirements
+                if item.attribute_id == staffing_inactive_id and item.interval_index == 0
+            )
+            == 1
+        )
+        assert any(
+            item.employment_category_id == category.employment_category_id and not item.is_active
+            for item in snapshot.employment_categories
+        )
+        assert snapshot.targets[0].shift_type_preferences == (
+            TargetShiftTypePreference(holiday_type.shift_type_id, "normal"),
+        )
+        assert result.excluded_rules
+        assert any(
+            item.constraint_rule_id == sequence.constraint_rule_id for item in result.excluded_rules
+        )
+        assert all(
+            item.constraint_rule_id != sequence.constraint_rule_id
+            for item in snapshot.constraint_rules
+        )
+        assert any(
+            item.constraint_rule_id == individual.constraint_rule_id
+            for item in snapshot.constraint_rules
+        )
+        serialized = snapshot_json(snapshot)
+        assert parse_month_snapshot(serialized) == snapshot
+        assert len(snapshot_sha256(serialized)) == 64
+        damaged = json.loads(serialized)
+        damaged["targets"][0]["shift_type_preferences"] = [
+            {"shift_type_id": "missing", "preference": "normal"}
+        ]
+        with pytest.raises(ValueError, match="勤務種類"):
+            parse_month_snapshot(json.dumps(damaged))
+        damaged = json.loads(serialized)
+        del damaged["targets"][0]["display_order"]
+        with pytest.raises(ValueError, match="JSON 形式"):
+            parse_month_snapshot(json.dumps(damaged))
+        damaged = json.loads(serialized)
+        damaged["format_version"] = 2
+        with pytest.raises(ValueError, match="形式版"):
+            parse_month_snapshot(json.dumps(damaged))
+        damaged = json.loads(serialized)
+        damaged["calendar_days"][0]["attribute_requirements"].pop()
+        with pytest.raises(ValueError, match="48 区間"):
+            parse_month_snapshot(json.dumps(damaged))
+        damaged = json.loads(serialized)
+        damaged["targets"][0]["monthly_conditions"]["conditions"]["regular_hours_min"] = "0.001"
+        with pytest.raises(ValueError, match="分単位"):
+            parse_month_snapshot(json.dumps(damaged))
+        with pytest.raises(ValueError, match="重複"):
+            parse_month_snapshot('{"format_version":1,"format_version":1}')
+
         service.save_monthly_conditions(
             category.employment_category_id,
             replace(
@@ -334,6 +540,181 @@ def test_prepare_month_prerequisites_and_monthly_values(tmp_path: Path) -> None:
         )
         preview = prepare_month(masters, common, "2027-04", (target_id,))
         assert preview.targets[0].conditions.effective_days_off == 9
+
+        month_repository = SQLiteMonthRepository(connection)
+        month_service = ShiftMonthService(month_repository, masters, common)
+        original_save_target = month_repository.save_target
+
+        def fail_target_save(value: ShiftMonthTarget) -> None:
+            original_save_target(value)
+            raise RuntimeError("対象者の保存失敗")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(month_repository, "save_target", fail_target_save)
+            with pytest.raises(RuntimeError, match="保存失敗"):
+                month_service.create_month("2027-04", (target_id,))
+        assert month_repository.list_months() == ()
+
+        month_id = month_service.create_month("2027-04", (target_id,))
+        month = month_repository.list_months()[0]
+        assert month.snapshot_sha256 == snapshot_sha256(month.snapshot_json)
+        assert parse_month_snapshot(month.snapshot_json).targets[0].shift_target_id == target_id
+        with pytest.raises(ValueError, match="既に作成"):
+            month_service.create_month("2027-04", (target_id,))
+
+        second_staff = CommonStaff(str(uuid4()), "追加担当者", True)
+        common.staff = (staff, second_staff)
+        new_category_id = service.save_employment_category(
+            category_id=None,
+            name="新規正社員",
+            condition_type="regular",
+            display_order=5,
+            is_active=True,
+        )
+        service.save_monthly_conditions(
+            new_category_id,
+            replace(
+                service.get_monthly_conditions(new_category_id),
+                fixed_days_off_enabled=True,
+                fixed_days_off=8,
+            ),
+        )
+        service.calendar.save_calendar_month_value(
+            year.fiscal_year_id, 4, new_category_id, 10, "168"
+        )
+        new_attribute_id = service.save_attribute(
+            attribute_id=None,
+            attribute_type="label",
+            name="新規属性",
+            display_order=5,
+            is_active=True,
+        )
+        second_id = service.save_shift_target(
+            target_id=None,
+            staff_id=second_staff.staff_id,
+            employment_category_id=new_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=1,
+            is_active=True,
+            attribute_ids=(new_attribute_id,),
+            shift_type_preferences=(
+                TargetShiftTypePreference(holiday_type.shift_type_id, "normal"),
+                TargetShiftTypePreference(incomplete_type.shift_type_id, "avoid"),
+            ),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        previous_snapshot = parse_month_snapshot(month.snapshot_json)
+        with month_repository.transaction():
+            month_repository.save_month(replace(month, snapshot_sha256="b" * 64))
+        with pytest.raises(ValueError, match="ハッシュ"):
+            month_service.add_target(month_id, second_id)
+        with month_repository.transaction():
+            month_repository.save_month(month)
+        common.staff = (staff, replace(second_staff, is_active=False))
+        with pytest.raises(ValueError, match="無効"):
+            month_service.add_target(month_id, second_id)
+        common.staff = (staff, second_staff)
+        with monkeypatch.context() as patch:
+            patch.setattr(month_repository, "save_target", fail_target_save)
+            with pytest.raises(RuntimeError, match="保存失敗"):
+                month_service.add_target(month_id, second_id)
+        assert month_repository.list_months()[0] == month
+        assert len(month_repository.list_targets(month_id)) == 1
+        month_service.add_target(month_id, second_id)
+        updated_month = month_repository.list_months()[0]
+        updated_snapshot = parse_month_snapshot(updated_month.snapshot_json)
+        assert updated_month.snapshot_sha256 == snapshot_sha256(updated_month.snapshot_json)
+        assert updated_snapshot.calendar_days == previous_snapshot.calendar_days
+        assert updated_snapshot.shift_types == previous_snapshot.shift_types
+        assert updated_snapshot.constraint_rules == previous_snapshot.constraint_rules
+        assert any(item.attribute_id == new_attribute_id for item in updated_snapshot.attributes)
+        assert any(
+            item.employment_category_id == new_category_id
+            for item in updated_snapshot.employment_categories
+        )
+        assert any(
+            item.employment_category_id == new_category_id and item.prescribed_days_off == 10
+            for item in updated_snapshot.monthly_values
+        )
+        added_target = next(
+            item for item in updated_snapshot.targets if item.shift_target_id == second_id
+        )
+        assert added_target.monthly_conditions.effective_days_off == 10
+        assert added_target.shift_type_preferences == (
+            TargetShiftTypePreference(holiday_type.shift_type_id, "normal"),
+        )
+        assert len(updated_snapshot.targets) == 2
+        with pytest.raises(ValueError, match="既に"):
+            month_service.add_target(month_id, second_id)
+        second_target = next(
+            item
+            for item in month_repository.list_targets(month_id)
+            if item.shift_target_id == second_id
+        )
+        assert (
+            month_service.removal_preview(month_id, second_target.shift_month_target_id).target
+            == second_target
+        )
+        request = ShiftRequest(
+            str(uuid4()),
+            second_target.shift_month_target_id,
+            "2027-04-01",
+            "day_off",
+            None,
+            None,
+            None,
+            False,
+            "high",
+            staff.staff_id,
+            staff.display_name,
+            "2026-01-01",
+        )
+        assignment = ShiftAssignment(
+            second_target.shift_month_target_id,
+            "2027-04-01",
+            holiday_type.shift_type_id,
+            True,
+            "2026-01-01",
+        )
+        with month_repository.transaction():
+            month_repository.save_request(request)
+            month_repository.save_assignment(assignment)
+        removal_preview = month_service.removal_preview(
+            month_id, second_target.shift_month_target_id
+        )
+        assert (removal_preview.request_count, removal_preview.assignment_count) == (1, 1)
+        original_delete = month_repository.delete_target
+
+        def fail_target_delete(value: str) -> None:
+            original_delete(value)
+            raise RuntimeError("対象者の削除失敗")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(month_repository, "delete_target", fail_target_delete)
+            with pytest.raises(RuntimeError, match="削除失敗"):
+                month_service.remove_target(month_id, second_target.shift_month_target_id)
+        assert month_repository.list_months()[0] == updated_month
+        assert len(month_repository.list_targets(month_id)) == 2
+        assert month_repository.list_requests(second_target.shift_month_target_id) == (request,)
+        assert month_repository.list_assignments(second_target.shift_month_target_id) == (
+            assignment,
+        )
+        month_service.remove_target(month_id, second_target.shift_month_target_id)
+        assert not month_repository.list_requests(second_target.shift_month_target_id)
+        assert not month_repository.list_assignments(second_target.shift_month_target_id)
+        assert (
+            len(parse_month_snapshot(month_repository.list_months()[0].snapshot_json).targets) == 1
+        )
+        first_target = month_repository.list_targets(month_id)[0]
+        month_service.remove_target(month_id, first_target.shift_month_target_id)
+        final_snapshot = parse_month_snapshot(month_repository.list_months()[0].snapshot_json)
+        assert final_snapshot.targets == ()
+        assert all(
+            item.constraint_rule_id != individual.constraint_rule_id
+            for item in final_snapshot.constraint_rules
+        )
 
         connection.execute(
             "UPDATE shift_types SET is_default_holiday = 0 WHERE is_default_holiday = 1"
