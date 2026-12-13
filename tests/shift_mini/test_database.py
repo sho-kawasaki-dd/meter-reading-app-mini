@@ -7,6 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from shift_mini.core.month_contracts import (
+    ShiftAssignment,
+    ShiftMonth,
+    ShiftMonthTarget,
+    ShiftRequest,
+)
 from shift_mini.db import connection as connection_module
 from shift_mini.db import integrity as integrity_module
 from shift_mini.db import migrations
@@ -22,6 +28,7 @@ from shift_mini.db.migrations import (
     validate_schema,
     validate_schema_version,
 )
+from shift_mini.db.month_repositories import SQLiteMonthRepository
 
 
 class _Result:
@@ -82,6 +89,9 @@ def test_open_database_creates_current_schema_and_initial_data(tmp_path: Path) -
         assert connection.execute("SELECT COUNT(*) FROM shift_types").fetchone() == (13,)
         assert connection.execute("SELECT COUNT(*) FROM constraint_rules").fetchone() == (5,)
         assert connection.execute(
+            "SELECT rule_type FROM constraint_rules WHERE display_order = 4"
+        ).fetchone() == ("sequence_forbidden",)
+        assert connection.execute(
             "SELECT COUNT(*) FROM constraint_rule_shift_types"
         ).fetchone() == (5,)
         assert connection.execute("SELECT COUNT(*) FROM labor_law_warning_rules").fetchone() == (3,)
@@ -122,24 +132,26 @@ def test_v1_schema_migrates_target_limit_mode_atomically(tmp_path: Path) -> None
             """
             INSERT INTO monthly_conditions (
                 monthly_condition_id, employment_category_id, shift_target_id,
-                regular_hours_range_enabled, regular_hours_min, regular_hours_max
-            ) VALUES (?, NULL, ?, 1, '120', '180')
+                regular_hours_range_enabled, regular_hours_min, regular_hours_max,
+                monthly_public_work_limit
+            ) VALUES (?, NULL, ?, 1, '120', '180', 3)
             """,
             (str(uuid.uuid4()), target_id),
         )
         connection.execute("PRAGMA user_version = 1")
 
     with closing(open_database(path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         assert connection.execute(
             "SELECT staff_name_snapshot FROM shift_targets WHERE shift_target_id = ?",
             (target_id,),
         ).fetchone() == ("移行対象者",)
         assert connection.execute(
-            "SELECT regular_hours_min, regular_hours_max, monthly_public_work_limit_mode "
+            "SELECT regular_hours_min, regular_hours_max, monthly_public_work_limit_mode, "
+            "monthly_public_work_limit "
             "FROM monthly_conditions WHERE shift_target_id = ?",
             (target_id,),
-        ).fetchone() == ("120", "180", "inherit")
+        ).fetchone() == ("120", "180", "fixed", 3)
         validate_schema(connection)
     validate_database(path)
 
@@ -175,6 +187,176 @@ def test_v1_schema_migration_rolls_back_partial_rebuild(
             is None
         )
         validate_schema_version(connection, 1)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_schema_migrates_seed_only_and_validates_by_version(
+    tmp_path: Path, version: int
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(version)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute(
+            "UPDATE constraint_rules SET rule_type = 'sequence' WHERE display_order = 4"
+        )
+        connection.execute(
+            "INSERT INTO constraint_rules VALUES (?, 'sequence', 'all', NULL, "
+            "'required', NULL, 1, 5, NULL, NULL)",
+            (str(uuid.uuid4()),),
+        )
+        custom_id = connection.execute(
+            "SELECT constraint_rule_id FROM constraint_rules WHERE display_order = 5"
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO constraint_rule_shift_types "
+            "SELECT ?, shift_type_id, role FROM constraint_rule_shift_types "
+            "WHERE constraint_rule_id = "
+            "(SELECT constraint_rule_id FROM constraint_rules WHERE display_order = 4)",
+            (custom_id,),
+        )
+        connection.execute(f"PRAGMA user_version = {version}")
+    integrity_module.validate_database_version(path, version)
+    with closing(open_database(path)) as connection:
+        assert connection.execute(
+            "SELECT display_order, rule_type FROM constraint_rules WHERE display_order IN (4, 5) "
+            "ORDER BY display_order"
+        ).fetchall() == [(4, "sequence_forbidden"), (5, "sequence")]
+        validate_schema_version(connection, 3)
+        with pytest.raises(ShiftSchemaError):
+            validate_schema_version(connection, version)
+    validate_database(path)
+
+
+@pytest.mark.parametrize(("actual", "claimed"), [(1, 2), (2, 1), (2, 3), (3, 2)])
+def test_versioned_schema_rejects_other_versions(actual: int, claimed: int) -> None:
+    with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
+        for statement in migrations._statements(migrations._schema_sql(actual)):
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {claimed}")
+        with pytest.raises(ShiftSchemaError, match="定義と一致しません"):
+            validate_schema_version(connection, claimed)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_v3_migration_failure_rolls_back_all_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(version)):
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {version}")
+    migrate = migrations._migrate_v2_to_v3
+
+    def fail(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("v3 migration failure")
+
+    monkeypatch.setattr(migrations, "_migrate_v2_to_v3", fail)
+    with pytest.raises(RuntimeError, match="v3 migration failure"):
+        open_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, version)
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'shift_months'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_month_repository_round_trip_and_cascade(tmp_path: Path) -> None:
+    path = tmp_path / "shift.db"
+    with closing(open_database(path)) as connection:
+        category_id = connection.execute(
+            "SELECT employment_category_id FROM employment_categories LIMIT 1"
+        ).fetchone()[0]
+        target_id, staff_id = str(uuid.uuid4()), str(uuid.uuid4())
+        connection.execute(
+            "INSERT INTO shift_targets VALUES (?, ?, '氏名', ?, NULL, NULL, 0, 1)",
+            (target_id, staff_id, category_id),
+        )
+        condition_type = connection.execute(
+            "SELECT condition_type FROM employment_categories WHERE employment_category_id = ?",
+            (category_id,),
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO monthly_conditions "
+            "(monthly_condition_id, shift_target_id, monthly_public_work_limit_mode) "
+            "VALUES (?, ?, ?)",
+            (str(uuid.uuid4()), target_id, "inherit" if condition_type == "regular" else None),
+        )
+        shift_type_id = connection.execute(
+            "SELECT shift_type_id FROM shift_types LIMIT 1"
+        ).fetchone()[0]
+        month = ShiftMonth(
+            str(uuid.uuid4()),
+            "2027-01",
+            "preparing",
+            "{}",
+            1,
+            "a" * 64,
+            "2026-01-01",
+            "2026-01-01",
+            "2026-01-01",
+            None,
+        )
+        target = ShiftMonthTarget(
+            str(uuid.uuid4()),
+            month.shift_month_id,
+            target_id,
+            staff_id,
+            "氏名",
+            0,
+            "",
+            "2026-01-01",
+        )
+        request = ShiftRequest(
+            str(uuid.uuid4()),
+            target.shift_month_target_id,
+            "2027-01-01",
+            "day_off",
+            None,
+            None,
+            None,
+            False,
+            "high",
+            staff_id,
+            "氏名",
+            "2026-01-01",
+        )
+        assignment = ShiftAssignment(
+            target.shift_month_target_id, "2027-01-01", shift_type_id, True, "2026-01-01"
+        )
+        repository = SQLiteMonthRepository(connection)
+        with repository.transaction():
+            repository.save_month(month)
+            repository.save_target(target)
+            repository.save_request(request)
+            repository.save_assignment(assignment)
+        assert repository.list_months() == (month,)
+        assert repository.list_targets(month.shift_month_id) == (target,)
+        assert repository.list_requests(target.shift_month_target_id) == (request,)
+        assert repository.list_assignments(target.shift_month_target_id) == (assignment,)
+        with pytest.raises(ValueError, match="shift_requests.*未対応"):
+            validate_database(path)
+        with repository.transaction():
+            repository.delete_request(request.shift_request_id)
+        with pytest.raises(ValueError, match="shift_assignments.*未対応"):
+            validate_database(path)
+        with repository.transaction():
+            repository.delete_assignment(target.shift_month_target_id, assignment.assignment_date)
+        with pytest.raises(ValueError, match="shift_months.*未対応"):
+            validate_database(path)
+        with repository.transaction():
+            repository.save_request(request)
+            repository.save_assignment(assignment)
+            repository.delete_month(month.shift_month_id)
+        assert not repository.list_targets(month.shift_month_id)
+        assert not repository.list_requests(target.shift_month_target_id)
+        assert not repository.list_assignments(target.shift_month_target_id)
 
 
 def test_database_creation_and_readonly_connection(tmp_path: Path) -> None:
@@ -727,10 +909,10 @@ def test_candidate_target_values_validate_attribute_and_shift_type_links(tmp_pat
 def test_validate_schema_rejects_wrong_version_and_modified_schema(tmp_path: Path) -> None:
     path = tmp_path / "shift.db"
     with closing(open_database(path)) as connection:
-        connection.execute("PRAGMA user_version = 3")
-        with pytest.raises(ShiftSchemaError, match="未対応"):
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        with pytest.raises(ShiftSchemaError, match="一致しません"):
             validate_schema_version(connection, 3)
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.execute("DROP INDEX one_active_default_holiday_shift_type")
         with pytest.raises(ShiftSchemaError, match="一致しません"):
             validate_schema(connection)
@@ -778,7 +960,7 @@ def test_initialize_schema_rejects_nested_and_unsupported_database(
     ):
         migrations.initialize_schema(connection)
     with closing(connect(path)) as connection:
-        connection.execute("PRAGMA user_version = 3")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         with pytest.raises(ShiftSchemaError, match="未対応"):
             migrations.initialize_schema(connection)
 
@@ -788,7 +970,7 @@ def test_open_database_readonly_closes_connection_when_schema_is_invalid(
 ) -> None:
     path = tmp_path / "shift.db"
     with closing(open_database(path)) as connection:
-        connection.execute("PRAGMA user_version = 3")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
     with pytest.raises(ShiftSchemaError, match="一致しません"):
         open_database_readonly(path)

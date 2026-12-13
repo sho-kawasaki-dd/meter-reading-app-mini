@@ -307,8 +307,8 @@ def _validate_rule_shape(
         ):
             raise ValueError("資格要件には勤務種類と属性を 1 つずつ指定してください。")
     elif rule.rule_type == "combination_exclude":
-        if len(attrs.get("member", ())) < 2 or set(attrs) != {"member"} or shifts:
-            raise ValueError("同席禁止には属性を 2 つ以上指定してください。")
+        if not attrs.get("member") or set(attrs) != {"member"} or shifts:
+            raise ValueError("同席禁止には属性を 1 つ以上指定してください。")
         _require_integer(integer)
     elif rule.rule_type == "combination_include":
         if (

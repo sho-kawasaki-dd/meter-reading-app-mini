@@ -149,7 +149,7 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
             ),
             (rules["preference"], "preference", "all", None, "preferred", 1, 2),
             (rules["overnight_followup"], "sequence", "all", None, "required", None, 3),
-            (rules["night_to_day"], "sequence", "all", None, "required", None, 4),
+            (rules["night_to_day"], "sequence_forbidden", "all", None, "required", None, 4),
         ],
     )
     connection.executemany(

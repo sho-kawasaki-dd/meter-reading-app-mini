@@ -13,6 +13,7 @@ from building_manager_mini.core.application_contracts import (
     LegacyRestoreDatabase,
     bundled_icon_path,
 )
+from building_manager_mini.core.backup_bundle import inspect_bundle_archive
 from building_manager_mini.core.backup_restore_service import LegacyRestoreContext
 from building_manager_mini.core.legacy_restore import LegacyRestoreSource
 from building_manager_mini.core.settings_contracts import CommonSettingsError
@@ -28,9 +29,18 @@ from building_manager_mini.entrypoint import (
 )
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.settings_context import open_settings_service
+from building_manager_mini.startup import (
+    StartupDatabaseState,
+    migrate_registered_application_database,
+    register_backup_databases,
+    register_recovery_databases,
+    validate_registered_database_state,
+)
 from building_manager_mini.ui.application_host import ApplicationHostWindow
 from shift_mini.app import register_application
 from shift_mini.core.service import ShiftService
+from shift_mini.db import migrations as shift_migrations
+from shift_mini.db.connection import connect, transaction
 from shift_mini.db.migrations import open_database
 from shift_mini.runtime import (
     ShiftRuntime,
@@ -71,7 +81,9 @@ def test_shift_application_registration_is_lazy_and_loadable(tmp_path: Path) -> 
     assert registration.icon_path == bundled_icon_path("shift.png")
     assert registration.icon_path.is_file()
     assert registration.legacy_restore_database is None
-    assert registration.database_migrations == {}
+    migration = registration.database_migrations["shift"]
+    assert migration.current_version == 3
+    assert migration.supported_legacy_versions == frozenset({1, 2})
     assert set(registration.recovery_databases(tmp_path)) == {"shift"}
     assert set(registration.backup_databases(tmp_path)) == {"shift"}
     assert registration.recovery_databases(tmp_path)["shift"].path == (
@@ -88,6 +100,76 @@ def test_shift_is_an_installed_application_entrypoint() -> None:
         "shift",
         "work-log",
     }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: int) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    staff_id = _insert_staff(paths, "移行対象者")
+    paths.shift_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(paths.shift_db_path)) as connection, transaction(connection):
+        for statement in shift_migrations._statements(shift_migrations._schema_sql(version)):
+            connection.execute(statement)
+        shift_migrations.insert_initial_data(connection)
+        category_id = connection.execute(
+            "SELECT employment_category_id FROM employment_categories "
+            "WHERE condition_type = 'regular'"
+        ).fetchone()[0]
+        target_id = str(uuid.uuid4())
+        connection.execute(
+            "INSERT INTO shift_targets VALUES (?, ?, '移行対象者', ?, NULL, NULL, 0, 1)",
+            (target_id, staff_id, category_id),
+        )
+        if version == 1:
+            connection.execute(
+                "INSERT INTO monthly_conditions "
+                "(monthly_condition_id, shift_target_id, monthly_public_work_limit) "
+                "VALUES (?, ?, 2)",
+                (str(uuid.uuid4()), target_id),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO monthly_conditions "
+                "(monthly_condition_id, shift_target_id, monthly_public_work_limit_mode) "
+                "VALUES (?, ?, 'inherit')",
+                (str(uuid.uuid4()), target_id),
+            )
+        connection.execute(f"PRAGMA user_version = {version}")
+    registration = register_application()
+    migrations = registration.database_migrations
+    recovery = register_recovery_databases(
+        paths, registration.recovery_databases(paths.data_dir), migrations
+    )
+    backups = register_backup_databases(paths, registration.backup_databases(paths.data_dir))
+
+    def validate_set() -> None:
+        validate_registered_database_state(paths, (registration,), recovery, backups, migrations)
+
+    assert (
+        validate_registered_database_state(paths, (registration,), recovery, backups, migrations)
+        is StartupDatabaseState.APPLICATION_MIGRATION_REQUIRED
+    )
+    assert migrate_registered_application_database(
+        paths,
+        "shift",
+        migrations["shift"],
+        recovery,
+        backups,
+        app_version="test",
+        validate_set=validate_set,
+        validate_rollback_set=lambda: None,
+    )
+    validate_set()
+    backups_created = list(paths.backup_root.glob("automatic-*.zip"))
+    assert len(backups_created) == 1
+    manifest = inspect_bundle_archive(backups_created[0])
+    assert {item.database_id: item.schema_version for item in manifest.databases} == {
+        "common": 2,
+        "shift": version,
+    }
+    with closing(connect(paths.shift_db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_initialize_application_requires_qapplication(tmp_path: Path) -> None:

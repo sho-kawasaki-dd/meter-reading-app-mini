@@ -1,6 +1,6 @@
 # SH-Phase 2 対象月・希望・手作成・制約評価器 作業計画
 
-- 作成日: 2026-12-12 ／ 状態: 計画 (未着手)
+- 作成日: 2026-12-12 ／ 状態: 作業中
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3.3・3.4 節 (担当者・日付と時刻)、4 章 (評価対象のマスタ)、5.1・5.3 節 (対象月・希望・結果の確認と手修正)、6 章 (評価器とソルバーで共有する定義)、11 章 (SH-Phase 2)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
 - 着手条件: [SH-Phase 1](implemented/SH-Phase1_アプリ骨格・マスタ作業計画.md) の完了 (2026-12-12、PR #154 でマージ済み)。
 - 関連: [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) D24 (操作者の選択と前回の選択の初期値)
@@ -159,13 +159,15 @@ PR ① で v3 スキーマを一括で定義し、本フェーズの以降の PR
 
 #### A. 文書・DB
 
-- [ ] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 2 着手)」に改め、11 章の SH-Phase 2 から本書へリンクする。
-- [ ] 本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
-- [ ] 3.2 節のとおり `schema_v2.sql` を凍結し、v3 の表を `schema.sql` に定義して `SCHEMA_VERSION = 3`・`SCHEMA_SPECS`・v2 → v3 の移行を追加する。既存の v1 → v2 移行と連結し、v1 / v2 の DB が v3 へ移行できること、各段階の失敗で全体が戻ること、版別検査が v1 / v2 / v3 の差異を検出することをテストする。
-- [ ] 新規 DB の初期シードで「夜勤 → 日勤」を `sequence_forbidden` として登録する。v2 → v3 移行では初期シードと完全一致する「全員・必須・previous=夜勤・following=日勤のみ」の `sequence` ルールだけを `sequence_forbidden` に補正し、利用者の他のルールは変更しないことをテストする。
-- [ ] `combination_exclude` は 1 個以上の属性を受け付け、1 属性のルール保存・復元候補検査・最大人数の意味を確認する。必要な `constraint_service.py`・`integrity.py`・UI の入力検証を 1.2 節の定義に揃える。
-- [ ] 共通基盤の起動時安全移行にシフト DB を登録する。`ApplicationDatabaseMigration` に現行 v3・対応旧版 v1 / v2・版別検査・共通 DB との版別整合検査・移行処理を登録し、`integrity.py` の `validate_database_version` と `validate_against_common(..., expected_version=...)` が各版に存在しない表・列を参照せず検査することをテストする。v1 / v2 からの起動で共通基盤の保全・バックアップ付き移行を通り、復元候補も版別に検査できることを確認する。
-- [ ] 月・月の対象者・希望・割当の Repository (`db/month_repositories.py`) と `core` の契約・Protocol を実装する。本 PR の段階で希望・割当の検査が未実装の間は、`shift_requests`・`shift_assignments` に行を含む候補を「未対応」として拒否する (SH-Phase 1 と同じ方式。③・④ で置き換える)。
+- [x] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 2 着手)」に改め、11 章の SH-Phase 2 から本書へリンクする。
+- [x] 本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
+- [x] 3.2 節のとおり `schema_v2.sql` を凍結し、v3 の表を `schema.sql` に定義して `SCHEMA_VERSION = 3`・`SCHEMA_SPECS`・v2 → v3 の移行を追加する。既存の v1 → v2 移行と連結し、v1 / v2 の DB が v3 へ移行できること、各段階の失敗で全体が戻ること、版別検査が v1 / v2 / v3 の差異を検出することをテストする。
+- [x] 新規 DB の初期シードで「夜勤 → 日勤」を `sequence_forbidden` として登録する。v2 → v3 移行では初期シードと完全一致する「全員・必須・previous=夜勤・following=日勤のみ」の `sequence` ルールだけを `sequence_forbidden` に補正し、利用者の他のルールは変更しないことをテストする。
+- [x] `combination_exclude` は 1 個以上の属性を受け付け、1 属性のルール保存・復元候補検査・最大人数の意味を確認する。必要な `constraint_service.py`・`integrity.py`・UI の入力検証を 1.2 節の定義に揃える。
+- [x] 共通基盤の起動時安全移行にシフト DB を登録する。`ApplicationDatabaseMigration` に現行 v3・対応旧版 v1 / v2・版別検査・共通 DB との版別整合検査・移行処理を登録し、`integrity.py` の `validate_database_version` と `validate_against_common(..., expected_version=...)` が各版に存在しない表・列を参照せず検査することをテストする。v1 / v2 からの起動で共通基盤の保全・バックアップ付き移行を通り、復元候補も版別に検査できることを確認する。
+- [x] 月・月の対象者・希望・割当の Repository (`db/month_repositories.py`) と `core` の契約・Protocol を実装する。本 PR の段階で希望・割当の検査が未実装の間は、`shift_requests`・`shift_assignments` に行を含む候補を「未対応」として拒否する (SH-Phase 1 と同じ方式。③・④ で置き換える)。
+
+写しの検査が未実装の A の段階では、月を含む候補も安全側で「未対応」として拒否する。B・C で写しと月の候補検査を実装した後は、この制限を置き換える。
 
 #### B. 写し・月の作成と削除
 
