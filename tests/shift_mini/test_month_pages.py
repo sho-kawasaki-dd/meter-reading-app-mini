@@ -420,6 +420,93 @@ def test_manual_shift_grid_start_edit_evaluate_and_navigate(
     window.close()
 
 
+def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
+    month_ui_database,
+    qapp: QApplication,
+) -> None:
+    _, service, _, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(day_shift, start_time="09:00", end_time="17:00", credited_hours_start="8")
+    )
+    calendar_day = next(
+        item
+        for year in service.calendar.list_fiscal_years()
+        for item in service.calendar.list_calendar_days(year.fiscal_year_id)
+        if item.calendar_date == "2027-04-02"
+    )
+    service.calendar.save_staffing_requirements(
+        calendar_day.day_type_id,
+        tuple(StaffingRequirement(index, 2 if index in {18, 19, 20} else 0) for index in range(48)),
+    )
+    months = service.months
+    assert months is not None
+    month_id = months.create_month("2027-04", target_ids)
+    target = months.list_targets(month_id)[0]
+    months.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-02",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff[0].staff_id,
+    )
+    months.start_drafting(month_id)
+    cell = ((target.shift_month_target_id, "2027-04-02"),)
+    months.save_assignments(month_id, cell, day_shift.shift_type_id)
+    months.save_assignments(month_id, cell, None, is_fixed=True)
+
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page.reload()
+    evaluation = page._evaluation
+    assert evaluation is not None
+    shortages = [
+        issue
+        for issue in evaluation.issues
+        if issue.date == "2027-04-02" and issue.message == "必要人員が不足しています。"
+    ]
+    assert len(shortages) == 3
+    assert {issue.interval_start for issue in shortages} == {540, 570, 600}
+    assert (
+        sum(
+            1
+            for row in range(page.issue_table.rowCount())
+            if (date_item := page.issue_table.item(row, 3)) is not None
+            and date_item.text() == "2027-04-02"
+            and (message_item := page.issue_table.item(row, 4)) is not None
+            and message_item.text() == "必要人員が不足しています。"
+        )
+        == 3
+    )
+    page.staffing_date_edit.setDate(QDate(2027, 4, 2))
+    for row in (18, 19, 20):
+        shortage = page.staffing_table.item(row, 8)
+        assert shortage is not None and shortage.text() == "1"
+    assigned = page.assignment_grid.item(0, 2)
+    other_target = page.assignment_grid.item(1, 2)
+    assert assigned is not None and other_target is not None
+    assert assigned.toolTip().count("必要人員が不足しています。") == 1
+    assert other_target.toolTip().count("必要人員が不足しています。") == 1
+    assert "日勤・固定・希望あり" in assigned.toolTip()
+    assert "努力目標の希望が充足していません。" in assigned.toolTip()
+    assert "努力目標の希望が充足していません。" not in other_target.toolTip()
+    page.reload()
+    refreshed = page.assignment_grid.item(0, 2)
+    assert refreshed is not None
+    assert refreshed.toolTip().count("必要人員が不足しています。") == 1
+    window.close()
+
+
 def test_staffing_and_summary_reviews_refresh_after_support_changes(
     month_ui_database,
     qapp: QApplication,
