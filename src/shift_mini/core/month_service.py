@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.calendar_contracts import CalendarDay
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
+from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.master_contracts import (
     ShiftMasterRepository,
     ShiftTarget,
@@ -21,6 +22,7 @@ from shift_mini.core.month_snapshot import (
     MonthSnapshot,
     ResolvedMonthlyConditions,
     SnapshotBuildResult,
+    SnapshotTarget,
     build_month_snapshot,
     build_snapshot_target,
     parse_month_snapshot,
@@ -65,6 +67,33 @@ def _month_bounds(target_month: str) -> tuple[date, date]:
     except ValueError as error:
         raise ValueError("対象月は実在する年月を指定してください。") from error
     return first, last
+
+
+def _date_in_employment(target_date: str, target: SnapshotTarget) -> bool:
+    value = date.fromisoformat(target_date)
+    start_text = target.employment_start_date
+    end_text = target.employment_end_date
+    return (start_text is None or value >= date.fromisoformat(start_text)) and (
+        end_text is None or value <= date.fromisoformat(end_text)
+    )
+
+
+def _changed_snapshot_sections(current: MonthSnapshot, proposed: MonthSnapshot) -> tuple[str, ...]:
+    sections = (
+        ("settings", "アプリ設定"),
+        ("shift_types", "勤務種類"),
+        ("employment_categories", "雇用区分"),
+        ("attributes", "属性"),
+        ("day_types", "日区分"),
+        ("targets", "対象者"),
+        ("calendar_days", "カレンダー・必要人員"),
+        ("monthly_values", "月別値"),
+        ("constraint_rules", "制約ルール"),
+        ("labor_law_warning_rules", "労働基準法の警告ルール"),
+    )
+    return tuple(
+        label for field, label in sections if getattr(current, field) != getattr(proposed, field)
+    )
 
 
 class MonthPreparationError(ValueError):
@@ -186,6 +215,25 @@ class TargetRemovalPreview:
     assignment_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class MonthRefreshCell:
+    target_id: str
+    date: str
+    request_ids: tuple[str, ...]
+    has_assignment: bool
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MonthRefreshPreview:
+    shift_month_id: str
+    current_snapshot: MonthSnapshot
+    proposed_snapshot: MonthSnapshot
+    changed_sections: tuple[str, ...]
+    excluded_rules: tuple[ConstraintRule, ...]
+    affected_cells: tuple[MonthRefreshCell, ...]
+
+
 class ShiftMonthService:
     def __init__(
         self,
@@ -202,6 +250,17 @@ class ShiftMonthService:
     ) -> MonthCreationPreview:
         masters, common = self._sources()
         preparation = prepare_month(masters, common, target_month, target_ids)
+        return MonthCreationPreview(
+            preparation,
+            self._build_snapshot(preparation, masters, common),
+        )
+
+    @staticmethod
+    def _build_snapshot(
+        preparation: MonthPreparation,
+        masters: ShiftMasterRepository,
+        common: CommonSettingsReader,
+    ) -> SnapshotBuildResult:
         staff = {item.staff_id: item for item in common.list_staff(include_inactive=True)}
         if any(
             item.target.staff_id not in staff or not staff[item.target.staff_id].is_active
@@ -212,11 +271,12 @@ class ShiftMonthService:
             (item.target, item.conditions, staff[item.target.staff_id].display_name)
             for item in preparation.targets
         )
-        return MonthCreationPreview(
-            preparation,
-            build_month_snapshot(
-                masters, target_month, preparation.days, preparation.shift_types, targets
-            ),
+        return build_month_snapshot(
+            masters,
+            preparation.target_month,
+            preparation.days,
+            preparation.shift_types,
+            targets,
         )
 
     def create_month(self, target_month: str, target_ids: tuple[str, ...]) -> str:
@@ -256,6 +316,211 @@ class ShiftMonthService:
                     )
                 )
         return month_id
+
+    def preview_refresh(self, shift_month_id: str) -> MonthRefreshPreview:
+        month = self._require_editable_month(shift_month_id)
+        current_snapshot = self._read_snapshot(month)
+        masters, common = self._sources()
+        staff_by_id = {item.staff_id: item for item in common.list_staff(include_inactive=True)}
+        eligible = {
+            item.shift_target_id: item
+            for item in eligible_month_targets(
+                month.target_month,
+                masters.list_shift_targets(),
+                tuple(staff_by_id.values()),
+            )
+        }
+        retained_ids = tuple(
+            item.shift_target_id
+            for item in current_snapshot.targets
+            if item.shift_target_id in eligible
+            and eligible[item.shift_target_id].staff_id in staff_by_id
+            and staff_by_id[eligible[item.shift_target_id].staff_id].is_active
+        )
+        if not retained_ids:
+            raise MonthPreparationError("対象者", "取り直し後も対象者を 1 人以上残してください。")
+        preparation = prepare_month(masters, common, month.target_month, retained_ids)
+        result = self._build_snapshot(preparation, masters, common)
+        changed_sections = _changed_snapshot_sections(current_snapshot, result.snapshot)
+        affected_cells = self._refresh_affected_cells(
+            month.shift_month_id,
+            current_snapshot,
+            result.snapshot,
+            masters,
+            staff_by_id,
+        )
+        return MonthRefreshPreview(
+            shift_month_id,
+            current_snapshot,
+            result.snapshot,
+            changed_sections,
+            result.excluded_rules,
+            affected_cells,
+        )
+
+    def refresh_month(self, preview: MonthRefreshPreview, *, clear_affected: bool = False) -> None:
+        with self._repository.transaction():
+            current = self.preview_refresh(preview.shift_month_id)
+            if current != preview:
+                raise ValueError(
+                    "マスタまたは月が変更されたため、取り直し内容を再確認してください。"
+                )
+            if preview.affected_cells and not clear_affected:
+                raise ValueError("影響セルを確認し、「該当セルを解除して続行」を選択してください。")
+            month = next(
+                item
+                for item in self._repository.list_months()
+                if item.shift_month_id == preview.shift_month_id
+            )
+            target_rows = {
+                item.shift_target_id: item
+                for item in self._repository.list_targets(preview.shift_month_id)
+            }
+            for cell in preview.affected_cells:
+                for request_id in cell.request_ids:
+                    self._repository.delete_request(request_id)
+                if cell.has_assignment:
+                    target = target_rows[cell.target_id]
+                    self._repository.delete_assignment(target.shift_month_target_id, cell.date)
+            retained_ids = {item.shift_target_id for item in preview.proposed_snapshot.targets}
+            for target_id, row in target_rows.items():
+                if target_id not in retained_ids:
+                    self._repository.delete_target(row.shift_month_target_id)
+                    continue
+                proposed = next(
+                    item
+                    for item in preview.proposed_snapshot.targets
+                    if item.shift_target_id == target_id
+                )
+                self._repository.save_target(
+                    replace(
+                        row,
+                        staff_id=proposed.staff_id,
+                        staff_name_snapshot=proposed.staff_name_snapshot,
+                        display_order=proposed.display_order,
+                    )
+                )
+            self._save_snapshot(month, preview.proposed_snapshot, _timestamp())
+
+    def _refresh_affected_cells(
+        self,
+        shift_month_id: str,
+        current: MonthSnapshot,
+        proposed: MonthSnapshot,
+        masters: ShiftMasterRepository,
+        staff_by_id: dict[str, CommonStaff],
+    ) -> tuple[MonthRefreshCell, ...]:
+        existing_targets = {
+            item.shift_target_id: item for item in self._repository.list_targets(shift_month_id)
+        }
+        current_targets = {item.shift_target_id: item for item in current.targets}
+        proposed_targets = {item.shift_target_id: item for item in proposed.targets}
+        master_targets = {item.shift_target_id: item for item in masters.list_shift_targets()}
+        proposed_shift_types = {item.shift_type_id: item for item in proposed.shift_types}
+        reasons: dict[tuple[str, str], set[str]] = {}
+        request_ids: dict[tuple[str, str], list[str]] = {}
+        assignments: set[tuple[str, str]] = set()
+
+        def mark(target_id: str, target_date: str, reason: str) -> None:
+            reasons.setdefault((target_id, target_date), set()).add(reason)
+
+        first, last = _month_bounds(current.target_month)
+        month_dates = tuple(
+            (first + timedelta(days=index)).isoformat() for index in range((last - first).days + 1)
+        )
+        for target_id in current_targets.keys() - proposed_targets.keys():
+            target = master_targets.get(target_id)
+            if target is None:
+                reason = "対象者がマスタから削除されています。"
+            elif not target.is_active:
+                reason = "対象者が無効になっています。"
+            elif target.staff_id not in staff_by_id or not staff_by_id[target.staff_id].is_active:
+                reason = "担当者が無効または存在しません。"
+            else:
+                reason = "在籍期間が対象月と重ならなくなっています。"
+            for target_date in month_dates:
+                mark(target_id, target_date, reason)
+
+        for target_id in current_targets.keys() & proposed_targets.keys():
+            old_target = current_targets[target_id]
+            new_target = proposed_targets[target_id]
+            for target_date in month_dates:
+                if _date_in_employment(target_date, old_target) and not _date_in_employment(
+                    target_date, new_target
+                ):
+                    mark(target_id, target_date, "在籍期間外になっています。")
+            old_part_method = old_target.monthly_conditions.conditions.part_method
+            new_part_method = new_target.monthly_conditions.conditions.part_method
+            if (
+                old_part_method == "requested_days_only"
+                and new_part_method != "requested_days_only"
+            ):
+                for request in self._repository.list_requests(
+                    existing_targets[target_id].shift_month_target_id
+                ):
+                    if request.request_type == "part_available":
+                        mark(
+                            target_id,
+                            request.request_date,
+                            "パート方式が希望日のみではなくなりました。",
+                        )
+                        request_ids.setdefault((target_id, request.request_date), []).append(
+                            request.shift_request_id
+                        )
+
+        old_fixed_types = {
+            item.shift_type_id for item in current.shift_types if item.fixed_preference
+        }
+        new_fixed_types = {
+            item.shift_type_id for item in proposed.shift_types if item.fixed_preference
+        }
+        for target_id, row in existing_targets.items():
+            new_target = proposed_targets.get(target_id)
+            for request in self._repository.list_requests(row.shift_month_target_id):
+                reasons_for_request: set[str] = set()
+                if new_target is None:
+                    reasons_for_request.update(reasons.get((target_id, request.request_date), ()))
+                elif request.shift_type_id is not None:
+                    if request.shift_type_id not in proposed_shift_types:
+                        reasons_for_request.add("勤務種類が写しから除外されます。")
+                    if (
+                        request.request_type == "fixed_leave"
+                        and request.shift_type_id in old_fixed_types
+                        and request.shift_type_id not in new_fixed_types
+                    ):
+                        reasons_for_request.add("勤務種類の固定希望フラグが無効になりました。")
+                if reasons_for_request:
+                    for reason in reasons_for_request:
+                        mark(target_id, request.request_date, reason)
+                    request_ids.setdefault((target_id, request.request_date), []).append(
+                        request.shift_request_id
+                    )
+            for assignment in self._repository.list_assignments(row.shift_month_target_id):
+                assignment_reasons = set(reasons.get((target_id, assignment.assignment_date), ()))
+                if new_target is not None and assignment.shift_type_id not in proposed_shift_types:
+                    assignment_reasons.add("勤務種類が写しから除外されます。")
+                if assignment_reasons:
+                    for reason in assignment_reasons:
+                        mark(target_id, assignment.assignment_date, reason)
+                    assignments.add((target_id, assignment.assignment_date))
+
+        return tuple(
+            MonthRefreshCell(
+                target_id,
+                target_date,
+                tuple(sorted(set(request_ids.get((target_id, target_date), ())))),
+                (target_id, target_date) in assignments,
+                tuple(sorted(cell_reasons)),
+            )
+            for (target_id, target_date), cell_reasons in sorted(
+                reasons.items(),
+                key=lambda item: (
+                    existing_targets[item[0][0]].display_order,
+                    item[0][1],
+                    item[0][0],
+                ),
+            )
+        )
 
     def add_target(self, shift_month_id: str, shift_target_id: str) -> None:
         masters, common = self._sources()
@@ -523,5 +788,5 @@ class ShiftMonthService:
         if month is None:
             raise ValueError("対象月が見つかりません。")
         if month.status not in {"preparing", "drafting"}:
-            raise ValueError("準備中・作成中の対象月だけを削除できます。")
+            raise ValueError("準備中・作成中の対象月だけを変更できます。")
         return month

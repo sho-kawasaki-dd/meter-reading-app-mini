@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import uuid
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import (
     ShiftAssignment,
     ShiftMonth,
     ShiftMonthTarget,
     ShiftRequest,
 )
+from shift_mini.core.month_service import ShiftMonthService
+from shift_mini.core.service import ShiftService
 from shift_mini.db import connection as connection_module
 from shift_mini.db import integrity as integrity_module
 from shift_mini.db import migrations
@@ -29,6 +35,47 @@ from shift_mini.db.migrations import (
     validate_schema_version,
 )
 from shift_mini.db.month_repositories import SQLiteMonthRepository
+from shift_mini.db.repositories import SQLiteShiftMasterRepository
+
+
+class _Common:
+    def __init__(self, staff_id: str) -> None:
+        self.staff = CommonStaff(staff_id, "担当者", True)
+
+    def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
+        return (self.staff,)
+
+    def get_timezone(self) -> str:
+        return "Asia/Tokyo"
+
+
+def _insert_valid_month(connection: sqlite3.Connection, staff_id: str) -> str:
+    common = _Common(staff_id)
+    masters = SQLiteShiftMasterRepository(connection)
+    service = ShiftService(common, masters)
+    service.save_settings(replace(service.get_settings(), accounting_method="split"))
+    fiscal_year = service.calendar.create_fiscal_year(2027)
+    category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "regular"
+    )
+    target_id = service.save_shift_target(
+        target_id=None,
+        staff_id=staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(),
+        monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+        availability=(),
+    )
+    service.calendar.save_calendar_month_value(
+        fiscal_year.fiscal_year_id, 4, category.employment_category_id, 8, "160"
+    )
+    repository = SQLiteMonthRepository(connection)
+    return ShiftMonthService(repository, masters, common).create_month("2027-04", (target_id,))
 
 
 class _Result:
@@ -348,7 +395,7 @@ def test_month_repository_round_trip_and_cascade(tmp_path: Path) -> None:
             validate_database(path)
         with repository.transaction():
             repository.delete_assignment(target.shift_month_target_id, assignment.assignment_date)
-        with pytest.raises(ValueError, match="shift_months.*未対応"):
+        with pytest.raises(ValueError, match="SHA-256"):
             validate_database(path)
         with repository.transaction():
             repository.save_request(request)
@@ -667,6 +714,43 @@ def test_validate_against_common_accepts_valid_target_data(
         common.execute("INSERT INTO staff VALUES (?)", (staff_id,))
 
     validate_against_common(shift_path, common_path)
+
+
+def test_candidate_validation_accepts_valid_month_and_checks_its_staff(
+    tmp_path: Path,
+) -> None:
+    shift_path = tmp_path / "shift.db"
+    common_path = tmp_path / "common.db"
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(shift_path)) as connection:
+        _insert_valid_month(connection, staff_id)
+    validate_database(shift_path)
+
+    with closing(sqlite3.connect(common_path, autocommit=True)) as common:
+        common.execute("CREATE TABLE staff (staff_id TEXT PRIMARY KEY)")
+        common.execute("INSERT INTO staff VALUES (?)", (staff_id,))
+    validate_against_common(shift_path, common_path)
+
+    with closing(open_database(shift_path)) as connection:
+        connection.execute("UPDATE shift_month_targets SET staff_name_snapshot = '別名'")
+    with pytest.raises(ValueError, match="月の対象者と写し"):
+        validate_database(shift_path)
+
+    with closing(open_database(shift_path)) as connection:
+        connection.execute("UPDATE shift_month_targets SET staff_name_snapshot = '担当者'")
+    with closing(sqlite3.connect(common_path, autocommit=True)) as common:
+        common.execute("DELETE FROM staff")
+        common.execute("INSERT INTO staff VALUES (?)", (str(uuid.uuid4()),))
+    with pytest.raises(ValueError, match="存在しない担当者 UUID"):
+        validate_against_common(shift_path, common_path)
+
+    with closing(open_database(shift_path)) as connection:
+        connection.execute(
+            "UPDATE shift_months SET snapshot_json = '{}', snapshot_sha256 = ?",
+            (hashlib.sha256(b"{}").hexdigest(),),
+        )
+    with pytest.raises(ValueError, match="写しの JSON"):
+        validate_database(shift_path)
 
 
 @pytest.mark.parametrize(

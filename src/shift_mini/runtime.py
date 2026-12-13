@@ -139,7 +139,9 @@ def has_business_date_dependencies(paths: AppPaths) -> bool:
                 )
             validate_schema(connection)
             return connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM fiscal_years UNION ALL SELECT 1 FROM support_slots)"
+                "SELECT EXISTS(SELECT 1 FROM fiscal_years "
+                "UNION ALL SELECT 1 FROM support_slots "
+                "UNION ALL SELECT 1 FROM shift_months)"
             ).fetchone() == (1,)
     except (OSError, sqlite3.Error, ShiftSchemaError) as error:
         raise CommonSettingsError(

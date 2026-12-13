@@ -163,6 +163,278 @@ def test_delete_rejects_non_editable_month(tmp_path: Path, monkeypatch: pytest.M
         )
         with pytest.raises(ValueError, match="準備中・作成中"):
             ShiftMonthService(repository).delete_month(month.shift_month_id)
+        with pytest.raises(ValueError, match="準備中・作成中"):
+            ShiftMonthService(repository).preview_refresh(month.shift_month_id)
+
+
+def test_refresh_previews_and_atomically_clears_affected_cells(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        staff_regular = CommonStaff(str(uuid4()), "正社員", True)
+        staff_part = CommonStaff(str(uuid4()), "パート", True)
+        common = _Common((staff_regular, staff_part))
+        masters = SQLiteShiftMasterRepository(connection)
+        service = ShiftService(common, masters)
+        service.save_settings(replace(service.get_settings(), accounting_method="split"))
+        fiscal_year = service.calendar.create_fiscal_year(2027)
+        categories = service.list_employment_categories()
+        regular_category = next(item for item in categories if item.condition_type == "regular")
+        part_category = next(item for item in categories if item.condition_type == "part")
+        service.calendar.save_calendar_month_value(
+            fiscal_year.fiscal_year_id,
+            4,
+            regular_category.employment_category_id,
+            8,
+            "160",
+        )
+        regular_target_id = service.save_shift_target(
+            target_id=None,
+            staff_id=staff_regular.staff_id,
+            employment_category_id=regular_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=0,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        part_target_id = service.save_shift_target(
+            target_id=None,
+            staff_id=staff_part.staff_id,
+            employment_category_id=part_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=1,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides(
+                "part", part_method="requested_days_only"
+            ),
+            availability=(),
+        )
+        staff_new = CommonStaff(str(uuid4()), "新規担当者", True)
+        connection.execute("UPDATE shift_types SET fixed_preference = 1 WHERE name = '公休'")
+        connection.execute(
+            "UPDATE shift_types SET start_time = '09:00', end_time = '17:00', "
+            "credited_hours_start = '8' WHERE name = '日勤'"
+        )
+        holiday_type = next(item for item in service.list_shift_types() if item.name == "公休")
+        day_type = next(item for item in service.list_shift_types() if item.name == "日勤")
+        month_repository = SQLiteMonthRepository(connection)
+        month_service = ShiftMonthService(month_repository, masters, common)
+        month_id = month_service.create_month("2027-04", (regular_target_id, part_target_id))
+        common.staff = (staff_regular, staff_part, staff_new)
+        new_master_target_id = service.save_shift_target(
+            target_id=None,
+            staff_id=staff_new.staff_id,
+            employment_category_id=regular_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=2,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        month_target_by_id = {
+            item.shift_target_id: item for item in month_repository.list_targets(month_id)
+        }
+        part_month_target = month_target_by_id[part_target_id]
+        regular_month_target = month_target_by_id[regular_target_id]
+        fixed_request = ShiftRequest(
+            str(uuid4()),
+            part_month_target.shift_month_target_id,
+            "2027-04-10",
+            "fixed_leave",
+            holiday_type.shift_type_id,
+            None,
+            None,
+            False,
+            None,
+            staff_part.staff_id,
+            staff_part.display_name,
+            "2026-01-01",
+        )
+        part_request = ShiftRequest(
+            str(uuid4()),
+            part_month_target.shift_month_target_id,
+            "2027-04-11",
+            "part_available",
+            None,
+            "09:00",
+            "10:00",
+            False,
+            None,
+            staff_part.staff_id,
+            staff_part.display_name,
+            "2026-01-01",
+        )
+        retained_request = ShiftRequest(
+            str(uuid4()),
+            part_month_target.shift_month_target_id,
+            "2027-04-05",
+            "day_off",
+            None,
+            None,
+            None,
+            False,
+            "medium",
+            staff_part.staff_id,
+            staff_part.display_name,
+            "2026-01-01",
+        )
+        with month_repository.transaction():
+            month_repository.save_request(fixed_request)
+            month_repository.save_request(part_request)
+            month_repository.save_request(retained_request)
+            for target, target_date, shift_type_id in (
+                (part_month_target, "2027-04-12", day_type.shift_type_id),
+                (part_month_target, "2027-04-20", holiday_type.shift_type_id),
+                (part_month_target, "2027-04-13", holiday_type.shift_type_id),
+                (regular_month_target, "2027-04-01", holiday_type.shift_type_id),
+            ):
+                month_repository.save_assignment(
+                    ShiftAssignment(
+                        target.shift_month_target_id,
+                        target_date,
+                        shift_type_id,
+                        target_date == "2027-04-13",
+                        "2026-01-01",
+                    )
+                )
+
+        service.save_shift_target(
+            target_id=part_target_id,
+            staff_id=staff_part.staff_id,
+            employment_category_id=part_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date="2027-04-15",
+            display_order=1,
+            is_active=True,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("part", part_method="regular"),
+            availability=(),
+        )
+        service.save_shift_target(
+            target_id=regular_target_id,
+            staff_id=staff_regular.staff_id,
+            employment_category_id=regular_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date=None,
+            display_order=0,
+            is_active=False,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+            availability=(),
+        )
+        connection.execute(
+            "UPDATE shift_types SET fixed_preference = 0 WHERE shift_type_id = ?",
+            (holiday_type.shift_type_id,),
+        )
+        connection.execute(
+            "UPDATE shift_types SET is_active = 0 WHERE shift_type_id = ?",
+            (day_type.shift_type_id,),
+        )
+        common.staff = (
+            staff_regular,
+            replace(staff_part, display_name="パート更新"),
+            staff_new,
+        )
+
+        preview = month_service.preview_refresh(month_id)
+        assert {item.shift_target_id for item in preview.proposed_snapshot.targets} == {
+            part_target_id
+        }
+        assert new_master_target_id not in {
+            item.shift_target_id for item in preview.proposed_snapshot.targets
+        }
+        assert {"対象者", "勤務種類"}.issubset(preview.changed_sections)
+        cells = {(item.target_id, item.date): item for item in preview.affected_cells}
+        assert (
+            "勤務種類の固定希望フラグが無効になりました。"
+            in cells[(part_target_id, "2027-04-10")].reasons
+        )
+        assert cells[(part_target_id, "2027-04-10")].request_ids == (
+            fixed_request.shift_request_id,
+        )
+        assert (
+            "パート方式が希望日のみではなくなりました。"
+            in cells[(part_target_id, "2027-04-11")].reasons
+        )
+        assert "勤務種類が写しから除外されます。" in cells[(part_target_id, "2027-04-12")].reasons
+        assert "在籍期間外になっています。" in cells[(part_target_id, "2027-04-20")].reasons
+        assert (
+            len([cell for cell in preview.affected_cells if cell.target_id == regular_target_id])
+            == 30
+        )
+
+        original_month = month_repository.list_months()[0]
+        with pytest.raises(ValueError, match="影響セル"):
+            month_service.refresh_month(preview)
+        assert month_repository.list_months()[0] == original_month
+        assert {
+            item.shift_request_id
+            for item in month_repository.list_requests(part_month_target.shift_month_target_id)
+        } == {
+            fixed_request.shift_request_id,
+            part_request.shift_request_id,
+            retained_request.shift_request_id,
+        }
+        original_delete_request = month_repository.delete_request
+
+        def fail_after_request_delete(request_id: str) -> None:
+            original_delete_request(request_id)
+            raise RuntimeError("希望の削除後に失敗")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(month_repository, "delete_request", fail_after_request_delete)
+            with pytest.raises(RuntimeError, match="削除後"):
+                month_service.refresh_month(preview, clear_affected=True)
+        assert month_repository.list_months()[0] == original_month
+        assert len(month_repository.list_targets(month_id)) == 2
+        assert len(month_repository.list_requests(part_month_target.shift_month_target_id)) == 3
+
+        month_service.refresh_month(preview, clear_affected=True)
+        refreshed_month = month_repository.list_months()[0]
+        assert refreshed_month.snapshot_sha256 == snapshot_sha256(refreshed_month.snapshot_json)
+        refreshed_targets = month_repository.list_targets(month_id)
+        assert len(refreshed_targets) == 1
+        assert refreshed_targets[0].staff_name_snapshot == "パート更新"
+        assert month_repository.list_requests(refreshed_targets[0].shift_month_target_id) == (
+            retained_request,
+        )
+        assert tuple(
+            item.assignment_date
+            for item in month_repository.list_assignments(
+                refreshed_targets[0].shift_month_target_id
+            )
+        ) == ("2027-04-13",)
+        refreshed_snapshot = parse_month_snapshot(refreshed_month.snapshot_json)
+        assert refreshed_snapshot.targets[0].staff_name_snapshot == "パート更新"
+
+        service.save_shift_target(
+            target_id=part_target_id,
+            staff_id=staff_part.staff_id,
+            employment_category_id=part_category.employment_category_id,
+            employment_start_date=None,
+            employment_end_date="2027-04-15",
+            display_order=1,
+            is_active=False,
+            attribute_ids=(),
+            shift_type_preferences=(),
+            monthly_overrides=TargetMonthlyConditionOverrides("part", part_method="regular"),
+            availability=(),
+        )
+        with pytest.raises(MonthPreparationError, match="対象者を 1 人以上"):
+            month_service.preview_refresh(month_id)
+        assert month_repository.list_months()[0] == refreshed_month
 
 
 def test_monthly_conditions_resolve_calendar_overrides_and_public_work_limit() -> None:

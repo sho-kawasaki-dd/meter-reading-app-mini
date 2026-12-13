@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -9,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TypeGuard
 
+from shift_mini.core.month_snapshot import parse_month_snapshot, snapshot_json
 from shift_mini.db.connection import connect_readonly
 from shift_mini.db.migrations import SCHEMA_VERSION, validate_schema_version
 
@@ -1140,9 +1142,99 @@ def _validate_candidate_base(
     validate_schema_version(connection, version[0])
     _validate_seeded_data(connection, version[0])
     if version[0] >= 3:
-        for table in ("shift_requests", "shift_assignments", "shift_months"):
+        for table in ("shift_requests", "shift_assignments"):
             if connection.execute(f"SELECT EXISTS(SELECT 1 FROM {table})").fetchone() == (1,):
                 raise ValueError(f"{table} のデータは現在の候補検査では未対応です。")
+        _validate_months(connection)
+
+
+def _validate_months(connection: sqlite3.Connection) -> None:
+    targets_by_month: dict[str, set[tuple[str, str, str, int]]] = {}
+    for row in connection.execute(
+        """
+        SELECT shift_month_target_id, shift_month_id, shift_target_id, staff_id,
+               staff_name_snapshot, display_order
+        FROM shift_month_targets
+        """
+    ):
+        target_row_id, month_id, target_id, staff_id, staff_name, display_order = row
+        if (
+            not isinstance(target_row_id, str)
+            or _UUID.fullmatch(target_row_id) is None
+            or not isinstance(month_id, str)
+            or _UUID.fullmatch(month_id) is None
+            or not isinstance(target_id, str)
+            or _UUID.fullmatch(target_id) is None
+            or not isinstance(staff_id, str)
+            or _UUID.fullmatch(staff_id) is None
+            or not isinstance(staff_name, str)
+            or not staff_name.strip()
+            or type(display_order) is not int
+            or display_order < 0
+        ):
+            raise ValueError("月の対象者の識別子または表示情報が不正です。")
+        targets_by_month.setdefault(month_id, set()).add(
+            (target_id, staff_id, staff_name, display_order)
+        )
+
+    month_ids: set[str] = set()
+    for row in connection.execute(
+        """
+        SELECT shift_month_id, target_month, status, snapshot_json,
+               snapshot_format_version, snapshot_sha256
+        FROM shift_months
+        """
+    ):
+        month_id, target_month, status, raw_snapshot, format_version, expected_hash = row
+        if (
+            not isinstance(month_id, str)
+            or _UUID.fullmatch(month_id) is None
+            or month_id in month_ids
+        ):
+            raise ValueError("月の UUID が不正または重複しています。")
+        month_ids.add(month_id)
+        if (
+            not isinstance(target_month, str)
+            or re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", target_month) is None
+        ):
+            raise ValueError("対象月の形式が不正です。")
+        try:
+            year, month = (int(value) for value in target_month.split("-"))
+            date(year, month, 1)
+        except ValueError as error:
+            raise ValueError("対象月が実在する年月ではありません。") from error
+        if status not in {"preparing", "drafting"}:
+            raise ValueError("月の状態が不正です。")
+        if (
+            not isinstance(raw_snapshot, str)
+            or type(format_version) is not int
+            or format_version != 1
+            or not isinstance(expected_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None
+            or hashlib.sha256(raw_snapshot.encode("utf-8")).hexdigest() != expected_hash
+        ):
+            raise ValueError("月の写しの形式版または SHA-256 が不正です。")
+        snapshot = parse_month_snapshot(raw_snapshot)
+        if (
+            snapshot.format_version != format_version
+            or snapshot.target_month != target_month
+            or snapshot_json(snapshot) != raw_snapshot
+            or not snapshot.targets
+        ):
+            raise ValueError("月と正規化された写しが一致しません。")
+        snapshot_targets = {
+            (
+                target.shift_target_id,
+                target.staff_id,
+                target.staff_name_snapshot,
+                target.display_order,
+            )
+            for target in snapshot.targets
+        }
+        if targets_by_month.pop(month_id, set()) != snapshot_targets:
+            raise ValueError("月の対象者と写しが一致しません。")
+    if targets_by_month:
+        raise ValueError("月の対象者が存在しない月を参照しています。")
 
 
 def validate_database(path: Path) -> None:
@@ -1163,6 +1255,12 @@ def validate_against_common(
         staff_ids = {
             str(row[0]) for row in candidate.execute("SELECT DISTINCT staff_id FROM shift_targets")
         }
+        version = candidate.execute("PRAGMA user_version").fetchone()
+        if version is not None and version[0] >= 3:
+            staff_ids.update(
+                str(row[0])
+                for row in candidate.execute("SELECT DISTINCT staff_id FROM shift_month_targets")
+            )
         if staff_ids:
             with closing(connect_readonly(common_path)) as common:
                 available_staff_ids = {

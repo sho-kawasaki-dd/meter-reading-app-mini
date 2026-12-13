@@ -368,6 +368,15 @@ def test_business_date_dependencies_cover_calendar_and_support_slots(
         )
     assert has_business_date_dependencies(paths)
 
+    with closing(open_database(paths.shift_db_path)) as connection:
+        connection.execute("DELETE FROM support_slots")
+        connection.execute(
+            "INSERT INTO shift_months VALUES (?, '2027-04', 'preparing', '{}', 1, ?, "
+            "'時刻', '時刻', '時刻', NULL)",
+            (str(uuid.uuid4()), "a" * 64),
+        )
+    assert has_business_date_dependencies(paths)
+
 
 def test_business_date_dependencies_reject_sidecar_only_database(tmp_path: Path) -> None:
     paths = AppPaths.from_root(tmp_path)

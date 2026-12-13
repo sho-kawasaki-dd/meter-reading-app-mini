@@ -93,6 +93,20 @@ def test_settings_validation_and_dependency_guards(master_database) -> None:
     with pytest.raises(ValueError, match="年度カレンダー"):
         service.save_settings(replace(service.get_settings(), fiscal_year_start_month=2))
 
+    service.save_settings(replace(service.get_settings(), accounting_method="split"))
+    month_id = str(uuid.uuid4())
+    connection.execute(
+        "INSERT INTO shift_months VALUES (?, '2027-01', 'preparing', '{}', 1, ?, "
+        "'時刻', '時刻', '時刻', NULL)",
+        (month_id, "a" * 64),
+    )
+    with pytest.raises(ValueError, match="対象月がある場合"):
+        service.save_settings(replace(service.get_settings(), accounting_method="start_day"))
+    assert service.get_settings().accounting_method == "split"
+    connection.execute("DELETE FROM shift_months WHERE shift_month_id = ?", (month_id,))
+    service.save_settings(replace(service.get_settings(), accounting_method="start_day"))
+    assert service.get_settings().accounting_method == "start_day"
+
     connection.execute("UPDATE shift_types SET conversion_value = '0.5' WHERE name = '日勤'")
     with pytest.raises(ValueError, match="最小単位"):
         service.save_settings(replace(service.get_settings(), conversion_unit="1"))
@@ -1632,14 +1646,27 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
 
 
 def test_master_pages_edit_settings_and_add_category(qtbot, master_database) -> None:
-    _connection, service = master_database
+    connection, service = master_database
     settings_page = ShiftSettingsPage(service)
     qtbot.addWidget(settings_page)
+    assert settings_page.accounting_method.isEnabled()
     settings_page.week_start_day.setCurrentIndex(0)
     assert settings_page.has_unsaved_changes()
     settings_page.save_button.click()
     assert not settings_page.has_unsaved_changes()
     assert service.get_settings().week_start_day == 0
+    month_id = str(uuid.uuid4())
+    connection.execute(
+        "INSERT INTO shift_months VALUES (?, '2027-01', 'preparing', '{}', 1, ?, "
+        "'時刻', '時刻', '時刻', NULL)",
+        (month_id, "a" * 64),
+    )
+    settings_page.reload()
+    assert not settings_page.accounting_method.isEnabled()
+    assert "対象月があるため" in settings_page.accounting_method_notice.text()
+    connection.execute("DELETE FROM shift_months WHERE shift_month_id = ?", (month_id,))
+    settings_page.reload()
+    assert settings_page.accounting_method.isEnabled()
 
     page = EmploymentAndAttributesPage(service)
     qtbot.addWidget(page)

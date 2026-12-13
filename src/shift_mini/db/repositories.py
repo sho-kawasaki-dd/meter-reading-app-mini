@@ -97,6 +97,11 @@ class SQLiteShiftMasterRepository:
             1,
         )
 
+    def has_months(self) -> bool:
+        return self._connection.execute("SELECT EXISTS(SELECT 1 FROM shift_months)").fetchone() == (
+            1,
+        )
+
     def shift_conversion_values(self) -> tuple[str, ...]:
         return tuple(
             str(row[0])

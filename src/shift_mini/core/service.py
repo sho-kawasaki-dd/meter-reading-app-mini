@@ -288,6 +288,9 @@ class ShiftService:
     def get_settings(self) -> ShiftSettings:
         return self._masters.get_settings()
 
+    def has_months(self) -> bool:
+        return self._masters.has_months()
+
     def save_settings(self, settings: ShiftSettings) -> None:
         _validate_settings(settings)
         with self._masters.transaction():
@@ -297,6 +300,11 @@ class ShiftService:
                 and self._masters.has_fiscal_years()
             ):
                 raise ValueError("年度カレンダーがある場合、年度開始月は変更できません。")
+            if (
+                settings.accounting_method != current.accounting_method
+                and self._masters.has_months()
+            ):
+                raise ValueError("対象月がある場合、日付またぎ勤務の計上方式は変更できません。")
             if settings.conversion_unit != current.conversion_unit:
                 for value in self._masters.shift_conversion_values():
                     if Decimal(value) % Decimal(settings.conversion_unit) != 0:
