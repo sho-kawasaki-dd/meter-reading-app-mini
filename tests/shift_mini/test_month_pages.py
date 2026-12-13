@@ -5,10 +5,19 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from PySide6.QtCore import QDate, Qt, QTime
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
+from PySide6.QtCore import QDate, QEvent, Qt, QTime
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMessageBox,
+    QTableWidgetSelectionRange,
+    QWidget,
+)
 
+from shift_mini.core.calendar_contracts import StaffingRequirement
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_snapshot import SnapshotDay
@@ -267,6 +276,346 @@ def test_request_grid_marks_dates_outside_employment_as_not_editable(
     assert outside is not None and outside.text() == "対象外"
     assert outside.flags() & Qt.ItemFlag.ItemIsEnabled == Qt.ItemFlag(0)
     assert inside is not None and inside.flags() & Qt.ItemFlag.ItemIsEnabled
+
+
+def test_manual_shift_grid_start_edit_evaluate_and_navigate(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection, service, _, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    month_service = service.months
+    assert month_service is not None
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(
+            day_shift,
+            abbreviation="日勤",
+            start_time="09:00",
+            end_time="17:00",
+            credited_hours_start="8.5",
+            credited_hours_next_day="0",
+        )
+    )
+    month_id = month_service.create_month("2027-04", target_ids)
+    page.reload()
+    assert page.status_label.text() == "準備中"
+    assert page.start_drafting_button.isEnabled()
+    assert not page.assign_button.isEnabled()
+    target = month_service.list_targets(month_id)[0]
+    month_service.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-01",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff[0].staff_id,
+    )
+    page.reload()
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    page._start_drafting()
+    assert page.status_label.text() == "作成中"
+    assert page.assignment_grid.isEnabled()
+    assert page.assignment_grid.date_at(1) == "2027-04-01"
+
+    snapshot = month_service.get_snapshot(month_id)
+    selected_shift = next(item for item in snapshot.shift_types if item.abbreviation == "日勤")
+    page.assignment_grid.setRangeSelected(QTableWidgetSelectionRange(0, 1, 0, 2), True)
+    page.assignment_shift_type_combo.setCurrentIndex(
+        page.assignment_shift_type_combo.findData(selected_shift.shift_type_id)
+    )
+    page._assign_selected_cells()
+    page.assignment_grid.setCurrentCell(0, 1)
+    page.assignment_grid.setRangeSelected(QTableWidgetSelectionRange(0, 1, 0, 1), True)
+    page._fix_selected_assignments()
+    first_cell = page.assignment_grid.item(0, 1)
+    assert first_cell is not None
+    assert "日勤" in first_cell.text() and "◆" in first_cell.text() and "希" in first_cell.text()
+    assert "固定" in first_cell.toolTip() and "希望あり" in first_cell.toolTip()
+    assert first_cell.background().color().name() == selected_shift.display_color.lower()
+
+    page.assignment_grid.setCurrentCell(0, 3)
+    for character in selected_shift.abbreviation:
+        key_event = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_unknown,
+            Qt.KeyboardModifier.NoModifier,
+            character,
+        )
+        QApplication.sendEvent(page.assignment_grid, key_event)
+    assert any(
+        item.assignment_date == "2027-04-03"
+        for item in month_service.list_assignments(target.shift_month_target_id)
+    )
+
+    evaluation = page._evaluation
+    assert evaluation is not None
+    assert page.issue_table.rowCount() > 0
+    issue_index, issue = next(
+        (index, item)
+        for index, item in enumerate(evaluation.issues)
+        if item.target_id is not None and item.date is not None
+    )
+    page.issue_category_filter.setCurrentIndex(page.issue_category_filter.findData(issue.category))
+    issue_row = next(
+        row
+        for row in range(page.issue_table.rowCount())
+        if (
+            (item := page.issue_table.item(row, 0)) is not None
+            and item.data(Qt.ItemDataRole.UserRole) == issue_index
+        )
+    )
+    page.issue_table.cellClicked.emit(issue_row, 0)
+    assert page.tabs.currentIndex() == 2
+    assert page.assignment_grid.date_at(page.assignment_grid.currentColumn()) == issue.date
+    assert "法的な適合を保証しません" in page.labor_law_note.text()
+
+    connection.execute(
+        "UPDATE shift_types SET is_active = 0 WHERE shift_type_id = ?",
+        (selected_shift.shift_type_id,),
+    )
+    page._refresh_month()
+    assert not month_service.list_assignments(target.shift_month_target_id)
+    refreshed_cell = page.assignment_grid.item(0, 3)
+    assert refreshed_cell is not None and selected_shift.abbreviation not in refreshed_cell.text()
+    assert page._evaluation is not None
+    assert not any(
+        item.target_id == target.shift_target_id
+        and item.date == "2027-04-03"
+        and item.category == "required"
+        for item in page._evaluation.issues
+    )
+
+    removed_target_id = target.shift_month_target_id
+    page.targets_table.selectRow(0)
+    page._remove_target()
+    assert len(month_service.list_targets(month_id)) == 1
+    assert page.assignment_grid.rowCount() == 1
+    assert all(
+        item.target_id != target.shift_target_id
+        for item in (page._evaluation.issues if page._evaluation is not None else ())
+    )
+    assert removed_target_id not in {
+        row[0]
+        for row in connection.execute(
+            "SELECT shift_month_target_id FROM shift_assignments"
+        ).fetchall()
+    }
+    window.close()
+
+
+def test_staffing_and_summary_reviews_refresh_after_support_changes(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    month_service = service.months
+    assert month_service is not None
+
+    calendar_day = next(
+        item
+        for year in service.calendar.list_fiscal_years()
+        for item in service.calendar.list_calendar_days(year.fiscal_year_id)
+        if item.calendar_date == "2027-04-02"
+    )
+    service.calendar.save_staffing_requirements(
+        calendar_day.day_type_id,
+        tuple(StaffingRequirement(index, 1 if index in {18, 19} else 0) for index in range(48)),
+    )
+    service.constraints.save_rule(
+        ConstraintRule(
+            str(uuid4()),
+            "preference_fulfillment_balance",
+            "all",
+            None,
+            "preferred",
+            1,
+            True,
+            0,
+            None,
+        ),
+        is_new=True,
+    )
+    month_id = month_service.create_month("2027-04", target_ids)
+    target = month_service.list_targets(month_id)[0]
+    month_service.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-02",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff[0].staff_id,
+    )
+    first_support_id = service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-02",
+        start_time="09:00",
+        end_time="09:30",
+        staff_count=1,
+        source_name="未確定応援元",
+        staff_name=None,
+        notes="",
+        status="unconfirmed",
+        attribute_ids=(),
+    )
+    service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-02",
+        start_time="09:30",
+        end_time="10:00",
+        staff_count=1,
+        source_name="中止応援元",
+        staff_name=None,
+        notes="",
+        status="cancelled",
+        attribute_ids=(),
+    )
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    page.reload()
+    page._start_drafting()
+    page.staffing_date_edit.setDate(QDate(2027, 4, 2))
+    page.tabs.setCurrentIndex(3)
+
+    def staffing_cell_text(row: int, column: int) -> str:
+        item = page.staffing_table.item(row, column)
+        assert item is not None
+        return item.text()
+
+    assert page.staffing_table.rowCount() == 48
+    first_interval = next(
+        row
+        for row in range(page.staffing_table.rowCount())
+        if staffing_cell_text(row, 1) == "09:00〜09:30"
+    )
+    second_interval = next(
+        row
+        for row in range(page.staffing_table.rowCount())
+        if staffing_cell_text(row, 1) == "09:30〜10:00"
+    )
+    assert staffing_cell_text(first_interval, 5) == "1"
+    assert staffing_cell_text(first_interval, 8) == "0"
+    assert staffing_cell_text(second_interval, 8) == "1"
+    assert staffing_cell_text(second_interval, 11) == "中止枠あり"
+    assert page.support_slot_table.rowCount() == 2
+    assert page.individual_summary_table.rowCount() == 2
+    exclusions = []
+    for row in range(page.balance_summary_table.rowCount()):
+        item = page.balance_summary_table.item(row, 3)
+        assert item is not None
+        exclusions.append(item.text())
+    assert any("対象者乙" in item and "努力目標の希望がありません" in item for item in exclusions)
+    assert "前月の確定版がありません。" in page.warning_label.text()
+    assert "前月末日からの勤務の翌日分は算入されていません。" in page.warning_label.text()
+    assert "未確定の受入応援を必要人員に算入しています。" in page.warning_label.text()
+
+    page.open_support_button.click()
+    assert window.tabs.currentWidget() is window.support_page
+    assert window.support_page.month_edit.date().toString("yyyy-MM") == "2027-04"
+    service.support_slots.set_status(first_support_id, "confirmed")
+    window.tabs.setCurrentWidget(page)
+
+    assert page._evaluation is not None
+    statuses = []
+    for row in range(page.support_slot_table.rowCount()):
+        item = page.support_slot_table.item(row, 5)
+        assert item is not None
+        statuses.append(item.text())
+    assert "確定" in statuses
+    first_interval = next(
+        row
+        for row in range(page.staffing_table.rowCount())
+        if staffing_cell_text(row, 1) == "09:00〜09:30"
+    )
+    assert staffing_cell_text(first_interval, 4) == "1"
+    assert staffing_cell_text(first_interval, 5) == "0"
+    assert "未確定の受入応援を必要人員に算入しています。" not in page.warning_label.text()
+    window.close()
+
+
+def test_month_header_warns_when_assignment_crosses_daylight_saving_time(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    monkeypatch.setattr(service, "timezone", lambda: "America/New_York")
+    service.calendar.create_fiscal_year(2026)
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(
+            day_shift,
+            abbreviation="DS",
+            start_time="02:30",
+            end_time="04:00",
+            credited_hours_start="1.5",
+            credited_hours_next_day="0",
+        )
+    )
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-03", target_ids)
+    page.reload()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    page._start_drafting()
+    target = month_service.list_targets(month_id)[0]
+    shift_type = next(
+        item
+        for item in month_service.get_snapshot(month_id).shift_types
+        if item.abbreviation == "DS"
+    )
+    month_service.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-03-14"),),
+        shift_type.shift_type_id,
+    )
+    page.reload()
+
+    assert "サマータイムの影響があります。" in page.warning_label.text()
+    window.close()
 
 
 def test_common_reload_updates_request_staff_without_losing_editor_input(
