@@ -16,7 +16,12 @@ from shift_mini.core.master_contracts import (
     ShiftType,
     is_shift_type_configured,
 )
-from shift_mini.core.month_contracts import MonthRepository, ShiftMonth, ShiftMonthTarget
+from shift_mini.core.month_contracts import (
+    MonthRepository,
+    ShiftMonth,
+    ShiftMonthTarget,
+    ShiftRequest,
+)
 from shift_mini.core.month_snapshot import (
     MissingMonthValueError,
     MonthSnapshot,
@@ -32,6 +37,18 @@ from shift_mini.core.month_snapshot import (
 )
 
 _TARGET_MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
+_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_REQUEST_TYPES = frozenset(
+    {
+        "fixed_leave",
+        "unavailable",
+        "part_available",
+        "day_off",
+        "shift_type_want",
+        "shift_type_avoid",
+    }
+)
+_REQUEST_PRIORITIES = frozenset({"high", "medium", "low"})
 
 
 def _timestamp() -> str:
@@ -76,6 +93,106 @@ def _date_in_employment(target_date: str, target: SnapshotTarget) -> bool:
     return (start_text is None or value >= date.fromisoformat(start_text)) and (
         end_text is None or value <= date.fromisoformat(end_text)
     )
+
+
+def _request_time_minutes(value: str, label: str) -> int:
+    if _TIME.fullmatch(value) is None:
+        raise ValueError(f"{label}は HH:MM 形式で指定してください。")
+    hour, minute = (int(part) for part in value.split(":"))
+    return hour * 60 + minute
+
+
+def _request_interval(
+    request_date: str,
+    start_minute: int | None,
+    end_minute: int | None,
+    ends_next_day: bool,
+    target_month: str,
+) -> tuple[int, int]:
+    first, _last = _month_bounds(target_month)
+    day_offset = (date.fromisoformat(request_date) - first).days
+    if start_minute is None or end_minute is None:
+        return day_offset * 1440, (day_offset + 1) * 1440
+    return (
+        day_offset * 1440 + start_minute,
+        day_offset * 1440 + end_minute + (1440 if ends_next_day else 0),
+    )
+
+
+def _validate_request_combinations(
+    request_date: str,
+    request_type: str,
+    shift_type_id: str | None,
+    start_minute: int | None,
+    end_minute: int | None,
+    ends_next_day: bool,
+    existing: tuple[ShiftRequest, ...],
+    target_month: str,
+) -> None:
+    proposed_interval = (
+        None
+        if request_type not in {"unavailable", "part_available"}
+        else _request_interval(request_date, start_minute, end_minute, ends_next_day, target_month)
+    )
+    proposed_full_day = request_type == "unavailable" and start_minute is None
+    proposed_day_off = request_type == "day_off"
+    proposed_want = request_type == "shift_type_want"
+
+    for item in existing:
+        same_day = item.request_date == request_date
+        if same_day and (request_type == "fixed_leave" or item.request_type == "fixed_leave"):
+            raise ValueError("固定希望は他の希望と同じ日に併存できません。")
+        if same_day and proposed_day_off and item.request_type == "day_off":
+            raise ValueError("休み希望は同じ日に 1 件までです。")
+        if same_day and (
+            (proposed_day_off and item.request_type == "shift_type_want")
+            or (proposed_want and item.request_type == "day_off")
+        ):
+            raise ValueError("休み希望と勤務種類の希望は同じ日に併存できません。")
+        if (
+            same_day
+            and request_type in {"shift_type_want", "shift_type_avoid"}
+            and item.request_type in {"shift_type_want", "shift_type_avoid"}
+            and item.shift_type_id == shift_type_id
+        ):
+            raise ValueError("同じ勤務種類を希望と回避の両方には指定できません。")
+        if (
+            same_day
+            and (
+                proposed_full_day
+                or (item.request_type == "unavailable" and item.start_time is None)
+            )
+            and item.request_type in {"unavailable", "part_available"}
+        ):
+            raise ValueError("終日の勤務不可は時間帯の希望と併存できません。")
+
+        same_time_type = request_type == item.request_type and request_type in {
+            "unavailable",
+            "part_available",
+        }
+        if not same_time_type or proposed_interval is None:
+            continue
+        existing_start = (
+            None
+            if item.start_time is None
+            else _request_time_minutes(item.start_time, "保存済み希望の開始時刻")
+        )
+        existing_end = (
+            None
+            if item.end_time is None
+            else _request_time_minutes(item.end_time, "保存済み希望の終了時刻")
+        )
+        existing_interval = _request_interval(
+            item.request_date,
+            existing_start,
+            existing_end,
+            item.ends_next_day,
+            target_month,
+        )
+        if max(proposed_interval[0], existing_interval[0]) < min(
+            proposed_interval[1], existing_interval[1]
+        ):
+            raise ValueError("同じ種類の希望時間帯は重複できません。")
 
 
 def _changed_snapshot_sections(current: MonthSnapshot, proposed: MonthSnapshot) -> tuple[str, ...]:
@@ -250,6 +367,191 @@ class ShiftMonthService:
 
     def list_targets(self, shift_month_id: str) -> tuple[ShiftMonthTarget, ...]:
         return self._repository.list_targets(shift_month_id)
+
+    def get_snapshot(self, shift_month_id: str) -> MonthSnapshot:
+        month = next(
+            (
+                item
+                for item in self._repository.list_months()
+                if item.shift_month_id == shift_month_id
+            ),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        return self._read_snapshot(month)
+
+    def list_requests(self, shift_month_target_id: str) -> tuple[ShiftRequest, ...]:
+        return self._repository.list_requests(shift_month_target_id)
+
+    def save_target_notes(
+        self, shift_month_id: str, shift_month_target_id: str, notes: str
+    ) -> None:
+        with self._repository.transaction():
+            self._require_editable_month(shift_month_id)
+            target = self._require_month_target(shift_month_id, shift_month_target_id)
+            self._repository.save_target(replace(target, notes=notes))
+
+    def save_request(
+        self,
+        shift_month_id: str,
+        shift_month_target_id: str,
+        *,
+        request_date: str,
+        request_type: str,
+        shift_type_id: str | None,
+        start_time: str | None,
+        end_time: str | None,
+        ends_next_day: bool,
+        priority: str | None,
+        entered_by_staff_id: str,
+        request_id: str | None = None,
+    ) -> str:
+        with self._repository.transaction():
+            month = self._require_editable_month(shift_month_id)
+            target_row = self._require_month_target(shift_month_id, shift_month_target_id)
+            snapshot = self._read_snapshot(month)
+            target = next(
+                (
+                    item
+                    for item in snapshot.targets
+                    if item.shift_target_id == target_row.shift_target_id
+                ),
+                None,
+            )
+            if target is None:
+                raise ValueError("月の対象者と写しが一致しません。")
+            try:
+                request_day = date.fromisoformat(request_date)
+            except ValueError as error:
+                raise ValueError("希望日は YYYY-MM-DD 形式で指定してください。") from error
+            if request_day.isoformat() != request_date:
+                raise ValueError("希望日は YYYY-MM-DD 形式で指定してください。")
+            first, last = _month_bounds(month.target_month)
+            if not first <= request_day <= last:
+                raise ValueError("希望日は対象月内の日付を指定してください。")
+            if not _date_in_employment(request_date, target):
+                raise ValueError("希望日は対象者の在籍期間内の日付を指定してください。")
+
+            if request_type not in _REQUEST_TYPES:
+                raise ValueError("希望の種類が不正です。")
+            if type(ends_next_day) is not bool:
+                raise ValueError("希望時間帯の終了日が不正です。")
+            shift_types = {item.shift_type_id: item for item in snapshot.shift_types}
+            shift_type = None if shift_type_id is None else shift_types.get(shift_type_id)
+            if request_type in {"fixed_leave", "shift_type_want", "shift_type_avoid"}:
+                if shift_type is None:
+                    raise ValueError("写しに含まれる勤務種類を選択してください。")
+            elif shift_type_id is not None:
+                raise ValueError("この希望の種類に勤務種類は指定できません。")
+            if request_type == "fixed_leave" and (
+                shift_type is None or not shift_type.fixed_preference
+            ):
+                raise ValueError("固定希望に指定できる勤務種類ではありません。")
+            if (
+                request_type == "part_available"
+                and target.monthly_conditions.conditions.part_method != "requested_days_only"
+            ):
+                raise ValueError("勤務可能時間帯は「希望日のみ」方式のパートだけに入力できます。")
+
+            preference_type = request_type in {
+                "day_off",
+                "shift_type_want",
+                "shift_type_avoid",
+            }
+            if preference_type:
+                if priority not in _REQUEST_PRIORITIES:
+                    raise ValueError("努力目標の優先度を選択してください。")
+            elif priority is not None:
+                raise ValueError("必須希望には優先度を指定できません。")
+
+            timed_type = request_type in {"unavailable", "part_available"}
+            if timed_type:
+                if request_type == "unavailable" and start_time is None and end_time is None:
+                    if ends_next_day:
+                        raise ValueError("終日の勤務不可に終了翌日は指定できません。")
+                    start_minute = end_minute = None
+                else:
+                    if start_time is None or end_time is None:
+                        raise ValueError("希望時間帯の開始・終了時刻を入力してください。")
+                    start_minute = _request_time_minutes(start_time, "開始時刻")
+                    end_minute = _request_time_minutes(end_time, "終了時刻")
+                    duration = end_minute + (1440 if ends_next_day else 0) - start_minute
+                    if not 1 <= duration <= 1440:
+                        raise ValueError("希望時間帯は 1 分以上 24 時間以下にしてください。")
+            else:
+                if start_time is not None or end_time is not None or ends_next_day:
+                    raise ValueError("この希望の種類に時間帯は指定できません。")
+                start_minute = end_minute = None
+
+            common = self._common
+            if common is None:
+                raise RuntimeError("希望の入力者を確認する共通設定がありません。")
+            staff = next(
+                (
+                    item
+                    for item in common.list_staff(include_inactive=True)
+                    if item.staff_id == entered_by_staff_id and item.is_active
+                ),
+                None,
+            )
+            if staff is None:
+                raise ValueError("希望の入力者には有効な担当者を選択してください。")
+            try:
+                if str(uuid.UUID(entered_by_staff_id)) != entered_by_staff_id:
+                    raise ValueError
+                if request_id is not None and str(uuid.UUID(request_id)) != request_id:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError(
+                    "希望または入力者の識別子が正しい UUID ではありません。"
+                ) from error
+
+            identifier = str(uuid.uuid4()) if request_id is None else request_id
+            existing = self._repository.list_requests(shift_month_target_id)
+            if request_id is not None and not any(
+                item.shift_request_id == request_id for item in existing
+            ):
+                raise ValueError("編集する希望が見つかりません。")
+            candidate = ShiftRequest(
+                identifier,
+                shift_month_target_id,
+                request_date,
+                request_type,
+                shift_type_id,
+                start_time,
+                end_time,
+                ends_next_day,
+                priority,
+                entered_by_staff_id,
+                staff.display_name,
+                _timestamp(),
+            )
+            _validate_request_combinations(
+                request_date,
+                request_type,
+                shift_type_id,
+                start_minute,
+                end_minute,
+                ends_next_day,
+                tuple(item for item in existing if item.shift_request_id != identifier),
+                month.target_month,
+            )
+            self._repository.save_request(candidate)
+        return identifier
+
+    def delete_request(
+        self, shift_month_id: str, shift_month_target_id: str, request_id: str
+    ) -> None:
+        with self._repository.transaction():
+            self._require_editable_month(shift_month_id)
+            self._require_month_target(shift_month_id, shift_month_target_id)
+            if not any(
+                item.shift_request_id == request_id
+                for item in self._repository.list_requests(shift_month_target_id)
+            ):
+                raise ValueError("削除する希望が見つかりません。")
+            self._repository.delete_request(request_id)
 
     def eligible_targets(self, target_month: str) -> tuple[ShiftTarget, ...]:
         masters, common = self._sources()

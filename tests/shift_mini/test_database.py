@@ -387,7 +387,7 @@ def test_month_repository_round_trip_and_cascade(tmp_path: Path) -> None:
         assert repository.list_targets(month.shift_month_id) == (target,)
         assert repository.list_requests(target.shift_month_target_id) == (request,)
         assert repository.list_assignments(target.shift_month_target_id) == (assignment,)
-        with pytest.raises(ValueError, match="shift_requests.*未対応"):
+        with pytest.raises(ValueError, match="shift_assignments.*未対応"):
             validate_database(path)
         with repository.transaction():
             repository.delete_request(request.shift_request_id)
@@ -1058,3 +1058,72 @@ def test_open_database_readonly_closes_connection_when_schema_is_invalid(
 
     with pytest.raises(ShiftSchemaError, match="一致しません"):
         open_database_readonly(path)
+
+
+def test_candidate_validation_checks_request_dates_combinations_and_inputter(
+    tmp_path: Path,
+) -> None:
+    shift_path = tmp_path / "shift.db"
+    common_path = tmp_path / "common.db"
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(shift_path)) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        target = SQLiteMonthRepository(connection).list_targets(month_id)[0]
+        repository = SQLiteMonthRepository(connection)
+        request = ShiftRequest(
+            str(uuid.uuid4()),
+            target.shift_month_target_id,
+            "2027-04-04",
+            "unavailable",
+            None,
+            None,
+            None,
+            False,
+            None,
+            staff_id,
+            "入力担当者",
+            "2026-01-01T00:00:00Z",
+        )
+        with repository.transaction():
+            repository.save_request(request)
+    validate_database(shift_path)
+
+    with closing(sqlite3.connect(common_path, autocommit=True)) as common:
+        common.execute("CREATE TABLE staff (staff_id TEXT PRIMARY KEY)")
+        common.execute("INSERT INTO staff VALUES (?)", (staff_id,))
+    validate_against_common(shift_path, common_path)
+
+    with closing(open_database(shift_path)) as connection:
+        duplicate = replace(
+            request, shift_request_id=str(uuid.uuid4()), request_type="day_off", priority="high"
+        )
+        original = replace(
+            request,
+            request_type="day_off",
+            priority="high",
+        )
+        repository = SQLiteMonthRepository(connection)
+        with repository.transaction():
+            repository.delete_request(request.shift_request_id)
+            repository.save_request(original)
+            repository.save_request(duplicate)
+    with pytest.raises(ValueError, match="同日の休み希望"):
+        validate_database(shift_path)
+
+    with closing(open_database(shift_path)) as connection:
+        connection.execute("DELETE FROM shift_requests")
+        connection.execute(
+            "INSERT INTO shift_requests VALUES (?, ?, '2027-05-01', 'day_off', NULL, "
+            "NULL, NULL, 0, 'high', ?, '入力担当者', '2026-01-01T00:00:00Z')",
+            (str(uuid.uuid4()), target.shift_month_target_id, staff_id),
+        )
+    with pytest.raises(ValueError, match="対象月外"):
+        validate_database(shift_path)
+
+    with closing(open_database(shift_path)) as connection:
+        connection.execute(
+            "UPDATE shift_requests SET request_date = '2027-04-04', entered_by_staff_id = ?",
+            (str(uuid.uuid4()),),
+        )
+    with pytest.raises(ValueError, match="存在しない担当者 UUID"):
+        validate_against_common(shift_path, common_path)

@@ -79,7 +79,9 @@ class SQLiteShiftMasterRepository:
             """
             UPDATE shift_settings
             SET fiscal_year_start_month = ?, week_start_day = ?, accounting_method = ?,
-                legal_holiday_mode = ?, four_week_start_date = ?, conversion_unit = ?
+                legal_holiday_mode = ?, four_week_start_date = ?, conversion_unit = ?,
+                preference_weight_high = ?, preference_weight_medium = ?,
+                preference_weight_low = ?
             WHERE singleton = 1
             """,
             (
@@ -89,6 +91,9 @@ class SQLiteShiftMasterRepository:
                 settings.legal_holiday_mode,
                 settings.four_week_start_date,
                 settings.conversion_unit,
+                settings.preference_weight_high,
+                settings.preference_weight_medium,
+                settings.preference_weight_low,
             ),
         )
 

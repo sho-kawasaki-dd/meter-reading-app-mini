@@ -525,12 +525,24 @@ class ShiftSettingsPage(QWidget):
         self.conversion_unit = QComboBox(self)
         self.conversion_unit.addItem("0.5 日", "0.5")
         self.conversion_unit.addItem("1 日", "1")
+        self.preference_weight_high = QSpinBox(self)
+        self.preference_weight_medium = QSpinBox(self)
+        self.preference_weight_low = QSpinBox(self)
+        for weight in (
+            self.preference_weight_high,
+            self.preference_weight_medium,
+            self.preference_weight_low,
+        ):
+            weight.setRange(1, 2147483647)
         form.addRow("年度開始月", self.fiscal_year_start_month)
         form.addRow("週の起算曜日", self.week_start_day)
         form.addRow("日付またぎ勤務の計上方式", self.accounting_method)
         form.addRow("法定休日の判定", self.legal_holiday_mode)
         form.addRow("4 週 4 日の起算日", self.four_week_start_date)
         form.addRow("勤務日数換算値の最小単位", self.conversion_unit)
+        form.addRow("希望の重み (高)", self.preference_weight_high)
+        form.addRow("希望の重み (中)", self.preference_weight_medium)
+        form.addRow("希望の重み (低)", self.preference_weight_low)
         layout.addLayout(form)
         self.accounting_method_notice = QLabel(self)
         layout.addWidget(self.accounting_method_notice)
@@ -546,6 +558,9 @@ class ShiftSettingsPage(QWidget):
         self.legal_holiday_mode.currentIndexChanged.connect(self._mark_dirty)
         self.four_week_start_date.textChanged.connect(self._mark_dirty)
         self.conversion_unit.currentIndexChanged.connect(self._mark_dirty)
+        self.preference_weight_high.valueChanged.connect(self._mark_dirty)
+        self.preference_weight_medium.valueChanged.connect(self._mark_dirty)
+        self.preference_weight_low.valueChanged.connect(self._mark_dirty)
         self.save_button.clicked.connect(self._save)
         self.reload()
 
@@ -571,6 +586,9 @@ class ShiftSettingsPage(QWidget):
         self.conversion_unit.setCurrentIndex(
             self.conversion_unit.findData(self._settings.conversion_unit)
         )
+        self.preference_weight_high.setValue(self._settings.preference_weight_high)
+        self.preference_weight_medium.setValue(self._settings.preference_weight_medium)
+        self.preference_weight_low.setValue(self._settings.preference_weight_low)
         self._dirty = False
 
     def has_unsaved_changes(self) -> bool:
@@ -590,9 +608,9 @@ class ShiftSettingsPage(QWidget):
                 conversion_unit=str(self.conversion_unit.currentData()),
                 solver_time_limit_seconds=self._settings.solver_time_limit_seconds,
                 solver_worker_limit=self._settings.solver_worker_limit,
-                preference_weight_high=self._settings.preference_weight_high,
-                preference_weight_medium=self._settings.preference_weight_medium,
-                preference_weight_low=self._settings.preference_weight_low,
+                preference_weight_high=self.preference_weight_high.value(),
+                preference_weight_medium=self.preference_weight_medium.value(),
+                preference_weight_low=self.preference_weight_low.value(),
             )
             self._service.save_settings(settings)
             self._settings = settings

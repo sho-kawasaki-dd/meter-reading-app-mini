@@ -5,20 +5,29 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, QTime
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
+from shift_mini.core.month_snapshot import SnapshotDay
 from shift_mini.core.service import ShiftService
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
+from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.month_pages import (
     ShiftMonthsPage,
     _MonthCreationDialog,
     _MonthTargetDialog,
+)
+from shift_mini.ui.request_dialogs import (
+    MonthTargetNotesDialog,
+    RequestDraft,
+    RequestsForDayDialog,
+    ShiftRequestDialog,
 )
 
 
@@ -86,7 +95,7 @@ def test_month_page_create_manage_and_refresh_controls(
     assert isinstance(page, ShiftMonthsPage)
     assert window.tabs.tabText(0) == "月間シフト"
     assert page.tabs.tabText(1) == "希望"
-    assert "後続 PR" in page.placeholder_pages["希望"].text()
+    assert page.request_grid.columnCount() == 1
 
     def accept_creation(dialog: _MonthCreationDialog) -> QDialog.DialogCode:
         dialog.month_edit.setDate(QDate(2027, 4, 1))
@@ -110,6 +119,34 @@ def test_month_page_create_manage_and_refresh_controls(
     month = month_service.list_months()[0]
     assert page.status_label.text() == "準備中"
     assert page.targets_table.rowCount() == 2
+    page.request_staff_combo.setCurrentIndex(0)
+    assert service.get_last_request_staff_id() == staff[0].staff_id
+    month_targets = month_service.list_targets(month.shift_month_id)
+    month_service.save_request(
+        month.shift_month_id,
+        month_targets[0].shift_month_target_id,
+        request_date="2027-04-01",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff[0].staff_id,
+    )
+    page.reload()
+    assert page.request_grid.date_at(1) == "2027-04-01"
+    request_item = page.request_grid.item(0, 1)
+    assert request_item is not None and "休み" in request_item.text()
+
+    def accept_notes(dialog: MonthTargetNotesDialog) -> QDialog.DialogCode:
+        dialog.notes.setPlainText("希望確認済み")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(MonthTargetNotesDialog, "exec", accept_notes)
+    page.targets_table.selectRow(0)
+    page._edit_notes()
+    assert month_service.list_targets(month.shift_month_id)[0].notes == "希望確認済み"
 
     page.targets_table.selectRow(0)
     page._remove_target()
@@ -172,3 +209,189 @@ def test_month_creation_precondition_opens_the_required_master_tab(
     assert window.months_page.month_combo.count() == 0
     assert connection.execute("SELECT COUNT(*) FROM shift_months").fetchone() == (0,)
     window.close()
+
+
+def test_preference_weights_apply_to_new_snapshot_only(
+    month_ui_database, qapp: QApplication
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    month_service = service.months
+    assert month_service is not None
+    april_id = month_service.create_month("2027-04", target_ids)
+    original_snapshot = month_service.get_snapshot(april_id)
+    window.settings_page.preference_weight_high.setValue(7)
+    window.settings_page._save()
+    assert service.get_settings().preference_weight_high == 7
+    assert month_service.get_snapshot(april_id) == original_snapshot
+
+    may_id = month_service.create_month("2027-05", target_ids)
+    assert month_service.get_snapshot(may_id).settings.preference_weight_high == 7
+    window.close()
+
+
+def test_request_grid_marks_dates_outside_employment_as_not_editable(
+    qapp: QApplication,
+) -> None:
+    assert QApplication.instance() is qapp
+    target = ShiftMonthTarget(
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+        "対象者",
+        0,
+        "",
+        "2027-01-01",
+    )
+    grid = MonthPersonDayGrid()
+    days = (
+        SnapshotDay("2027-04-01", str(uuid4()), False, None, (), ()),
+        SnapshotDay("2027-04-02", str(uuid4()), False, None, (), ()),
+    )
+    grid.set_month(
+        (target,),
+        days,
+        {},
+        {target.shift_month_target_id: target.staff_name_snapshot},
+        {target.shift_month_target_id: ("2027-04-02", None)},
+        {},
+    )
+    outside = grid.item(0, 1)
+    inside = grid.item(0, 2)
+    assert outside is not None and outside.text() == "対象外"
+    assert outside.flags() & Qt.ItemFlag.ItemIsEnabled == Qt.ItemFlag(0)
+    assert inside is not None and inside.flags() & Qt.ItemFlag.ItemIsEnabled
+
+
+def test_common_reload_updates_request_staff_without_losing_editor_input(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, common, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-04", target_ids)
+    window.reload()
+    page = window.months_page
+    page.request_staff_combo.setCurrentIndex(page.request_staff_combo.findData(staff[0].staff_id))
+    dialog = ShiftRequestDialog(
+        "2027-04-04",
+        service.list_shift_types(),
+        lambda _draft, _request_id: str(uuid4()),
+        page,
+    )
+    dialog.type_combo.setCurrentIndex(dialog.type_combo.findData("unavailable"))
+    dialog.start_time.setTime(QTime(12, 30))
+    dialog.end_time.setTime(QTime(13, 30))
+
+    active_replacement = CommonStaff(str(uuid4()), "新しい入力者", True)
+    common.staff = (replace(staff[0], is_active=False), active_replacement)
+    window.reload()
+    assert page.request_staff_combo.count() == 1
+    assert page.request_staff_combo.itemData(0) == active_replacement.staff_id
+    assert service.get_last_request_staff_id() is None
+    assert dialog.start_time.time() == QTime(12, 30)
+    assert dialog.end_time.time() == QTime(13, 30)
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, _title, text: warnings.append(text),
+    )
+    page.request_staff_combo.setCurrentIndex(-1)
+    page._edit_requests_for_cell(0, 1)
+    assert warnings == ["入力者を選択してください。"]
+    assert (
+        month_service.list_requests(month_service.list_targets(month_id)[0].shift_month_target_id)
+        == ()
+    )
+    dialog.close()
+    window.close()
+
+
+def test_request_dialog_adds_and_deletes_a_request(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, staff, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-04", target_ids)
+    target = month_service.list_targets(month_id)[0]
+    saved_requests: list[ShiftRequest] = []
+
+    def save_request(draft: RequestDraft, request_id: str | None) -> str:
+        identifier = request_id or str(uuid4())
+        saved_requests.append(
+            ShiftRequest(
+                identifier,
+                target.shift_month_target_id,
+                draft.request_date,
+                draft.request_type,
+                draft.shift_type_id,
+                draft.start_time,
+                draft.end_time,
+                draft.ends_next_day,
+                draft.priority,
+                staff[0].staff_id,
+                staff[0].display_name,
+                "2027-04-01T00:00:00Z",
+            )
+        )
+        return identifier
+
+    def delete_request(request_id: str) -> None:
+        saved_requests[:] = [item for item in saved_requests if item.shift_request_id != request_id]
+
+    def accept_request(dialog: ShiftRequestDialog) -> QDialog.DialogCode:
+        dialog.type_combo.setCurrentIndex(dialog.type_combo.findData("day_off"))
+        dialog.priority_combo.setCurrentIndex(dialog.priority_combo.findData("high"))
+        dialog._save()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftRequestDialog, "exec", accept_request)
+    parent = QWidget()
+    dialog = RequestsForDayDialog(
+        target,
+        "2027-04-05",
+        (),
+        service.list_shift_types(),
+        save_request,
+        delete_request,
+        lambda: tuple(saved_requests),
+        parent,
+    )
+    dialog._add()
+    assert len(saved_requests) == 1
+    assert saved_requests[0].request_type == "day_off"
+    assert saved_requests[0].priority == "high"
+    assert dialog.table.rowCount() == 1
+    assert not dialog.edit_button.isEnabled()
+
+    dialog.table.selectRow(0)
+    assert dialog.edit_button.isEnabled()
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: next(answers))
+    dialog._delete()
+    assert len(saved_requests) == 1
+    dialog._delete()
+    assert saved_requests == []
+    assert dialog.table.rowCount() == 0
+    dialog.close()
+    parent.close()

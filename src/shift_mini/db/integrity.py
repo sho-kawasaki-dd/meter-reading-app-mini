@@ -5,12 +5,13 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TypeGuard
 
-from shift_mini.core.month_snapshot import parse_month_snapshot, snapshot_json
+from shift_mini.core.month_snapshot import MonthSnapshot, parse_month_snapshot, snapshot_json
 from shift_mini.db.connection import connect_readonly
 from shift_mini.db.migrations import SCHEMA_VERSION, validate_schema_version
 
@@ -30,6 +31,18 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _NONNEGATIVE_INTEGER = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 _COLOR = re.compile(r"#[0-9A-Fa-f]{6}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateRequest:
+    request_date: str
+    request_type: str
+    shift_type_id: str | None
+    start_minute: int | None
+    end_minute: int | None
+    ends_next_day: bool
+    is_full_day: bool
+    day_offset: int
 
 
 def _validate_seeded_data(connection: sqlite3.Connection, version: int = SCHEMA_VERSION) -> None:
@@ -1140,16 +1153,19 @@ def _validate_candidate_base(
             f"expected={expected_version}, actual={version[0]}"
         )
     validate_schema_version(connection, version[0])
+    foreign_key_error = connection.execute("PRAGMA foreign_key_check").fetchone()
+    if foreign_key_error is not None:
+        raise ValueError(f"シフト DB の外部キー参照が不正です: {foreign_key_error}")
     _validate_seeded_data(connection, version[0])
     if version[0] >= 3:
-        for table in ("shift_requests", "shift_assignments"):
-            if connection.execute(f"SELECT EXISTS(SELECT 1 FROM {table})").fetchone() == (1,):
-                raise ValueError(f"{table} のデータは現在の候補検査では未対応です。")
+        if connection.execute("SELECT EXISTS(SELECT 1 FROM shift_assignments)").fetchone() == (1,):
+            raise ValueError("shift_assignments のデータは現在の候補検査では未対応です。")
         _validate_months(connection)
 
 
 def _validate_months(connection: sqlite3.Connection) -> None:
     targets_by_month: dict[str, set[tuple[str, str, str, int]]] = {}
+    target_rows_by_month: dict[str, dict[str, str]] = {}
     for row in connection.execute(
         """
         SELECT shift_month_target_id, shift_month_id, shift_target_id, staff_id,
@@ -1176,6 +1192,7 @@ def _validate_months(connection: sqlite3.Connection) -> None:
         targets_by_month.setdefault(month_id, set()).add(
             (target_id, staff_id, staff_name, display_order)
         )
+        target_rows_by_month.setdefault(month_id, {})[target_row_id] = target_id
 
     month_ids: set[str] = set()
     for row in connection.execute(
@@ -1233,8 +1250,225 @@ def _validate_months(connection: sqlite3.Connection) -> None:
         }
         if targets_by_month.pop(month_id, set()) != snapshot_targets:
             raise ValueError("月の対象者と写しが一致しません。")
+        _validate_month_requests(
+            connection,
+            month_id,
+            target_month,
+            snapshot,
+            target_rows_by_month.pop(month_id, {}),
+        )
     if targets_by_month:
         raise ValueError("月の対象者が存在しない月を参照しています。")
+    if target_rows_by_month:
+        raise ValueError("月の対象者が存在しない月を参照しています。")
+
+
+def _validate_month_requests(
+    connection: sqlite3.Connection,
+    month_id: str,
+    target_month: str,
+    snapshot: MonthSnapshot,
+    target_row_targets: dict[str, str],
+) -> None:
+    snapshot_targets = {item.shift_target_id: item for item in snapshot.targets}
+    shift_types = {item.shift_type_id: item for item in snapshot.shift_types}
+    first = date.fromisoformat(f"{target_month}-01")
+    request_sets: dict[str, list[_CandidateRequest]] = {}
+    rows = connection.execute(
+        """
+        SELECT request.shift_request_id, request.shift_month_target_id,
+               request.request_date, request.request_type, request.shift_type_id,
+               request.start_time, request.end_time, request.ends_next_day,
+               request.priority, request.entered_by_staff_id,
+               request.entered_by_name_snapshot, request.entered_at
+        FROM shift_requests AS request
+        JOIN shift_month_targets AS target
+          ON target.shift_month_target_id = request.shift_month_target_id
+        WHERE target.shift_month_id = ?
+        ORDER BY target.shift_month_target_id, request.request_date, request.shift_request_id
+        """,
+        (month_id,),
+    )
+    for row in rows:
+        (
+            request_id,
+            target_row_id,
+            request_date,
+            request_type,
+            shift_type_id,
+            start_time,
+            end_time,
+            ends_next_day,
+            priority,
+            entered_by_staff_id,
+            entered_by_name,
+            entered_at,
+        ) = row
+        target_id = target_row_targets.get(target_row_id)
+        target = snapshot_targets.get(target_id or "")
+        if (
+            not isinstance(request_id, str)
+            or _UUID.fullmatch(request_id) is None
+            or target is None
+            or not isinstance(request_date, str)
+        ):
+            raise ValueError("希望の識別子または対象者が不正です。")
+        _validate_iso_date(request_date, "希望日")
+        request_day = date.fromisoformat(request_date)
+        if request_day.year != first.year or request_day.month != first.month:
+            raise ValueError("希望日が対象月外です。")
+        if (
+            target.employment_start_date is not None and request_date < target.employment_start_date
+        ) or (target.employment_end_date is not None and request_date > target.employment_end_date):
+            raise ValueError("希望日が対象者の在籍期間外です。")
+        if (
+            not isinstance(entered_by_staff_id, str)
+            or _UUID.fullmatch(entered_by_staff_id) is None
+            or not isinstance(entered_by_name, str)
+            or not entered_by_name.strip()
+            or not isinstance(entered_at, str)
+        ):
+            raise ValueError("希望の入力者または記録時刻が不正です。")
+        try:
+            timestamp = datetime.fromisoformat(entered_at.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("希望の入力時刻が不正です。") from error
+        if timestamp.tzinfo is None or timestamp.utcoffset() != UTC.utcoffset(timestamp):
+            raise ValueError("希望の入力時刻は UTC にしてください。")
+        if type(ends_next_day) is not int or ends_next_day not in {0, 1}:
+            raise ValueError("希望時間帯の終了日が不正です。")
+        if not isinstance(request_type, str) or request_type not in {
+            "fixed_leave",
+            "unavailable",
+            "part_available",
+            "day_off",
+            "shift_type_want",
+            "shift_type_avoid",
+        }:
+            raise ValueError("希望の種類が不正です。")
+        if shift_type_id is not None and (
+            not isinstance(shift_type_id, str) or shift_type_id not in shift_types
+        ):
+            raise ValueError("希望の勤務種類が写しにありません。")
+        if priority not in {None, "high", "medium", "low"}:
+            raise ValueError("希望の優先度が不正です。")
+        requires_shift = request_type in {
+            "fixed_leave",
+            "shift_type_want",
+            "shift_type_avoid",
+        }
+        requires_priority = request_type in {"day_off", "shift_type_want", "shift_type_avoid"}
+        requires_time = request_type == "part_available" or (
+            request_type == "unavailable" and start_time is not None
+        )
+        if (shift_type_id is not None) != requires_shift:
+            raise ValueError("希望の勤務種類の列が不正です。")
+        if (priority is not None) != requires_priority:
+            raise ValueError("希望の優先度の列が不正です。")
+        if request_type == "fixed_leave" and not shift_types[str(shift_type_id)].fixed_preference:
+            raise ValueError("固定希望の勤務種類に固定希望フラグがありません。")
+        if (
+            request_type == "part_available"
+            and target.monthly_conditions.conditions.part_method != "requested_days_only"
+        ):
+            raise ValueError("勤務可能時間帯が希望日のみ方式以外に登録されています。")
+        if requires_time:
+            if not isinstance(start_time, str) or not isinstance(end_time, str):
+                raise ValueError("希望の開始・終了時刻がありません。")
+            start_minute = _request_time_minutes(start_time, "希望開始時刻")
+            end_minute = _request_time_minutes(end_time, "希望終了時刻")
+            duration = end_minute + (1440 if ends_next_day else 0) - start_minute
+            if not 1 <= duration <= 1440:
+                raise ValueError("希望時間帯は 1 分以上 24 時間以下にしてください。")
+        else:
+            start_minute = end_minute = None
+            if start_time is not None or end_time is not None or ends_next_day:
+                raise ValueError("希望に不要な時間列が設定されています。")
+        request_sets.setdefault(str(target_row_id), []).append(
+            _CandidateRequest(
+                request_date,
+                request_type,
+                None if shift_type_id is None else str(shift_type_id),
+                start_minute,
+                end_minute,
+                bool(ends_next_day),
+                request_type == "unavailable" and start_time is None,
+                (request_day - first).days,
+            )
+        )
+
+    for requests in request_sets.values():
+        _validate_candidate_request_combinations(requests)
+
+
+def _request_time_minutes(value: str, label: str) -> int:
+    if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is None:
+        raise ValueError(f"{label}は HH:MM 形式で指定してください。")
+    hour, minute = (int(part) for part in value.split(":"))
+    return hour * 60 + minute
+
+
+def _validate_candidate_request_combinations(
+    requests: list[_CandidateRequest],
+) -> None:
+    for index, request in enumerate(requests):
+        for other in requests[:index]:
+            same_day = request.request_date == other.request_date
+            if same_day and (
+                request.request_type == "fixed_leave" or other.request_type == "fixed_leave"
+            ):
+                raise ValueError("固定希望は同じ日の他の希望と併存できません。")
+            if same_day and request.request_type == other.request_type == "day_off":
+                raise ValueError("同日の休み希望が重複しています。")
+            if same_day and (
+                (request.request_type == "day_off" and other.request_type == "shift_type_want")
+                or (request.request_type == "shift_type_want" and other.request_type == "day_off")
+            ):
+                raise ValueError("休み希望と勤務種類の希望が同日に併存しています。")
+            if (
+                same_day
+                and request.request_type in {"shift_type_want", "shift_type_avoid"}
+                and other.request_type in {"shift_type_want", "shift_type_avoid"}
+                and request.shift_type_id == other.shift_type_id
+            ):
+                raise ValueError("同じ勤務種類の希望と回避が併存しています。")
+            if (
+                same_day
+                and (
+                    request.is_full_day
+                    or (other.request_type == "unavailable" and other.is_full_day)
+                )
+                and request.request_type in {"unavailable", "part_available"}
+                and other.request_type in {"unavailable", "part_available"}
+            ):
+                raise ValueError("終日の勤務不可と同日の時間帯希望が併存しています。")
+            if (
+                request.request_type not in {"unavailable", "part_available"}
+                or request.request_type != other.request_type
+            ):
+                continue
+            if request.start_minute is None or request.end_minute is None:
+                left_start = request.day_offset * 1440
+                left_end = left_start + 1440
+            else:
+                left_start = request.day_offset * 1440 + request.start_minute
+                left_end = (
+                    request.day_offset * 1440
+                    + request.end_minute
+                    + (1440 if request.ends_next_day else 0)
+                )
+            if other.start_minute is None or other.end_minute is None:
+                right_start = other.day_offset * 1440
+                right_end = right_start + 1440
+            else:
+                right_start = other.day_offset * 1440 + other.start_minute
+                right_end = (
+                    other.day_offset * 1440
+                    + other.end_minute
+                    + (1440 if other.ends_next_day else 0)
+                )
+            if max(left_start, right_start) < min(left_end, right_end):
+                raise ValueError("同じ種類の希望時間帯が重複しています。")
 
 
 def validate_database(path: Path) -> None:
@@ -1260,6 +1494,12 @@ def validate_against_common(
             staff_ids.update(
                 str(row[0])
                 for row in candidate.execute("SELECT DISTINCT staff_id FROM shift_month_targets")
+            )
+            staff_ids.update(
+                str(row[0])
+                for row in candidate.execute(
+                    "SELECT DISTINCT entered_by_staff_id FROM shift_requests"
+                )
             )
         if staff_ids:
             with closing(connect_readonly(common_path)) as common:
