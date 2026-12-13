@@ -829,6 +829,7 @@ class ShiftMonthsPage(QWidget):
     def _highlight_issue_cells(self) -> None:
         if self._evaluation is None:
             return
+        cell_messages: dict[tuple[int, int], set[str]] = {}
         for issue in self._evaluation.issues:
             target_row_id = (
                 None
@@ -868,7 +869,10 @@ class ShiftMonthsPage(QWidget):
                     item.setFont(font)
                     if not item.text().startswith("⚠ "):
                         item.setText(f"⚠ {item.text()}")
-                    item.setToolTip("\n".join(filter(None, (item.toolTip(), issue.message))))
+                    messages = cell_messages.setdefault((row, column), set())
+                    if issue.message not in messages:
+                        item.setToolTip("\n".join(filter(None, (item.toolTip(), issue.message))))
+                        messages.add(issue.message)
 
     def _filter_issues(self, *_args: object) -> None:
         self.issue_table.setRowCount(0)
