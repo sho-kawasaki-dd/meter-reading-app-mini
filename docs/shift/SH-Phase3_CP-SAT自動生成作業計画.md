@@ -1,6 +1,6 @@
 # SH-Phase 3 CP-SAT 自動生成 作業計画
 
-- 作成日: 2026-12-14 ／ 状態: 計画 (未着手)
+- 作成日: 2026-12-14 ／ 状態: PR ① 実装済み (ローカル検証済み・必須 CI／初回コミット待ち)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3.1 節 (依存境界・生成中の遷移禁止)、3.2 節 (DB)、4.1・4.2・4.6 節 (公出の自動割当・勤務種類・ソルバー設定)、5.2・5.3 節 (自動生成・固定セルと再生成)、6 章 (CP-SAT モデルの方針)、9 章 (非機能・依存)、11 章 (SH-Phase 3)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
 - 着手条件: [SH-Phase 2](implemented/SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md) の完了 (2026-12-14 に完了・凍結)。SH-Phase 2 の PR が `main` にマージされてから PR ① のブランチを作る。
 - 技術検証の根拠: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.2〜6.5 節 (求解時間・2 段階方式・型検査とカバレッジ・別スレッドと中断・決定性・差分の最小化・共存)
@@ -168,7 +168,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 | PR  | ブランチ                                  | 内容                                                                                          | 状況   |
 | --- | ----------------------------------------- | --------------------------------------------------------------------------------------------- | ------ |
-| ①   | `feature/sh-phase3-solver-foundation`     | 文書、`ortools` 依存、`solver/` の骨格と依存境界、生成の契約、配布からの除外、CI ゲート        | 未着手 |
+| ①   | `feature/sh-phase3-solver-foundation`     | 文書、`ortools` 依存、`solver/` の骨格と依存境界、生成の契約、配布からの除外、CI ゲート        | 実装済み (ローカル検証済み・必須 CI／初回コミット待ち) |
 | ②   | `feature/sh-phase3-cp-sat-model`          | CP-SAT モデル (必須条件・評価項目)、評価器との照合、標準試料と性能計測、重みの既定値          | 未着手 |
 | ③   | `feature/sh-phase3-generation-service`    | DB v4 (`auto_assignable`・重み・生成履歴)、写しの形式版 2、生成 Service、矛盾候補、採用        | 未着手 |
 | ④   | `feature/sh-phase3-generation-ui`         | 共通基盤の `closeEvent`、生成・進捗・結果・履歴のダイアログ、ソルバー設定、遷移の禁止         | 未着手 |
@@ -176,16 +176,19 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 ### PR ① 基盤・依存境界
 
-- [ ] 本書を最初のコミットに含める。要件定義の冒頭のステータスを「要件確定 (SH-Phase 3 着手)」に改め、11 章の SH-Phase 3 から本書へリンクする。本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
-- [ ] `uv add ortools==9.15.6755` で依存を追加し、`uv.lock` の差分が 3.6 節の範囲であることを確認する。`uv sync --locked` が Windows / Ubuntu の CI で成功することを確認する。
-- [ ] `core/generation_contracts.py` に生成のオプション (対象開始日・差分の最小化)・パラメータ (時間上限・設定上 / 実際のワーカー数・シード・重み)・進捗・結果 (状態・終了理由・割当・評価値・内訳・時間・矛盾候補)・停止要求・`ShiftSolver` Protocol を定義する。
-- [ ] `core/objective.py` に評価項目の列挙・単位・既定の優先順・仮の既定重みを定義する (確定値は PR ②)。U9 の実際のワーカー数の算出を純関数とし、論理 CPU 数 (取得不可を含む) を注入してテストする。
-- [ ] `solver/` パッケージと `_cp_sat.py` の骨格を作り、Pyright の `strict` に `src/shift_mini/solver` を加える。
-- [ ] 層境界のテストを追加する: `ortools` を import するのは `solver/` だけ、`core`・`db`・`ui` は `solver/` を import しない (組み立て層の工場関数だけが `importlib` で読み込む)、`solver/` は `core` の契約・問題データ以外 (Service・DB・UI・PySide6) を import しない、`shift_mini.app`・`runtime`・画面を import した別プロセスで `ortools` が `sys.modules` にないこと。
-- [ ] CI に `solver/` の行カバレッジ 90% のゲート (`--include="*/shift_mini/solver/*"`) を追加する。骨格の段階で 90% を満たすテストを置く。
-- [ ] 3.6 節の配布からの除外 (spec の `excludes`・`build_windows.py` の検査・`bundle-files.txt` の一致) を実装し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に `ortools` の除外の検査を加える。加えて開発 PC (Windows) で `build_windows.py` の実ビルド後検査を実行し、`numpy`・`pandas`・`protobuf` 等の推移依存が混入していないことを確認する。
-- [ ] 3.6 節の読込順の共存検査を製品テストに加える (Windows の WeasyPrint の DLL ディレクトリは CI の既存設定を使う)。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲート、必須 CI の成功を確認する。
+- [ ] 本書を最初のコミットに含める。
+- [x] 要件定義の冒頭を「要件確定 (SH-Phase 3 着手)」に改め、11 章の SH-Phase 3 から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
+- [x] `uv add ortools==9.15.6755` で依存を追加し、`uv.lock` の差分が 3.6 節の範囲であることを確認する。Windows 開発環境で `uv sync --locked` が成功することを確認する。
+- [ ] Windows / Ubuntu の必須 CI で `uv sync --locked` が成功することを確認する (PR 作成後)。
+- [x] `core/generation_contracts.py` に生成のオプション (対象開始日・差分の最小化)・パラメータ (時間上限・設定上 / 実際のワーカー数・シード・重み)・進捗・結果 (状態・終了理由・割当・評価値・内訳・時間・矛盾候補)・停止要求・`ShiftSolver` Protocol を定義する。
+- [x] `core/objective.py` に評価項目の列挙・単位・既定の優先順・仮の既定重みを定義する (確定値は PR ②)。U9 の実際のワーカー数の算出を純関数とし、論理 CPU 数 (取得不可を含む) を注入してテストする。
+- [x] `solver/` パッケージと `_cp_sat.py` の骨格を作り、Pyright の `strict` に `src/shift_mini/solver` を加える。
+- [x] 層境界のテストを追加する: `ortools` を import するのは `solver/` だけ、`core`・`db`・`ui` は `solver/` を import しない (組み立て層の工場関数だけが `importlib` で読み込む)、`solver/` は `core` の契約・問題データ以外 (Service・DB・UI・PySide6) を import しない、`shift_mini.app`・`runtime`・画面を import した別プロセスで `ortools` が `sys.modules` にないこと。
+- [x] CI に `solver/` の行カバレッジ 90% のゲート (`--include="*/shift_mini/solver/*"`) を追加する。骨格の段階で 90% を満たすテストを置く。
+- [x] 3.6 節の配布からの除外 (spec の `excludes`・`build_windows.py` の検査・`bundle-files.txt` の一致) を実装し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に `ortools` の除外の検査を加える。加えて開発 PC (Windows) で `build_windows.py` の実ビルド後検査を実行し、`numpy`・`pandas`・`protobuf` 等の推移依存が混入していないことを確認する。
+- [x] 3.6 節の読込順の共存検査を製品テストに加える (Windows の WeasyPrint の DLL ディレクトリは CI の既存設定を使う)。
+- [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
+- [ ] 必須 CI の成功を確認する (PR 作成後)。
 
 ### PR ② CP-SAT モデル
 

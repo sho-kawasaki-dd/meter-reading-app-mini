@@ -237,6 +237,41 @@ def test_distribution_entry_points_exclude_shift() -> None:
     assert "work-log = work_log_mini.app:register_application" in filtered
 
 
+def test_distribution_excludes_solver_and_transitive_dependencies() -> None:
+    expected_modules = {
+        "ortools",
+        "numpy",
+        "pandas",
+        "google.protobuf",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "typing_extensions",
+    }
+    assert expected_modules <= builder.build_windows.EXCLUDED_SOLVER_MODULE_ROOTS
+    assert {
+        "ortools",
+        "numpy",
+        "numpy.libs",
+        "pandas",
+        "pandas.libs",
+        "protobuf",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "typing_extensions",
+    } <= builder.build_windows.EXCLUDED_SOLVER_PATH_PARTS
+
+    spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")
+    assert all(f'"{name}"' in spec_text for name in expected_modules)
+    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
+    assert not any(
+        part.casefold() in builder.build_windows.EXCLUDED_SOLVER_PATH_PARTS
+        for path in bundle_files
+        for part in Path(path).parts
+    )
+
+
 def test_current_history_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針履歴閲覧・CSV出力計画.md"

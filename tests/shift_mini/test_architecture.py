@@ -86,12 +86,40 @@ def test_shift_layers_follow_dependency_direction_and_use_only_allowed_dependenc
             ), path
         elif relative.parts[0] == "ui":
             assert not any(_is_module_or_child(module, "shift_mini.db") for module in imports), path
+            assert not any(
+                _is_module_or_child(module, "shift_mini.solver") for module in imports
+            ), path
+        elif relative.parts[0] == "solver":
+            assert all(
+                module.split(".", maxsplit=1)[0] in sys.stdlib_module_names
+                or _is_module_or_child(module, "shift_mini.core")
+                or _is_module_or_child(module, "shift_mini.solver")
+                or _is_module_or_child(module, "ortools")
+                for module in imports
+            ), path
+            assert not any(
+                _is_module_or_child(module, root)
+                for module in imports
+                for root in (
+                    "shift_mini.db",
+                    "shift_mini.ui",
+                    "shift_mini.core.service",
+                    "shift_mini.core.month_service",
+                    "PySide6",
+                )
+            ), path
 
         assert not any(
             _is_module_or_child(module, name)
             for module in imports
             for name in ("meter_reading_mini", "work_log_mini")
         ), path
+
+
+def test_ortools_is_imported_only_from_the_solver_package() -> None:
+    for path in _python_files(SHIFT):
+        if any(_is_module_or_child(module, "ortools") for module in _imports(path)):
+            assert path.relative_to(SHIFT).parts[0] == "solver", path
 
 
 def test_shift_core_and_db_do_not_import_qt() -> None:
@@ -200,3 +228,73 @@ def test_shift_has_no_wall_clock_or_external_communication_imports() -> None:
                 and node.func.value.id in time_modules
             ):
                 raise AssertionError(f"壁時計の直接呼出し: {path}")
+
+
+def test_shift_application_and_screens_import_without_loading_ortools() -> None:
+    import os
+    import subprocess
+
+    modules = (
+        "shift_mini.app",
+        "shift_mini.runtime",
+        "shift_mini.ui.calendar_pages",
+        "shift_mini.ui.constraint_pages",
+        "shift_mini.ui.main_window",
+        "shift_mini.ui.master_pages",
+        "shift_mini.ui.month_grid",
+        "shift_mini.ui.month_pages",
+        "shift_mini.ui.request_dialogs",
+        "shift_mini.ui.support_pages",
+        "shift_mini.ui.target_page",
+    )
+    script = (
+        "import importlib, sys\n"
+        f"modules = {modules!r}\n"
+        "for name in modules:\n"
+        "    importlib.import_module(name)\n"
+        "    assert 'ortools' not in sys.modules, name\n"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), environment.get("PYTHONPATH", "")))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_runtime_solver_loader_imports_ortools_only_when_called() -> None:
+    import os
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "import shift_mini.runtime\n"
+        "assert 'ortools' not in sys.modules\n"
+        "backend = shift_mini.runtime.load_solver_backend()\n"
+        "assert 'ortools' in sys.modules\n"
+        "model = backend.create_model()\n"
+        "solver = backend.create_solver()\n"
+        "assert backend.status_name(solver, backend.solve(model, solver)) == 'OPTIMAL'\n"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), environment.get("PYTHONPATH", "")))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr

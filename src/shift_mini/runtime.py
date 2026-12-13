@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -45,6 +47,11 @@ from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
 
 _APPLICATION_ID = "shift"
+
+
+def load_solver_backend() -> ModuleType:
+    """自動生成を開始するときにだけ CP-SAT バックエンドを読み込む。"""
+    return importlib.import_module("shift_mini.solver._cp_sat")
 
 
 class _CommonSettingsAdapter:
