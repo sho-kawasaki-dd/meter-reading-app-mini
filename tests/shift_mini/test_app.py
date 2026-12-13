@@ -473,6 +473,7 @@ def test_shift_page_exposes_skeleton_tabs_and_shared_settings_actions(
     page = runtime.open_screen()
     assert isinstance(page, ShiftMainWindow)
     assert [page.tabs.tabText(index) for index in range(page.tabs.count())] == [
+        "月間シフト",
         "対象者",
         "雇用区分と属性",
         "勤務種類",

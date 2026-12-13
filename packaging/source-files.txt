@@ -387,6 +387,7 @@ src/shift_mini/ui/calendar_pages.py
 src/shift_mini/ui/constraint_pages.py
 src/shift_mini/ui/support_pages.py
 src/shift_mini/ui/master_pages.py
+src/shift_mini/ui/month_pages.py
 src/shift_mini/ui/main_window.py
 src/shift_mini/ui/target_page.py
 src/shift_mini/ui/__init__.py
@@ -507,6 +508,7 @@ tests/shift_mini/test_constraints.py
 tests/shift_mini/test_support_slots.py
 tests/shift_mini/test_database.py
 tests/shift_mini/test_masters.py
+tests/shift_mini/test_month_pages.py
 tests/shift_mini/test_month_service.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py

@@ -24,6 +24,8 @@ from shift_mini.core.master_contracts import (
     TargetShiftTypePreference,
     is_shift_type_configured,
 )
+from shift_mini.core.month_contracts import MonthRepository
+from shift_mini.core.month_service import ShiftMonthService
 from shift_mini.core.support_service import ShiftSupportService
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
@@ -39,9 +41,15 @@ class ShiftService:
         self,
         common_settings: CommonSettingsReader,
         master_repository: ShiftMasterRepository,
+        month_repository: MonthRepository | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
+        self.months = (
+            None
+            if month_repository is None
+            else ShiftMonthService(month_repository, master_repository, common_settings)
+        )
         self.calendar = ShiftCalendarService(
             master_repository,
             get_settings=self.get_settings,

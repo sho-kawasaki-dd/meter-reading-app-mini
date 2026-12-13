@@ -39,6 +39,7 @@ from shift_mini.db.migrations import (
     open_database,
     validate_schema,
 )
+from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
 
@@ -203,6 +204,7 @@ class ShiftRuntime:
             service = ShiftService(
                 _CommonSettingsAdapter(SQLiteSettingsRepository(common)),
                 SQLiteShiftMasterRepository(shift),
+                SQLiteMonthRepository(shift),
             )
             page = self.dependencies.page_factory(
                 service,

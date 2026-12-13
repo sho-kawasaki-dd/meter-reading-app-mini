@@ -245,6 +245,30 @@ class ShiftMonthService:
         self._masters = masters
         self._common = common
 
+    def list_months(self) -> tuple[ShiftMonth, ...]:
+        return self._repository.list_months()
+
+    def list_targets(self, shift_month_id: str) -> tuple[ShiftMonthTarget, ...]:
+        return self._repository.list_targets(shift_month_id)
+
+    def eligible_targets(self, target_month: str) -> tuple[ShiftTarget, ...]:
+        masters, common = self._sources()
+        staff = common.list_staff(include_inactive=True)
+        staff_by_id = {item.staff_id: item for item in staff}
+        eligible = eligible_month_targets(
+            target_month,
+            masters.list_shift_targets(),
+            staff,
+        )
+        return tuple(
+            replace(
+                target,
+                current_staff_name=staff_by_id[target.staff_id].display_name,
+                staff_is_active=staff_by_id[target.staff_id].is_active,
+            )
+            for target in eligible
+        )
+
     def preview_creation(
         self, target_month: str, target_ids: tuple[str, ...]
     ) -> MonthCreationPreview:
