@@ -102,6 +102,25 @@ def test_shift_core_and_db_do_not_import_qt() -> None:
             )
 
 
+def test_evaluator_contracts_do_not_depend_on_service_solver_or_adapters() -> None:
+    for name in ("problem.py", "evaluator.py", "staffing.py"):
+        path = SHIFT / "core" / name
+        imports = _imports(path)
+        assert not any(
+            _is_module_or_child(module, root)
+            for module in imports
+            for root in (
+                "shift_mini.core.service",
+                "shift_mini.core.month_service",
+                "shift_mini.db",
+                "shift_mini.ui",
+                "shift_mini.solver",
+                "PySide6",
+                "ortools",
+            )
+        ), path
+
+
 def test_jpholiday_is_confined_to_holiday_source() -> None:
     for path in _python_files(SHIFT):
         if "jpholiday" in _imports(path):
