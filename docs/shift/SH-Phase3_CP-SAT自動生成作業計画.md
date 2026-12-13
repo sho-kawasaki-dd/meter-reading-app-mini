@@ -179,7 +179,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [x] 本書を最初のコミットに含める。
 - [x] 要件定義の冒頭を「要件確定 (SH-Phase 3 着手)」に改め、11 章の SH-Phase 3 から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
 - [x] `uv add ortools==9.15.6755` で依存を追加し、`uv.lock` の差分が 3.6 節の範囲であることを確認する。Windows 開発環境で `uv sync --locked` が成功することを確認する。
-- [ ] Windows / Ubuntu の必須 CI で `uv sync --locked` が成功することを確認する (PR 作成後)。
+- [x] Windows / Ubuntu の必須 CI で `uv sync --locked` が成功することを確認する (PR 作成後)。
 - [x] `core/generation_contracts.py` に生成のオプション (対象開始日・差分の最小化)・パラメータ (時間上限・設定上 / 実際のワーカー数・シード・重み)・進捗・結果 (状態・終了理由・割当・評価値・内訳・時間・矛盾候補)・停止要求・`ShiftSolver` Protocol を定義する。
 - [x] `core/objective.py` に評価項目の列挙・単位・既定の優先順・仮の既定重みを定義する (確定値は PR ②)。U9 の実際のワーカー数の算出を純関数とし、論理 CPU 数 (取得不可を含む) を注入してテストする。
 - [x] `solver/` パッケージと `_cp_sat.py` の骨格を作り、Pyright の `strict` に `src/shift_mini/solver` を加える。
