@@ -370,6 +370,7 @@ src/shift_mini/core/holiday_source.py
 src/shift_mini/core/master_contracts.py
 src/shift_mini/core/month_contracts.py
 src/shift_mini/core/month_service.py
+src/shift_mini/core/month_snapshot.py
 src/shift_mini/core/service.py
 src/shift_mini/db/__init__.py
 src/shift_mini/db/bootstrap_seeds.py

@@ -22,6 +22,7 @@ from shift_mini.core.master_contracts import (
     TargetAvailability,
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
+    is_shift_type_configured,
 )
 from shift_mini.core.support_service import ShiftSupportService
 
@@ -460,13 +461,7 @@ class ShiftService:
         return shift_type_staffing_intervals(shift_type)
 
     def is_shift_type_configured(self, shift_type: ShiftType) -> bool:
-        if shift_type.has_working_hours:
-            return (
-                shift_type.start_time is not None
-                and shift_type.end_time is not None
-                and shift_type.credited_hours_start is not None
-            )
-        return shift_type.credited_hours_start is not None
+        return is_shift_type_configured(shift_type)
 
     def list_constraint_rules(self) -> tuple[ConstraintRule, ...]:
         return self.constraints.list_rules()
