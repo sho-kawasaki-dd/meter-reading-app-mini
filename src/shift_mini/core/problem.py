@@ -54,6 +54,8 @@ class ProblemShiftType:
     counts_for_staffing: bool
     staffing_intervals: tuple[tuple[bool, ...], tuple[bool, ...]]
     breaks: tuple[ProblemBreak, ...]
+    is_default_holiday: bool = False
+    auto_assignable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +102,7 @@ class ProblemTarget:
     availability: tuple[ProblemAvailability, ...]
     monthly_conditions: ProblemMonthlyConditions
     staff_is_active: bool | None
+    public_work_auto_assignment: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +329,8 @@ def _problem_shift(shift: ShiftType, conversion_unit: int) -> ProblemShiftType:
         shift.counts_for_staffing,
         shift_type_staffing_intervals(shift),
         breaks,
+        shift.is_default_holiday,
+        _legacy_auto_assignable(shift),
     )
 
 
@@ -377,6 +382,13 @@ def _problem_target(
         ),
         month_conditions,
         None if row is None else row.staff_id not in inactive_staff_ids,
+        bool(values.public_work_auto_assignment),
+    )
+
+
+def _legacy_auto_assignable(shift: ShiftType) -> bool:
+    return not (
+        shift.fixed_preference or (shift.category == "work" and not shift.counts_for_staffing)
     )
 
 
