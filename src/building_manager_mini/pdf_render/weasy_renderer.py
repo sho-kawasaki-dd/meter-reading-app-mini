@@ -66,10 +66,10 @@ def _add_frozen_dll_directory() -> None:
     global _frozen_dll_directory_handle
     bundle_directory = getattr(sys, "_MEIPASS", None)
     if (
-        sys.platform == "win32"
+        isinstance(bundle_directory, str)
+        and sys.platform == "win32"
         and getattr(sys, "frozen", False)
         and _frozen_dll_directory_handle is None
-        and isinstance(bundle_directory, str)
     ):
         _frozen_dll_directory_handle = os.add_dll_directory(bundle_directory)
 

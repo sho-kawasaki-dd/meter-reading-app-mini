@@ -76,9 +76,32 @@ def test_frozen_windows_adds_bundle_directory_for_native_dlls(
     )
 
     weasy_renderer._add_frozen_dll_directory()
+    weasy_renderer._add_frozen_dll_directory()
 
     assert added_directories == [str(tmp_path)]
     assert weasy_renderer._frozen_dll_directory_handle is directory_handle
+
+
+@pytest.mark.parametrize("bundle_directory", [None, 123])
+def test_frozen_windows_ignores_invalid_bundle_directory(
+    monkeypatch: pytest.MonkeyPatch, bundle_directory: object
+) -> None:
+    added_directories: list[str] = []
+    monkeypatch.setattr(weasy_renderer, "_frozen_dll_directory_handle", None)
+    monkeypatch.setattr(weasy_renderer.sys, "platform", "win32")
+    monkeypatch.setattr(weasy_renderer.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(weasy_renderer.sys, "_MEIPASS", bundle_directory, raising=False)
+    monkeypatch.setattr(
+        weasy_renderer.os,
+        "add_dll_directory",
+        lambda directory: added_directories.append(directory),
+        raising=False,
+    )
+
+    weasy_renderer._add_frozen_dll_directory()
+
+    assert added_directories == []
+    assert weasy_renderer._frozen_dll_directory_handle is None
 
 
 def test_importing_pdf_package_does_not_load_weasyprint() -> None:
