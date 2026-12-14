@@ -160,6 +160,11 @@ src/building_manager_mini/installation_guard.py
 src/building_manager_mini/launcher.py
 src/building_manager_mini/logging_config.py
 src/building_manager_mini/paths.py
+src/building_manager_mini/pdf_render/__init__.py
+src/building_manager_mini/pdf_render/weasy_renderer.py
+src/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf
+src/building_manager_mini/pdf_render/fonts/OFL.txt
+src/building_manager_mini/pdf_render/fonts/README.md
 src/building_manager_mini/restart.py
 src/building_manager_mini/settings.py
 src/building_manager_mini/startup.py
@@ -338,9 +343,6 @@ src/work_log_mini/mail_compose/thunderbird_profile.py
 src/work_log_mini/pdf_render/__init__.py
 src/work_log_mini/pdf_render/diagnostic.py
 src/work_log_mini/pdf_render/weasy_renderer.py
-src/work_log_mini/pdf_render/fonts/NotoSansJP[wght].ttf
-src/work_log_mini/pdf_render/fonts/OFL.txt
-src/work_log_mini/pdf_render/fonts/README.md
 src/work_log_mini/runtime.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
@@ -445,6 +447,8 @@ tests/building_manager_mini/test_host_runner.py
 tests/building_manager_mini/test_launcher.py
 tests/building_manager_mini/test_legacy_restore.py
 tests/building_manager_mini/test_paths.py
+tests/building_manager_mini/test_pdf_font_asset.py
+tests/building_manager_mini/test_pdf_render.py
 tests/building_manager_mini/test_recovery.py
 tests/building_manager_mini/test_recovery_gate.py
 tests/building_manager_mini/test_sender_address.py
@@ -584,7 +588,6 @@ tests/work_log_mini/test_output_service.py
 tests/work_log_mini/test_mail_service.py
 tests/work_log_mini/test_thunderbird.py
 tests/work_log_mini/test_photos.py
-tests/work_log_mini/test_pdf_font_asset.py
 tests/work_log_mini/test_pdf_diagnostic.py
 tests/work_log_mini/test_pdf_renderer.py
 tests/work_log_mini/test_migrations.py

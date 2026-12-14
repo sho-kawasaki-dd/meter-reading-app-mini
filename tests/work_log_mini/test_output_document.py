@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup
 from PIL import Image
 from pypdf import PdfReader
 
+from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
 from tests.work_log_mini.test_journal_service import (
     CLIENT_ID,
     STAFF_ID,
@@ -54,7 +55,6 @@ from work_log_mini.core.output_html import render_journal_html
 from work_log_mini.core.output_photos import OutputPhoto, create_output_photo
 from work_log_mini.core.weather_contracts import JournalWeatherItemRecord, WeatherStationRecord
 from work_log_mini.db.repositories import SQLiteJournalRepository
-from work_log_mini.pdf_render import weasy_renderer
 from work_log_mini.pdf_render.weasy_renderer import WeasyPrintPdfRenderer
 
 ZONE = ZoneInfo("Asia/Tokyo")
@@ -562,12 +562,9 @@ def test_vertical_photo_stays_inside_page_and_height_limit() -> None:
             ),
         ),
     )
-    html_type, css_type, response_type = weasy_renderer._load_weasyprint()
     layout = WeasyPrintPdfRenderer()._render_daily(
         _html([document]),
-        html_type,
-        css_type,
-        weasy_renderer._create_url_fetcher(weasy_renderer.FONT_PATH.read_bytes(), response_type),
+        WeasyPrintRenderer(),
     )
     images = [(page, box) for page in layout.pages for box in _boxes(page._page_box, "img")]
     assert len(images) == 3
@@ -666,12 +663,9 @@ def test_long_photo_description_does_not_disappear_from_pdf() -> None:
         ),
     )
     html_text = _html([document])
-    html_type, css_type, response_type = weasy_renderer._load_weasyprint()
     layout = WeasyPrintPdfRenderer()._render_daily(
         html_text,
-        html_type,
-        css_type,
-        weasy_renderer._create_url_fetcher(weasy_renderer.FONT_PATH.read_bytes(), response_type),
+        WeasyPrintRenderer(),
     )
     assert len(layout.pages) > 1
     for page in layout.pages:

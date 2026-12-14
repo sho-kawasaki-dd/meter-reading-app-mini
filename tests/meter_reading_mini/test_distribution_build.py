@@ -119,6 +119,13 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     } <= set(snapshot)
     assert "src/building_manager_mini/db/schema.sql" in snapshot
     assert "src/building_manager_mini/db/schema_v1.sql" in snapshot
+    assert {
+        "src/building_manager_mini/pdf_render/__init__.py",
+        "src/building_manager_mini/pdf_render/weasy_renderer.py",
+        "src/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf",
+        "src/building_manager_mini/pdf_render/fonts/OFL.txt",
+        "src/building_manager_mini/pdf_render/fonts/README.md",
+    } <= set(snapshot)
     assert "_internal/building_manager_mini/db/schema.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
@@ -164,7 +171,7 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert {
         "_internal/weasyprint/css/html5_ua.css",
         "_internal/weasyprint/pdf/sRGB2014.icc",
-        "_internal/work_log_mini/pdf_render/fonts/NotoSansJP[wght].ttf",
+        "_internal/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf",
     } <= set(bundle_files)
     assert {
         "weasyprint",
@@ -181,6 +188,10 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
         "webencodings",
     } <= builder.AUDITED_MODULES
     assert Path("_internal/work_log_mini/db/schema_v1.sql") in builder.build_windows.REQUIRED_FILES
+    assert (
+        Path("_internal/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf")
+        in builder.build_windows.REQUIRED_FILES
+    )
     assert Path("_internal/work_log_mini/db/schema_v2.sql") in builder.build_windows.REQUIRED_FILES
     assert Path("_internal/work_log_mini/db/schema_v3.sql") in builder.build_windows.REQUIRED_FILES
     assert Path("_internal/work_log_mini/db/schema_v4.sql") in builder.build_windows.REQUIRED_FILES
@@ -246,7 +257,6 @@ def test_distribution_excludes_solver_and_transitive_dependencies() -> None:
         "absl",
         "immutabledict",
         "dateutil",
-        "typing_extensions",
     }
     assert expected_modules <= builder.build_windows.EXCLUDED_SOLVER_MODULE_ROOTS
     assert {
@@ -259,7 +269,6 @@ def test_distribution_excludes_solver_and_transitive_dependencies() -> None:
         "absl",
         "immutabledict",
         "dateutil",
-        "typing_extensions",
     } <= builder.build_windows.EXCLUDED_SOLVER_PATH_PARTS
 
     spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")

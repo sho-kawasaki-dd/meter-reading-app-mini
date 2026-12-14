@@ -111,8 +111,8 @@ jobs:
       - name: Check work-log weather fetch coverage threshold
         run: uv run coverage report --include="*/work_log_mini/weather_fetch/*" --fail-under=90
 
-      - name: Check work-log PDF render coverage threshold
-        run: uv run coverage report --include="*/work_log_mini/pdf_render/*" --fail-under=90
+      - name: Check common PDF render coverage threshold
+        run: uv run coverage report --include="*/building_manager_mini/pdf_render/*" --fail-under=90
 
       - name: Check work-log mail compose coverage threshold
         run: uv run coverage report --include="*/work_log_mini/mail_compose/*" --fail-under=90

@@ -2,28 +2,22 @@ from __future__ import annotations
 
 import base64
 import socket
-import sys
 from io import BytesIO
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from PIL import Image
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject
-from weasyprint.urls import URLFetcherResponse
 
+from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
 from work_log_mini.core.errors import PdfRenderError
 from work_log_mini.core.output_contracts import PdfDocumentKind, PdfRenderResult
-from work_log_mini.pdf_render import weasy_renderer
 from work_log_mini.pdf_render.weasy_renderer import (
-    FONT_RESOURCE_URL,
     MAX_PAGE_HEIGHT_PT,
     PAGE_WIDTH_MM,
     WeasyPrintPdfRenderer,
-    _create_url_fetcher,
     _measured_page_height_mm,
-    _validate_page_dimensions,
 )
 
 CSP = (
@@ -86,63 +80,9 @@ def _embedded_font_names(page: Any) -> set[str]:
     return names
 
 
-def test_import_failure_is_reported_as_pdf_domain_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "weasyprint", None)
-    with pytest.raises(PdfRenderError, match="PDF 出力の実行環境がありません"):
-        WeasyPrintPdfRenderer().render("<main>content</main>", document_kind="daily")
-
-
-def test_missing_bundled_font_is_reported_as_pdf_domain_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    monkeypatch.setattr(weasy_renderer, "FONT_PATH", tmp_path / "missing.ttf")
-    with pytest.raises(PdfRenderError, match="PDF 出力用フォント"):
-        WeasyPrintPdfRenderer().render("<main>content</main>", document_kind="daily")
-
-
 def test_invalid_document_kind_is_rejected() -> None:
     with pytest.raises(PdfRenderError, match="出力形式が不正"):
         WeasyPrintPdfRenderer().render("<main>content</main>", document_kind="quarterly")
-
-
-def test_url_fetcher_allows_data_and_only_the_bundled_font() -> None:
-    fetcher = _create_url_fetcher(
-        b"font bytes",
-        URLFetcherResponse,
-    )
-    font = fetcher(FONT_RESOURCE_URL)
-    image = fetcher("data:image/png;base64,YWJj")
-    text = fetcher("data:text/plain;charset=utf-8,hello%20world")
-
-    try:
-        assert isinstance(font, URLFetcherResponse)
-        assert font.read() == b"font bytes"
-        assert font.content_type == "font/ttf"
-        assert isinstance(image, URLFetcherResponse)
-        assert image.read() == b"abc"
-        assert image.content_type == "image/png"
-        assert isinstance(text, URLFetcherResponse)
-        assert text.read() == b"hello world"
-        assert text.content_type == "text/plain"
-        assert text.charset == "utf-8"
-    finally:
-        font.close()
-        image.close()
-        text.close()
-
-    for url in (
-        "http://example.invalid/image.png",
-        "https://example.invalid/image.png",
-        "file:///private/image.png",
-        "unknown://resource",
-        "http://[",
-    ):
-        with pytest.raises(PdfRenderError, match="許可されていない"):
-            fetcher(url)
-
-    for url in ("data:image/png;base64,!", "data:image/png;base64"):
-        with pytest.raises(PdfRenderError, match="data URL"):
-            fetcher(url)
 
 
 def test_daily_pdf_has_measured_page_metadata_and_no_active_links_or_attachments(
@@ -230,12 +170,9 @@ def test_photo_near_page_break_is_kept_whole_on_the_next_page() -> None:
         + _long_body(700)
         + f'<figure class="photo"><img src="{_png_data_url(800, 800)}" alt="photo"></figure></main>'
     )
-    html_type, css_type, response_type = weasy_renderer._load_weasyprint()
     document = WeasyPrintPdfRenderer()._render_daily(
         html,
-        html_type,
-        css_type,
-        _create_url_fetcher(weasy_renderer.FONT_PATH.read_bytes(), response_type),
+        WeasyPrintRenderer(),
     )
 
     image_boxes = [
@@ -302,20 +239,6 @@ def test_monthly_pdf_without_marked_days_is_rejected() -> None:
 def test_daily_pdf_without_main_is_rejected() -> None:
     with pytest.raises(PdfRenderError, match="本文領域を測定"):
         _render("<p>no main element</p>")
-
-
-def test_page_dimensions_accept_limit_and_reject_invalid_or_oversized_pages() -> None:
-    valid_width = PAGE_WIDTH_MM * 96 / 25.4
-    _validate_page_dimensions([SimpleNamespace(width=valid_width, height=19_200)])
-
-    with pytest.raises(PdfRenderError, match="ページがありません"):
-        _validate_page_dimensions([])
-    with pytest.raises(PdfRenderError, match="寸法を検査"):
-        _validate_page_dimensions([SimpleNamespace(width=valid_width, height=float("nan"))])
-    with pytest.raises(PdfRenderError, match="幅が 210mm"):
-        _validate_page_dimensions([SimpleNamespace(width=700, height=100)])
-    with pytest.raises(PdfRenderError, match="高さが 14400pt"):
-        _validate_page_dimensions([SimpleNamespace(width=valid_width, height=19_201)])
 
 
 def test_measured_height_rejects_non_positive_or_non_finite_content() -> None:

@@ -46,7 +46,7 @@ WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 WORK_LOG_SCHEMA_V4 = Path("db") / "schema_v4.sql"
 WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
 WORK_LOG_SCHEMA_V6 = Path("db") / "schema_v6.sql"
-WORK_LOG_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
+COMMON_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 EXCLUDED_SOLVER_MODULE_ROOTS = frozenset(
     {
@@ -57,7 +57,6 @@ EXCLUDED_SOLVER_MODULE_ROOTS = frozenset(
         "absl",
         "immutabledict",
         "dateutil",
-        "typing_extensions",
     }
 )
 EXCLUDED_SOLVER_PATH_PARTS = frozenset(
@@ -71,7 +70,6 @@ EXCLUDED_SOLVER_PATH_PARTS = frozenset(
         "absl",
         "immutabledict",
         "dateutil",
-        "typing_extensions",
     }
 )
 EXCLUDED_OPTIONAL_MODULE_ROOTS = frozenset({"openpyxl", "et_xmlfile"})
@@ -122,7 +120,7 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V4,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V5,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V6,
-    INTERNAL / "work_log_mini" / WORK_LOG_PDF_FONT,
+    INTERNAL / "building_manager_mini" / COMMON_PDF_FONT,
     INTERNAL / "weasyprint" / "css" / "html5_ua.css",
     INTERNAL / "weasyprint" / "pdf" / "sRGB2014.icc",
     *PANGO_REQUIRED_FILES,
@@ -149,8 +147,10 @@ REQUIRED_BACKUP_MODULES = frozenset(
         "building_manager_mini.ui.backup_restore_dialog",
     }
 )
+REQUIRED_RUNTIME_MODULES = frozenset({"typing_extensions"})
 REQUIRED_PDF_MODULES = frozenset(
     {
+        "building_manager_mini.pdf_render.weasy_renderer",
         "work_log_mini.pdf_render.diagnostic",
         "weasyprint",
         "weasyprint.css",
@@ -264,6 +264,9 @@ def _validate_distribution(directory: Path) -> None:
             f"バックアップ・復元モジュールの収録が不正です: "
             f"不足={missing_modules}、廃止済み={removed_modules}"
         )
+    missing_runtime_modules = sorted(REQUIRED_RUNTIME_MODULES - modules)
+    if missing_runtime_modules:
+        raise RuntimeError(f"実行時モジュールが不足しています: {missing_runtime_modules}")
     missing_pdf_modules = sorted(REQUIRED_PDF_MODULES - modules)
     if missing_pdf_modules:
         raise RuntimeError(f"PDF 診断・組版モジュールが不足しています: {missing_pdf_modules}")
@@ -281,8 +284,8 @@ def _validate_distribution(directory: Path) -> None:
         if bundled.read_bytes() != (PACKAGE / name).read_bytes():
             raise RuntimeError(f"実行時資産が現在のソースと一致しません: {bundled}")
 
-    bundled_font = directory / INTERNAL / "work_log_mini" / WORK_LOG_PDF_FONT
-    source_font = ROOT / "src" / "work_log_mini" / WORK_LOG_PDF_FONT
+    bundled_font = directory / INTERNAL / "building_manager_mini" / COMMON_PDF_FONT
+    source_font = ROOT / "src" / "building_manager_mini" / COMMON_PDF_FONT
     if bundled_font.read_bytes() != source_font.read_bytes():
         raise RuntimeError(f"PDF 用フォントが現在のソースと一致しません: {bundled_font}")
 

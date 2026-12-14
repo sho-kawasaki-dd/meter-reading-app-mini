@@ -185,18 +185,31 @@ def test_external_communication_imports_are_confined_to_weather_fetch() -> None:
 
 
 def test_pdf_renderer_import_boundaries() -> None:
-    pdf_render = WORK_LOG / "pdf_render"
-    for path in _python_files(WORK_LOG):
+    pdf_render = COMMON / "pdf_render"
+    for path in _python_files(ROOT / "src"):
         imports = _imports(path)
         if path.is_relative_to(pdf_render):
             assert not any(name == "PySide6" or name.startswith("PySide6.") for name in imports)
+            assert not any(
+                name in {"meter_reading_mini", "work_log_mini", "shift_mini"}
+                or name.startswith(("meter_reading_mini.", "work_log_mini.", "shift_mini."))
+                for name in imports
+            )
         else:
             assert not any(
                 name == "weasyprint" or name.startswith("weasyprint.") for name in imports
             )
-        if path.is_relative_to(WORK_LOG / "core") or path.is_relative_to(WORK_LOG / "db"):
+        if (
+            path.is_relative_to(WORK_LOG / "core")
+            or path.is_relative_to(WORK_LOG / "db")
+            or path.is_relative_to(METER_READING / "core")
+            or path.is_relative_to(METER_READING / "db")
+            or path.is_relative_to(ROOT / "src" / "shift_mini" / "core")
+            or path.is_relative_to(ROOT / "src" / "shift_mini" / "db")
+        ):
             assert not any(
-                name == "work_log_mini.pdf_render" or name.startswith("work_log_mini.pdf_render.")
+                name == "building_manager_mini.pdf_render"
+                or name.startswith("building_manager_mini.pdf_render.")
                 for name in imports
             )
 

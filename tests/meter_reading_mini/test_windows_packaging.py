@@ -22,6 +22,7 @@ spec.loader.exec_module(build_windows)
 def archive_modules(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     modules = set(
         build_windows.REQUIRED_BACKUP_MODULES
+        | build_windows.REQUIRED_RUNTIME_MODULES
         | build_windows.REQUIRED_PDF_MODULES
         | build_windows.REQUIRED_MAIL_MODULES
     )
@@ -97,11 +98,11 @@ def _populate_distribution(directory: Path) -> None:
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v6.sql").read_bytes()
     )
     bundled_font = (
-        directory / build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_PDF_FONT
+        directory / build_windows.INTERNAL / "building_manager_mini" / build_windows.COMMON_PDF_FONT
     )
     bundled_font.write_bytes(
         (
-            build_windows.ROOT / "src" / "work_log_mini" / build_windows.WORK_LOG_PDF_FONT
+            build_windows.ROOT / "src" / "building_manager_mini" / build_windows.COMMON_PDF_FONT
         ).read_bytes()
     )
 
@@ -138,6 +139,16 @@ def test_distribution_rejects_incorrect_backup_modules(
         archive_modules.add(removed)
 
     with pytest.raises(RuntimeError, match=message):
+        build_windows._validate_distribution(tmp_path)
+
+
+def test_distribution_rejects_missing_runtime_module(
+    tmp_path: Path, archive_modules: set[str]
+) -> None:
+    _populate_distribution(tmp_path)
+    archive_modules.remove("typing_extensions")
+
+    with pytest.raises(RuntimeError, match="実行時モジュールが不足.*typing_extensions"):
         build_windows._validate_distribution(tmp_path)
 
 
@@ -307,6 +318,7 @@ def test_pdf_runtime_resources_are_included_in_the_pyinstaller_spec() -> None:
     assert "pango-dlls.txt" in spec_source
     assert len(build_windows.PANGO_DLL_NAMES) >= 20
     assert {
+        "building_manager_mini.pdf_render.weasy_renderer",
         "work_log_mini.pdf_render.diagnostic",
         "weasyprint",
         "weasyprint.css",
