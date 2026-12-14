@@ -188,7 +188,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [x] 3.6 節の配布からの除外 (spec の `excludes`・`build_windows.py` の検査・`bundle-files.txt` の一致) を実装し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に `ortools` の除外の検査を加える。加えて開発 PC (Windows) で `build_windows.py` の実ビルド後検査を実行し、`numpy`・`pandas`・`protobuf` 等の推移依存が混入していないことを確認する。
 - [x] 3.6 節の読込順の共存検査を製品テストに加える (Windows の WeasyPrint の DLL ディレクトリは CI の既存設定を使う)。
 - [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
-- [ ] 必須 CI の成功を確認する (PR 作成後)。
+- [x] 必須 CI の成功を確認する (PR 作成後)。
 
 ### PR ② CP-SAT モデル
 
