@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
@@ -36,8 +38,12 @@ from shift_mini.core.objective import ObjectiveTerm, default_objective_weights
 from shift_mini.core.problem import ShiftProblem
 from shift_mini.core.service import ShiftService
 from shift_mini.db.generation_repositories import SQLiteGenerationRepository
-from shift_mini.db.integrity import _validate_generation_data
-from shift_mini.db.migrations import open_database
+from shift_mini.db.integrity import (
+    _validate_generation_data,
+    validate_database,
+    validate_database_version,
+)
+from shift_mini.db.migrations import initialize_schema, open_database, validate_schema_version
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.solver.cp_sat import CpSatShiftSolver
@@ -593,6 +599,136 @@ def test_adopt_rejects_changed_inputs_and_discard_updates_pending_history(
     assert generation.list_runs(month_id)[0].adoption_status == "pending"
     generation.discard(completed.generation_run_id)
     assert generation.list_runs(month_id)[0].adoption_status == "discarded"
+
+
+def test_generation_history_keeps_snapshot_when_month_targets_change(
+    generation_environment, qtbot, tmp_path
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared, completed = _solve(generation, month_id)
+    original_snapshot = completed.snapshot_json
+    assert original_snapshot is not None
+    common = generation._common
+    second_staff = CommonStaff(str(uuid4()), "追加担当者", True)
+    common.staff = (*common.staff, second_staff)
+    masters = generation._masters
+    service = ShiftService(common, masters, months)
+    first_target = months.list_targets(month_id)[0]
+    original_target = next(
+        target
+        for target in masters.list_shift_targets()
+        if target.shift_target_id == first_target.shift_target_id
+    )
+    holiday_id = next(
+        shift.shift_type_id for shift in prepared.problem.shift_types if shift.is_default_holiday
+    )
+    second_id = service.save_shift_target(
+        target_id=None,
+        staff_id=second_staff.staff_id,
+        employment_category_id=original_target.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=1,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(TargetShiftTypePreference(holiday_id, "normal"),),
+        monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+        availability=(),
+    )
+    month_service = ShiftMonthService(months, masters, common)
+    month_service.add_target(month_id, second_id)
+    month_service.remove_target(month_id, first_target.shift_month_target_id)
+
+    _validate_generation_data(connection)
+    backup_path = tmp_path / "generation-backup.db"
+    with closing(sqlite3.connect(backup_path, autocommit=True)) as backup:
+        connection.backup(backup)
+    validate_database(backup_path)
+    assert generation.list_runs(month_id)[0].snapshot_json == original_snapshot
+    with pytest.raises(ValueError, match="入力が変更"):
+        generation.adopt(completed.generation_run_id)
+    dialog = GenerationHistoryDialog(generation.list_runs(month_id))
+    assert "生成時の写し: 保存済み" in dialog.details.toPlainText()
+    dialog.close()
+
+    connection.execute(
+        "UPDATE shift_generation_runs SET snapshot_json = NULL WHERE generation_run_id = ?",
+        (completed.generation_run_id,),
+    )
+    _validate_generation_data(connection)
+    connection.execute(
+        "UPDATE shift_generation_runs SET snapshot_json = ? WHERE generation_run_id = ?",
+        ("{}", completed.generation_run_id),
+    )
+    with pytest.raises(ValueError, match="写しの SHA-256"):
+        _validate_generation_data(connection)
+
+
+def test_v4_history_migration_preserves_hash_and_missing_snapshot(
+    generation_environment, qtbot
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    old = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    common = generation._common
+    common.staff = (replace(common.staff[0], display_name="更新後の担当者"),)
+    month_service = ShiftMonthService(months, generation._masters, common)
+    month_service.refresh_month(month_service.preview_refresh(month_id))
+    current = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    original_rows = connection.execute(
+        "SELECT generation_run_id, snapshot_sha256 FROM shift_generation_runs "
+        "ORDER BY generation_run_id"
+    ).fetchall()
+    connection.execute("ALTER TABLE shift_generation_runs DROP COLUMN snapshot_json")
+    connection.execute("PRAGMA user_version = 4")
+    validate_schema_version(connection, 4)
+    _validate_generation_data(connection, 4)
+    database_path = connection.execute("PRAGMA database_list").fetchone()[2]
+    validate_database_version(Path(database_path), 4)
+
+    initialize_schema(connection)
+    _validate_generation_data(connection)
+    validate_database(Path(database_path))
+    assert (
+        connection.execute(
+            "SELECT generation_run_id, snapshot_sha256 FROM shift_generation_runs "
+            "ORDER BY generation_run_id"
+        ).fetchall()
+        == original_rows
+    )
+    runs = {run.generation_run_id: run for run in generation.list_runs(month_id)}
+    assert runs[old.generation_run_id].snapshot_json is None
+    assert runs[current.generation_run_id].snapshot_json is not None
+    dialog = GenerationHistoryDialog((runs[old.generation_run_id],))
+    assert "過去の参照を検証できません" in dialog.details.toPlainText()
+    dialog.close()
+
+
+def test_missing_historical_snapshot_still_checks_reference_format(
+    generation_environment,
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    _prepared, run = _solve(generation, month_id)
+    common = generation._common
+    common.staff = (replace(common.staff[0], display_name="更新後の担当者"),)
+    month_service = ShiftMonthService(months, generation._masters, common)
+    month_service.refresh_month(month_service.preview_refresh(month_id))
+    connection.execute(
+        "UPDATE shift_generation_runs SET snapshot_json = NULL WHERE generation_run_id = ?",
+        (run.generation_run_id,),
+    )
+    _validate_generation_data(connection)
+    row = connection.execute(
+        "SELECT assignments_json FROM shift_generation_runs WHERE generation_run_id = ?",
+        (run.generation_run_id,),
+    ).fetchone()
+    assignments = json.loads(row[0])
+    assignments[0][0] = "invalid-target"
+    connection.execute(
+        "UPDATE shift_generation_runs SET assignments_json = ? WHERE generation_run_id = ?",
+        (json.dumps(assignments, separators=(",", ":")), run.generation_run_id),
+    )
+    with pytest.raises(ValueError, match="生成割当結果"):
+        _validate_generation_data(connection)
 
 
 @pytest.mark.parametrize("failure", ["write", "commit"])

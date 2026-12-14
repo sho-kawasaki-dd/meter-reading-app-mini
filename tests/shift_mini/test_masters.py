@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
 )
@@ -35,6 +36,8 @@ from shift_mini.db import integrity as integrity_module
 from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.ui.generation_dialogs import GenerationHistoryDialog
+from shift_mini.ui.main_window import ShiftMainWindow
 from shift_mini.ui.master_pages import (
     EmploymentAndAttributesPage,
     ShiftSettingsPage,
@@ -72,6 +75,90 @@ def master_database(tmp_path: Path):
         yield connection, service
     finally:
         connection.close()
+
+
+def test_small_shift_windows_scroll_to_bottom(qtbot, master_database) -> None:
+    _connection, service = master_database
+    window = ShiftMainWindow(
+        service, open_common_settings=lambda: None, open_backup_restore=lambda: None
+    )
+    qtbot.addWidget(window)
+    window.resize(800, 400)
+    window.show()
+    window.tabs.setCurrentIndex(window.tabs.count() - 1)
+    qtbot.waitUntil(lambda: window.isVisible())
+    assert window.height() <= 400
+    area = window.tab_pages["設定"].findChild(QScrollArea)
+    assert area is not None
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 0)
+    area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    button = next(
+        button
+        for button in window.tab_pages["設定"].findChildren(QPushButton)
+        if button.text() == "共通設定を開く"
+    )
+    assert area.viewport().rect().contains(button.mapTo(area.viewport(), button.rect().center()))
+
+    shift_type = service.list_shift_types()[0]
+    dialog = _ShiftTypeDialog(service, shift_type, is_new=False, parent=window)
+    qtbot.addWidget(dialog)
+    dialog.resize(700, 400)
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.isVisible())
+    assert dialog.height() <= 400
+    dialog_area = dialog.findChild(QScrollArea)
+    assert dialog_area is not None
+    qtbot.waitUntil(lambda: dialog_area.verticalScrollBar().maximum() > 0)
+    dialog_area.verticalScrollBar().setValue(dialog_area.verticalScrollBar().maximum())
+    save = next(button for button in dialog.findChildren(QPushButton) if button.text() == "保存")
+    assert (
+        dialog_area.viewport()
+        .rect()
+        .contains(save.mapTo(dialog_area.viewport(), save.rect().center()))
+    )
+
+    target_dialog = _ShiftTargetDialog(service, None, (), window)
+    qtbot.addWidget(target_dialog)
+    target_dialog.resize(700, 400)
+    target_dialog.show()
+    target_dialog.tabs.setCurrentIndex(3)
+    qtbot.waitUntil(lambda: target_dialog.isVisible())
+    assert target_dialog.height() <= 400
+    target_area = target_dialog.findChild(QScrollArea)
+    assert target_area is not None
+    qtbot.waitUntil(lambda: target_area.verticalScrollBar().maximum() > 0)
+    target_area.verticalScrollBar().setValue(target_area.verticalScrollBar().maximum())
+    save = next(
+        button for button in target_dialog.findChildren(QPushButton) if button.text() == "保存"
+    )
+    assert (
+        target_area.viewport()
+        .rect()
+        .contains(save.mapTo(target_area.viewport(), save.rect().center()))
+    )
+    value = target_dialog.monthly_inputs["monthly_public_work_limit"]
+    value.setText("4")
+    target_area.ensureWidgetVisible(value)
+    assert (
+        target_area.viewport()
+        .rect()
+        .contains(value.mapTo(target_area.viewport(), value.rect().center()))
+    )
+    target_dialog.tabs.setCurrentIndex(0)
+    target_dialog.tabs.setCurrentIndex(3)
+    assert value.text() == "4"
+
+
+def test_shift_dialog_initial_size_fits_available_screen(qtbot) -> None:
+    dialog = GenerationHistoryDialog(())
+    qtbot.addWidget(dialog)
+    screen = dialog.screen()
+    assert screen is not None
+    available = screen.availableGeometry()
+    dialog.resize(available.width() + 300, available.height() + 300)
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.isVisible())
+    assert available.contains(dialog.frameGeometry())
 
 
 def test_settings_validation_and_dependency_guards(master_database) -> None:

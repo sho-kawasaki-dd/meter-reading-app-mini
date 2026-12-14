@@ -804,6 +804,100 @@ def test_required_monthly_and_sequence_rules_are_encoded() -> None:
     )
 
 
+def test_required_multi_day_sequence_pattern_is_enforced() -> None:
+    forbidden_problem = build_problem(
+        target_count=1,
+        employed_days=3,
+        assignments=(
+            ProblemAssignment("target-1", "2027-01-01", "night", is_fixed=True),
+            ProblemAssignment("target-1", "2027-01-02", "holiday", is_fixed=True),
+        ),
+        rules=(
+            _rule(
+                "sequence_forbidden",
+                shift_refs=(
+                    ("step_0", "night"),
+                    ("step_1", "holiday"),
+                    ("step_2", "day"),
+                    ("step_2", "night"),
+                ),
+            ),
+        ),
+    )
+    _, built = build_cp_sat_model(
+        forbidden_problem,
+        start_date=date(2027, 1, 1),
+        minimize_changes=False,
+        objective_weights=default_objective_weights(),
+    )
+    solver = cp_model.CpSolver()
+
+    assert solver.solve(built.model) in {cp_model.OPTIMAL, cp_model.FEASIBLE}
+    assert solver.value(built.variables[("target-1", "2027-01-03", "day")]) == 0
+    assert solver.value(built.variables[("target-1", "2027-01-03", "night")]) == 0
+
+    required_problem = replace(
+        forbidden_problem,
+        constraint_rules=(
+            replace(
+                forbidden_problem.constraint_rules[0],
+                rule_type="sequence",
+                shift_type_refs=(
+                    ("step_0", "night"),
+                    ("step_1", "holiday"),
+                    ("step_2", "day"),
+                ),
+            ),
+        ),
+    )
+    _, built = build_cp_sat_model(
+        required_problem,
+        start_date=date(2027, 1, 1),
+        minimize_changes=False,
+        objective_weights=default_objective_weights(),
+    )
+    solver = cp_model.CpSolver()
+
+    assert solver.solve(built.model) in {cp_model.OPTIMAL, cp_model.FEASIBLE}
+    assert solver.value(built.variables[("target-1", "2027-01-03", "day")]) == 1
+
+
+def test_soft_multi_day_sequence_pattern_scores_each_matching_window() -> None:
+    problem = build_problem(
+        target_count=1,
+        employed_days=4,
+        assignments=(
+            ProblemAssignment("target-1", "2027-01-01", "night", is_fixed=True),
+            ProblemAssignment("target-1", "2027-01-02", "holiday", is_fixed=True),
+            ProblemAssignment("target-1", "2027-01-03", "night", is_fixed=True),
+            ProblemAssignment("target-1", "2027-01-04", "holiday", is_fixed=True),
+        ),
+        rules=(
+            _rule(
+                "sequence_forbidden",
+                strength="preferred",
+                priority=3,
+                shift_refs=(
+                    ("step_0", "night"),
+                    ("step_1", "holiday"),
+                    ("step_2", "night"),
+                ),
+            ),
+        ),
+    )
+    builder, built = build_cp_sat_model(
+        problem,
+        start_date=date(2027, 1, 1),
+        minimize_changes=False,
+        objective_weights=default_objective_weights(),
+    )
+
+    assert builder.cost_upper_bounds[ObjectiveTerm.SOFT_RULE_VIOLATION] == 6
+    evaluation = evaluate(problem)
+    breakdown = objective_breakdown(problem, evaluation, (), minimize_changes=False)
+    assert dict(breakdown)[ObjectiveTerm.SOFT_RULE_VIOLATION] == 3
+
+
 def test_required_qualification_and_combination_constraints_are_enforced() -> None:
     unqualified = build_problem(
         requests=(

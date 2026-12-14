@@ -237,7 +237,7 @@ def test_v1_schema_migration_rolls_back_partial_rebuild(
         validate_schema_version(connection, 1)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_old_schema_migrates_seed_only_and_validates_by_version(
     tmp_path: Path, version: int
 ) -> None:
@@ -274,13 +274,16 @@ def test_old_schema_migrates_seed_only_and_validates_by_version(
             (4, "sequence_forbidden" if version < 3 else "sequence"),
             (5, "sequence"),
         ]
-        validate_schema_version(connection, 4)
+        validate_schema_version(connection, SCHEMA_VERSION)
         with pytest.raises(ShiftSchemaError):
             validate_schema_version(connection, version)
     validate_database(path)
 
 
-@pytest.mark.parametrize(("actual", "claimed"), [(1, 2), (2, 1), (2, 3), (3, 2), (3, 4), (4, 3)])
+@pytest.mark.parametrize(
+    ("actual", "claimed"),
+    [(1, 2), (2, 1), (2, 3), (3, 2), (3, 4), (4, 3), (4, 5), (5, 4)],
+)
 def test_versioned_schema_rejects_other_versions(actual: int, claimed: int) -> None:
     with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
         for statement in migrations._statements(migrations._schema_sql(actual)):
@@ -700,7 +703,7 @@ def test_v3_to_v4_migration_initializes_generation_data_and_auto_assignment(
         connection.execute("PRAGMA user_version = 3")
 
     with closing(open_database(path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         rows = {
             str(name): auto_assignable
             for name, auto_assignable in connection.execute(
@@ -720,7 +723,7 @@ def test_v3_to_v4_migration_initializes_generation_data_and_auto_assignment(
             len(migrations._DEFAULT_OBJECTIVE_WEIGHTS),
         )
         assert connection.execute("SELECT COUNT(*) FROM shift_generation_runs").fetchone() == (0,)
-        validate_schema_version(connection, 4)
+        validate_schema_version(connection, SCHEMA_VERSION)
 
 
 def test_v3_to_v4_migration_failure_rolls_back_schema_and_data(
@@ -753,6 +756,31 @@ def test_v3_to_v4_migration_failure_rolls_back_schema_and_data(
             is None
         )
         validate_schema_version(connection, 3)
+
+
+def test_v4_to_v5_migration_failure_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(4)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute("PRAGMA user_version = 4")
+    migrate = migrations._migrate_v4_to_v5
+
+    def fail_after_migration(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("v5 migration failure")
+
+    monkeypatch.setattr(migrations, "_migrate_v4_to_v5", fail_after_migration)
+    with pytest.raises(RuntimeError, match="v5 migration failure"):
+        open_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 4)
+        assert "snapshot_json" not in {
+            row[1] for row in connection.execute("PRAGMA table_info(shift_generation_runs)")
+        }
 
 
 @pytest.mark.parametrize(

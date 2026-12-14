@@ -25,7 +25,9 @@ docs/periodic_work/定期作業記録アプリ要件定義.md
 docs/shift/implemented/SH-Phase1_アプリ骨格・マスタ作業計画.md
 docs/shift/implemented/SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md
 docs/shift/シフト管理アプリ要件定義.md
-docs/shift/SH-Phase3_CP-SAT自動生成作業計画.md
+docs/shift/implemented/SH-Phase3_CP-SAT自動生成作業計画.md
+docs/shift/SH-Phase4_確定・版数・変更履歴・出力作業計画.md
+docs/shift/implemented/月別対象者月間条件編集作業計画.md
 docs/work_log/業務日誌開発計画書.md
 packaging/DISTRIBUTION_LICENSE.txt
 packaging/LICENSING_AUDIT_PROCEDURE.md
@@ -391,6 +393,7 @@ src/shift_mini/db/schema.sql
 src/shift_mini/db/schema_v1.sql
 src/shift_mini/db/schema_v2.sql
 src/shift_mini/db/schema_v3.sql
+src/shift_mini/db/schema_v4.sql
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py
@@ -400,8 +403,10 @@ src/shift_mini/ui/calendar_pages.py
 src/shift_mini/ui/constraint_pages.py
 src/shift_mini/ui/support_pages.py
 src/shift_mini/ui/master_pages.py
+src/shift_mini/ui/assignment_dialogs.py
 src/shift_mini/ui/month_grid.py
 src/shift_mini/ui/month_pages.py
+src/shift_mini/ui/month_conditions_dialog.py
 src/shift_mini/ui/request_dialogs.py
 src/shift_mini/ui/generation_dialogs.py
 src/shift_mini/ui/generation_worker.py
@@ -520,6 +525,7 @@ tests/meter_reading_mini/test_windows_packaging.py
 tests/meter_reading_mini/test_work_package_download_service.py
 tests/shift_mini/__init__.py
 tests/shift_mini/scenario.py
+tests/shift_mini/benchmark_generation.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_cp_sat_model.py
 tests/shift_mini/test_generation_contracts.py

@@ -30,7 +30,11 @@ from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftR
 from shift_mini.core.month_service import MonthPreparationError
 from shift_mini.core.month_snapshot import MonthSnapshot
 from shift_mini.core.service import ShiftService
-from shift_mini.ui.month_grid import MonthPersonDayGrid
+from shift_mini.core.support_contracts import SupportSlot
+from shift_mini.ui import ScrollableDialog, scrollable_layout
+from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
+from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
+from shift_mini.ui.month_grid import MonthDayDecoration, MonthPersonDayGrid
 from shift_mini.ui.request_dialogs import (
     MonthTargetNotesDialog,
     RequestDraft,
@@ -114,6 +118,8 @@ class ShiftMonthsPage(QWidget):
         target_page = QWidget(self.tabs)
         target_layout = QVBoxLayout(target_page)
         target_layout.addWidget(self.targets_table)
+        self.edit_monthly_conditions_button = QPushButton("月間条件を編集", target_page)
+        target_layout.addWidget(self.edit_monthly_conditions_button)
         self.edit_notes_button = QPushButton("備考を編集", target_page)
         target_layout.addWidget(self.edit_notes_button)
         self.tabs.addTab(target_page, _SUBTABS[0])
@@ -158,9 +164,13 @@ class ShiftMonthsPage(QWidget):
         assignment_layout.addLayout(assignment_controls)
         assignment_layout.addWidget(
             QLabel(
-                "セルを選択し、勤務種類を設定します。略号のキー入力でも割り当てられます。",
+                "セルを選択して勤務種類を設定します。ダブルクリックで1セルを編集でき、"
+                "略号のキー入力でも割り当てられます。",
                 assignment_page,
             )
+        )
+        assignment_layout.addWidget(
+            QLabel("受入応援: 確定＝青 / 未確定＝橙 / 中止あり＝灰", assignment_page)
         )
         self.assignment_grid = _ShiftAssignmentGrid(assignment_page)
         self.assignment_grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -278,6 +288,7 @@ class ShiftMonthsPage(QWidget):
         self.refresh_button.clicked.connect(self._refresh_month)
         self.month_combo.currentIndexChanged.connect(self._month_changed)
         self.targets_table.itemSelectionChanged.connect(self._selection_changed)
+        self.edit_monthly_conditions_button.clicked.connect(self._edit_monthly_conditions)
         self.edit_notes_button.clicked.connect(self._edit_notes)
         self.request_staff_combo.currentIndexChanged.connect(self._request_staff_changed)
         self.request_grid.cellDoubleClicked.connect(self._edit_requests_for_cell)
@@ -289,6 +300,7 @@ class ShiftMonthsPage(QWidget):
         self.generate_button.clicked.connect(self._request_generation)
         self.generation_history_button.clicked.connect(self._request_history)
         self.assignment_grid.shift_type_key_pressed.connect(self._assign_by_abbreviation)
+        self.assignment_grid.cellDoubleClicked.connect(self._edit_assignment_for_cell)
         for combo in (
             self.issue_category_filter,
             self.issue_rule_filter,
@@ -565,6 +577,7 @@ class ShiftMonthsPage(QWidget):
             for target in self._targets
             for item in month_service.list_requests(target.shift_month_target_id)
         }
+        support_slots = self._service.support_slots.list_month(month.target_month)
         cell_texts: dict[tuple[str, str], str] = {key: "希" for key in requests_by_cell}
         for (target_id, assignment_date), assignment in assignments_by_cell.items():
             shift_type = self._shift_types_by_id.get(assignment.shift_type_id)
@@ -599,6 +612,7 @@ class ShiftMonthsPage(QWidget):
                 if (snapshot_target := snapshot_targets.get(target.shift_target_id)) is not None
             },
             cell_texts,
+            _support_day_decorations(support_slots),
         )
         for (target_id, assignment_date), assignment in assignments_by_cell.items():
             row = next(
@@ -976,8 +990,9 @@ class ShiftMonthsPage(QWidget):
         }
         return tuple(sorted(cells))
 
-    def _save_assignment_changes(
+    def _save_assignment_cells(
         self,
+        cells: tuple[tuple[str, str], ...],
         *,
         shift_type_id: str | None,
         is_fixed: bool | None = None,
@@ -986,7 +1001,6 @@ class ShiftMonthsPage(QWidget):
         month = self._selected_month()
         if month_service is None or month is None:
             return
-        cells = self._selected_assignment_cells()
         if not cells:
             QMessageBox.information(
                 self, "割当を編集できません", "編集するセルを選択してください。"
@@ -1006,6 +1020,91 @@ class ShiftMonthsPage(QWidget):
         except Exception:
             logger.exception("割当の保存に失敗しました。")
             QMessageBox.critical(self, "割当を保存できません", "予期しないエラーが発生しました。")
+
+    def _save_assignment_changes(
+        self,
+        *,
+        shift_type_id: str | None,
+        is_fixed: bool | None = None,
+    ) -> None:
+        self._save_assignment_cells(
+            self._selected_assignment_cells(),
+            shift_type_id=shift_type_id,
+            is_fixed=is_fixed,
+        )
+
+    def _edit_assignment_for_cell(self, row: int, column: int) -> None:
+        month_service = self._service.months
+        month = self._selected_month()
+        target_id = self.assignment_grid.target_id_at(row)
+        assignment_date = self.assignment_grid.date_at(column)
+        name_item = self.assignment_grid.item(row, 0)
+        cell = self.assignment_grid.item(row, column)
+        if (
+            month_service is None
+            or month is None
+            or month.status != "drafting"
+            or self._generation_active
+            or self._snapshot is None
+            or target_id is None
+            or assignment_date is None
+            or name_item is None
+            or cell is None
+            or not cell.flags() & Qt.ItemFlag.ItemIsEnabled
+        ):
+            return
+        target = next(
+            (item for item in self._targets if item.shift_month_target_id == target_id),
+            None,
+        )
+        snapshot_target = (
+            None
+            if target is None
+            else next(
+                (
+                    item
+                    for item in self._snapshot.targets
+                    if item.shift_target_id == target.shift_target_id
+                ),
+                None,
+            )
+        )
+        if snapshot_target is None:
+            QMessageBox.critical(
+                self, "勤務種類を編集できません", "対象者の月設定を読み込めませんでした。"
+            )
+            return
+        try:
+            current = next(
+                (
+                    item
+                    for item in month_service.list_assignments(target_id)
+                    if item.assignment_date == assignment_date
+                ),
+                None,
+            )
+            dialog = ShiftAssignmentDialog(
+                target_name=name_item.text(),
+                assignment_date=assignment_date,
+                shift_types=self._snapshot.shift_types,
+                assignable_shift_type_ids=frozenset(
+                    item.shift_type_id for item in snapshot_target.shift_type_preferences
+                ),
+                current_shift_type_id=None if current is None else current.shift_type_id,
+                is_fixed=False if current is None else current.is_fixed,
+                parent=self,
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            self._save_assignment_cells(
+                ((target_id, assignment_date),),
+                shift_type_id=dialog.selected_shift_type_id(),
+            )
+        except Exception:
+            logger.exception("勤務種類の編集画面を開けませんでした。")
+            QMessageBox.critical(
+                self, "勤務種類を編集できません", "勤務種類を読み込めませんでした。"
+            )
 
     def _assign_selected_cells(self) -> None:
         shift_type_id = self.assignment_shift_type_combo.currentData()
@@ -1200,6 +1299,9 @@ class ShiftMonthsPage(QWidget):
         self.add_target_button.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
         self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
+        self.edit_monthly_conditions_button.setEnabled(
+            editable and self._selected_target() is not None
+        )
         self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
         self.staffing_date_edit.setEnabled(month is not None and not self._generation_active)
         self.open_support_button.setEnabled(month is not None and not self._generation_active)
@@ -1272,6 +1374,44 @@ class ShiftMonthsPage(QWidget):
             and month.status in {"preparing", "drafting"}
             and self._selected_target() is not None
         )
+        self.edit_monthly_conditions_button.setEnabled(
+            self._service.months is not None
+            and not self._generation_active
+            and month is not None
+            and month.status in {"preparing", "drafting"}
+            and self._selected_target() is not None
+        )
+
+    def _edit_monthly_conditions(self) -> None:
+        month_service = self._service.months
+        month = self._selected_month()
+        target = self._selected_target()
+        if month_service is None or month is None or target is None:
+            return
+        try:
+            snapshot = month_service.get_snapshot(month.shift_month_id)
+            snapshot_target = next(
+                item for item in snapshot.targets if item.shift_target_id == target.shift_target_id
+            )
+            dialog = MonthConditionsDialog(
+                target.staff_name_snapshot,
+                snapshot_target.monthly_conditions.conditions,
+                lambda values: month_service.save_target_monthly_conditions(
+                    month.shift_month_id,
+                    target.shift_month_target_id,
+                    values,
+                ),
+                self,
+            )
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "月間条件を編集できません", str(error))
+        except Exception:
+            logger.exception("月の月間条件編集に失敗しました。")
+            QMessageBox.critical(
+                self, "月間条件を編集できません", "予期しないエラーが発生しました。"
+            )
 
     def _edit_notes(self) -> None:
         month_service = self._service.months
@@ -1565,13 +1705,13 @@ class ShiftMonthsPage(QWidget):
             QMessageBox.critical(self, "設定を取り直せません", "予期しないエラーが発生しました。")
 
 
-class _MonthCreationDialog(QDialog):
+class _MonthCreationDialog(ScrollableDialog):
     def __init__(self, service: ShiftService, parent: QWidget) -> None:
         super().__init__(parent)
         self._service = service
         self.setWindowTitle("対象月の作成")
         self.resize(520, 520)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.month_edit = QDateEdit(self)
         self.month_edit.setCalendarPopup(True)
@@ -1640,11 +1780,11 @@ class _MonthCreationDialog(QDialog):
             name_item.setCheckState(Qt.CheckState.Checked)
 
 
-class _MonthTargetDialog(QDialog):
+class _MonthTargetDialog(ScrollableDialog):
     def __init__(self, candidates: tuple[ShiftTarget, ...], parent: QWidget) -> None:
         super().__init__(parent)
         self.setWindowTitle("対象者の追加")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.target_combo = QComboBox(self)
         for target in candidates:
@@ -1686,3 +1826,44 @@ def _support_status_label(value: str) -> str:
         "unconfirmed": "未確定",
         "cancelled": "中止",
     }.get(value, value)
+
+
+def _support_day_decorations(
+    slots: tuple[SupportSlot, ...],
+) -> dict[str, MonthDayDecoration]:
+    by_date: dict[str, list[SupportSlot]] = {}
+    for slot in slots:
+        by_date.setdefault(slot.slot_date, []).append(slot)
+    decorations: dict[str, MonthDayDecoration] = {}
+    for slot_date, day_slots in by_date.items():
+        ordered = sorted(
+            day_slots,
+            key=lambda slot: (
+                slot.start_time,
+                slot.end_time,
+                slot.source_name,
+                slot.support_slot_id,
+            ),
+        )
+        confirmed = sum(slot.status == "confirmed" for slot in ordered)
+        unconfirmed = sum(slot.status == "unconfirmed" for slot in ordered)
+        cancelled = sum(slot.status == "cancelled" for slot in ordered)
+        active = confirmed + unconfirmed
+        suffix = [f"応援{active}枠" if active else "応援なし"]
+        if unconfirmed:
+            suffix.append(f"未確{unconfirmed}")
+        if cancelled:
+            suffix.append(f"中止{cancelled}")
+        details = ["受入応援枠"]
+        for slot in ordered:
+            name = f" / {slot.staff_name}" if slot.staff_name else ""
+            details.append(
+                f"{slot.start_time}〜{slot.end_time} / {slot.source_name}{name} / "
+                f"{slot.staff_count}人 / {_support_status_label(slot.status)}"
+            )
+        decorations[slot_date] = MonthDayDecoration(
+            "\n".join(suffix),
+            "\n".join(details),
+            "#fde9c5" if unconfirmed else "#e8e8e8" if cancelled else "#dceaf7",
+        )
+    return decorations

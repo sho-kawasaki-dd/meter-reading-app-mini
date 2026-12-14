@@ -7,13 +7,15 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from building_manager_mini.core.timeutil import utc_now
-from shift_mini.core.calendar_contracts import CalendarDay
+from shift_mini.core.calendar_contracts import CalendarDay, CalendarMonthValue
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.master_contracts import (
+    MonthlyConditions,
     ShiftMasterRepository,
     ShiftTarget,
     ShiftType,
+    TargetMonthlyConditionOverrides,
     is_shift_type_configured,
 )
 from shift_mini.core.month_contracts import (
@@ -223,6 +225,14 @@ def _changed_snapshot_sections(current: MonthSnapshot, proposed: MonthSnapshot) 
         for shift_type_id in current_auto_assignable.keys() & proposed_auto_assignable.keys()
     ):
         changed.append("自動生成で割り当てる設定")
+    current_targets = {item.shift_target_id: item for item in current.targets}
+    proposed_targets = {item.shift_target_id: item for item in proposed.targets}
+    if any(
+        current_targets[target_id].monthly_conditions
+        != proposed_targets[target_id].monthly_conditions
+        for target_id in current_targets.keys() & proposed_targets.keys()
+    ):
+        changed.append("対象者の月間条件")
     if current.format_version != proposed.format_version:
         changed.append(f"写しの形式版 {current.format_version} → {proposed.format_version}")
     return tuple(changed)
@@ -547,6 +557,81 @@ class ShiftMonthService:
             self._require_editable_month(shift_month_id)
             target = self._require_month_target(shift_month_id, shift_month_target_id)
             self._repository.save_target(replace(target, notes=notes))
+
+    def save_target_monthly_conditions(
+        self,
+        shift_month_id: str,
+        shift_month_target_id: str,
+        values: MonthlyConditions,
+    ) -> None:
+        with self._repository.transaction():
+            month = self._require_editable_month(shift_month_id)
+            target_row = self._require_month_target(shift_month_id, shift_month_target_id)
+            snapshot = self._read_snapshot(month)
+            targets = tuple(
+                replace(
+                    item,
+                    monthly_conditions=self._resolve_target_monthly_conditions(
+                        item,
+                        values,
+                        snapshot.monthly_values,
+                    ),
+                )
+                if item.shift_target_id == target_row.shift_target_id
+                else item
+                for item in snapshot.targets
+            )
+            if all(item.shift_target_id != target_row.shift_target_id for item in snapshot.targets):
+                raise ValueError("月の対象者と写しが一致しません。")
+            validated = parse_month_snapshot(snapshot_json(replace(snapshot, targets=targets)))
+            self._save_snapshot(month, validated, _timestamp())
+
+    @staticmethod
+    def _resolve_target_monthly_conditions(
+        target: SnapshotTarget,
+        values: MonthlyConditions,
+        monthly_values: tuple[CalendarMonthValue, ...],
+    ) -> ResolvedMonthlyConditions:
+        current = target.monthly_conditions
+        if values.condition_type != current.conditions.condition_type:
+            raise ValueError("月間条件の型は変更できません。")
+        month_value = next(
+            (
+                item
+                for item in monthly_values
+                if item.employment_category_id == target.employment_category_id
+            ),
+            None,
+        )
+        return resolve_monthly_conditions(
+            current.conditions,
+            TargetMonthlyConditionOverrides(
+                condition_type=values.condition_type,
+                regular_hours_range_enabled=values.regular_hours_range_enabled,
+                regular_hours_min=values.regular_hours_min,
+                regular_hours_max=values.regular_hours_max,
+                regular_hours_target_enabled=values.regular_hours_target_enabled,
+                regular_hours_target=values.regular_hours_target,
+                regular_hours_tolerance=values.regular_hours_tolerance,
+                regular_days_range_enabled=values.regular_days_range_enabled,
+                regular_days_min=values.regular_days_min,
+                regular_days_max=values.regular_days_max,
+                fixed_days_off_enabled=values.fixed_days_off_enabled,
+                fixed_days_off=values.fixed_days_off,
+                days_off_source=values.days_off_source,
+                hours_target_source=values.hours_target_source,
+                condition_strength=values.condition_strength,
+                public_work_auto_assignment=values.public_work_auto_assignment,
+                monthly_public_work_limit=values.monthly_public_work_limit,
+                monthly_public_work_limit_mode=(
+                    "unlimited" if values.monthly_public_work_limit is None else "fixed"
+                ),
+                part_method=values.part_method,
+                part_monthly_hours_limit=values.part_monthly_hours_limit,
+                part_weekly_hours_limit=values.part_weekly_hours_limit,
+            ),
+            month_value,
+        )
 
     def save_request(
         self,

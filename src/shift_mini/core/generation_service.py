@@ -157,6 +157,7 @@ class GenerationService:
                 None,
                 "pending",
                 None,
+                snapshot_json=month.snapshot_json,
             )
             self._repository.save_run(run)
             empty_before_start = _empty_before_start_count(problem, options.start_date)

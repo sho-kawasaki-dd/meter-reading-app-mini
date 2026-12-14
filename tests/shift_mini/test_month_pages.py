@@ -10,7 +10,10 @@ from PySide6.QtCore import QDate, QEvent, Qt, QTime
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QDialog,
+    QLineEdit,
     QMessageBox,
     QTableWidgetSelectionRange,
     QWidget,
@@ -20,15 +23,17 @@ from shift_mini.core.calendar_contracts import StaffingRequirement
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
-from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.master_contracts import MonthlyConditions, TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_snapshot import SnapshotDay
 from shift_mini.core.service import ShiftService
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
 from shift_mini.ui.generation_dialogs import GenerationOptionsDialog
 from shift_mini.ui.main_window import ShiftMainWindow
+from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
 from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.month_pages import (
     ShiftMonthsPage,
@@ -245,6 +250,182 @@ def test_preference_weights_apply_to_new_snapshot_only(
     may_id = month_service.create_month("2027-05", target_ids)
     assert month_service.get_snapshot(may_id).settings.preference_weight_high == 7
     window.close()
+
+
+def test_month_target_conditions_edit_the_month_snapshot_only(
+    month_ui_database, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    month_service = service.months
+    assert month_service is not None
+    before_overrides = service.get_target_monthly_overrides(target_ids[0])
+    month_id = month_service.create_month("2027-04", target_ids)
+    original_hash = month_service.list_months()[0].snapshot_sha256
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page.reload()
+    page.targets_table.selectRow(0)
+    assert page.edit_monthly_conditions_button.isEnabled()
+
+    def edit_conditions(dialog: MonthConditionsDialog) -> QDialog.DialogCode:
+        for key in (
+            "regular_hours_range_enabled",
+            "regular_hours_target_enabled",
+            "regular_days_range_enabled",
+            "fixed_days_off_enabled",
+            "public_work_auto_assignment",
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QCheckBox)
+            control.setChecked(True)
+        for key, value in (
+            ("regular_hours_min", "120"),
+            ("regular_hours_max", "180"),
+            ("regular_hours_target", "160"),
+            ("regular_hours_tolerance", "8"),
+            ("regular_days_min", "20"),
+            ("regular_days_max", "20"),
+            ("fixed_days_off", "9"),
+            ("monthly_public_work_limit", "2"),
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QLineEdit)
+            control.setText(value)
+        for key, value in (
+            ("hours_target_source", "fixed"),
+            ("days_off_source", "fixed"),
+            ("condition_strength", "required"),
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QComboBox)
+            control.setCurrentIndex(control.findData(value))
+        dialog._save()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(MonthConditionsDialog, "exec", edit_conditions)
+    page._edit_monthly_conditions()
+
+    month = month_service.list_months()[0]
+    target_snapshot = month_service.get_snapshot(month_id).targets[0]
+    conditions = target_snapshot.monthly_conditions
+    assert conditions.conditions.regular_days_min == 20
+    assert conditions.conditions.regular_days_max == 20
+    assert conditions.effective_days_off == 9
+    assert conditions.effective_work_hours == "160"
+    assert conditions.conditions.monthly_public_work_limit == 2
+    assert "月間就業日数が下限を下回っています。" in {
+        item.message for item in service.evaluate_month(month_id).issues
+    }
+    assert service.get_target_monthly_overrides(target_ids[0]) == before_overrides
+    assert month.snapshot_sha256 != original_hash
+    assert "対象者の月間条件" in month_service.preview_refresh(month_id).changed_sections
+
+    with pytest.raises(ValueError, match="不正"):
+        month_service.save_target_monthly_conditions(
+            month_id,
+            month_service.list_targets(month_id)[0].shift_month_target_id,
+            replace(
+                conditions.conditions,
+                regular_days_min=21,
+                regular_days_max=19,
+            ),
+        )
+    assert month_service.get_snapshot(month_id).targets[0].monthly_conditions == conditions
+
+    next_month_id = month_service.create_month("2027-05", target_ids)
+    assert (
+        month_service.get_snapshot(next_month_id)
+        .targets[0]
+        .monthly_conditions.conditions.regular_days_range_enabled
+        is not True
+    )
+    category_id = service.list_shift_targets()[0].employment_category_id
+    defaults = service.get_monthly_conditions(category_id)
+    service.save_monthly_conditions(
+        category_id,
+        replace(
+            defaults,
+            regular_days_range_enabled=True,
+            regular_days_min=18,
+            regular_days_max=22,
+        ),
+    )
+    assert month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions == (
+        target_snapshot.monthly_conditions.conditions
+    )
+    assert (
+        month_service.get_snapshot(next_month_id)
+        .targets[0]
+        .monthly_conditions.conditions.regular_days_range_enabled
+        is not True
+    )
+    assert "対象者の月間条件" in month_service.preview_refresh(month_id).changed_sections
+    window.close()
+
+
+def test_month_conditions_dialog_reads_part_hour_limits(qapp: QApplication) -> None:
+    assert QApplication.instance() is qapp
+    values = MonthlyConditions(
+        condition_type="part",
+        days_off_source="calendar",
+        hours_target_source="calendar",
+        condition_strength="preferred",
+        public_work_auto_assignment=False,
+        part_method="requested_days_only",
+        part_monthly_hours_limit="120",
+        part_weekly_hours_limit="36",
+    )
+    parent = QWidget()
+    dialog = MonthConditionsDialog("パート対象者", values, lambda _values: None, parent)
+    assert dialog._read_values() == values
+
+
+def test_part_month_conditions_save_to_month_snapshot(month_ui_database) -> None:
+    _, service, _, staff, target_ids = month_ui_database
+    part_category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "part"
+    )
+    service.save_shift_target(
+        target_id=target_ids[0],
+        staff_id=staff[0].staff_id,
+        employment_category_id=part_category.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(),
+        monthly_overrides=TargetMonthlyConditionOverrides(
+            "part",
+            part_method="requested_days_only",
+        ),
+        availability=(),
+    )
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-04", (target_ids[0],))
+    month_target = month_service.list_targets(month_id)[0]
+    original = month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions
+    updated = replace(
+        original,
+        part_monthly_hours_limit="120",
+        part_weekly_hours_limit="36",
+    )
+
+    month_service.save_target_monthly_conditions(
+        month_id,
+        month_target.shift_month_target_id,
+        updated,
+    )
+
+    saved = month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions
+    assert saved.part_monthly_hours_limit == "120"
+    assert saved.part_weekly_hours_limit == "36"
 
 
 def test_request_grid_marks_dates_outside_employment_as_not_editable(
@@ -510,6 +691,80 @@ def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
     window.close()
 
 
+def test_assignment_cell_double_click_edits_and_clears_one_cell(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(day_shift, start_time="09:00", end_time="17:00", credited_hours_start="8")
+    )
+    months = service.months
+    assert months is not None
+    month_id = months.create_month("2027-04", target_ids)
+    target = months.list_targets(month_id)[0]
+    months.start_drafting(month_id)
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+
+    def select_day_shift(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        assert dialog.windowTitle() == "勤務種類の編集"
+        assert dialog.shift_type_combo.count() > 0
+        dialog.shift_type_combo.setCurrentIndex(
+            dialog.shift_type_combo.findData(day_shift.shift_type_id)
+        )
+        assert "必須条件違反" in dialog.warning_label.text()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", select_day_shift)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    saved = next(iter(months.list_assignments(target.shift_month_target_id)))
+    assert saved.assignment_date == "2027-04-01"
+    assert saved.shift_type_id == day_shift.shift_type_id
+    assert not saved.is_fixed
+
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-01"),),
+        None,
+        is_fixed=True,
+    )
+    page.reload()
+    holiday_shift = next(
+        item for item in months.get_snapshot(month_id).shift_types if item.is_default_holiday
+    )
+
+    def select_holiday(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        assert dialog.windowTitle() == "勤務種類の編集"
+        assert dialog.fixed_label.text() == "固定中"
+        dialog.shift_type_combo.setCurrentIndex(
+            dialog.shift_type_combo.findData(holiday_shift.shift_type_id)
+        )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", select_holiday)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    changed = next(iter(months.list_assignments(target.shift_month_target_id)))
+    assert changed.shift_type_id == holiday_shift.shift_type_id
+    assert changed.is_fixed
+
+    def clear_assignment(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        dialog._clear_assignment()  # noqa: SLF001
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", clear_assignment)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    assert months.list_assignments(target.shift_month_target_id) == ()
+    window.close()
+
+
 def test_generation_controls_follow_month_state_and_runtime_lock(
     month_ui_database, qapp: QApplication
 ) -> None:
@@ -714,6 +969,13 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
     assert staffing_cell_text(second_interval, 8) == "1"
     assert staffing_cell_text(second_interval, 11) == "中止枠あり"
     assert page.support_slot_table.rowCount() == 2
+    support_header = page.assignment_grid.horizontalHeaderItem(2)
+    assert support_header is not None
+    assert "応援1枠" in support_header.text()
+    assert "未確1" in support_header.text()
+    assert "中止1" in support_header.text()
+    assert "未確定応援元" in support_header.toolTip()
+    assert support_header.background().color().name() == "#fde9c5"
     assert page.individual_summary_table.rowCount() == 2
     exclusions = []
     for row in range(page.balance_summary_table.rowCount()):
@@ -745,6 +1007,11 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
     )
     assert staffing_cell_text(first_interval, 4) == "1"
     assert staffing_cell_text(first_interval, 5) == "0"
+    support_header = page.assignment_grid.horizontalHeaderItem(2)
+    assert support_header is not None
+    assert "未確" not in support_header.text()
+    assert "中止1" in support_header.text()
+    assert support_header.background().color().name() == "#e8e8e8"
     assert "未確定の受入応援を必要人員に算入しています。" not in page.warning_label.text()
     window.close()
 

@@ -133,6 +133,7 @@ class GenerationRun:
     adoption_status: str
     adoption_decided_at: str | None
     assignments: tuple[ProblemAssignment, ...] = ()
+    snapshot_json: str | None = None
 
     @property
     def display_status(self) -> str:

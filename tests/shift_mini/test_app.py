@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
 
 from building_manager_mini.core.application_contracts import (
     LegacyRestoreDatabase,
@@ -83,8 +83,8 @@ def test_shift_application_registration_is_lazy_and_loadable(tmp_path: Path) -> 
     assert registration.icon_path.is_file()
     assert registration.legacy_restore_database is None
     migration = registration.database_migrations["shift"]
-    assert migration.current_version == 4
-    assert migration.supported_legacy_versions == frozenset({1, 2, 3})
+    assert migration.current_version == 5
+    assert migration.supported_legacy_versions == frozenset({1, 2, 3, 4})
     assert set(registration.recovery_databases(tmp_path)) == {"shift"}
     assert set(registration.backup_databases(tmp_path)) == {"shift"}
     assert registration.recovery_databases(tmp_path)["shift"].path == (
@@ -103,7 +103,7 @@ def test_shift_is_an_installed_application_entrypoint() -> None:
     }
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: int) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
@@ -170,7 +170,7 @@ def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: 
         "shift": version,
     }
     with closing(connect(paths.shift_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 def test_initialize_application_requires_qapplication(tmp_path: Path) -> None:
@@ -510,6 +510,7 @@ def test_shift_page_exposes_skeleton_tabs_and_shared_settings_actions(
 def test_registered_app_pages_switch_between_meter_work_log_and_shift(
     qapp: QApplication,
     tmp_path: Path,
+    qtbot,
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
@@ -544,10 +545,23 @@ def test_registered_app_pages_switch_between_meter_work_log_and_shift(
             shift_runtime.can_leave(page) if application_id == "shift" else True
         ),
     )
+    qtbot.addWidget(host)
 
     assert host.open_application("meter-reading")
     assert host.open_application("shift")
     shift_page = host.current_page
+    assert isinstance(shift_page, ShiftMainWindow)
+    assert shift_page.solver_settings_page is not None
+    shift_page.tabs.setCurrentWidget(shift_page.tab_pages["設定"])
+    host.resize(800, 400)
+    host.show()
+    qtbot.waitUntil(lambda: host.isVisible())
+    assert host.height() <= 400
+    settings_area = shift_page.tab_pages["設定"].findChild(QScrollArea)
+    assert settings_area is not None
+    qtbot.waitUntil(lambda: settings_area.verticalScrollBar().maximum() > 0)
+    settings_area.ensureWidgetVisible(shift_page.solver_settings_page)
+    assert settings_area.verticalScrollBar().value() > 0
     assert host.open_application("work-log")
     assert host.open_application("shift")
     assert host.current_page is shift_page
