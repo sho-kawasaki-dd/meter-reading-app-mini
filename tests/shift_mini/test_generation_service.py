@@ -2,21 +2,28 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import replace
 from datetime import date
+from threading import Event
 from uuid import uuid4
 
 import pytest
+from PySide6.QtTest import QSignalSpy
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.generation_contracts import (
     GenerationOptions,
     GenerationOutcome,
     GenerationParameters,
+    GenerationProgress,
+    GenerationStage,
     GenerationStatus,
     GenerationStopReason,
     InfeasibilityCandidate,
     InfeasibilityScope,
+    ProgressCallback,
+    StopToken,
 )
 from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.master_contracts import (
@@ -26,6 +33,7 @@ from shift_mini.core.master_contracts import (
 from shift_mini.core.month_contracts import ShiftAssignment
 from shift_mini.core.month_service import ShiftMonthService
 from shift_mini.core.objective import ObjectiveTerm, default_objective_weights
+from shift_mini.core.problem import ShiftProblem
 from shift_mini.core.service import ShiftService
 from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import _validate_generation_data
@@ -33,6 +41,13 @@ from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.solver.cp_sat import CpSatShiftSolver
+from shift_mini.ui.generation_dialogs import (
+    GenerationHistoryDialog,
+    GenerationProgressDialog,
+    GenerationResultDialog,
+)
+from shift_mini.ui.generation_worker import GenerationWorker
+from shift_mini.ui.main_window import ShiftMainWindow
 
 
 class _Common:
@@ -126,6 +141,27 @@ def _solve(generation: GenerationService, shift_month_id: str, start_day: int = 
     return prepared, generation.complete(prepared, outcome)
 
 
+def _generation_window(
+    connection: sqlite3.Connection,
+    generation: GenerationService,
+    months: SQLiteMonthRepository,
+    month_id: str,
+) -> ShiftMainWindow:
+    target = months.list_targets(month_id)[0]
+    service = ShiftService(
+        _Common((CommonStaff(target.staff_id, target.staff_name_snapshot, True),)),
+        SQLiteShiftMasterRepository(connection),
+        months,
+    )
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    window.configure_generation(generation, on_state_changed=lambda _active: None)
+    return window
+
+
 class _NeverStop:
     def is_stop_requested(self) -> bool:
         return False
@@ -137,9 +173,13 @@ def test_prepare_complete_and_adopt_preserves_start_boundary_and_records_history
     connection, generation, months, month_id = generation_environment
     preparation = generation.prepare(month_id, GenerationOptions(date(2027, 1, 3), True))
     prepared = preparation.prepared
+    preview = generation.preview(month_id, date(2027, 1, 3))
     _validate_generation_data(connection)
 
     assert preparation.empty_before_start_count == 2
+    assert preview.empty_before_start_count == 2
+    assert not preview.previous_month_confirmed
+    assert preview.snapshot_format_version == 2
     assert prepared.previous_month_confirmed is False
     assert prepared.parameters.worker_count == 2
     outcome = CpSatShiftSolver().solve(
@@ -172,6 +212,361 @@ def test_prepare_complete_and_adopt_preserves_start_boundary_and_records_history
         "SELECT status, adoption_status FROM shift_generation_runs WHERE generation_run_id = ?",
         (completed.generation_run_id,),
     ).fetchone() == (completed.status, "adopted")
+
+
+def test_generation_worker_forwards_progress_and_completes_on_qthread(
+    generation_environment, qtbot
+) -> None:
+    _connection, generation, _months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    result = GenerationOutcome(
+        GenerationStatus.UNKNOWN,
+        GenerationStopReason.TIME_LIMIT,
+        (),
+        None,
+        (),
+        3,
+        7,
+    )
+
+    class FakeSolver:
+        def solve(
+            self,
+            problem: ShiftProblem,
+            options: GenerationOptions,
+            parameters: GenerationParameters,
+            on_progress: ProgressCallback,
+            stop_token: StopToken,
+        ) -> GenerationOutcome:
+            del problem, options, parameters, stop_token
+            on_progress(GenerationProgress(GenerationStage.FEASIBILITY_SEARCH, 0.1, None))
+            return result
+
+    worker = GenerationWorker(FakeSolver(), prepared)
+    progress = GenerationProgressDialog()
+    worker.progress.connect(progress.update_progress)
+    completed = QSignalSpy(worker.completed)
+    worker.start()
+    qtbot.waitUntil(lambda: completed.count() == 1, timeout=5000)
+    assert worker.wait(5000)
+    assert progress.stage_label.text() == "実行可能解を探索中"
+    assert worker.outcome == result
+    progress.finish()
+    progress.close()
+    assert generation.complete(prepared, result).status == "unknown"
+
+
+def test_generation_worker_stop_is_forwarded_to_result_dialog(
+    generation_environment, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    result = GenerationOutcome(
+        GenerationStatus.UNKNOWN,
+        GenerationStopReason.USER_STOP,
+        (),
+        None,
+        (),
+        0,
+        0,
+    )
+
+    class StopAwareSolver:
+        def solve(
+            self,
+            problem: ShiftProblem,
+            options: GenerationOptions,
+            parameters: GenerationParameters,
+            on_progress: ProgressCallback,
+            stop_token: StopToken,
+        ) -> GenerationOutcome:
+            del problem, options, parameters
+            on_progress(GenerationProgress(GenerationStage.FEASIBILITY_SEARCH, 0.1, None))
+            while not stop_token.is_stop_requested():
+                time.sleep(0.001)
+            return result
+
+    worker = GenerationWorker(StopAwareSolver(), prepared)
+    worker.progress.connect(lambda _progress: worker.request_stop())
+    completed = QSignalSpy(worker.completed)
+    worker.start()
+    qtbot.waitUntil(lambda: completed.count() == 1, timeout=5000)
+    assert worker.wait(5000)
+    assert worker.outcome == result
+    assert worker.is_stop_requested()
+
+    shown: list[bool] = []
+
+    def reject_result(dialog: GenerationResultDialog) -> int:
+        dialog.reject()
+        shown.append(True)
+        return dialog.result()
+
+    monkeypatch.setattr(GenerationResultDialog, "exec", reject_result)
+    window = _generation_window(connection, generation, months, month_id)
+    window._worker = worker
+    window._prepared = prepared
+    window._finish_worker(worker.outcome, None)
+
+    assert shown == [True]
+    assert generation.list_runs(month_id)[0].stop_reason == "user_stop"
+    window.close()
+
+
+def test_main_window_shutdown_waits_for_worker_and_finishes_history(
+    generation_environment, qtbot
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    started = Event()
+    result = GenerationOutcome(
+        GenerationStatus.UNKNOWN,
+        GenerationStopReason.USER_STOP,
+        (),
+        None,
+        (),
+        0,
+        0,
+    )
+
+    class StopAwareSolver:
+        def solve(
+            self,
+            problem: ShiftProblem,
+            options: GenerationOptions,
+            parameters: GenerationParameters,
+            on_progress: ProgressCallback,
+            stop_token: StopToken,
+        ) -> GenerationOutcome:
+            del problem, options, parameters
+            on_progress(GenerationProgress(GenerationStage.MODEL_BUILDING, 0.0, None))
+            started.set()
+            while not stop_token.is_stop_requested():
+                time.sleep(0.001)
+            return result
+
+    window = _generation_window(connection, generation, months, month_id)
+    worker = GenerationWorker(StopAwareSolver(), prepared)
+    window._worker = worker
+    window._prepared = prepared
+    window.set_generation_active(True)
+    worker.start()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    window.shutdown()
+
+    assert worker.isFinished()
+    assert window._worker is None
+    assert generation.list_runs(month_id)[0].stop_reason == "user_stop"
+    window.close()
+
+
+def test_generation_worker_records_exception_as_error_history(
+    generation_environment, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+
+    class FailingSolver:
+        def solve(
+            self,
+            problem: ShiftProblem,
+            options: GenerationOptions,
+            parameters: GenerationParameters,
+            on_progress: ProgressCallback,
+            stop_token: StopToken,
+        ) -> GenerationOutcome:
+            del problem, options, parameters, on_progress, stop_token
+            raise RuntimeError("solver failure")
+
+    worker = GenerationWorker(FailingSolver(), prepared)
+    failed = QSignalSpy(worker.failed)
+    worker.start()
+    qtbot.waitUntil(lambda: failed.count() == 1, timeout=5000)
+    assert worker.wait(5000)
+    assert isinstance(worker.error, RuntimeError)
+
+    errors: list[str] = []
+    monkeypatch.setattr(
+        "PySide6.QtWidgets.QMessageBox.critical",
+        lambda _parent, _title, message: errors.append(message),
+    )
+    window = _generation_window(connection, generation, months, month_id)
+    window._worker = worker
+    window._prepared = prepared
+    window._finish_worker(None, worker.error)
+
+    assert errors == ["予期しないエラーが発生しました。"]
+    assert generation.list_runs(month_id)[0].display_status == "error"
+    window.close()
+
+
+def test_generation_history_displays_orphaned_running_row_as_error(
+    generation_environment, qtbot
+) -> None:
+    _connection, generation, _months, month_id = generation_environment
+    generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False))
+    dialog = GenerationHistoryDialog(generation.list_runs(month_id))
+    status_item = dialog.table.item(0, 1)
+    assert status_item is not None
+    assert status_item.text() == "異常終了"
+    assert "異常終了" in dialog.details.toPlainText()
+
+
+@pytest.mark.parametrize("adopt", [True, False])
+def test_generation_worker_runs_real_cpsat_solver_in_separate_thread(
+    generation_environment,
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+    adopt: bool,
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    worker = GenerationWorker(CpSatShiftSolver(), prepared)
+    completed = QSignalSpy(worker.completed)
+    worker.start()
+    qtbot.waitUntil(lambda: completed.count() == 1, timeout=15000)
+    assert worker.wait(5000)
+    assert worker.outcome is not None
+    assert worker.outcome.status in {GenerationStatus.OPTIMAL, GenerationStatus.FEASIBLE}
+
+    target = months.list_targets(month_id)[0]
+    window = _generation_window(connection, generation, months, month_id)
+    previous_evaluation = window.months_page._evaluation
+
+    def finish_result(dialog: GenerationResultDialog) -> int:
+        if adopt:
+            dialog.accept()
+        else:
+            dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(GenerationResultDialog, "exec", finish_result)
+    window._worker = worker
+    window._prepared = prepared
+    window._finish_worker(worker.outcome, None)
+
+    assert generation.list_runs(month_id)[0].adoption_status == (
+        "adopted" if adopt else "discarded"
+    )
+    assert len(months.list_assignments(target.shift_month_target_id)) == (31 if adopt else 0)
+    assert (window.months_page._evaluation is not previous_evaluation) is adopt
+    window.close()
+
+
+def test_real_cpsat_worker_honors_stop_requested_during_progress(
+    generation_environment, qtbot
+) -> None:
+    _connection, generation, _months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    worker = GenerationWorker(CpSatShiftSolver(), prepared)
+    worker.progress.connect(lambda _progress: worker.request_stop())
+    completed = QSignalSpy(worker.completed)
+    worker.start()
+    qtbot.waitUntil(lambda: completed.count() == 1, timeout=15000)
+    assert worker.wait(5000)
+    assert worker.outcome is not None
+    assert worker.outcome.status in {GenerationStatus.UNKNOWN, GenerationStatus.FEASIBLE}
+    assert worker.outcome.stop_reason is GenerationStopReason.USER_STOP
+
+
+def test_infeasible_result_candidate_navigates_to_assignment_cell(
+    generation_environment, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    prepared = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
+    target_id = prepared.problem.targets[0].shift_target_id
+    candidate = InfeasibilityCandidate(
+        "shift_request",
+        "request-rule",
+        InfeasibilityScope.RULE_TARGET_DATE,
+        target_id,
+        date(2027, 1, 3),
+    )
+    outcome = GenerationOutcome(
+        GenerationStatus.INFEASIBLE,
+        GenerationStopReason.COMPLETED,
+        (),
+        None,
+        (),
+        0,
+        0,
+        (candidate,),
+    )
+
+    class InfeasibleSolver:
+        def solve(
+            self,
+            problem: ShiftProblem,
+            options: GenerationOptions,
+            parameters: GenerationParameters,
+            on_progress: ProgressCallback,
+            stop_token: StopToken,
+        ) -> GenerationOutcome:
+            del problem, options, parameters, on_progress, stop_token
+            return outcome
+
+    worker = GenerationWorker(InfeasibleSolver(), prepared)
+    completed = QSignalSpy(worker.completed)
+    worker.start()
+    qtbot.waitUntil(lambda: completed.count() == 1, timeout=5000)
+    assert worker.wait(5000)
+    window = _generation_window(connection, generation, months, month_id)
+
+    def select_candidate(dialog: GenerationResultDialog) -> int:
+        dialog.candidate_table.cellClicked.emit(0, 0)
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(GenerationResultDialog, "exec", select_candidate)
+    window._worker = worker
+    window._prepared = prepared
+    window._finish_worker(worker.outcome, None)
+
+    cell = window.months_page.assignment_grid.currentItem()
+    assert window.months_page.tabs.currentIndex() == 2
+    assert cell is not None
+    assert window.months_page.assignment_grid.date_at(cell.column()) == "2027-01-03"
+    window.close()
+
+
+def test_solver_settings_page_saves_and_tracks_unsaved_changes(
+    generation_environment, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    window = _generation_window(connection, generation, months, month_id)
+    page = window.solver_settings_page
+    assert page is not None
+    assert not page.has_unsaved_changes()
+    page.time_limit.setValue(7)
+    assert page.has_unsaved_changes()
+    assert window.has_unsaved_changes()
+    assert page.save()
+    assert not page.has_unsaved_changes()
+    assert not window.has_unsaved_changes()
+    assert generation.get_settings().time_limit_seconds == 7
+
+    warnings: list[str] = []
+    first_weight = next(iter(page.weight_inputs.values()))
+    first_weight.setText("0")
+    monkeypatch.setattr(
+        "PySide6.QtWidgets.QMessageBox.warning",
+        lambda _parent, _title, message: warnings.append(message),
+    )
+    assert not page.save()
+    assert warnings == ["staffing_shortageの重みは正の整数にしてください。"]
+    page.restore_defaults_button.click()
+    assert dict(default_objective_weights()) == {
+        ObjectiveTerm(key): int(editor.text()) for key, editor in page.weight_inputs.items()
+    }
+    assert page.save()
+
+    masters = SQLiteShiftMasterRepository(connection)
+    stale_settings = masters.get_settings()
+    updated_solver = replace(generation.get_settings(), worker_limit=3)
+    generation.save_settings(updated_solver)
+    masters.save_settings(replace(stale_settings, week_start_day=1))
+    assert generation.get_settings().worker_limit == 3
+    window.close()
 
 
 def test_adopt_rejects_changed_inputs_and_discard_updates_pending_history(

@@ -403,6 +403,9 @@ src/shift_mini/ui/master_pages.py
 src/shift_mini/ui/month_grid.py
 src/shift_mini/ui/month_pages.py
 src/shift_mini/ui/request_dialogs.py
+src/shift_mini/ui/generation_dialogs.py
+src/shift_mini/ui/generation_worker.py
+src/shift_mini/ui/solver_settings_page.py
 src/shift_mini/ui/main_window.py
 src/shift_mini/ui/target_page.py
 src/shift_mini/ui/__init__.py

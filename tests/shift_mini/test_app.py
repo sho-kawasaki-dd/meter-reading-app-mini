@@ -556,6 +556,44 @@ def test_registered_app_pages_switch_between_meter_work_log_and_shift(
     shift_runtime.shutdown()
 
 
+def test_generation_state_blocks_navigation_and_shared_actions(
+    tmp_path: Path,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    requested: list[str] = []
+    runtime = register_application().create_runtime(
+        paths,
+        None,
+        open_common_settings=lambda: requested.append("settings"),
+        open_backup_restore=lambda: requested.append("backup"),
+    )
+    assert isinstance(runtime, ShiftRuntime)
+    page = runtime.open_screen()
+    assert isinstance(page, ShiftMainWindow)
+    assert page.solver_settings_page is not None
+    warnings: list[str] = []
+
+    def show_warning(_parent: QWidget, _title: str, message: str) -> None:
+        warnings.append(message)
+
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", show_warning)
+    page.set_generation_active(True)
+    assert not runtime.can_leave(page)
+    assert len(page._shared_action_buttons) == 4
+    assert all(not button.isEnabled() for button in page._shared_action_buttons)
+    runtime._guard_shared_action(lambda: requested.append("guarded-settings"))()
+    assert requested == []
+    assert warnings == ["自動生成中は共通設定・バックアップを開けません。"]
+
+    page.set_generation_active(False)
+    assert runtime.can_leave(page)
+    assert all(button.isEnabled() for button in page._shared_action_buttons)
+    runtime.shutdown()
+
+
 class _ReloadablePage(QWidget):
     def __init__(self) -> None:
         super().__init__()

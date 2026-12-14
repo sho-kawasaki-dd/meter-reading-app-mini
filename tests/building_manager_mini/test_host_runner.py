@@ -149,6 +149,7 @@ def test_host_runs_registered_callbacks_and_persists_selection(
         assert hosts
         host = hosts[-1]
         assert host.current_page is page
+        assert host.close()
         return 0
 
     result = run_host(
@@ -184,6 +185,7 @@ def test_host_runs_registered_callbacks_and_persists_selection(
         "runtime.create",
         "screen.open",
         "event-loop",
+        "screen.leave",
         "runtime.shutdown",
         "lock.release",
         "guard.release",

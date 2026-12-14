@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from shift_mini.core.evaluator import EvaluationResult
+from shift_mini.core.generation_contracts import InfeasibilityCandidate
 from shift_mini.core.master_contracts import ShiftTarget, ShiftType
 from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_service import MonthPreparationError
@@ -66,10 +67,13 @@ class _ShiftAssignmentGrid(MonthPersonDayGrid):
 
 class ShiftMonthsPage(QWidget):
     open_support_requested = Signal(str)
+    generate_requested = Signal(str)
+    history_requested = Signal(str)
 
     def __init__(self, service: ShiftService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._service = service
+        self._generation_active = False
         self._months: tuple[ShiftMonth, ...] = ()
         self._targets: tuple[ShiftMonthTarget, ...] = ()
         self._snapshot: MonthSnapshot | None = None
@@ -137,6 +141,8 @@ class ShiftMonthsPage(QWidget):
         self.fix_assignment_button = QPushButton("固定", assignment_page)
         self.unfix_assignment_button = QPushButton("固定解除", assignment_page)
         self.fill_holiday_button = QPushButton("空欄を既定の休日で埋める", assignment_page)
+        self.generate_button = QPushButton("自動生成", assignment_page)
+        self.generation_history_button = QPushButton("生成履歴", assignment_page)
         for widget in (
             QLabel("勤務種類", assignment_page),
             self.assignment_shift_type_combo,
@@ -145,6 +151,8 @@ class ShiftMonthsPage(QWidget):
             self.fix_assignment_button,
             self.unfix_assignment_button,
             self.fill_holiday_button,
+            self.generate_button,
+            self.generation_history_button,
         ):
             assignment_controls.addWidget(widget)
         assignment_layout.addLayout(assignment_controls)
@@ -278,6 +286,8 @@ class ShiftMonthsPage(QWidget):
         self.fix_assignment_button.clicked.connect(self._fix_selected_assignments)
         self.unfix_assignment_button.clicked.connect(self._unfix_selected_assignments)
         self.fill_holiday_button.clicked.connect(self._fill_default_holiday)
+        self.generate_button.clicked.connect(self._request_generation)
+        self.generation_history_button.clicked.connect(self._request_history)
         self.assignment_grid.shift_type_key_pressed.connect(self._assign_by_abbreviation)
         for combo in (
             self.issue_category_filter,
@@ -339,6 +349,13 @@ class ShiftMonthsPage(QWidget):
 
     def has_unsaved_changes(self) -> bool:
         return False
+
+    def selected_month(self) -> ShiftMonth | None:
+        return self._selected_month()
+
+    def set_generation_active(self, active: bool) -> None:
+        self._generation_active = active
+        self._update_enabled()
 
     def _selected_month_id(self) -> str | None:
         value = self.month_combo.currentData()
@@ -1064,6 +1081,16 @@ class ShiftMonthsPage(QWidget):
                 self, "既定の休日を割り当てできません", "予期しないエラーが発生しました。"
             )
 
+    def _request_generation(self) -> None:
+        month = self._selected_month()
+        if month is not None and month.status == "drafting" and not self._generation_active:
+            self.generate_requested.emit(month.shift_month_id)
+
+    def _request_history(self) -> None:
+        month = self._selected_month()
+        if month is not None and not self._generation_active:
+            self.history_requested.emit(month.shift_month_id)
+
     def _start_drafting(self) -> None:
         month_service = self._service.months
         month = self._selected_month()
@@ -1159,8 +1186,12 @@ class ShiftMonthsPage(QWidget):
 
     def _update_enabled(self) -> None:
         month = self._selected_month()
-        editable = month is not None and month.status in {"preparing", "drafting"}
-        available = self._service.months is not None
+        editable = (
+            month is not None
+            and month.status in {"preparing", "drafting"}
+            and not self._generation_active
+        )
+        available = self._service.months is not None and not self._generation_active
         self.create_button.setEnabled(available)
         self.delete_button.setEnabled(editable)
         self.start_drafting_button.setEnabled(
@@ -1170,8 +1201,8 @@ class ShiftMonthsPage(QWidget):
         self.refresh_button.setEnabled(editable)
         self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
         self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
-        self.staffing_date_edit.setEnabled(month is not None)
-        self.open_support_button.setEnabled(month is not None)
+        self.staffing_date_edit.setEnabled(month is not None and not self._generation_active)
+        self.open_support_button.setEnabled(month is not None and not self._generation_active)
         drafting = available and month is not None and month.status == "drafting"
         for widget in (
             self.assignment_shift_type_combo,
@@ -1182,19 +1213,61 @@ class ShiftMonthsPage(QWidget):
             self.fill_holiday_button,
         ):
             widget.setEnabled(drafting)
+        self.generate_button.setEnabled(drafting)
+        self.generation_history_button.setEnabled(available and month is not None)
         self.assignment_grid.setEnabled(drafting)
         self.month_combo.setEnabled(available and bool(self._months))
+
+    def navigate_to_candidate(self, candidate: InfeasibilityCandidate) -> None:
+        target_row = next(
+            (
+                index
+                for index, target in enumerate(self._targets)
+                if target.shift_target_id == candidate.shift_target_id
+            ),
+            None,
+        )
+        target_filter = candidate.shift_target_id
+        date_filter = (
+            None if candidate.assignment_date is None else candidate.assignment_date.isoformat()
+        )
+        if target_row is not None and date_filter is not None:
+            column = next(
+                (
+                    index
+                    for index in range(1, self.assignment_grid.columnCount())
+                    if self.assignment_grid.date_at(index) == date_filter
+                ),
+                None,
+            )
+            if column is not None:
+                cell = self.assignment_grid.item(target_row, column)
+                if cell is not None:
+                    self.tabs.setCurrentIndex(2)
+                    self.assignment_grid.setCurrentCell(target_row, column)
+                    self.assignment_grid.scrollToItem(cell)
+                    return
+        self.issue_rule_filter.setCurrentIndex(
+            max(0, self.issue_rule_filter.findData(candidate.rule_id))
+        )
+        self.issue_target_filter.setCurrentIndex(
+            max(0, self.issue_target_filter.findData(target_filter))
+        )
+        self.issue_date_filter.setCurrentIndex(max(0, self.issue_date_filter.findData(date_filter)))
+        self.tabs.setCurrentIndex(5)
 
     def _selection_changed(self) -> None:
         month = self._selected_month()
         self.remove_target_button.setEnabled(
             self._service.months is not None
+            and not self._generation_active
             and month is not None
             and month.status in {"preparing", "drafting"}
             and self._selected_target() is not None
         )
         self.edit_notes_button.setEnabled(
             self._service.months is not None
+            and not self._generation_active
             and month is not None
             and month.status in {"preparing", "drafting"}
             and self._selected_target() is not None

@@ -85,7 +85,7 @@ def test_selection_exposes_common_backup_restore_entry(qapp) -> None:
 
 def test_host_preserves_current_page_when_switch_is_cancelled(qapp) -> None:
     pages = {"meter-reading": QWidget(), "work-log-test": QWidget()}
-    decisions = iter((False, True, True))
+    decisions = iter((False, True, True, True))
     open_calls: list[str] = []
     host = ApplicationHostWindow(
         (("meter-reading", "検針"), ("work-log-test", "テスト")),
@@ -308,3 +308,99 @@ def test_modal_dialog_blocks_application_switch(qapp) -> None:
     dialog.close()
     assert host.return_to_selection()
     host.close()
+
+
+def test_window_close_uses_application_leave_confirmation(qapp) -> None:
+    page = QWidget()
+    decisions = iter((False, True))
+    errors: list[Exception] = []
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: page,
+        on_selected=lambda _application_id: None,
+        on_error=errors.append,
+        can_leave=lambda _application_id, _page: next(decisions),
+    )
+    host.show()
+    assert host.open_application("meter-reading")
+
+    assert not host.close()
+    assert host.isVisible()
+    assert host.current_page is page
+    assert errors == []
+
+    assert host.close()
+    assert not host.isVisible()
+    assert errors == []
+
+
+@pytest.mark.parametrize("application_open", [False, True])
+def test_window_close_is_rejected_during_modal_dialog(qapp, application_open: bool) -> None:
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: QWidget(),
+        on_selected=lambda _application_id: None,
+        on_error=lambda error: pytest.fail(str(error)),
+    )
+    host.show()
+    if application_open:
+        assert host.open_application("meter-reading")
+    dialog = QDialog(host)
+    dialog.setModal(True)
+    dialog.show()
+    qapp.processEvents()
+
+    assert not host.close()
+    assert host.isVisible()
+    assert host.current_application == ("meter-reading" if application_open else None)
+
+    dialog.close()
+    assert host.close()
+
+
+def test_window_close_is_rejected_during_application_transition(qapp) -> None:
+    close_results: list[bool] = []
+    errors: list[Exception] = []
+    host: ApplicationHostWindow
+
+    def can_leave(_application_id: str, _page: QWidget) -> bool:
+        close_results.append(host.close())
+        return False
+
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: QWidget(),
+        on_selected=lambda _application_id: None,
+        on_error=errors.append,
+        can_leave=can_leave,
+    )
+    assert host.open_application("meter-reading")
+
+    assert not host.return_to_selection()
+    assert close_results == [False]
+    assert host.current_application == "meter-reading"
+    assert errors == []
+    host.close_without_confirmation()
+
+
+def test_window_close_reports_leave_confirmation_errors_and_stays_open(qapp) -> None:
+    errors: list[Exception] = []
+    host = ApplicationHostWindow(
+        (("meter-reading", "検針"),),
+        opener=lambda _application_id: QWidget(),
+        on_selected=lambda _application_id: None,
+        on_error=errors.append,
+        can_leave=lambda _application_id, _page: _raise_leave_error(),
+    )
+    assert host.open_application("meter-reading")
+    host.show()
+
+    assert not host.close()
+    assert host.isVisible()
+    assert len(errors) == 1
+    assert isinstance(errors[0], OSError)
+    host.close_without_confirmation()
+
+
+def _raise_leave_error() -> bool:
+    raise OSError("終了確認に失敗")

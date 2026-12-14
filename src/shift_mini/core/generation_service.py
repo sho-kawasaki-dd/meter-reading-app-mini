@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import date, timedelta
 from enum import StrEnum
@@ -24,6 +25,7 @@ from shift_mini.core.generation_contracts import (
     GenerationRun,
     GenerationStatus,
     PreparedGeneration,
+    ShiftSolver,
     SolverSettings,
 )
 from shift_mini.core.master_contracts import ShiftMasterRepository
@@ -59,6 +61,14 @@ class GenerationPreparation:
     empty_before_start_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class GenerationPreview:
+    empty_before_start_count: int
+    previous_month_confirmed: bool
+    unconfirmed_support_count: int
+    snapshot_format_version: int
+
+
 class GenerationService:
     def __init__(
         self,
@@ -69,6 +79,7 @@ class GenerationService:
         *,
         boundary_reader: ConfirmedAssignmentsReader | None = None,
         logical_cpu_count: int | None = None,
+        solver_factory: Callable[[], ShiftSolver] | None = None,
     ) -> None:
         self._months = month_repository
         self._masters = master_repository
@@ -76,6 +87,12 @@ class GenerationService:
         self._repository = generation_repository
         self._boundary_reader = boundary_reader or EmptyConfirmedAssignmentsReader()
         self._logical_cpu_count = os.cpu_count() if logical_cpu_count is None else logical_cpu_count
+        self._solver_factory = solver_factory
+
+    def create_solver(self) -> ShiftSolver:
+        if self._solver_factory is None:
+            raise RuntimeError("CP-SAT ソルバー工場関数が設定されていません。")
+        return self._solver_factory()
 
     def get_settings(self) -> SolverSettings:
         return self._repository.get_settings()
@@ -94,6 +111,15 @@ class GenerationService:
         restored = replace(current, objective_weights=default_objective_weights())
         self.save_settings(restored)
         return restored
+
+    def preview(self, shift_month_id: str, start_date: date) -> GenerationPreview:
+        month, problem, _targets = self._build_problem(shift_month_id, start_date)
+        return GenerationPreview(
+            _empty_before_start_count(problem, start_date),
+            problem.previous_month_confirmed,
+            sum(slot.status == "unconfirmed" for slot in problem.support_slots),
+            month.snapshot_format_version,
+        )
 
     def prepare(self, shift_month_id: str, options: GenerationOptions) -> GenerationPreparation:
         with self._repository.transaction():
@@ -133,21 +159,7 @@ class GenerationService:
                 None,
             )
             self._repository.save_run(run)
-            assignments_by_cell = {
-                (item.shift_target_id, item.assignment_date) for item in problem.assignments
-            }
-            empty_before_start = sum(
-                1
-                for target in problem.targets
-                for day in problem.days
-                if day.calendar_date < options.start_date.isoformat()
-                and _is_employed(
-                    target.employment_start_date,
-                    target.employment_end_date,
-                    day.calendar_date,
-                )
-                and (target.shift_target_id, day.calendar_date) not in assignments_by_cell
-            )
+            empty_before_start = _empty_before_start_count(problem, options.start_date)
         return GenerationPreparation(
             PreparedGeneration(
                 run.generation_run_id,
@@ -478,6 +490,22 @@ def _input_sha256(month: ShiftMonth, problem: ShiftProblem, options: GenerationO
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _empty_before_start_count(problem: ShiftProblem, start_date: date) -> int:
+    assignments = {(item.shift_target_id, item.assignment_date) for item in problem.assignments}
+    return sum(
+        1
+        for target in problem.targets
+        for day in problem.days
+        if day.calendar_date < start_date.isoformat()
+        and _is_employed(
+            target.employment_start_date,
+            target.employment_end_date,
+            day.calendar_date,
+        )
+        and (target.shift_target_id, day.calendar_date) not in assignments
+    )
 
 
 def _canonical(value: object) -> object:
