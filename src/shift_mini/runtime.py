@@ -391,7 +391,7 @@ def register_application(
         database_migrations={
             _APPLICATION_ID: ApplicationDatabaseMigration(
                 current_version=SCHEMA_VERSION,
-                supported_legacy_versions=frozenset({1, 2, 3}),
+                supported_legacy_versions=frozenset({1, 2, 3, 4}),
                 read_schema_version=_read_schema_version,
                 validate_schema_version=validate_database_version,
                 validate_against_common=validate_against_common,

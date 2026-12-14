@@ -1198,10 +1198,12 @@ def _validate_candidate_base(
     if version[0] >= 3:
         _validate_months(connection)
     if version[0] >= 4:
-        _validate_generation_data(connection)
+        _validate_generation_data(connection, version[0])
 
 
-def _validate_generation_data(connection: sqlite3.Connection) -> None:
+def _validate_generation_data(
+    connection: sqlite3.Connection, version: int = SCHEMA_VERSION
+) -> None:
     for is_default, auto_assignable in connection.execute(
         "SELECT is_default_holiday, auto_assignable FROM shift_types"
     ):
@@ -1236,15 +1238,16 @@ def _validate_generation_data(connection: sqlite3.Connection) -> None:
             "SELECT shift_month_id, target_month, snapshot_sha256, snapshot_json FROM shift_months"
         )
     }
+    snapshot_column = "snapshot_json" if version >= 5 else "NULL"
     for row in connection.execute(
-        """
+        f"""
         SELECT generation_run_id, shift_month_id, started_at, finished_at, input_sha256,
                input_format_version, snapshot_sha256, start_date, minimize_changes,
                time_limit_seconds, configured_worker_count, worker_count, random_seed,
                objective_weights_json, status, stop_reason, objective_value,
                objective_breakdown_json, assignments_json, build_ms, solve_ms, changed_cells,
                previous_month_confirmed, evaluator_mismatch, infeasibility_candidates_json,
-               adoption_status, adoption_decided_at
+               adoption_status, adoption_decided_at, {snapshot_column}
         FROM shift_generation_runs
         """
     ):
@@ -1276,20 +1279,21 @@ def _validate_generation_data(connection: sqlite3.Connection) -> None:
             candidates_json,
             adoption_status,
             adoption_at,
+            historical_snapshot_json,
         ) = row
         if not isinstance(run_id, str) or _UUID.fullmatch(run_id) is None:
             raise ValueError("生成履歴の UUID が不正です。")
         month_data = month_rows.get(str(month_id))
         if month_data is None:
             raise ValueError("生成履歴が存在しない月を参照しています。")
-        target_month, expected_snapshot_hash, snapshot = month_data
+        target_month, expected_snapshot_hash, current_snapshot = month_data
         if (
             not isinstance(started_at, str)
             or not isinstance(input_hash, str)
             or re.fullmatch(r"[0-9a-f]{64}", input_hash) is None
             or format_version != 1
             or not isinstance(snapshot_hash, str)
-            or snapshot_hash != expected_snapshot_hash
+            or re.fullmatch(r"[0-9a-f]{64}", snapshot_hash) is None
             or type(minimize_changes) is not int
             or minimize_changes not in {0, 1}
             or type(time_limit) is not int
@@ -1304,6 +1308,23 @@ def _validate_generation_data(connection: sqlite3.Connection) -> None:
             or previous_confirmed not in {0, 1}
         ):
             raise ValueError("生成履歴の入力またはパラメータが不正です。")
+        snapshot: MonthSnapshot | None = None
+        if historical_snapshot_json is not None:
+            if (
+                not isinstance(historical_snapshot_json, str)
+                or hashlib.sha256(historical_snapshot_json.encode("utf-8")).hexdigest()
+                != snapshot_hash
+            ):
+                raise ValueError("生成履歴の写しの SHA-256 が不正です。")
+            snapshot = parse_month_snapshot(historical_snapshot_json)
+            if (
+                snapshot.target_month != target_month
+                or snapshot_json(snapshot) != historical_snapshot_json
+                or not snapshot.targets
+            ):
+                raise ValueError("生成履歴の写しが不正です。")
+        elif snapshot_hash == expected_snapshot_hash:
+            snapshot = current_snapshot
         _validate_utc_timestamp(started_at, "生成開始時刻")
         if not isinstance(start_date, str):
             raise ValueError("生成履歴の対象開始日が不正です。")
@@ -1472,11 +1493,11 @@ def _validate_objective_breakdown(value: object) -> dict[str, int]:
     return quantities
 
 
-def _validate_generation_assignments(value: object, snapshot: MonthSnapshot) -> None:
+def _validate_generation_assignments(value: object, snapshot: MonthSnapshot | None) -> None:
     if not isinstance(value, list):
         raise ValueError("生成割当結果の JSON が不正です。")
-    target_ids = {item.shift_target_id for item in snapshot.targets}
-    shift_ids = {item.shift_type_id for item in snapshot.shift_types}
+    target_ids = None if snapshot is None else {item.shift_target_id for item in snapshot.targets}
+    shift_ids = None if snapshot is None else {item.shift_type_id for item in snapshot.shift_types}
     for raw_item in cast(list[object], value):
         if not isinstance(raw_item, list):
             raise ValueError("生成割当結果の内容が不正です。")
@@ -1484,10 +1505,14 @@ def _validate_generation_assignments(value: object, snapshot: MonthSnapshot) -> 
         if (
             len(item) != 5
             or not isinstance(item[0], str)
-            or item[0] not in target_ids
+            or _UUID.fullmatch(item[0]) is None
+            or target_ids is not None
+            and item[0] not in target_ids
             or not isinstance(item[1], str)
             or not isinstance(item[2], str)
-            or item[2] not in shift_ids
+            or _UUID.fullmatch(item[2]) is None
+            or shift_ids is not None
+            and item[2] not in shift_ids
             or type(item[3]) is not bool
             or type(item[4]) is not bool
         ):
@@ -1495,10 +1520,10 @@ def _validate_generation_assignments(value: object, snapshot: MonthSnapshot) -> 
         _validate_iso_date(item[1], "生成割当日")
 
 
-def _validate_infeasibility_candidates(value: object, snapshot: MonthSnapshot) -> None:
+def _validate_infeasibility_candidates(value: object, snapshot: MonthSnapshot | None) -> None:
     if not isinstance(value, list):
         raise ValueError("生成矛盾候補の JSON が不正です。")
-    targets = {item.shift_target_id for item in snapshot.targets}
+    targets = None if snapshot is None else {item.shift_target_id for item in snapshot.targets}
     scopes = {"rule_target_date", "rule_target", "rule_date", "target_date"}
     for raw_item in cast(list[object], value):
         if not isinstance(raw_item, list):
@@ -1513,7 +1538,12 @@ def _validate_infeasibility_candidates(value: object, snapshot: MonthSnapshot) -
             or not isinstance(item[2], str)
             or item[2] not in scopes
             or item[3] is not None
-            and (not isinstance(item[3], str) or item[3] not in targets)
+            and (
+                not isinstance(item[3], str)
+                or _UUID.fullmatch(item[3]) is None
+                or targets is not None
+                and item[3] not in targets
+            )
             or item[4] is not None
             and not isinstance(item[4], str)
         ):

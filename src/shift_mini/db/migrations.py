@@ -11,12 +11,13 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _SCHEMA_FILES = {
     1: "schema_v1.sql",
     2: "schema_v2.sql",
     3: "schema_v3.sql",
-    4: "schema.sql",
+    4: "schema_v4.sql",
+    5: "schema.sql",
 }
 _QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
@@ -132,6 +133,8 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                     _migrate_v2_to_v3(connection)
                 elif current_version == 3:
                     _migrate_v3_to_v4(connection)
+                elif current_version == 4:
+                    _migrate_v4_to_v5(connection)
                 else:
                     raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
                 current_version += 1
@@ -260,6 +263,20 @@ def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
     connection.executemany(
         "INSERT INTO shift_objective_weights VALUES (?, ?)",
         _DEFAULT_OBJECTIVE_WEIGHTS,
+    )
+
+
+def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE shift_generation_runs ADD COLUMN snapshot_json TEXT")
+    connection.execute(
+        """
+        UPDATE shift_generation_runs
+        SET snapshot_json = (
+            SELECT snapshot_json FROM shift_months
+            WHERE shift_month_id = shift_generation_runs.shift_month_id
+              AND snapshot_sha256 = shift_generation_runs.snapshot_sha256
+        )
+        """
     )
 
 

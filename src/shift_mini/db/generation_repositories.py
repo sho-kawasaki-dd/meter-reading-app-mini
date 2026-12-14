@@ -115,6 +115,7 @@ class SQLiteGenerationRepository:
             ),
             run.adoption_status,
             run.adoption_decided_at,
+            run.snapshot_json,
         )
         if self.get_run(run.generation_run_id) is None:
             self._connection.execute(
@@ -133,7 +134,7 @@ class SQLiteGenerationRepository:
                 assignments_json = ?, build_ms = ?, solve_ms = ?, changed_cells = ?,
                 previous_month_confirmed = ?, evaluator_mismatch = ?,
                 infeasibility_candidates_json = ?, adoption_status = ?,
-                adoption_decided_at = ?
+                adoption_decided_at = ?, snapshot_json = ?
             WHERE generation_run_id = ?
             """,
             (*values[1:], values[0]),
@@ -206,6 +207,7 @@ def _generation_run(row: tuple[object, ...]) -> GenerationRun:
         _text(row[25]),
         _optional_text(row[26]),
         assignments,
+        _optional_text(row[27]),
     )
 
 

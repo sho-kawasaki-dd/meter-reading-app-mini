@@ -83,8 +83,8 @@ def test_shift_application_registration_is_lazy_and_loadable(tmp_path: Path) -> 
     assert registration.icon_path.is_file()
     assert registration.legacy_restore_database is None
     migration = registration.database_migrations["shift"]
-    assert migration.current_version == 4
-    assert migration.supported_legacy_versions == frozenset({1, 2, 3})
+    assert migration.current_version == 5
+    assert migration.supported_legacy_versions == frozenset({1, 2, 3, 4})
     assert set(registration.recovery_databases(tmp_path)) == {"shift"}
     assert set(registration.backup_databases(tmp_path)) == {"shift"}
     assert registration.recovery_databases(tmp_path)["shift"].path == (
@@ -103,7 +103,7 @@ def test_shift_is_an_installed_application_entrypoint() -> None:
     }
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: int) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
@@ -170,7 +170,7 @@ def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: 
         "shift": version,
     }
     with closing(connect(paths.shift_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 def test_initialize_application_requires_qapplication(tmp_path: Path) -> None:

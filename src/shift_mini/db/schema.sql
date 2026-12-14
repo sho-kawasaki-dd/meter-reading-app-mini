@@ -430,6 +430,7 @@ CREATE TABLE shift_generation_runs (
         adoption_status IN ('pending', 'adopted', 'discarded', 'no_solution')
     ),
     adoption_decided_at TEXT,
+    snapshot_json TEXT,
     CHECK (
         (status = 'running'
             AND finished_at IS NULL AND stop_reason IS NULL

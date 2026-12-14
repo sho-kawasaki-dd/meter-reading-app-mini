@@ -382,6 +382,12 @@ class GenerationHistoryDialog(ScrollableDialog):
             f"開始日時: {run.started_at}",
             f"入力 SHA-256: {run.input_sha256}",
             f"写し SHA-256: {run.snapshot_sha256}",
+            "生成時の写し: "
+            + (
+                "保存済み"
+                if run.snapshot_json is not None
+                else "未保存（過去の参照を検証できません）"
+            ),
             f"開始日: {run.options.start_date.isoformat()}",
             f"差分最小化: {'有効' if run.options.minimize_changes else '無効'}",
             f"時間上限: {run.parameters.time_limit_seconds} 秒",
