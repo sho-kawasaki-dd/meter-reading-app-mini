@@ -8,19 +8,24 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from openpyxl import load_workbook
+from pypdf import PdfReader
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.export_contracts import ExportDocument
+from shift_mini.core.export_html import build_export_html
 from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
 from shift_mini.core.service import ShiftService
@@ -30,6 +35,7 @@ from shift_mini.db.export_repositories import SQLiteExportRepository
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.runtime import _render_pdf
 from shift_mini.ui.export_dialogs import ShiftExportDialog
 from shift_mini.xlsx_export.writer import render_xlsx
 
@@ -92,6 +98,7 @@ def export_environment(tmp_path: Path):
         service,
         repo,
         xlsx_renderer=render_xlsx,
+        pdf_renderer=_render_pdf,
         clock=lambda: datetime(2027, 4, 4, 3, 5, tzinfo=UTC),
     )
     try:
@@ -180,6 +187,116 @@ def test_export_document_has_daily_summaries_and_48_interval_details(export_envi
     assert all(len(row) == 1 + len(document.day_headers) for row in document.staffing_rows)
     assert len(document.detail_rows) == len(document.day_headers) * 48
     assert all(len(row) == 12 for row in document.detail_rows)
+
+
+@pytest.mark.parametrize("target_count", [30, 60])
+def test_pdf_export_layout_repeats_headers_and_keeps_rows_together(
+    export_environment, target_count: int
+) -> None:
+    _connection, _service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    base = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    day_headers = tuple(f"{day:02d}\n月\n平日" for day in range(1, 32))
+    roster_rows = tuple(
+        (
+            f"職員{index:02d}",
+            *(f"勤{index:02d}" for _ in range(30)),
+            f"最終{index:02d}",
+            "160:30",
+            Decimal("20"),
+            8,
+            1,
+            Decimal("80"),
+        )
+        for index in range(target_count)
+    )
+    staffing_rows = tuple(
+        (label, *(1 for _ in day_headers))
+        for label in (
+            "基準必要人数（最大）",
+            "受入応援人数（最大）",
+            "自現場必要人数（最大）",
+            "不足区間数",
+            "不足（人×区間）",
+            "上限超過区間数",
+            "属性別不足区間数",
+        )
+    )
+    document = replace(
+        base,
+        target_month="2027-03",
+        export_kind="draft" if target_count == 30 else "confirmed",
+        version=None if target_count == 30 else 3,
+        confirmed_at=None if target_count == 30 else "2027-02-25 08:00:00",
+        title="【案・未確定】" if target_count == 30 else "シフト表 (版 3)",
+        day_headers=day_headers,
+        roster_rows=roster_rows,
+        staffing_rows=staffing_rows,
+        support_rows=(
+            (
+                "2027-03-31",
+                "09:00–10:00",
+                2,
+                "派遣元 & <協力>",
+                "応援 <script>",
+                "資格",
+                "確定",
+                "備考",
+            ),
+        ),
+    )
+    html_text, stylesheet = build_export_html(document)
+    assert "<script>" not in html_text
+    assert "&lt;script&gt;" in html_text
+    assert "http://" not in html_text and "https://" not in html_text
+
+    renderer = WeasyPrintRenderer()
+    layout = renderer.render_layout(html_text, stylesheet)
+    rendered_rows: dict[str, set[int]] = {}
+    for page_index, page in enumerate(layout.pages):
+        assert abs(page.width * 0.75 - 297 * 72 / 25.4) <= 0.1
+        assert abs(page.height * 0.75 - 210 * 72 / 25.4) <= 0.1
+        for box in _walk_boxes(page._page_box):
+            if getattr(box, "element_tag", None) == "table":
+                assert box.position_x >= 0
+                assert box.position_x + box.width <= page.width + 0.1
+            if getattr(box, "element_tag", None) == "tr":
+                element = getattr(box, "element", None)
+                row_id = element.get("id") if element is not None else None
+                if isinstance(row_id, str) and row_id.startswith("target-"):
+                    rendered_rows.setdefault(row_id, set()).add(page_index)
+
+    pdf, page_count = renderer.write_pdf(
+        layout,
+        title=document.title,
+        expected_width_mm=297,
+        max_height_pt=600,
+    )
+    pages = PdfReader(BytesIO(pdf)).pages
+    assert len(pages) == page_count
+    assert page_count >= (2 if target_count > 30 else 1)
+    page_texts = [page.extract_text() for page in pages]
+    for page_index, text in enumerate(page_texts):
+        assert document.title in text
+        assert "2027-03" in text
+        assert "対象者" in text and "01" in text
+        assert "2027-04-04" in text and "出力担当" in text
+        assert f"ページ {page_index + 1} / {page_count}" in text
+    assert all(f"target-{index}" in rendered_rows for index in range(target_count))
+    assert all(len(rendered_rows[f"target-{index}"]) == 1 for index in range(target_count))
+    for index in range(target_count):
+        row_pages = [
+            text for text in page_texts if f"職員{index:02d}" in text or f"最終{index:02d}" in text
+        ]
+        assert len(row_pages) == 1
+        assert f"職員{index:02d}" in row_pages[0] and f"最終{index:02d}" in row_pages[0]
+    assert "受入応援" in "\n".join(page_texts)
+    assert "派遣元 & <協力>" in "\n".join(page_texts)
+
+
+def _walk_boxes(box: Any) -> Iterator[Any]:
+    yield box
+    for child in getattr(box, "children", ()):
+        yield from _walk_boxes(child)
 
 
 def test_export_preserves_support_attribute_snapshots_and_marks_unconfirmed_days(
@@ -445,6 +562,8 @@ def test_export_rejects_stale_content_preparing_month_and_invalid_staff(export_e
         exporter.prepare(month_id, version=None, exported_by_staff_id=str(uuid4()))
     with pytest.raises(ValueError, match="拡張子"):
         exporter.save(output, tmp_path / "wrong.xlsx")
+    with pytest.raises(ValueError, match="ページ数"):
+        exporter.save(replace(output, page_count=0), tmp_path / "invalid-page-count.csv")
     connection.execute(
         "UPDATE shift_months SET status = 'preparing', drafting_started_at = NULL "
         "WHERE shift_month_id = ?",
@@ -467,6 +586,8 @@ def test_export_does_not_open_network_connections(export_environment):
     document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
     output = exporter.render(document, format="csv", exported_by_staff_id=staff_id)
     exporter.save(output, tmp_path / "offline.csv")
+    pdf_output = exporter.render(document, format="pdf", exported_by_staff_id=staff_id)
+    exporter.save(pdf_output, tmp_path / "offline.pdf")
     active = False
     assert observed == []
 
@@ -495,6 +616,15 @@ def test_export_dialog_records_output_and_generation_gate(
     assert entry.byte_count == saved.stat().st_size
     assert entry.file_sha256 == hashlib.sha256(saved.read_bytes()).hexdigest()
     assert entry.content_sha256
+    dialog.format_combo.setCurrentIndex(dialog.format_combo.findData("pdf"))
+    dialog._save()
+    pdf_saved = tmp_path / "dialog-output.pdf"
+    assert pdf_saved.is_file()
+    assert QApplication.overrideCursor() is None
+    assert dialog.history_table.rowCount() == 2
+    pdf_entry = next(item for item in exporter.history(month_id) if item.format == "pdf")
+    assert pdf_entry.format == "pdf"
+    assert pdf_entry.page_count is not None and pdf_entry.page_count >= 1
     dialog.close()
 
     from shift_mini.ui.month_pages import ShiftMonthsPage
@@ -507,6 +637,17 @@ def test_export_dialog_records_output_and_generation_gate(
     assert not page.export_button.isEnabled()
     page.close()
     assert QApplication.instance() is qapp
+
+
+def test_shift_runtime_import_does_not_load_weasyprint() -> None:
+    source = Path(__file__).resolve().parents[2] / "src"
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(source)!r}); "
+        "import shift_mini.runtime; "
+        "assert 'weasyprint' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 @pytest.mark.skipif(

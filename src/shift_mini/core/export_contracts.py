@@ -92,3 +92,7 @@ class ExportRepository(Protocol):
 
 class XlsxRenderer(Protocol):
     def __call__(self, document: ExportDocument, /) -> bytes: ...
+
+
+class PdfRenderer(Protocol):
+    def __call__(self, document: ExportDocument, /) -> tuple[bytes, int]: ...

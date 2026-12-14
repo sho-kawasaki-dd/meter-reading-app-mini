@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -45,6 +47,7 @@ class ShiftExportDialog(QDialog):
         self.format_combo = QComboBox(self)
         self.format_combo.addItem("CSV", "csv")
         self.format_combo.addItem("Excel ブック (.xlsx)", "xlsx")
+        self.format_combo.addItem("PDF", "pdf")
         self.staff_combo = QComboBox(self)
         self._load_staff()
         form.addRow("出力対象", self.target_combo)
@@ -147,6 +150,8 @@ class ShiftExportDialog(QDialog):
             export_format: ExportFormat = "csv"
         elif selected_format == "xlsx":
             export_format = "xlsx"
+        elif selected_format == "pdf":
+            export_format = "pdf"
         else:
             QMessageBox.warning(self, "出力できません", "出力形式が不正です。")
             return
@@ -154,9 +159,11 @@ class ShiftExportDialog(QDialog):
             initial_name = self._exporter.default_filename(
                 self._month.shift_month_id, version, export_format
             )
-            filter_text = (
-                "CSV ファイル (*.csv)" if export_format == "csv" else "Excel ブック (*.xlsx)"
-            )
+            filter_text = {
+                "csv": "CSV ファイル (*.csv)",
+                "xlsx": "Excel ブック (*.xlsx)",
+                "pdf": "PDF ファイル (*.pdf)",
+            }[export_format]
             file_name, _ = QFileDialog.getSaveFileName(
                 self, "シフト表の保存先", initial_name, filter_text
             )
@@ -170,11 +177,22 @@ class ShiftExportDialog(QDialog):
                 version=version,
                 exported_by_staff_id=staff_id,
             )
-            output = self._exporter.render(
-                document,
-                format=export_format,
-                exported_by_staff_id=staff_id,
-            )
+            if export_format in {"xlsx", "pdf"}:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    output = self._exporter.render(
+                        document,
+                        format=export_format,
+                        exported_by_staff_id=staff_id,
+                    )
+                finally:
+                    QApplication.restoreOverrideCursor()
+            else:
+                output = self._exporter.render(
+                    document,
+                    format=export_format,
+                    exported_by_staff_id=staff_id,
+                )
             result = self._exporter.save(output, destination)
         except ValueError as error:
             QMessageBox.warning(self, "出力できません", str(error))

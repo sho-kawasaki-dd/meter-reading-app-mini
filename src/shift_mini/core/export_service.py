@@ -28,6 +28,7 @@ from shift_mini.core.export_contracts import (
     ExportKind,
     ExportRecord,
     ExportRepository,
+    PdfRenderer,
     XlsxRenderer,
 )
 from shift_mini.core.export_document import build_export_document
@@ -37,7 +38,7 @@ from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.core.version_content import version_content_sha256
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-_SUPPORTED_FORMATS = frozenset({"csv", "xlsx"})
+_SUPPORTED_FORMATS = frozenset({"csv", "xlsx", "pdf"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +52,7 @@ class RenderedExport:
     exported_by_name: str
     exported_at: datetime
     data: bytes
+    page_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +71,13 @@ class ShiftExportService:
         repository: ExportRepository,
         *,
         xlsx_renderer: XlsxRenderer | None = None,
+        pdf_renderer: PdfRenderer | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._service = service
         self._repository = repository
         self._xlsx_renderer = xlsx_renderer
+        self._pdf_renderer = pdf_renderer
         self._clock = clock
 
     def history(self, shift_month_id: str) -> tuple[ExportHistoryEntry, ...]:
@@ -104,28 +108,36 @@ class ShiftExportService:
         exported_by_staff_id: str,
     ) -> RenderedExport:
         if format not in _SUPPORTED_FORMATS:
-            raise ValueError("CSV または xlsx を選択してください。")
+            raise ValueError("CSV・xlsx・PDF のいずれかを選択してください。")
         staff = self._staff(exported_by_staff_id)
         if document.exported_by_name != staff.display_name:
             raise ValueError("出力者が変更されています。出力内容を作り直してください。")
+        page_count = None
         if format == "csv":
             data = render_csv(document)
-        else:
+        elif format == "xlsx":
             if self._xlsx_renderer is None:
                 raise RuntimeError("xlsx 出力部品が設定されていません。")
             data = self._xlsx_renderer(document)
+        else:
+            if self._pdf_renderer is None:
+                raise RuntimeError("PDF 出力部品が設定されていません。")
+            data, page_count = self._pdf_renderer(document)
+            if type(page_count) is not int or page_count < 1:
+                raise ValueError("PDF のページ数が不正です。")
         if not data:
             raise ValueError("出力データが空です。")
         return RenderedExport(
-            document.shift_month_id,
-            document.export_kind,
-            document.version,
-            format,
-            document.content_sha256,
-            staff.staff_id,
-            staff.display_name,
-            document.exported_at,
-            data,
+            shift_month_id=document.shift_month_id,
+            export_kind=document.export_kind,
+            version=document.version,
+            format=format,
+            content_sha256=document.content_sha256,
+            exported_by_staff_id=staff.staff_id,
+            exported_by_name=staff.display_name,
+            exported_at=document.exported_at,
+            data=data,
+            page_count=page_count,
         )
 
     def save(self, output: RenderedExport, destination: Path) -> ExportResult:
@@ -133,6 +145,11 @@ class ShiftExportService:
             raise ValueError("出力形式が不正です。")
         if output.exported_at.utcoffset() is None or not output.data:
             raise ValueError("出力データが不正です。")
+        if output.format == "pdf":
+            if type(output.page_count) is not int or output.page_count < 1:
+                raise ValueError("出力ページ数が形式と一致しません。")
+        elif output.page_count is not None:
+            raise ValueError("出力ページ数が形式と一致しません。")
         if destination.suffix.casefold() != f".{output.format}":
             raise ValueError(f"保存先の拡張子は .{output.format} にしてください。")
         if (
@@ -156,7 +173,7 @@ class ShiftExportService:
             destination.name,
             len(output.data),
             file_digest,
-            None,
+            output.page_count,
             output.exported_by_staff_id,
             output.exported_by_name,
             output.exported_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
