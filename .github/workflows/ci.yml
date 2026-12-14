@@ -119,6 +119,9 @@ jobs:
       - name: Check shift db coverage threshold
         run: uv run coverage report --include="*/shift_mini/db/*" --fail-under=90
 
+      - name: Check shift solver coverage threshold
+        run: uv run coverage report --include="*/shift_mini/solver/*" --fail-under=90
+
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90
 

@@ -48,6 +48,32 @@ WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
 WORK_LOG_SCHEMA_V6 = Path("db") / "schema_v6.sql"
 WORK_LOG_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
+EXCLUDED_SOLVER_MODULE_ROOTS = frozenset(
+    {
+        "ortools",
+        "numpy",
+        "pandas",
+        "google.protobuf",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "typing_extensions",
+    }
+)
+EXCLUDED_SOLVER_PATH_PARTS = frozenset(
+    {
+        "ortools",
+        "numpy",
+        "numpy.libs",
+        "pandas",
+        "pandas.libs",
+        "protobuf",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "typing_extensions",
+    }
+)
 COMMON_RESOURCES = (
     Path("assets") / "building-manager-mini.ico",
     Path("assets") / "meter-reading.png",
@@ -211,21 +237,24 @@ def _validate_distribution(directory: Path) -> None:
         or module.startswith("shift_mini.")
         or module == "jpholiday"
         or module.startswith("jpholiday.")
+        or any(
+            module == root or module.startswith(f"{root}.") for root in EXCLUDED_SOLVER_MODULE_ROOTS
+        )
     )
     if excluded_modules:
-        raise RuntimeError(f"シフト管理モジュールが PYZ.pyz に含まれています: {excluded_modules}")
+        raise RuntimeError(f"除外対象のモジュールが PYZ.pyz に含まれています: {excluded_modules}")
     internal = directory / INTERNAL
     excluded_paths = sorted(
         path
         for path in internal.rglob("*")
         if path.is_file()
         and any(
-            part.casefold() in {"shift_mini", "jpholiday"}
+            part.casefold() in {"shift_mini", "jpholiday"} | EXCLUDED_SOLVER_PATH_PARTS
             for part in path.relative_to(internal).parts
         )
     )
     if excluded_paths:
-        raise RuntimeError(f"シフト管理資産が _internal に含まれています: {excluded_paths}")
+        raise RuntimeError(f"除外対象の資産が _internal に含まれています: {excluded_paths}")
     missing_modules = sorted(REQUIRED_BACKUP_MODULES - modules)
     removed_modules = sorted(REMOVED_BACKUP_MODULES & modules)
     if missing_modules or removed_modules:

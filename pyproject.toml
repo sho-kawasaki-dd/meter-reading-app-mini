@@ -13,6 +13,7 @@ dependencies = [
     "PySide6>=6.8.0",
     "beautifulsoup4>=4.15.0",
     "jpholiday==1.0.3",
+    "ortools==9.15.6755",
     "platformdirs>=4.3.0",
     "pydantic>=2.12.5",
     "tzdata>=2025.2",
@@ -73,6 +74,7 @@ strict = [
     "src/work_log_mini/weather_fetch",
     "src/shift_mini/core",
     "src/shift_mini/db",
+    "src/shift_mini/solver",
 ]
 
 [tool.pytest.ini_options]

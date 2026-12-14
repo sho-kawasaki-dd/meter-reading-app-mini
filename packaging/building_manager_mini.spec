@@ -151,7 +151,18 @@ analysis = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=["shift_mini", "jpholiday"],
+    excludes=[
+        "shift_mini",
+        "jpholiday",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google.protobuf",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "typing_extensions",
+    ],
     noarchive=False,
 )
 analysis.binaries += collect_dynamic_libs("PIL") + pango_binaries
