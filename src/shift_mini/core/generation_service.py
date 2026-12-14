@@ -8,7 +8,7 @@ import os
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
-from datetime import date, timedelta
+from datetime import date
 from enum import StrEnum
 from typing import cast
 
@@ -346,8 +346,8 @@ class GenerationService:
         )
         if month is None:
             raise ValueError("対象月が見つかりません。")
-        if month.status != "drafting":
-            raise ValueError("自動生成できるのは作成中の月だけです。")
+        if month.status not in {"drafting", "revising"}:
+            raise ValueError("自動生成できるのは作成中または変更編集中の月だけです。")
         targets = self._months.list_targets(shift_month_id)
         if not targets:
             raise ValueError("対象者が 0 人のため自動生成できません。")
@@ -370,9 +370,7 @@ class GenerationService:
             if first.month == 12
             else date(first.year, first.month + 1, 1)
         )
-        support = self._masters.list_support_slots(
-            first.isoformat(), (next_month - timedelta(days=1)).isoformat()
-        )
+        support = self._masters.list_support_slots(first.isoformat(), next_month.isoformat())
         boundary = self._boundary_reader.load(
             month.target_month, tuple(item.shift_target_id for item in targets)
         )
@@ -485,6 +483,17 @@ class GenerationService:
             infeasibility_candidates=None,
             adoption_status="no_solution",
         )
+
+
+def default_generation_start_date(target_month: str, today: date) -> date:
+    try:
+        year, month = (int(value) for value in target_month.split("-"))
+        first = date(year, month, 1)
+    except (ValueError, TypeError) as error:
+        raise ValueError("対象月は YYYY-MM 形式で指定してください。") from error
+    if first.strftime("%Y-%m") != target_month:
+        raise ValueError("対象月は YYYY-MM 形式で指定してください。")
+    return today if (today.year, today.month) == (year, month) else first
 
 
 def _input_sha256(month: ShiftMonth, problem: ShiftProblem, options: GenerationOptions) -> str:

@@ -98,6 +98,8 @@ class ShiftService:
             master_repository,
             self.calendar,
             self.list_attributes,
+            month_repository=month_repository,
+            confirmation_repository=confirmation_repository,
         )
         self.constraints = ShiftConstraintService(
             master_repository,

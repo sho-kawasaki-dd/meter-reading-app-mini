@@ -27,7 +27,10 @@ from shift_mini.core.generation_contracts import (
     ProgressCallback,
     StopToken,
 )
-from shift_mini.core.generation_service import GenerationService
+from shift_mini.core.generation_service import (
+    GenerationService,
+    default_generation_start_date,
+)
 from shift_mini.core.master_contracts import (
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
@@ -1115,3 +1118,66 @@ def test_settings_validation_and_default_weight_restore(generation_environment) 
     weights[0] = (ObjectiveTerm.STAFFING_SHORTAGE, 1 << 62)
     with pytest.raises(ValueError, match="2\\^62"):
         generation.save_settings(replace(custom, objective_weights=tuple(weights)))
+
+
+def test_generation_can_run_in_revising_month_and_includes_month_end_support(
+    generation_environment,
+) -> None:
+    connection, generation, months, month_id = generation_environment
+    with months.transaction():
+        month = months.list_months()[0]
+        months.save_month(
+            replace(
+                month,
+                status="revising",
+                revision_started_at="2027-01-15T00:00:00Z",
+            )
+        )
+    support_id = str(uuid4())
+    connection.execute(
+        """
+        INSERT INTO support_slots (
+            support_slot_id, slot_date, start_time, end_time, staff_count,
+            source_name, staff_name, notes, status, created_at, updated_at
+        ) VALUES (?, '2027-01-31', '09:00', '10:00', 1, '派遣元', NULL, '',
+                  'confirmed', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')
+        """,
+        (support_id,),
+    )
+
+    prepared, run = _solve(generation, month_id)
+    assert run.status in {"optimal", "feasible"}
+    assert any(item.support_slot_id == support_id for item in prepared.problem.support_slots)
+    with months.transaction():
+        month = months.list_months()[0]
+        months.save_month(replace(month, status="confirmed", revision_started_at=None))
+    with pytest.raises(ValueError, match="作成中または変更編集中"):
+        generation.adopt(run.generation_run_id)
+    with months.transaction():
+        month = months.list_months()[0]
+        months.save_month(
+            replace(month, status="revising", revision_started_at="2027-01-15T00:00:00Z")
+        )
+    generation.adopt(run.generation_run_id)
+    assert months.list_months()[0].status == "revising"
+
+
+@pytest.mark.parametrize(
+    ("target_month", "today", "expected"),
+    (
+        ("2027-04", date(2027, 4, 17), date(2027, 4, 17)),
+        ("2027-04", date(2027, 5, 1), date(2027, 4, 1)),
+        ("2027-04", date(2027, 3, 31), date(2027, 4, 1)),
+    ),
+)
+def test_default_generation_start_date_uses_today_only_inside_target_month(
+    target_month: str,
+    today: date,
+    expected: date,
+) -> None:
+    assert default_generation_start_date(target_month, today) == expected
+
+
+def test_default_generation_start_date_rejects_noncanonical_month() -> None:
+    with pytest.raises(ValueError, match="YYYY-MM"):
+        default_generation_start_date("2027-4", date(2027, 4, 17))

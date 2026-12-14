@@ -19,7 +19,7 @@ from shift_mini.core.confirmation_contracts import (
 )
 from shift_mini.core.confirmation_service import ConfirmationService
 from shift_mini.core.constraint_contracts import ConstraintRule
-from shift_mini.core.evaluator import EvaluationIssue, EvaluationResult
+from shift_mini.core.evaluator import EvaluationIssue, EvaluationResult, StaffingPoint
 from shift_mini.core.generation_contracts import ConfirmedBoundaryAssignments, GenerationOptions
 from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.master_contracts import (
@@ -1405,6 +1405,8 @@ def test_confirmation_creates_valid_version_and_requires_current_preview(
             "WHERE shift_month_id = ?",
             ("2027-04-02T00:00:00Z", month_id),
         )
+        revising_preview = service.confirmations.preview(month_id)
+        assert revising_preview.input_sha256
         with pytest.raises(ValueError, match="作成中の月だけ"):
             service.confirmations.confirm(
                 month_id,
@@ -1513,6 +1515,382 @@ def test_confirmation_creates_valid_version_and_requires_current_preview(
         connection.execute("ROLLBACK TO change_working_copy")
         connection.execute("RELEASE change_working_copy")
     validate_database(tmp_path / "shift.db")
+
+
+def test_revision_confirmation_records_differences_and_rolls_back_failures(
+    tmp_path: Path,
+) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        _confirm_valid_month(connection, month_id, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        repository = SQLiteConfirmationRepository(connection)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=repository,
+        )
+        assert service.confirmations is not None
+        service.confirmations.start_revision(month_id)
+
+        target = months.list_targets(month_id)[0]
+        current_assignment = months.list_assignments(target.shift_month_target_id)[0]
+        months.save_assignment(replace(current_assignment, is_fixed=True))
+        fixed_only_preview = service.confirmations.preview(month_id)
+        with pytest.raises(ValueError, match="変更がありません"):
+            service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=fixed_only_preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="固定状態の変更だけ",
+            )
+
+        snapshot = service.months.get_snapshot(month_id)  # type: ignore[union-attr]
+        alternate_type = next(
+            item.shift_type_id
+            for item in snapshot.shift_types
+            if item.shift_type_id != current_assignment.shift_type_id
+        )
+        service.months.save_assignments(  # type: ignore[union-attr]
+            month_id,
+            ((target.shift_month_target_id, current_assignment.assignment_date),),
+            alternate_type,
+        )
+        support_slot_id = str(
+            connection.execute(
+                "SELECT support_slot_id FROM support_slots WHERE slot_date = '2027-04-15'"
+            ).fetchone()[0]
+        )
+        service.support_slots.set_status(support_slot_id, "cancelled")
+        preview = service.confirmations.preview(month_id)
+        required_reason = "業務上の理由" if preview.required_violation_count else None
+        with pytest.raises(ValueError, match="変更理由"):
+            service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason=" ",
+            )
+
+        class FailingRevisionRepository(SQLiteConfirmationRepository):
+            def save_revision_changes(
+                self,
+                shift_month_id: str,
+                version: int,
+                assignment_changes: tuple[dict[str, object], ...],
+                support_changes: tuple[dict[str, object], ...],
+            ) -> None:
+                super().save_revision_changes(
+                    shift_month_id, version, assignment_changes, support_changes
+                )
+                raise RuntimeError("差分保存後の失敗")
+
+        failing_service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=FailingRevisionRepository(connection),
+        )
+        assert failing_service.confirmations is not None
+        with pytest.raises(RuntimeError, match="差分保存後"):
+            failing_service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="交代に伴う変更",
+                required_violation_reason=required_reason,
+            )
+        assert repository.latest_version(month_id) == 1
+        assert months.list_months()[0].status == "revising"
+        assert connection.execute(
+            "SELECT COUNT(*) FROM shift_version_assignment_changes WHERE shift_month_id = ?",
+            (month_id,),
+        ).fetchone() == (0,)
+
+        commit_failing_service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=SQLiteConfirmationRepository(
+                _CommitFailingConnection(connection)  # type: ignore[arg-type]
+            ),
+        )
+        assert commit_failing_service.confirmations is not None
+        with pytest.raises(RuntimeError, match="COMMIT failure"):
+            commit_failing_service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="交代に伴う変更",
+                required_violation_reason=required_reason,
+            )
+        assert repository.latest_version(month_id) == 1
+        assert months.list_months()[0].status == "revising"
+
+        assert (
+            service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="交代に伴う変更",
+                required_violation_reason=required_reason,
+            )
+            == 2
+        )
+        assert months.list_months()[0].status == "confirmed"
+        assert connection.execute(
+            "SELECT change_reason FROM shift_month_versions "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        ).fetchone() == ("交代に伴う変更",)
+        assert connection.execute(
+            "SELECT before_shift_type_id, after_shift_type_id "
+            "FROM shift_version_assignment_changes WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        ).fetchone() == (current_assignment.shift_type_id, alternate_type)
+        assert connection.execute(
+            "SELECT change_type FROM shift_version_support_changes "
+            "WHERE shift_month_id = ? AND version = 2 AND support_slot_id = ?",
+            (month_id, support_slot_id),
+        ).fetchone() == ("cancelled",)
+        validate_database(tmp_path / "shift.db")
+
+
+def test_revision_discard_restores_latest_assignments_and_support_slots(
+    tmp_path: Path,
+) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        _confirm_valid_month(connection, month_id, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        repository = SQLiteConfirmationRepository(connection)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=repository,
+        )
+        assert service.confirmations is not None
+        assert service.months is not None
+        original = repository.version_evaluation_inputs(month_id, 1)
+        service.confirmations.start_revision(month_id)
+        target = months.list_targets(month_id)[0]
+        assignment = original.assignments[0]
+        alternate_type = next(
+            item.shift_type_id
+            for item in service.months.get_snapshot(month_id).shift_types
+            if item.shift_type_id != assignment.shift_type_id
+        )
+        service.months.save_assignments(
+            month_id,
+            ((target.shift_month_target_id, assignment.assignment_date),),
+            alternate_type,
+        )
+        service.months.save_target_notes(month_id, target.shift_month_target_id, "破棄後も残す")
+        added_slot = service.support_slots.save(
+            support_slot_id=None,
+            slot_date="2027-04-20",
+            start_time="09:00",
+            end_time="10:00",
+            staff_count=1,
+            source_name="追加応援",
+            staff_name=None,
+            notes="変更中だけ",
+            status="unconfirmed",
+            attribute_ids=(),
+        )
+
+        class FailingRestoreRepository(SQLiteConfirmationRepository):
+            def restore_revision(
+                self,
+                shift_month_id: str,
+                assignments: tuple[ShiftAssignment, ...],
+                support_slots: tuple[SupportSlot, ...],
+                updated_at: str,
+            ) -> None:
+                super().restore_revision(shift_month_id, assignments, support_slots, updated_at)
+                raise RuntimeError("復元途中の失敗")
+
+        failing_service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=FailingRestoreRepository(connection),
+        )
+        assert failing_service.confirmations is not None
+        with pytest.raises(RuntimeError, match="復元途中"):
+            failing_service.confirmations.discard_revision(month_id)
+        assert months.list_months()[0].status == "revising"
+        assert masters.get_support_slot(added_slot) is not None
+
+        commit_failing_service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=SQLiteConfirmationRepository(
+                _CommitFailingConnection(connection)  # type: ignore[arg-type]
+            ),
+        )
+        assert commit_failing_service.confirmations is not None
+        with pytest.raises(RuntimeError, match="COMMIT failure"):
+            commit_failing_service.confirmations.discard_revision(month_id)
+        assert months.list_months()[0].status == "revising"
+        assert masters.get_support_slot(added_slot) is not None
+
+        service.confirmations.discard_revision(month_id)
+
+        assert months.list_months()[0].status == "confirmed"
+        assert tuple(
+            (item.shift_type_id, item.is_fixed, item.assignment_date)
+            for item in months.list_assignments(target.shift_month_target_id)
+        ) == tuple(
+            (item.shift_type_id, item.is_fixed, item.assignment_date)
+            for item in original.assignments
+        )
+        assert months.list_targets(month_id)[0].notes == "破棄後も残す"
+        restored_slots = service.support_slots.list_month("2027-04")
+        assert tuple(
+            (
+                item.support_slot_id,
+                item.slot_date,
+                item.start_time,
+                item.end_time,
+                item.staff_count,
+                item.source_name,
+                item.staff_name,
+                item.notes,
+                item.status,
+                item.attribute_ids,
+            )
+            for item in restored_slots
+        ) == tuple(
+            (
+                item.support_slot_id,
+                item.slot_date,
+                item.start_time,
+                item.end_time,
+                item.staff_count,
+                item.source_name,
+                item.staff_name,
+                item.notes,
+                item.status,
+                item.attribute_ids,
+            )
+            for item in original.support_slots
+        )
+        assert masters.get_support_slot(added_slot) is None
+        assert repository.latest_version(month_id) == 1
+        validate_database(tmp_path / "shift.db")
+
+
+def test_revision_support_cancellation_shortage_needs_only_change_reason(
+    tmp_path: Path,
+) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        _confirm_valid_month(connection, month_id, staff_id)
+
+        repository = SQLiteConfirmationRepository(connection)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=repository,
+        )
+
+        def evaluate_without_required(selected_month_id: str):
+            problem, result = service._confirmation_evaluation(selected_month_id)
+            staffing = tuple(
+                item
+                for item in result.staffing
+                if (item.date, item.interval_index, item.attribute_id) != ("2027-04-15", 18, None)
+            ) + (
+                StaffingPoint(
+                    "2027-04-15",
+                    18,
+                    None,
+                    2,
+                    None,
+                    0,
+                    0,
+                    2,
+                    0,
+                    2,
+                    0,
+                    1,
+                    "cancelled_support",
+                ),
+            )
+            return problem, replace(
+                result,
+                issues=tuple(issue for issue in result.issues if issue.category != "required")
+                + (
+                    EvaluationIssue(
+                        "preferred",
+                        None,
+                        None,
+                        "2027-04-15",
+                        540,
+                        570,
+                        2,
+                        "人",
+                        None,
+                        "必要人員が不足しています (中止された応援枠があります)。",
+                    ),
+                ),
+                staffing=staffing,
+            )
+
+        service.confirmations = ConfirmationService(
+            months,
+            repository,
+            common,
+            evaluate_without_required,
+        )
+        assert service.confirmations is not None
+        support_id = str(
+            connection.execute(
+                "SELECT support_slot_id FROM support_slots WHERE slot_date = '2027-04-15'"
+            ).fetchone()[0]
+        )
+        service.confirmations.start_revision(month_id)
+        service.support_slots.set_status(support_id, "cancelled")
+        preview = service.confirmations.preview(month_id)
+        assert preview.required_violation_count == 0
+        assert any(issue.category == "preferred" for issue in preview.evaluation.issues)
+        assert any(item.shortage > 0 for item in preview.evaluation.staffing)
+        assert (
+            service.confirmations.confirm_revision(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="受入応援の中止",
+            )
+            == 2
+        )
+        assert connection.execute(
+            "SELECT required_violation_reason FROM shift_month_versions "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        ).fetchone() == (None,)
 
 
 def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
@@ -1697,7 +2075,7 @@ def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
 
 @pytest.mark.parametrize(
     ("initially_working", "change_boundary", "late_confirmation"),
-    [(False, True, False), (True, True, False), (False, False, False), (True, True, True)],
+    [(False, True, False), (True, True, False), (False, False, False), (False, True, True)],
 )
 def test_boundary_impacts_compare_persisted_versions(
     tmp_path: Path, initially_working: bool, change_boundary: bool, late_confirmation: bool
@@ -1842,10 +2220,26 @@ def test_boundary_impacts_compare_persisted_versions(
                 confirmed_by_staff_id=staff_id,
                 required_violation_reason="理由" if preview.required_violation_count else None,
             )
+            service.confirmations.start_revision(april_id)
+            service.months.save_assignments(
+                april_id,
+                ((april_target.shift_month_target_id, "2027-04-30"),),
+                work.shift_type_id,
+            )
+            preview = service.confirmations.preview(april_id)
+            service.confirmations.confirm_revision(
+                april_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                change_reason="前月末の交代を反映",
+                required_violation_reason="理由" if preview.required_violation_count else None,
+            )
+            assert repository.latest_version(april_id) == 2
+            assert repository.version_references(april_id, 2)[1] == VersionReference(may_id, 1)
             (impact,) = service.boundary_impacts(may_id)
             assert impact.side == "previous"
             assert impact.recorded_reference is None
-            assert impact.latest_reference == VersionReference(april_id, 1)
+            assert impact.latest_reference == VersionReference(april_id, 2)
             assert any(item.rule_id == rule_id for item in impact.introduced_issues)
             assert any("前月" in item.message for item in impact.resolved_issues)
             assert not any(

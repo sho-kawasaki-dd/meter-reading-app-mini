@@ -2495,7 +2495,7 @@ def _validate_version_changes(
                 "added"
                 if before is None
                 else "cancelled"
-                if after[0].get("status") == "cancelled"
+                if cast(dict[str, object], after[0]["slot"]).get("status") == "cancelled"
                 else "updated"
             )
             expected_support[support_id] = (

@@ -24,7 +24,13 @@ from shift_mini.core.month_contracts import (
     ShiftRequest,
 )
 from shift_mini.core.problem import ShiftProblem
-from shift_mini.core.version_content import canonical_json, evaluation_json, version_content_sha256
+from shift_mini.core.version_content import (
+    assignment_changes,
+    canonical_json,
+    evaluation_json,
+    support_slot_changes,
+    version_content_sha256,
+)
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
@@ -95,6 +101,8 @@ class ConfirmationService:
             raise ValueError("確定操作者には有効な担当者を選択してください。")
         with self._repository.transaction():
             inputs = self._inputs(shift_month_id)
+            if inputs.month.status != "drafting":
+                raise ValueError("初回確定できるのは作成中の月だけです。")
             if inputs.input_sha256 != expected_input_sha256:
                 raise ValueError("確定前に入力が変更されました。評価をやり直してください。")
             integrity_issues = tuple(
@@ -147,15 +155,128 @@ class ConfirmationService:
             self._repository.set_month_status(shift_month_id, "confirmed", now)
         return version_number
 
-    def _inputs(self, shift_month_id: str) -> _ConfirmationInputs:
-        month = next(
-            (item for item in self._months.list_months() if item.shift_month_id == shift_month_id),
+    def start_revision(self, shift_month_id: str) -> None:
+        with self._repository.transaction():
+            month = self._month(shift_month_id)
+            if month.status != "confirmed":
+                raise ValueError("変更編集を開始できるのは確定済みの月だけです。")
+            if self._repository.latest_version(shift_month_id) < 1:
+                raise ValueError("確定版がありません。")
+            self._repository.start_revision(shift_month_id, _timestamp())
+
+    def confirm_revision(
+        self,
+        shift_month_id: str,
+        *,
+        expected_input_sha256: str,
+        confirmed_by_staff_id: str,
+        change_reason: str,
+        required_violation_reason: str | None = None,
+        unconfirmed_support_reason: str | None = None,
+    ) -> int:
+        _validate_uuid(confirmed_by_staff_id)
+        staff = next(
+            (
+                item
+                for item in self._common.list_staff(include_inactive=True)
+                if item.staff_id == confirmed_by_staff_id and item.is_active
+            ),
             None,
         )
-        if month is None:
-            raise ValueError("対象月が見つかりません。")
-        if month.status != "drafting":
-            raise ValueError("初回確定できるのは作成中の月だけです。")
+        if staff is None:
+            raise ValueError("確定操作者には有効な担当者を選択してください。")
+        normalized_change_reason = _validated_reason(change_reason, "変更理由")
+        with self._repository.transaction():
+            inputs = self._inputs(shift_month_id)
+            if inputs.month.status != "revising":
+                raise ValueError("変更を確定できるのは変更編集中の月だけです。")
+            if inputs.input_sha256 != expected_input_sha256:
+                raise ValueError("確定前に入力が変更されました。評価をやり直してください。")
+            if any(item.category == "integrity" for item in inputs.evaluation.issues):
+                raise ValueError("データ整合性の違反があるため変更を確定できません。")
+
+            previous_version = self._repository.latest_version(shift_month_id)
+            if previous_version < 1:
+                raise ValueError("変更元の確定版がありません。")
+            previous = self._repository.version_evaluation_inputs(shift_month_id, previous_version)
+            assignment_diff = assignment_changes(previous.assignments, inputs.assignments)
+            support_diff = support_slot_changes(
+                self._repository.version_support_slots(shift_month_id, previous_version),
+                inputs.support_slots,
+            )
+            if not assignment_diff and not support_diff:
+                raise ValueError("確定版からの変更がありません。")
+
+            required_count = sum(item.category == "required" for item in inputs.evaluation.issues)
+            required_reason = (
+                _validated_reason(required_violation_reason, "必須条件違反の理由")
+                if required_count
+                else None
+            )
+            unconfirmed_count = sum(
+                item.slot.status == "unconfirmed" for item in inputs.support_slots
+            )
+            unconfirmed_reason = (
+                _validated_reason(unconfirmed_support_reason, "未確定応援の理由")
+                if unconfirmed_count
+                else None
+            )
+
+            version_number = previous_version + 1
+            now = _timestamp()
+            self._repository.save_version(
+                VersionDraft(
+                    shift_month_id,
+                    version_number,
+                    now,
+                    staff.staff_id,
+                    staff.display_name,
+                    normalized_change_reason,
+                    required_reason,
+                    unconfirmed_reason,
+                    inputs.month.snapshot_sha256,
+                    inputs.content_sha256,
+                    evaluation_json(inputs.evaluation),
+                    required_count,
+                    len(inputs.evaluation.warnings),
+                    _shortage_interval_count(inputs.evaluation),
+                    inputs.previous_reference,
+                    inputs.next_reference,
+                    inputs.targets,
+                    inputs.assignments,
+                    inputs.requests,
+                    inputs.support_slots,
+                )
+            )
+            self._repository.save_revision_changes(
+                shift_month_id,
+                version_number,
+                assignment_diff,
+                support_diff,
+            )
+            self._repository.set_month_status(shift_month_id, "confirmed", now)
+        return version_number
+
+    def discard_revision(self, shift_month_id: str) -> None:
+        with self._repository.transaction():
+            month = self._month(shift_month_id)
+            if month.status != "revising":
+                raise ValueError("変更を破棄できるのは変更編集中の月だけです。")
+            version = self._repository.latest_version(shift_month_id)
+            if version < 1:
+                raise ValueError("破棄する変更元の確定版がありません。")
+            inputs = self._repository.version_evaluation_inputs(shift_month_id, version)
+            self._repository.restore_revision(
+                shift_month_id,
+                inputs.assignments,
+                inputs.support_slots,
+                _timestamp(),
+            )
+
+    def _inputs(self, shift_month_id: str) -> _ConfirmationInputs:
+        month = self._month(shift_month_id)
+        if month.status not in {"drafting", "revising"}:
+            raise ValueError("初回確定は作成中の月だけ、変更確定は変更編集中の月だけです。")
         targets = self._months.list_targets(shift_month_id)
         staff_by_id = {
             item.staff_id: item for item in self._common.list_staff(include_inactive=True)
@@ -218,6 +339,15 @@ class ConfirmationService:
             input_hash,
             content_hash,
         )
+
+    def _month(self, shift_month_id: str) -> ShiftMonth:
+        month = next(
+            (item for item in self._months.list_months() if item.shift_month_id == shift_month_id),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        return month
 
 
 def _shortage_interval_count(evaluation: EvaluationResult) -> int:

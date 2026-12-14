@@ -139,6 +139,14 @@ def test_month_page_create_manage_and_refresh_controls(
     page.request_staff_combo.setCurrentIndex(0)
     assert service.get_last_request_staff_id() == staff[0].staff_id
     month_targets = month_service.list_targets(month.shift_month_id)
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    page._delete_month()
+    assert len(month_service.list_months()) == 1
+    assert len(warnings) == 1
+    assert "作成中" in str(warnings[0][2])
+
+    page._start_drafting()
     month_service.save_request(
         month.shift_month_id,
         month_targets[0].shift_month_target_id,
@@ -190,12 +198,6 @@ def test_month_page_create_manage_and_refresh_controls(
     assert candidate.text() == "更新後乙"
     assert candidate.data(Qt.ItemDataRole.UserRole) == target_ids[1]
 
-    warnings: list[tuple[object, ...]] = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
-    page._delete_month()
-    assert len(month_service.list_months()) == 1
-    assert len(warnings) == 1
-    assert "作成中" in str(warnings[0][2])
     window.close()
 
 
@@ -498,6 +500,12 @@ def test_manual_shift_grid_start_edit_evaluate_and_navigate(
     assert page.start_drafting_button.isEnabled()
     assert not page.assign_button.isEnabled()
     target = month_service.list_targets(month_id)[0]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    page._start_drafting()
     month_service.save_request(
         month_id,
         target.shift_month_target_id,
@@ -511,13 +519,6 @@ def test_manual_shift_grid_start_edit_evaluate_and_navigate(
         entered_by_staff_id=staff[0].staff_id,
     )
     page.reload()
-
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args: QMessageBox.StandardButton.Yes,
-    )
-    page._start_drafting()
     assert page.status_label.text() == "作成中"
     assert page.assignment_grid.isEnabled()
     assert page.assignment_grid.date_at(1) == "2027-04-01"
@@ -631,6 +632,7 @@ def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
     months = service.months
     assert months is not None
     month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
     target = months.list_targets(month_id)[0]
     months.save_request(
         month_id,
@@ -644,7 +646,6 @@ def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
         priority="high",
         entered_by_staff_id=staff[0].staff_id,
     )
-    months.start_drafting(month_id)
     cell = ((target.shift_month_target_id, "2027-04-02"),)
     months.save_assignments(month_id, cell, day_shift.shift_type_id)
     months.save_assignments(month_id, cell, None, is_fixed=True)
@@ -904,6 +905,7 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
         is_new=True,
     )
     month_id = month_service.create_month("2027-04", target_ids)
+    month_service.start_drafting(month_id)
     target = month_service.list_targets(month_id)[0]
     month_service.save_request(
         month_id,
@@ -948,7 +950,6 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
         lambda *_args: QMessageBox.StandardButton.Yes,
     )
     page.reload()
-    page._start_drafting()
     page.staffing_date_edit.setDate(QDate(2027, 4, 2))
     page.tabs.setCurrentIndex(3)
 

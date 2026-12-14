@@ -4,12 +4,14 @@ import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date
 
 from shift_mini.core.confirmation_contracts import (
     VersionDraft,
     VersionEvaluationInputs,
     VersionReference,
+    VersionSupportSlot,
 )
 from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.support_contracts import SupportSlot
@@ -218,6 +220,18 @@ class SQLiteConfirmationRepository:
         if cursor.rowcount != 1:
             raise ValueError("対象月が見つかりません。")
 
+    def start_revision(self, shift_month_id: str, started_at: str) -> None:
+        cursor = self._connection.execute(
+            """
+            UPDATE shift_months
+            SET status = 'revising', revision_started_at = ?, updated_at = ?
+            WHERE shift_month_id = ? AND status = 'confirmed'
+            """,
+            (started_at, started_at, shift_month_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("確定済みの対象月だけ変更編集を開始できます。")
+
     def latest_version(self, shift_month_id: str) -> int:
         row = self._connection.execute(
             "SELECT MAX(version) FROM shift_month_versions WHERE shift_month_id = ?",
@@ -345,3 +359,174 @@ class SQLiteConfirmationRepository:
             ) in slot_rows
         )
         return VersionEvaluationInputs(assignments, requests, slots)
+
+    def version_support_slots(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionSupportSlot, ...]:
+        rows = self._connection.execute(
+            """
+            SELECT slot.support_slot_id, slot.slot_date, slot.start_time, slot.end_time,
+                   slot.staff_count, slot.source_name, slot.staff_name, slot.notes,
+                   slot.status, slot.attributes_json, version.confirmed_at
+            FROM shift_version_support_slots AS slot
+            JOIN shift_month_versions AS version
+              USING (shift_month_id, version)
+            WHERE slot.shift_month_id = ? AND slot.version = ?
+            ORDER BY slot.slot_date, slot.support_slot_id
+            """,
+            (shift_month_id, version),
+        )
+        return tuple(
+            VersionSupportSlot(
+                SupportSlot(
+                    str(slot_id),
+                    str(day),
+                    str(start),
+                    str(end),
+                    int(count),
+                    str(source),
+                    None if name is None else str(name),
+                    str(notes),
+                    str(status),
+                    tuple(str(attribute[0]) for attribute in json.loads(str(attributes))),
+                    str(confirmed_at),
+                    str(confirmed_at),
+                ),
+                tuple(
+                    (str(attribute_id), str(attribute_name))
+                    for attribute_id, attribute_name in json.loads(str(attributes))
+                ),
+            )
+            for (
+                slot_id,
+                day,
+                start,
+                end,
+                count,
+                source,
+                name,
+                notes,
+                status,
+                attributes,
+                confirmed_at,
+            ) in rows
+        )
+
+    def save_revision_changes(
+        self,
+        shift_month_id: str,
+        version: int,
+        assignment_changes: tuple[dict[str, object], ...],
+        support_changes: tuple[dict[str, object], ...],
+    ) -> None:
+        self._connection.executemany(
+            """
+            INSERT INTO shift_version_assignment_changes (
+                shift_month_id, version, shift_month_target_id, assignment_date,
+                before_shift_type_id, after_shift_type_id
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    shift_month_id,
+                    version,
+                    item["shift_month_target_id"],
+                    item["assignment_date"],
+                    item["before_shift_type_id"],
+                    item["after_shift_type_id"],
+                )
+                for item in assignment_changes
+            ),
+        )
+        self._connection.executemany(
+            """
+            INSERT INTO shift_version_support_changes (
+                shift_month_id, version, support_slot_id, change_type, before_json, after_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    shift_month_id,
+                    version,
+                    item["support_slot_id"],
+                    item["change_type"],
+                    None if item["before"] is None else canonical_json(item["before"]),
+                    canonical_json(item["after"]),
+                )
+                for item in support_changes
+            ),
+        )
+
+    def restore_revision(
+        self,
+        shift_month_id: str,
+        assignments: tuple[ShiftAssignment, ...],
+        support_slots: tuple[SupportSlot, ...],
+        updated_at: str,
+    ) -> None:
+        self._connection.execute(
+            """
+            DELETE FROM shift_assignments
+            WHERE shift_month_target_id IN (
+                SELECT shift_month_target_id FROM shift_month_targets WHERE shift_month_id = ?
+            )
+            """,
+            (shift_month_id,),
+        )
+        self._connection.executemany(
+            "INSERT INTO shift_assignments VALUES (?, ?, ?, ?, ?)",
+            (
+                (
+                    item.shift_month_target_id,
+                    item.assignment_date,
+                    item.shift_type_id,
+                    int(item.is_fixed),
+                    updated_at,
+                )
+                for item in assignments
+            ),
+        )
+
+        month_row = self._connection.execute(
+            "SELECT target_month FROM shift_months WHERE shift_month_id = ?",
+            (shift_month_id,),
+        ).fetchone()
+        if month_row is None:
+            raise ValueError("対象月が見つかりません。")
+        restored = {item.support_slot_id: item for item in support_slots}
+        current = self._masters.list_support_slots(
+            f"{month_row[0]}-01", _next_month_first_day(str(month_row[0]))
+        )
+        for item in current:
+            if item.support_slot_id not in restored:
+                if self.support_slot_in_any_version(item.support_slot_id):
+                    raise ValueError("確定版に記録された応援枠を削除できません。")
+                self._masters.delete_support_slot(item.support_slot_id)
+        for item in support_slots:
+            existing = self._masters.get_support_slot(item.support_slot_id)
+            restored_item = replace(
+                item,
+                created_at=item.created_at if existing is None else existing.created_at,
+                updated_at=updated_at,
+            )
+            self._masters.save_support_slot(restored_item, is_new=existing is None)
+
+        self.set_month_status(shift_month_id, "confirmed", updated_at)
+
+    def support_slot_in_any_version(self, support_slot_id: str) -> bool:
+        return self._connection.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM shift_version_support_slots
+                WHERE support_slot_id = ?
+            )
+            """,
+            (support_slot_id,),
+        ).fetchone() == (1,)
+
+
+def _next_month_first_day(target_month: str) -> str:
+    year, month = (int(value) for value in target_month.split("-"))
+    next_year = year + int(month == 12)
+    next_month = 1 if month == 12 else month + 1
+    return f"{next_year:04d}-{next_month:02d}-01"
