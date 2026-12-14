@@ -199,7 +199,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 | ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査 | 実装・ローカル検証中 |
 | ②   | `feature/sh-phase4-revision` | 変更編集の開始・編集範囲・受入応援枠の制限・再生成・変更確定・破棄 | ローカル検証済み・必須 CI 待ち |
 | ③   | `feature/sh-phase4-confirmation-ui` | 状態表示・確定 / 変更確定 / 破棄のダイアログ・版の履歴・読取専用表示・操作者の記憶・隣接月の警告 | 未着手 |
-| ④   | `feature/sh-phase4-csv-xlsx-export` | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 実装・ローカル検証済み、実ビルド・必須 CI 待ち |
+| ④   | `feature/sh-phase4-csv-xlsx-export` | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 実装・ローカル検証・実ビルド済み、必須 CI 待ち |
 | ⑤   | `feature/sh-phase4-common-pdf-render` | WeasyPrint 部品とフォントの共通基盤への移設 (業務日誌の出力不変)、配布一覧の更新と Windows 実ビルドの確認 | 未着手 |
 | ⑥   | `feature/sh-phase4-pdf-export` | シフト表の PDF (A4 横・見出しの繰返し・行単位の改ページ) | 未着手 |
 | ⑦   | `feature/sh-phase4-completion` | 通し確認、Excel の人手確認、文書の統合、フェーズ完了 | 未着手 |
@@ -265,12 +265,12 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [x] 出力ダイアログ (対象・形式・出力者・保存先・出力履歴) を実装し、UI テストで確認する。
 - [x] 生成中に出力操作が無効になることを確認する。
 - [x] 3.7 節の配布からの除外として spec の `excludes`・`build_windows.py` の除外リストと検査・配布テストに `openpyxl`・`et_xmlfile` を追加する。
-- [ ] 開発 PC の Windows 実ビルドで `openpyxl`・`et_xmlfile` が同梱されないことを確認する。
+- [x] 開発 PC の Windows 実ビルドで `openpyxl`・`et_xmlfile` が同梱されないことを確認する。
 - [x] Ubuntu の必須 CI に LibreOffice Calc を導入し、CSV・xlsx の相互変換による数式無効化の自動確認を追加する。
 - [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [ ] 必須 CI の成功を確認する (PR 作成後)。
 
-ローカル検証: `uv sync --locked`、Ruff、Pyright が成功。Windows の全テストは 4,059 件成功・2 件スキップ、追加の出力・配布テストは 62 件成功・1 件スキップし、総カバレッジ 90% と全 CI カバレッジゲート (xlsx writer 99%) が成功した。Windows 実ビルドは MSYS2 UCRT64 の Pango DLL が不足しているため未実施。Ubuntu の LibreOffice テストは CI に設定したが、この Windows 環境では実行していない。必須 CI 成功は PR 作成後に確認する。
+ローカル検証: `uv sync --locked`、Ruff、Pyright が成功。Windows の全テストは 4,059 件成功・2 件スキップ、追加の出力・配布テストは 62 件成功・1 件スキップし、総カバレッジ 90% と全 CI カバレッジゲート (xlsx writer 99%) が成功した。Windows 実ビルドは Python 3.13.13・PyInstaller 6.22.3 で成功し、`openpyxl`・`et_xmlfile` が `PYZ.pyz` と `_internal` のいずれにも含まれないことを確認した。不足していた Pango DLL は記録済みの MSYS2 パッケージ版を署名検証し、一時ディレクトリに展開して使用した。ビルド時に WeasyPrint の依存 DLL と Fontconfig の警告が出ており、PDF 出力は今回確認していない。Ubuntu の LibreOffice テストは CI に設定したが、この Windows 環境では実行していない。必須 CI 成功は PR 作成後に確認する。
 
 ### PR ⑤ PDF 共通部品の移設
 
