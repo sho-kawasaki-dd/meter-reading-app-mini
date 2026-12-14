@@ -23,6 +23,7 @@ class MonthDayDecoration:
 class MonthPersonDayGrid(QTableWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(0, 1, parent)
+        self._read_only = False
         self.setHorizontalHeaderLabels(("対象者",))
         self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectItems)
@@ -30,6 +31,24 @@ class MonthPersonDayGrid(QTableWidget):
         self.horizontalHeader().setDefaultSectionSize(86)
         self.horizontalHeader().setMinimumSectionSize(64)
         self.verticalHeader().setDefaultSectionSize(54)
+
+    @property
+    def is_read_only(self) -> bool:
+        return self._read_only
+
+    def set_read_only(self, read_only: bool) -> None:
+        self._read_only = read_only
+        for row in range(self.rowCount()):
+            for column in range(self.columnCount()):
+                item = self.item(row, column)
+                if item is None:
+                    continue
+                flags = item.flags()
+                item.setFlags(
+                    flags & ~Qt.ItemFlag.ItemIsEditable
+                    if read_only
+                    else flags | Qt.ItemFlag.ItemIsEditable
+                )
 
     def clear_month(self) -> None:
         self.setRowCount(0)

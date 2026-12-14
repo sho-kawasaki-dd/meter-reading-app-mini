@@ -21,16 +21,21 @@ from PySide6.QtWidgets import (
 
 from shift_mini.core.calendar_contracts import StaffingRequirement
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.confirmation_contracts import BoundaryImpact, VersionReference
 from shift_mini.core.constraint_contracts import ConstraintRule
+from shift_mini.core.evaluator import EvaluationIssue
 from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
 from shift_mini.core.master_contracts import MonthlyConditions, TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_snapshot import SnapshotDay
 from shift_mini.core.service import ShiftService
+from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
+from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
+from shift_mini.ui.confirmation_dialogs import ConfirmationDialog, VersionHistoryDialog
 from shift_mini.ui.generation_dialogs import GenerationOptionsDialog
 from shift_mini.ui.main_window import ShiftMainWindow
 from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
@@ -94,6 +99,19 @@ def month_ui_database(tmp_path: Path):
         yield connection, service, common, staff, target_ids
     finally:
         connection.close()
+
+
+@pytest.fixture
+def confirmation_ui_database(month_ui_database):
+    connection, _base_service, common, staff, target_ids = month_ui_database
+    service = ShiftService(
+        common,
+        SQLiteShiftMasterRepository(connection),
+        SQLiteMonthRepository(connection),
+        boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+        confirmation_repository=SQLiteConfirmationRepository(connection),
+    )
+    return connection, service, common, staff, target_ids
 
 
 def test_month_page_create_manage_and_refresh_controls(
@@ -807,6 +825,286 @@ def test_generation_controls_follow_month_state_and_runtime_lock(
     assert page.generate_button.isEnabled()
     assert page.month_combo.isEnabled()
     assert all(control.isEnabled() for control in month_controls)
+    window.close()
+
+
+def test_confirmation_revision_and_version_history_ui(
+    confirmation_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connection, service, _common, staff, target_ids = confirmation_ui_database
+    assert QApplication.instance() is qapp
+    months = service.months
+    confirmations = service.confirmations
+    assert months is not None and confirmations is not None
+    month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
+    months.fill_default_holiday(month_id)
+    service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-15",
+        start_time="09:00",
+        end_time="10:00",
+        staff_count=1,
+        source_name="確定応援元",
+        staff_name=None,
+        notes="",
+        status="unconfirmed",
+        attribute_ids=(),
+    )
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page.targets_table.selectRow(0)
+    assert page.status_label.text() == "作成中"
+    assert page.confirm_button.isEnabled()
+    assert not page.start_revision_button.isEnabled()
+
+    def accept_confirmation(dialog: ConfirmationDialog) -> QDialog.DialogCode:
+        dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(staff[0].staff_id))
+        dialog.change_reason.setPlainText("交代に伴う変更")
+        dialog.required_reason.setPlainText("業務上の理由")
+        dialog.unconfirmed_reason.setPlainText("未確定応援を含める理由")
+        if hasattr(dialog, "unconfirmed_table"):
+            assert dialog.unconfirmed_table.rowCount() == 1
+            affected_intervals = dialog.unconfirmed_table.item(0, 2)
+            assert affected_intervals is not None
+            assert "09:00〜09:30" in affected_intervals.text()
+            assert "09:30〜10:00" in affected_intervals.text()
+            assert "10:00〜10:30" not in affected_intervals.text()
+        dialog._update_validation()  # noqa: SLF001
+        assert dialog.confirm_button.isEnabled()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ConfirmationDialog, "exec", accept_confirmation)
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+    page._confirm_month()
+    assert months.list_months()[0].status == "confirmed"
+    assert page.status_label.text() == "確定 (版 1)"
+    assert "(確定 (版 1))" in page.month_combo.currentText()
+    assert page.assignment_grid.isEnabled()
+    assert page.assignment_grid.is_read_only
+    confirmed_cell = page.assignment_grid.item(0, 1)
+    assert confirmed_cell is not None
+    assert confirmed_cell.flags() & Qt.ItemFlag.ItemIsEnabled
+    assert confirmed_cell.flags() & Qt.ItemFlag.ItemIsSelectable
+    assert not confirmed_cell.flags() & Qt.ItemFlag.ItemIsEditable
+    assert page._evaluation is not None
+    assert page.individual_summary_table.rowCount() == 2
+    assert not page.request_grid.isEnabled()
+    assert not page.edit_notes_button.isEnabled()
+    assert page.start_revision_button.isEnabled()
+    page.set_generation_active(True)
+    assert not page.start_revision_button.isEnabled()
+    assert not page.version_history_button.isEnabled()
+    page.set_generation_active(False)
+
+    confirmed_month = months.list_months()[0]
+    with monkeypatch.context() as context:
+        context.setattr(
+            service,
+            "boundary_impacts",
+            lambda _month_id: (
+                BoundaryImpact(
+                    "previous",
+                    None,
+                    VersionReference(str(uuid4()), 1),
+                    (),
+                    (),
+                ),
+            ),
+        )
+        page.reload()
+        assert "前月 (未確定 → 版 1)" in page.warning_label.text()
+        assert "月境界への影響はありません" in page.warning_label.text()
+        assert any(
+            (item := page.issue_table.item(row, 0)) is not None and item.text() == "隣接月の影響"
+            for row in range(page.issue_table.rowCount())
+        )
+    with monkeypatch.context() as context:
+        prior_month = replace(
+            confirmed_month,
+            shift_month_id=str(uuid4()),
+            target_month="2027-03",
+            status="revising",
+        )
+        context.setattr(months, "list_months", lambda: (confirmed_month, prior_month))
+        context.setattr(service, "boundary_impacts", lambda _month_id: ())
+        page._show_warnings(confirmed_month)
+        assert "前月の確定版がありません。" not in page.warning_label.text()
+
+    observed_info: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, text: observed_info.append(str(text)),
+    )
+    target_id = months.list_targets(month_id)[0].shift_month_target_id
+    assignment_before = months.list_assignments(target_id)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    assert months.list_assignments(target_id) == assignment_before
+    assert any("変更編集を開始" in message for message in observed_info)
+
+    window.support_page.month_edit.setDate(QDate(2027, 4, 1))
+    window.support_page.reload()
+    assert not window.support_page.add_button.isEnabled()
+    assert window.support_page.table.rowCount() == 1
+    window.support_page.table.selectRow(0)
+    assert not window.support_page.edit_button.isEnabled()
+    assert "確定済みの月" in window.support_page.edit_status_label.text()
+
+    page._start_revision()
+    assert months.list_months()[0].status == "revising"
+    assert page.status_label.text() == "変更編集中 (版 1 を変更中)"
+    assert page.confirm_revision_button.isEnabled()
+    assert page.discard_revision_button.isEnabled()
+    assert not page.assignment_grid.is_read_only
+    revising_cell = page.assignment_grid.item(0, 1)
+    assert revising_cell is not None
+    assert revising_cell.flags() & Qt.ItemFlag.ItemIsSelectable
+    assert revising_cell.flags() & Qt.ItemFlag.ItemIsEditable
+    assert page.request_grid.isEnabled()
+    page.targets_table.selectRow(0)
+    assert page.edit_notes_button.isEnabled()
+    window.support_page.reload()
+    assert window.support_page.add_button.isEnabled()
+
+    target = months.list_targets(month_id)[0]
+    original = months.list_assignments(target.shift_month_target_id)[0]
+    snapshot = months.get_snapshot(month_id)
+    alternate_shift = next(
+        item.shift_type_id
+        for item in snapshot.shift_types
+        if item.shift_type_id != original.shift_type_id
+    )
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, original.assignment_date),),
+        alternate_shift,
+    )
+    page.reload()
+    page._confirm_month()
+    assert months.list_months()[0].status == "confirmed"
+    assert page.status_label.text() == "確定 (版 2)"
+
+    history_dialogs: list[VersionHistoryDialog] = []
+
+    def inspect_history(dialog: VersionHistoryDialog) -> QDialog.DialogCode:
+        history_dialogs.append(dialog)
+        assert dialog.table.rowCount() == 2
+        assert "交代に伴う変更" in dialog.details.toPlainText()
+        assert "割当の変更" in dialog.details.toPlainText()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(VersionHistoryDialog, "exec", inspect_history)
+    page._show_version_history()
+    assert len(history_dialogs) == 1
+
+    page._start_revision()
+    assert months.list_months()[0].status == "revising"
+    original = next(
+        item
+        for item in months.list_assignments(target.shift_month_target_id)
+        if item.assignment_date == original.assignment_date
+    )
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, original.assignment_date),),
+        None,
+        is_fixed=True,
+    )
+    page.reload()
+    question_text: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, _title, text, *_args: (
+            question_text.append(str(text)) or QMessageBox.StandardButton.Yes
+        ),
+    )
+    page._discard_revision()
+    assert "固定フラグ: 1 件" in question_text[0]
+    assert "希望・備考・生成履歴の変更は戻りません" in question_text[0]
+    assert months.list_months()[0].status == "confirmed"
+    restored = months.list_assignments(target.shift_month_target_id)
+    assert (
+        next(item for item in restored if item.assignment_date == original.assignment_date).is_fixed
+        is False
+    )
+    window.close()
+
+
+def test_confirmation_dialog_blocks_integrity_issues_and_navigates_to_cell(
+    confirmation_ui_database,
+    qapp: QApplication,
+) -> None:
+    _connection, service, _common, staff, target_ids = confirmation_ui_database
+    assert QApplication.instance() is qapp
+    months = service.months
+    confirmations = service.confirmations
+    assert months is not None and confirmations is not None
+    month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
+    months.fill_default_holiday(month_id)
+    preview = confirmations.preview(month_id)
+    target = months.list_targets(month_id)[0]
+    issue = EvaluationIssue(
+        "integrity",
+        None,
+        target.shift_target_id,
+        "2027-04-01",
+        None,
+        None,
+        1,
+        "件",
+        None,
+        "データ整合性に違反しています。",
+    )
+    evaluation = replace(preview.evaluation, issues=(issue,))
+    invalid_preview = replace(
+        preview,
+        evaluation=evaluation,
+        integrity_issues=(issue.message,),
+        required_violation_count=1,
+    )
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page._evaluation = evaluation  # noqa: SLF001
+    page._issue_targets = {  # noqa: SLF001
+        target.shift_target_id: (target.shift_month_target_id, target.staff_name_snapshot)
+    }
+    snapshot = months.get_snapshot(month_id)
+    page._update_issue_filters(snapshot)  # noqa: SLF001
+    page._filter_issues()  # noqa: SLF001
+    dialog = ConfirmationDialog(
+        invalid_preview,
+        staff=staff,
+        preferred_staff_id=None,
+        targets=(target,),
+        shift_types=snapshot.shift_types,
+        attribute_names={item.attribute_id: item.name for item in snapshot.attributes},
+        support_slots=(),
+        is_revision=False,
+        parent=page,
+    )
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(staff[0].staff_id))
+    dialog.required_reason.setPlainText("理由")
+    dialog._update_validation()  # noqa: SLF001
+    assert not dialog.confirm_button.isEnabled()
+    dialog.integrity_issue_selected.connect(
+        lambda index: page._navigate_to_confirmation_issue(invalid_preview, index)  # noqa: SLF001
+    )
+    dialog.integrity_issue_selected.emit(0)
+    assert page.tabs.currentIndex() == 2
+    assert page.assignment_grid.date_at(page.assignment_grid.currentColumn()) == "2027-04-01"
     window.close()
 
 

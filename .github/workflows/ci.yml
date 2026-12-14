@@ -66,7 +66,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
+          sudo apt-get install -y libegl1 libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 libreoffice-calc
 
       - name: Install Playwright Chromium (Ubuntu)
         if: runner.os == 'Linux'
@@ -80,6 +80,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           QT_QPA_PLATFORM: offscreen
+          SHIFT_LIBREOFFICE_CHECK: "1"
         run: uv run pytest --cov
 
       - name: Run tests (Windows)
@@ -124,6 +125,9 @@ jobs:
 
       - name: Check shift solver coverage threshold
         run: uv run coverage report --include="*/shift_mini/solver/*" --fail-under=90
+
+      - name: Check shift XLSX export coverage threshold
+        run: uv run coverage report --include="*/shift_mini/xlsx_export/*" --fail-under=90
 
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90

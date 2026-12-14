@@ -364,11 +364,15 @@ src/shift_mini/core/calendar_contracts.py
 src/shift_mini/core/calendar_service.py
 src/shift_mini/core/confirmation_contracts.py
 src/shift_mini/core/confirmation_service.py
+src/shift_mini/core/csv_export.py
 src/shift_mini/core/constraint_contracts.py
 src/shift_mini/core/constraint_service.py
 src/shift_mini/core/support_contracts.py
 src/shift_mini/core/support_service.py
 src/shift_mini/core/common_settings.py
+src/shift_mini/core/export_contracts.py
+src/shift_mini/core/export_document.py
+src/shift_mini/core/export_service.py
 src/shift_mini/core/__init__.py
 src/shift_mini/core/errors.py
 src/shift_mini/core/holiday_source.py
@@ -389,6 +393,7 @@ src/shift_mini/db/boundary_repositories.py
 src/shift_mini/db/bootstrap_seeds.py
 src/shift_mini/db/confirmation_repositories.py
 src/shift_mini/db/connection.py
+src/shift_mini/db/export_repositories.py
 src/shift_mini/db/generation_repositories.py
 src/shift_mini/db/integrity.py
 src/shift_mini/db/migrations.py
@@ -412,6 +417,8 @@ src/shift_mini/ui/master_pages.py
 src/shift_mini/ui/assignment_dialogs.py
 src/shift_mini/ui/month_grid.py
 src/shift_mini/ui/month_pages.py
+src/shift_mini/ui/confirmation_dialogs.py
+src/shift_mini/ui/export_dialogs.py
 src/shift_mini/ui/month_conditions_dialog.py
 src/shift_mini/ui/request_dialogs.py
 src/shift_mini/ui/generation_dialogs.py
@@ -420,6 +427,8 @@ src/shift_mini/ui/solver_settings_page.py
 src/shift_mini/ui/main_window.py
 src/shift_mini/ui/target_page.py
 src/shift_mini/ui/__init__.py
+src/shift_mini/xlsx_export/__init__.py
+src/shift_mini/xlsx_export/writer.py
 tests/__init__.py
 tests/building_manager_mini/__init__.py
 tests/building_manager_mini/test_application_host.py
@@ -547,6 +556,7 @@ tests/shift_mini/test_masters.py
 tests/shift_mini/test_month_pages.py
 tests/shift_mini/test_month_service.py
 tests/shift_mini/test_evaluator.py
+tests/shift_mini/test_exports.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py

@@ -23,7 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shift_mini.core.confirmation_contracts import ConfirmationPreview
 from shift_mini.core.evaluator import EvaluationResult
+from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.generation_contracts import InfeasibilityCandidate
 from shift_mini.core.master_contracts import ShiftTarget, ShiftType
 from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftRequest
@@ -33,6 +35,8 @@ from shift_mini.core.service import ShiftService
 from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.ui import ScrollableDialog, scrollable_layout
 from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
+from shift_mini.ui.confirmation_dialogs import ConfirmationDialog, VersionHistoryDialog
+from shift_mini.ui.export_dialogs import ShiftExportDialog
 from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
 from shift_mini.ui.month_grid import MonthDayDecoration, MonthPersonDayGrid
 from shift_mini.ui.request_dialogs import (
@@ -42,7 +46,12 @@ from shift_mini.ui.request_dialogs import (
 )
 
 logger = logging.getLogger(__name__)
-_MONTH_STATUSES = {"preparing": "準備中", "drafting": "作成中"}
+_MONTH_STATUSES = {
+    "preparing": "準備中",
+    "drafting": "作成中",
+    "confirmed": "確定",
+    "revising": "変更編集中",
+}
 _MASTER_TABS = {"対象者", "設定", "カレンダー", "勤務種類"}
 _SUBTABS = ("対象者・備考", "希望", "シフト表", "充足", "集計", "違反・警告")
 _ISSUE_CATEGORIES = {
@@ -62,7 +71,11 @@ class _ShiftAssignmentGrid(MonthPersonDayGrid):
     shift_type_key_pressed = Signal(str)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.modifiers() == Qt.KeyboardModifier.NoModifier and event.text().strip():
+        if (
+            not self.is_read_only
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and event.text().strip()
+        ):
             self.shift_type_key_pressed.emit(event.text())
             event.accept()
             return
@@ -77,6 +90,7 @@ class ShiftMonthsPage(QWidget):
     def __init__(self, service: ShiftService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._service = service
+        self._exporter: ShiftExportService | None = None
         self._generation_active = False
         self._months: tuple[ShiftMonth, ...] = ()
         self._targets: tuple[ShiftMonthTarget, ...] = ()
@@ -105,6 +119,24 @@ class ShiftMonthsPage(QWidget):
         ):
             controls.addWidget(widget)
         layout.addLayout(controls)
+        confirmation_actions = QHBoxLayout()
+        self.confirm_button = QPushButton("確定", self)
+        self.start_revision_button = QPushButton("変更編集を開始", self)
+        self.confirm_revision_button = QPushButton("変更を確定", self)
+        self.discard_revision_button = QPushButton("変更を破棄", self)
+        self.version_history_button = QPushButton("版の履歴", self)
+        self.export_button = QPushButton("出力", self)
+        for button in (
+            self.confirm_button,
+            self.start_revision_button,
+            self.confirm_revision_button,
+            self.discard_revision_button,
+            self.version_history_button,
+            self.export_button,
+        ):
+            confirmation_actions.addWidget(button)
+        confirmation_actions.addStretch()
+        layout.addLayout(confirmation_actions)
 
         self.warning_label = QLabel(self)
         self.warning_label.setWordWrap(True)
@@ -272,6 +304,7 @@ class ShiftMonthsPage(QWidget):
         self._issue_targets: dict[str, tuple[str, str]] = {}
         self._shift_types_by_id: dict[str, ShiftType] = {}
         self._issue_rule_labels: dict[str, str] = {}
+        self._boundary_impact_messages: tuple[str, ...] = ()
         self._assigned_grid_cells: set[tuple[int, int]] = set()
         self._typed_abbreviation = ""
         self._abbreviation_timer = QTimer(self)
@@ -286,6 +319,12 @@ class ShiftMonthsPage(QWidget):
         self.add_target_button.clicked.connect(self._add_target)
         self.remove_target_button.clicked.connect(self._remove_target)
         self.refresh_button.clicked.connect(self._refresh_month)
+        self.confirm_button.clicked.connect(self._confirm_month)
+        self.start_revision_button.clicked.connect(self._start_revision)
+        self.confirm_revision_button.clicked.connect(self._confirm_month)
+        self.discard_revision_button.clicked.connect(self._discard_revision)
+        self.version_history_button.clicked.connect(self._show_version_history)
+        self.export_button.clicked.connect(self._export_month)
         self.month_combo.currentIndexChanged.connect(self._month_changed)
         self.targets_table.itemSelectionChanged.connect(self._selection_changed)
         self.edit_monthly_conditions_button.clicked.connect(self._edit_monthly_conditions)
@@ -333,7 +372,7 @@ class ShiftMonthsPage(QWidget):
             self.month_combo.blockSignals(True)
             self.month_combo.clear()
             for month in self._months:
-                status = _MONTH_STATUSES.get(month.status, "未対応")
+                status = self._month_status_text(month)
                 self.month_combo.addItem(f"{month.target_month} ({status})", month.shift_month_id)
             selected_index = next(
                 (
@@ -369,6 +408,10 @@ class ShiftMonthsPage(QWidget):
         self._generation_active = active
         self._update_enabled()
 
+    def configure_export(self, exporter: ShiftExportService) -> None:
+        self._exporter = exporter
+        self._update_enabled()
+
     def _selected_month_id(self) -> str | None:
         value = self.month_combo.currentData()
         return None if value is None else str(value)
@@ -376,6 +419,21 @@ class ShiftMonthsPage(QWidget):
     def _selected_month(self) -> ShiftMonth | None:
         identifier = self._selected_month_id()
         return next((month for month in self._months if month.shift_month_id == identifier), None)
+
+    def _month_status_text(self, month: ShiftMonth) -> str:
+        if month.status in {"confirmed", "revising"}:
+            confirmations = self._service.confirmations
+            if confirmations is None:
+                raise RuntimeError("確定版を表示する実行情報がありません。")
+            version = confirmations.latest_version(month.shift_month_id)
+            if version < 1:
+                raise ValueError("確定済みの月に確定版がありません。")
+            return (
+                f"確定 (版 {version})"
+                if month.status == "confirmed"
+                else f"変更編集中 (版 {version} を変更中)"
+            )
+        return _MONTH_STATUSES.get(month.status, "未対応")
 
     def _selected_target(self) -> ShiftMonthTarget | None:
         row = self.targets_table.currentRow()
@@ -403,16 +461,18 @@ class ShiftMonthsPage(QWidget):
             self.assignment_grid.clear_month()
             self.issue_table.setRowCount(0)
             self._evaluation = None
+            self._boundary_impact_messages = ()
             self._refresh_review_views()
             self._update_enabled()
             return
         try:
             self._targets = month_service.list_targets(month.shift_month_id)
-            self.status_label.setText(_MONTH_STATUSES.get(month.status, "未対応"))
+            self.status_label.setText(self._month_status_text(month))
             self._show_targets()
             self._show_requests(month)
             self._show_assignments(month)
             self._show_warnings(month)
+            self._filter_issues()
         except Exception:
             logger.exception("対象月の詳細を読み込めませんでした。")
             self.status_label.setText("対象月の詳細を読み込めません。")
@@ -644,10 +704,11 @@ class ShiftMonthsPage(QWidget):
                     f"{'・希望あり' if (target_id, assignment_date) in requests_by_cell else ''}"
                 )
 
-        self.assignment_grid.setEnabled(month.status == "drafting")
+        self.assignment_grid.setEnabled(month.status in {"drafting", "confirmed", "revising"})
+        self.assignment_grid.set_read_only(month.status == "confirmed")
         self._evaluation = (
             self._service.evaluate_month(month.shift_month_id)
-            if month.status == "drafting"
+            if month.status in {"drafting", "confirmed", "revising"}
             else None
         )
         self._update_issue_filters(snapshot)
@@ -907,38 +968,44 @@ class ShiftMonthsPage(QWidget):
 
     def _filter_issues(self, *_args: object) -> None:
         self.issue_table.setRowCount(0)
-        if self._evaluation is None:
-            return
         selected = (
             self.issue_category_filter.currentData(),
             self.issue_rule_filter.currentData(),
             self.issue_target_filter.currentData(),
             self.issue_date_filter.currentData(),
         )
-        for issue_index, issue in enumerate(self._evaluation.issues):
-            values = (issue.category, issue.rule_id, issue.target_id, issue.date)
-            if any(
-                wanted is not None and wanted != value
-                for wanted, value in zip(selected, values, strict=True)
-            ):
-                continue
+        if self._evaluation is not None:
+            for issue_index, issue in enumerate(self._evaluation.issues):
+                values = (issue.category, issue.rule_id, issue.target_id, issue.date)
+                if any(
+                    wanted is not None and wanted != value
+                    for wanted, value in zip(selected, values, strict=True)
+                ):
+                    continue
+                row = self.issue_table.rowCount()
+                self.issue_table.insertRow(row)
+                target_name = (
+                    "全体"
+                    if issue.target_id is None
+                    else self._issue_targets.get(issue.target_id, ("", issue.target_id))[1]
+                )
+                display_values = (
+                    _ISSUE_CATEGORIES.get(issue.category, issue.category),
+                    self._issue_rule_labels.get(issue.rule_id or "", issue.rule_id or "—"),
+                    target_name,
+                    issue.date or "—",
+                    issue.message,
+                )
+                for column, value in enumerate(display_values):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, issue_index)
+                    self.issue_table.setItem(row, column, item)
+        for message in self._boundary_impact_messages:
             row = self.issue_table.rowCount()
             self.issue_table.insertRow(row)
-            target_name = (
-                "全体"
-                if issue.target_id is None
-                else self._issue_targets.get(issue.target_id, ("", issue.target_id))[1]
-            )
-            display_values = (
-                _ISSUE_CATEGORIES.get(issue.category, issue.category),
-                self._issue_rule_labels.get(issue.rule_id or "", issue.rule_id or "—"),
-                target_name,
-                issue.date or "—",
-                issue.message,
-            )
-            for column, value in enumerate(display_values):
+            for column, value in enumerate(("隣接月の影響", "—", "全体", "—", message)):
                 item = QTableWidgetItem(value)
-                item.setData(Qt.ItemDataRole.UserRole, issue_index)
+                item.setData(Qt.ItemDataRole.UserRole, "boundary")
                 self.issue_table.setItem(row, column, item)
 
     def _navigate_to_issue(self, row: int, _column: int) -> None:
@@ -948,7 +1015,11 @@ class ShiftMonthsPage(QWidget):
         if item is None:
             return
         issue_index = item.data(Qt.ItemDataRole.UserRole)
-        if type(issue_index) is not int or not 0 <= issue_index < len(self._evaluation.issues):
+        if (
+            self._evaluation is None
+            or type(issue_index) is not int
+            or not 0 <= issue_index < len(self._evaluation.issues)
+        ):
             return
         issue = self._evaluation.issues[issue_index]
         target_row_id = (
@@ -1043,7 +1114,6 @@ class ShiftMonthsPage(QWidget):
         if (
             month_service is None
             or month is None
-            or month.status != "drafting"
             or self._generation_active
             or self._snapshot is None
             or target_id is None
@@ -1052,6 +1122,13 @@ class ShiftMonthsPage(QWidget):
             or cell is None
             or not cell.flags() & Qt.ItemFlag.ItemIsEnabled
         ):
+            return
+        if month.status == "confirmed":
+            QMessageBox.information(
+                self, "確定済みのシフト表", "編集するには「変更編集を開始」してください。"
+            )
+            return
+        if month.status not in {"drafting", "revising"}:
             return
         target = next(
             (item for item in self._targets if item.shift_month_target_id == target_id),
@@ -1182,13 +1259,30 @@ class ShiftMonthsPage(QWidget):
 
     def _request_generation(self) -> None:
         month = self._selected_month()
-        if month is not None and month.status == "drafting" and not self._generation_active:
+        if (
+            month is not None
+            and month.status in {"drafting", "revising"}
+            and not self._generation_active
+        ):
             self.generate_requested.emit(month.shift_month_id)
 
     def _request_history(self) -> None:
         month = self._selected_month()
         if month is not None and not self._generation_active:
             self.history_requested.emit(month.shift_month_id)
+
+    def _export_month(self) -> None:
+        month = self._selected_month()
+        exporter = self._exporter
+        if (
+            month is None
+            or exporter is None
+            or month.status == "preparing"
+            or self._generation_active
+        ):
+            return
+        dialog = ShiftExportDialog(self._service, exporter, month, self)
+        dialog.exec()
 
     def _start_drafting(self) -> None:
         month_service = self._service.months
@@ -1216,6 +1310,218 @@ class ShiftMonthsPage(QWidget):
             QMessageBox.critical(
                 self, "案の作成を開始できません", "予期しないエラーが発生しました。"
             )
+
+    def _confirm_month(self) -> None:
+        month = self._selected_month()
+        confirmations = self._service.confirmations
+        month_service = self._service.months
+        if (
+            month is None
+            or confirmations is None
+            or month_service is None
+            or month.status not in {"drafting", "revising"}
+            or self._generation_active
+        ):
+            return
+        try:
+            preview = confirmations.preview(month.shift_month_id)
+            snapshot = month_service.get_snapshot(month.shift_month_id)
+            dialog = ConfirmationDialog(
+                preview,
+                staff=self._service.list_staff(),
+                preferred_staff_id=self._service.get_last_confirmation_staff_id(),
+                targets=self._targets,
+                shift_types=snapshot.shift_types,
+                attribute_names={item.attribute_id: item.name for item in snapshot.attributes},
+                support_slots=self._service.support_slots.list_month(month.target_month),
+                is_revision=month.status == "revising",
+                parent=self,
+            )
+            dialog.integrity_issue_selected.connect(
+                lambda index: self._navigate_to_confirmation_issue(preview, index)
+            )
+        except ValueError as error:
+            QMessageBox.warning(self, "確定内容を確認できません", str(error))
+            return
+        except Exception:
+            logger.exception("確定内容の事前確認に失敗しました。")
+            QMessageBox.critical(
+                self, "確定内容を確認できません", "評価結果を読み込めませんでした。"
+            )
+            return
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        staff_id = dialog.confirmed_by_staff_id()
+        if staff_id is None:
+            return
+        try:
+            if month.status == "revising":
+                version = confirmations.confirm_revision(
+                    month.shift_month_id,
+                    expected_input_sha256=preview.input_sha256,
+                    confirmed_by_staff_id=staff_id,
+                    change_reason=dialog.change_reason_value() or "",
+                    required_violation_reason=dialog.required_reason_value(),
+                    unconfirmed_support_reason=dialog.unconfirmed_reason_value(),
+                )
+            else:
+                version = confirmations.confirm(
+                    month.shift_month_id,
+                    expected_input_sha256=preview.input_sha256,
+                    confirmed_by_staff_id=staff_id,
+                    required_violation_reason=dialog.required_reason_value(),
+                    unconfirmed_support_reason=dialog.unconfirmed_reason_value(),
+                )
+        except ValueError as error:
+            QMessageBox.warning(self, "確定できません", str(error))
+            self.reload()
+            return
+        except Exception:
+            logger.exception("月間シフトの確定に失敗しました。")
+            QMessageBox.critical(self, "確定できません", "確定処理に失敗しました。")
+            self.reload()
+            return
+
+        remember_error: Exception | None = None
+        try:
+            self._service.set_last_confirmation_staff_id(staff_id)
+        except Exception as error:
+            remember_error = error
+            logger.exception("確定操作者の記憶に失敗しました。")
+        self.reload()
+        if remember_error is None:
+            QMessageBox.information(
+                self,
+                "確定しました",
+                f"{month.target_month} を版 {version} として確定しました。",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "確定しました",
+                f"{month.target_month} を版 {version} として確定しましたが、"
+                "前回の操作者を記憶できませんでした。",
+            )
+
+    def _navigate_to_confirmation_issue(
+        self, preview: ConfirmationPreview, issue_index: int
+    ) -> None:
+        if not 0 <= issue_index < len(preview.evaluation.issues):
+            return
+        issue = preview.evaluation.issues[issue_index]
+        self.issue_category_filter.setCurrentIndex(
+            max(0, self.issue_category_filter.findData(issue.category))
+        )
+        self.issue_rule_filter.setCurrentIndex(
+            max(0, self.issue_rule_filter.findData(issue.rule_id))
+        )
+        self.issue_target_filter.setCurrentIndex(
+            max(0, self.issue_target_filter.findData(issue.target_id))
+        )
+        self.issue_date_filter.setCurrentIndex(max(0, self.issue_date_filter.findData(issue.date)))
+        row = next(
+            (
+                index
+                for index in range(self.issue_table.rowCount())
+                if (item := self.issue_table.item(index, 0)) is not None
+                and item.data(Qt.ItemDataRole.UserRole) == issue_index
+            ),
+            None,
+        )
+        if row is not None:
+            self._navigate_to_issue(row, 0)
+        else:
+            self.tabs.setCurrentIndex(5)
+
+    def _start_revision(self) -> None:
+        month = self._selected_month()
+        confirmations = self._service.confirmations
+        if (
+            month is None
+            or confirmations is None
+            or month.status != "confirmed"
+            or self._generation_active
+        ):
+            return
+        try:
+            confirmations.start_revision(month.shift_month_id)
+            self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "変更編集を開始できません", str(error))
+        except Exception:
+            logger.exception("変更編集の開始に失敗しました。")
+            QMessageBox.critical(
+                self, "変更編集を開始できません", "変更編集を開始できませんでした。"
+            )
+
+    def _discard_revision(self) -> None:
+        month = self._selected_month()
+        confirmations = self._service.confirmations
+        if (
+            month is None
+            or confirmations is None
+            or month.status != "revising"
+            or self._generation_active
+        ):
+            return
+        try:
+            assignment_count, support_count = confirmations.revision_discard_counts(
+                month.shift_month_id
+            )
+        except ValueError as error:
+            QMessageBox.warning(self, "変更内容を確認できません", str(error))
+            return
+        except Exception:
+            logger.exception("変更破棄内容の確認に失敗しました。")
+            QMessageBox.critical(self, "変更内容を確認できません", "内容を確認できませんでした。")
+            return
+        answer = QMessageBox.question(
+            self,
+            "変更を破棄",
+            f"最新版の確定内容へ戻します。\n"
+            f"戻す割当・固定フラグ: {assignment_count} 件\n"
+            f"戻す受入応援枠: {support_count} 件\n"
+            "希望・備考・生成履歴の変更は戻りません。\n"
+            "変更を破棄しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            confirmations.discard_revision(month.shift_month_id)
+            self.reload()
+            QMessageBox.information(self, "変更を破棄しました", "最新版の確定内容へ戻しました。")
+        except ValueError as error:
+            QMessageBox.warning(self, "変更を破棄できません", str(error))
+        except Exception:
+            logger.exception("変更の破棄に失敗しました。")
+            QMessageBox.critical(self, "変更を破棄できません", "変更を破棄できませんでした。")
+
+    def _show_version_history(self) -> None:
+        month = self._selected_month()
+        confirmations = self._service.confirmations
+        month_service = self._service.months
+        if month is None or confirmations is None or month_service is None:
+            return
+        try:
+            history = confirmations.version_history(month.shift_month_id)
+            snapshot = month_service.get_snapshot(month.shift_month_id)
+            month_labels = {
+                item.shift_month_id: item.target_month for item in month_service.list_months()
+            }
+            VersionHistoryDialog(
+                history,
+                timezone_name=self._service.timezone(),
+                month_labels=month_labels,
+                shift_types=snapshot.shift_types,
+                parent=self,
+            ).exec()
+        except ValueError as error:
+            QMessageBox.warning(self, "版の履歴を表示できません", str(error))
+        except Exception:
+            logger.exception("版の履歴を読み込めませんでした。")
+            QMessageBox.critical(self, "版の履歴を表示できません", "履歴を読み込めませんでした。")
 
     def _reload_request_staff(self) -> None:
         current_id = self.request_staff_combo.currentData()
@@ -1266,7 +1572,7 @@ class ShiftMonthsPage(QWidget):
         previous = date(year, month_number, 1) - timedelta(days=1)
         prior_month = f"{previous.year:04d}-{previous.month:02d}"
         has_confirmed_previous = any(
-            item.target_month == prior_month and item.status == "confirmed"
+            item.target_month == prior_month and item.status in {"confirmed", "revising"}
             for item in month_service.list_months()
         )
         if not has_confirmed_previous:
@@ -1281,31 +1587,92 @@ class ShiftMonthsPage(QWidget):
             "サマータイムの影響" in item.message for item in self._evaluation.warnings
         ):
             warnings.append("勤務時間にサマータイムの影響があります。")
+        self._boundary_impact_messages = ()
+        if month.status in {"confirmed", "revising"}:
+            impacts = self._service.boundary_impacts(month.shift_month_id)
+            messages: list[str] = []
+            for impact in impacts:
+                side = "前月" if impact.side == "previous" else "翌月"
+                before = (
+                    "未確定"
+                    if impact.recorded_reference is None
+                    else f"版 {impact.recorded_reference.version}"
+                )
+                after = (
+                    "未確定"
+                    if impact.latest_reference is None
+                    else f"版 {impact.latest_reference.version}"
+                )
+                heading = f"{side} ({before} → {after}) の変更による月境界への影響"
+                changes = [
+                    *(f"新たな問題: {item.message}" for item in impact.introduced_issues),
+                    *(f"解消した問題: {item.message}" for item in impact.resolved_issues),
+                ]
+                messages.append(
+                    f"{heading}: {'; '.join(changes)}"
+                    if changes
+                    else f"{heading}: 隣接月が更新されましたが、月境界への影響はありません。"
+                )
+            self._boundary_impact_messages = tuple(messages)
+            warnings.extend(messages)
         self.warning_label.setText("　".join(f"⚠ {warning}" for warning in warnings))
 
     def _update_enabled(self) -> None:
         month = self._selected_month()
-        editable = (
+        preparing_or_drafting = (
             month is not None
             and month.status in {"preparing", "drafting"}
             and not self._generation_active
         )
+        notes_editable = (
+            month is not None
+            and month.status in {"preparing", "drafting", "revising"}
+            and not self._generation_active
+        )
         available = self._service.months is not None and not self._generation_active
+        confirmation_available = available and self._service.confirmations is not None
         self.create_button.setEnabled(available)
-        self.delete_button.setEnabled(editable)
+        self.delete_button.setEnabled(preparing_or_drafting)
         self.start_drafting_button.setEnabled(
             available and month is not None and month.status == "preparing"
         )
-        self.add_target_button.setEnabled(editable)
-        self.refresh_button.setEnabled(editable)
-        self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
-        self.edit_monthly_conditions_button.setEnabled(
-            editable and self._selected_target() is not None
+        self.add_target_button.setEnabled(preparing_or_drafting)
+        self.refresh_button.setEnabled(preparing_or_drafting)
+        self.remove_target_button.setEnabled(
+            preparing_or_drafting and self._selected_target() is not None
         )
-        self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
+        self.edit_monthly_conditions_button.setEnabled(
+            preparing_or_drafting and self._selected_target() is not None
+        )
+        self.edit_notes_button.setEnabled(notes_editable and self._selected_target() is not None)
+        self.confirm_button.setEnabled(
+            confirmation_available and month is not None and month.status == "drafting"
+        )
+        self.start_revision_button.setEnabled(
+            confirmation_available and month is not None and month.status == "confirmed"
+        )
+        self.confirm_revision_button.setEnabled(
+            confirmation_available and month is not None and month.status == "revising"
+        )
+        self.discard_revision_button.setEnabled(
+            confirmation_available and month is not None and month.status == "revising"
+        )
+        self.version_history_button.setEnabled(
+            confirmation_available
+            and month is not None
+            and month.status in {"confirmed", "revising"}
+        )
+        self.export_button.setEnabled(
+            self._exporter is not None
+            and month is not None
+            and month.status != "preparing"
+            and not self._generation_active
+        )
         self.staffing_date_edit.setEnabled(month is not None and not self._generation_active)
         self.open_support_button.setEnabled(month is not None and not self._generation_active)
-        drafting = available and month is not None and month.status == "drafting"
+        assignment_editable = (
+            available and month is not None and month.status in {"drafting", "revising"}
+        )
         for widget in (
             self.assignment_shift_type_combo,
             self.assign_button,
@@ -1314,10 +1681,25 @@ class ShiftMonthsPage(QWidget):
             self.unfix_assignment_button,
             self.fill_holiday_button,
         ):
-            widget.setEnabled(drafting)
-        self.generate_button.setEnabled(drafting)
+            widget.setEnabled(assignment_editable)
+        self.generate_button.setEnabled(assignment_editable)
         self.generation_history_button.setEnabled(available and month is not None)
-        self.assignment_grid.setEnabled(drafting)
+        self.assignment_grid.setEnabled(
+            available
+            and month is not None
+            and month.status in {"drafting", "confirmed", "revising"}
+        )
+        self.assignment_grid.set_read_only(month is not None and month.status == "confirmed")
+        self.request_grid.setEnabled(
+            month is not None
+            and month.status in {"preparing", "drafting", "revising"}
+            and not self._generation_active
+        )
+        self.request_staff_combo.setEnabled(
+            month is not None
+            and month.status in {"preparing", "drafting", "revising"}
+            and not self._generation_active
+        )
         self.month_combo.setEnabled(available and bool(self._months))
 
     def navigate_to_candidate(self, candidate: InfeasibilityCandidate) -> None:
@@ -1371,7 +1753,7 @@ class ShiftMonthsPage(QWidget):
             self._service.months is not None
             and not self._generation_active
             and month is not None
-            and month.status in {"preparing", "drafting"}
+            and month.status in {"preparing", "drafting", "revising"}
             and self._selected_target() is not None
         )
         self.edit_monthly_conditions_button.setEnabled(
@@ -1444,7 +1826,7 @@ class ShiftMonthsPage(QWidget):
             or month is None
             or target_id is None
             or request_date is None
-            or month.status not in {"preparing", "drafting"}
+            or month.status not in {"preparing", "drafting", "revising"}
         ):
             return
         if not isinstance(staff_id, str):

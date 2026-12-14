@@ -12,6 +12,8 @@ from shift_mini.core.confirmation_contracts import (
     ConfirmationPreview,
     ConfirmationRepository,
     VersionDraft,
+    VersionEvaluationInputs,
+    VersionHistoryEntry,
     VersionReference,
     VersionSupportSlot,
     VersionTarget,
@@ -67,6 +69,18 @@ class ConfirmationService:
         integrity = tuple(
             item.message for item in inputs.evaluation.issues if item.category == "integrity"
         )
+        assignment_diff: tuple[dict[str, object], ...] = ()
+        support_diff: tuple[dict[str, object], ...] = ()
+        if inputs.month.status == "revising":
+            latest_version = self._repository.latest_version(shift_month_id)
+            if latest_version < 1:
+                raise ValueError("変更元の確定版がありません。")
+            previous = self._repository.version_evaluation_inputs(shift_month_id, latest_version)
+            assignment_diff = assignment_changes(previous.assignments, inputs.assignments)
+            support_diff = support_slot_changes(
+                self._repository.version_support_slots(shift_month_id, latest_version),
+                inputs.support_slots,
+            )
         return ConfirmationPreview(
             shift_month_id,
             inputs.input_sha256,
@@ -77,7 +91,95 @@ class ConfirmationService:
             _shortage_interval_count(inputs.evaluation),
             sum(slot.slot.status == "unconfirmed" for slot in inputs.support_slots),
             inputs.previous_reference is None,
+            assignment_diff,
+            support_diff,
         )
+
+    def latest_version(self, shift_month_id: str) -> int:
+        self._month(shift_month_id)
+        return self._repository.latest_version(shift_month_id)
+
+    def version_history(self, shift_month_id: str) -> tuple[VersionHistoryEntry, ...]:
+        self._month(shift_month_id)
+        return self._repository.version_history(shift_month_id)
+
+    def version_evaluation_inputs(
+        self, shift_month_id: str, version: int
+    ) -> VersionEvaluationInputs:
+        self._month(shift_month_id)
+        return self._repository.version_evaluation_inputs(shift_month_id, version)
+
+    def version_support_slots(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionSupportSlot, ...]:
+        self._month(shift_month_id)
+        return self._repository.version_support_slots(shift_month_id, version)
+
+    def version_targets(self, shift_month_id: str, version: int) -> tuple[VersionTarget, ...]:
+        self._month(shift_month_id)
+        return self._repository.version_targets(shift_month_id, version)
+
+    def version_references(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionReference | None, VersionReference | None]:
+        self._month(shift_month_id)
+        return self._repository.version_references(shift_month_id, version)
+
+    def adjacent_references(
+        self, target_month: str
+    ) -> tuple[VersionReference | None, VersionReference | None]:
+        return self._repository.adjacent_references(target_month)
+
+    def revision_discard_counts(self, shift_month_id: str) -> tuple[int, int]:
+        month = self._month(shift_month_id)
+        if month.status != "revising":
+            raise ValueError("変更の破棄内容を確認できるのは変更編集中の月だけです。")
+        latest_version = self._repository.latest_version(shift_month_id)
+        if latest_version < 1:
+            raise ValueError("破棄する変更元の確定版がありません。")
+        previous = self._repository.version_evaluation_inputs(shift_month_id, latest_version)
+        targets = self._months.list_targets(shift_month_id)
+        current_assignments = tuple(
+            assignment
+            for target in targets
+            for assignment in self._months.list_assignments(target.shift_month_target_id)
+        )
+        previous_assignments_by_cell = {
+            (item.shift_month_target_id, item.assignment_date): (
+                item.shift_type_id,
+                item.is_fixed,
+            )
+            for item in previous.assignments
+        }
+        current_assignments_by_cell = {
+            (item.shift_month_target_id, item.assignment_date): (
+                item.shift_type_id,
+                item.is_fixed,
+            )
+            for item in current_assignments
+        }
+        assignment_count = sum(
+            previous_assignments_by_cell.get(key) != current_assignments_by_cell.get(key)
+            for key in previous_assignments_by_cell.keys() | current_assignments_by_cell.keys()
+        )
+        current_support_slots = tuple(
+            VersionSupportSlot(
+                slot,
+                self._repository.list_support_attribute_names(slot.support_slot_id),
+            )
+            for slot in self._repository.list_support_slots(month.target_month)
+        )
+        previous_support_slots = self._repository.version_support_slots(
+            shift_month_id, latest_version
+        )
+        previous_by_id = {item.slot.support_slot_id: item for item in previous_support_slots}
+        current_by_id = {item.slot.support_slot_id: item for item in current_support_slots}
+        support_count = sum(
+            canonical_json(previous_by_id.get(identifier))
+            != canonical_json(current_by_id.get(identifier))
+            for identifier in previous_by_id.keys() | current_by_id.keys()
+        )
+        return assignment_count, support_count
 
     def confirm(
         self,

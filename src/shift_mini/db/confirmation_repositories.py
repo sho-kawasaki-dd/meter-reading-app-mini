@@ -8,10 +8,14 @@ from dataclasses import replace
 from datetime import date
 
 from shift_mini.core.confirmation_contracts import (
+    VersionAssignmentChange,
     VersionDraft,
     VersionEvaluationInputs,
+    VersionHistoryEntry,
     VersionReference,
+    VersionSupportChange,
     VersionSupportSlot,
+    VersionTarget,
 )
 from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.support_contracts import SupportSlot
@@ -239,6 +243,95 @@ class SQLiteConfirmationRepository:
         ).fetchone()
         return 0 if row is None or row[0] is None else int(row[0])
 
+    def version_history(self, shift_month_id: str) -> tuple[VersionHistoryEntry, ...]:
+        rows = self._connection.execute(
+            """
+            SELECT version, confirmed_at, confirmed_by_staff_id, confirmed_by_name_snapshot,
+                   change_reason, required_violation_reason, unconfirmed_support_reason,
+                   snapshot_sha256, content_sha256, evaluation_json,
+                   required_violation_count, warning_count, shortage_interval_count,
+                   previous_month_id, previous_version, next_month_id, next_version
+            FROM shift_month_versions
+            WHERE shift_month_id = ?
+            ORDER BY version DESC
+            """,
+            (shift_month_id,),
+        ).fetchall()
+        history: list[VersionHistoryEntry] = []
+        for row in rows:
+            version = int(row[0])
+            assignment_changes = tuple(
+                VersionAssignmentChange(
+                    str(target_id),
+                    str(staff_name),
+                    str(assignment_date),
+                    None if before_shift is None else str(before_shift),
+                    None if after_shift is None else str(after_shift),
+                )
+                for (
+                    target_id,
+                    staff_name,
+                    assignment_date,
+                    before_shift,
+                    after_shift,
+                ) in self._connection.execute(
+                    """
+                    SELECT changes.shift_month_target_id, target.staff_name_snapshot,
+                           changes.assignment_date, changes.before_shift_type_id,
+                           changes.after_shift_type_id
+                    FROM shift_version_assignment_changes AS changes
+                    JOIN shift_version_targets AS target
+                      USING (shift_month_id, version, shift_month_target_id)
+                    WHERE changes.shift_month_id = ? AND changes.version = ?
+                    ORDER BY changes.assignment_date, target.display_order,
+                             changes.shift_month_target_id
+                    """,
+                    (shift_month_id, version),
+                )
+            )
+            support_changes = tuple(
+                VersionSupportChange(
+                    str(slot_id),
+                    str(change_type),
+                    None if before_json is None else str(before_json),
+                    str(after_json),
+                )
+                for slot_id, change_type, before_json, after_json in self._connection.execute(
+                    """
+                    SELECT support_slot_id, change_type, before_json, after_json
+                    FROM shift_version_support_changes
+                    WHERE shift_month_id = ? AND version = ?
+                    ORDER BY support_slot_id
+                    """,
+                    (shift_month_id, version),
+                )
+            )
+            previous = None if row[13] is None else VersionReference(str(row[13]), int(row[14]))
+            following = None if row[15] is None else VersionReference(str(row[15]), int(row[16]))
+            history.append(
+                VersionHistoryEntry(
+                    shift_month_id,
+                    version,
+                    str(row[1]),
+                    str(row[2]),
+                    str(row[3]),
+                    None if row[4] is None else str(row[4]),
+                    None if row[5] is None else str(row[5]),
+                    None if row[6] is None else str(row[6]),
+                    str(row[7]),
+                    str(row[8]),
+                    str(row[9]),
+                    int(row[10]),
+                    int(row[11]),
+                    int(row[12]),
+                    previous,
+                    following,
+                    assignment_changes,
+                    support_changes,
+                )
+            )
+        return tuple(history)
+
     def version_references(
         self, shift_month_id: str, version: int
     ) -> tuple[VersionReference | None, VersionReference | None]:
@@ -255,6 +348,29 @@ class SQLiteConfirmationRepository:
         previous = None if row[0] is None else VersionReference(str(row[0]), int(row[1]))
         following = None if row[2] is None else VersionReference(str(row[2]), int(row[3]))
         return previous, following
+
+    def version_targets(self, shift_month_id: str, version: int) -> tuple[VersionTarget, ...]:
+        return tuple(
+            VersionTarget(
+                str(target_id),
+                str(shift_target_id),
+                str(staff_id),
+                str(name),
+                int(display_order),
+            )
+            for target_id, shift_target_id, staff_id, name, display_order in (
+                self._connection.execute(
+                    """
+                SELECT shift_month_target_id, shift_target_id, staff_id,
+                       staff_name_snapshot, display_order
+                FROM shift_version_targets
+                WHERE shift_month_id = ? AND version = ?
+                ORDER BY display_order, shift_month_target_id
+                """,
+                    (shift_month_id, version),
+                )
+            )
+        )
 
     def version_evaluation_inputs(
         self, shift_month_id: str, version: int

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.evaluator import evaluate
+from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.generation_contracts import (
     GenerationOutcome,
     PreparedGeneration,
@@ -172,6 +173,9 @@ class ShiftMainWindow(QWidget):
             parent=settings_tab,
         )
         self._settings_layout.insertWidget(1, self.solver_settings_page)
+
+    def configure_export(self, exporter: ShiftExportService) -> None:
+        self.months_page.configure_export(exporter)
 
     def reload(self) -> None:
         timezone = self._service.timezone()

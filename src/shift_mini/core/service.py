@@ -63,14 +63,18 @@ class ShiftService:
         confirmation_repository: ConfirmationRepository | None = None,
         last_request_staff_id: str | None = None,
         save_last_request_staff_id: Callable[[str | None], None] | None = None,
+        last_confirmation_staff_id: str | None = None,
+        save_last_confirmation_staff_id: Callable[[str | None], None] | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
         self._boundary_reader = boundary_reader
         self._confirmation_repository = confirmation_repository
         self._last_request_staff_id = last_request_staff_id
-        self._save_last_request_staff_id = (
-            save_last_request_staff_id or _ignore_request_staff_selection
+        self._save_last_request_staff_id = save_last_request_staff_id or _ignore_staff_selection
+        self._last_confirmation_staff_id = last_confirmation_staff_id
+        self._save_last_confirmation_staff_id = (
+            save_last_confirmation_staff_id or _ignore_staff_selection
         )
         self.months = (
             None
@@ -117,6 +121,31 @@ class ShiftService:
 
     def evaluate_month(self, shift_month_id: str) -> EvaluationResult:
         return self._evaluate_month(shift_month_id)
+
+    def build_export_problem(
+        self,
+        shift_month_id: str,
+        *,
+        version_inputs: VersionEvaluationInputs | None = None,
+        references: tuple[VersionReference | None, VersionReference | None] | None = None,
+    ) -> ShiftProblem:
+        if references is None:
+            return self._problem_month(shift_month_id, version_inputs=version_inputs)
+        if references == (None, None):
+            boundary = ConfirmedBoundaryAssignments(False, False, (), (), ())
+        else:
+            months = self.months
+            if months is None:
+                raise RuntimeError("月間シフトの実行情報がありません。")
+            boundary = self._boundary_for_references(
+                references,
+                tuple(item.shift_target_id for item in months.list_targets(shift_month_id)),
+            )
+        return self._problem_month(
+            shift_month_id,
+            boundary_override=boundary,
+            version_inputs=version_inputs,
+        )
 
     def boundary_impacts(self, shift_month_id: str) -> tuple[BoundaryImpact, ...]:
         if self._confirmation_repository is None or self._boundary_reader is None:
@@ -289,6 +318,30 @@ class ShiftService:
             raise ValueError("希望の入力者には有効な担当者を選択してください。")
         self._save_last_request_staff_id(staff.staff_id)
         self._last_request_staff_id = staff.staff_id
+
+    def get_last_confirmation_staff_id(self) -> str | None:
+        if self._last_confirmation_staff_id is not None and not any(
+            item.staff_id == self._last_confirmation_staff_id and item.is_active
+            for item in self._common_settings.list_staff(include_inactive=True)
+        ):
+            self._save_last_confirmation_staff_id(None)
+            self._last_confirmation_staff_id = None
+        return self._last_confirmation_staff_id
+
+    def set_last_confirmation_staff_id(self, staff_id: str) -> None:
+        _validate_uuid(staff_id)
+        staff = next(
+            (
+                item
+                for item in self._common_settings.list_staff(include_inactive=True)
+                if item.staff_id == staff_id and item.is_active
+            ),
+            None,
+        )
+        if staff is None:
+            raise ValueError("確定操作者には有効な担当者を選択してください。")
+        self._save_last_confirmation_staff_id(staff.staff_id)
+        self._last_confirmation_staff_id = staff.staff_id
 
     def list_shift_targets(self) -> tuple[ShiftTarget, ...]:
         staff_by_id = {
@@ -1117,7 +1170,7 @@ def _validate_uuid(value: str) -> None:
         raise ValueError("識別子が正しい UUID ではありません。") from error
 
 
-def _ignore_request_staff_selection(_staff_id: str | None) -> None:
+def _ignore_staff_selection(_staff_id: str | None) -> None:
     return
 
 

@@ -272,6 +272,22 @@ def test_distribution_excludes_solver_and_transitive_dependencies() -> None:
     )
 
 
+def test_distribution_excludes_optional_xlsx_libraries() -> None:
+    excluded = {"openpyxl", "et_xmlfile"}
+    assert excluded <= builder.build_windows.EXCLUDED_OPTIONAL_MODULE_ROOTS
+    assert excluded <= builder.build_windows.EXCLUDED_OPTIONAL_PATH_PARTS
+    spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")
+    assert all(f'"{name}"' in spec_text for name in excluded)
+    assert excluded <= builder.build_windows.EXCLUDED_MODULE_ROOTS
+    assert excluded <= builder.build_windows.EXCLUDED_MODULE_PATH_PARTS
+    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
+    assert not any(
+        part.casefold() in builder.build_windows.EXCLUDED_OPTIONAL_PATH_PARTS
+        for path in bundle_files
+        for part in Path(path).parts
+    )
+
+
 def test_current_history_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針履歴閲覧・CSV出力計画.md"

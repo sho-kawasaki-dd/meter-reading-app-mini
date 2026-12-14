@@ -30,12 +30,15 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.settings import load_ui_settings, set_application_settings
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.export_contracts import ExportDocument
+from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.generation_contracts import ShiftSolver
 from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.service import ShiftService
 from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
 from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.connection import connect_readonly
+from shift_mini.db.export_repositories import SQLiteExportRepository
 from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import (
     validate_against_common,
@@ -105,6 +108,12 @@ def _create_page(
         open_common_settings=open_common_settings,
         open_backup_restore=open_backup_restore,
     )
+
+
+def _render_xlsx(document: ExportDocument) -> bytes:
+    from shift_mini.xlsx_export.writer import render_xlsx
+
+    return render_xlsx(document)
 
 
 def shift_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
@@ -238,6 +247,10 @@ class ShiftRuntime:
                 save_last_request_staff_id=lambda staff_id: _save_last_request_staff_id(
                     self.paths, staff_id
                 ),
+                last_confirmation_staff_id=_last_confirmation_staff_id(self.paths),
+                save_last_confirmation_staff_id=lambda staff_id: _save_last_confirmation_staff_id(
+                    self.paths, staff_id
+                ),
             )
             generation_service = GenerationService(
                 month_repository,
@@ -253,6 +266,13 @@ class ShiftRuntime:
                 self._guard_shared_action(self.open_backup_restore),
             )
             if isinstance(page, ShiftMainWindow):
+                page.configure_export(
+                    ShiftExportService(
+                        service,
+                        SQLiteExportRepository(shift),
+                        xlsx_renderer=_render_xlsx,
+                    )
+                )
                 page.configure_generation(
                     generation_service,
                     on_state_changed=self._set_generation_active,
@@ -430,4 +450,22 @@ def _save_last_request_staff_id(paths: AppPaths, staff_id: str | None) -> None:
         values.pop("last_request_staff_id", None)
     else:
         values["last_request_staff_id"] = staff_id
+    set_application_settings(paths.ui_settings_path, _APPLICATION_ID, values)
+
+
+def _last_confirmation_staff_id(paths: AppPaths) -> str | None:
+    value = (
+        load_ui_settings(paths.ui_settings_path)
+        .applications.get(_APPLICATION_ID, {})
+        .get("last_confirmation_staff_id")
+    )
+    return value if isinstance(value, str) else None
+
+
+def _save_last_confirmation_staff_id(paths: AppPaths, staff_id: str | None) -> None:
+    values = dict(load_ui_settings(paths.ui_settings_path).applications.get(_APPLICATION_ID, {}))
+    if staff_id is None:
+        values.pop("last_confirmation_staff_id", None)
+    else:
+        values["last_confirmation_staff_id"] = staff_id
     set_application_settings(paths.ui_settings_path, _APPLICATION_ID, values)
