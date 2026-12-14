@@ -5,17 +5,27 @@ import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from shift_mini.core.common_settings import CommonStaff
-from shift_mini.core.confirmation_contracts import VersionReference, VersionSupportSlot
+from shift_mini.core.confirmation_contracts import (
+    VersionDraft,
+    VersionReference,
+    VersionSupportSlot,
+)
 from shift_mini.core.confirmation_service import ConfirmationService
+from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.evaluator import EvaluationIssue, EvaluationResult
-from shift_mini.core.generation_contracts import ConfirmedBoundaryAssignments
-from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.generation_contracts import ConfirmedBoundaryAssignments, GenerationOptions
+from shift_mini.core.generation_service import GenerationService
+from shift_mini.core.master_contracts import (
+    TargetMonthlyConditionOverrides,
+    TargetShiftTypePreference,
+)
 from shift_mini.core.month_contracts import (
     ShiftAssignment,
     ShiftMonth,
@@ -43,6 +53,7 @@ from shift_mini.db import migrations
 from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
 from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.connection import connect, connect_readonly, transaction
+from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import validate_against_common, validate_database
 from shift_mini.db.migrations import (
     SCHEMA_VERSION,
@@ -56,6 +67,7 @@ from shift_mini.db.migrations import (
 )
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.solver.cp_sat import CpSatShiftSolver
 
 
 class _Common:
@@ -494,6 +506,9 @@ def test_old_schema_migrates_seed_only_and_validates_by_version(
         )
         connection.execute(f"PRAGMA user_version = {version}")
     integrity_module.validate_database_version(path, version)
+    validate_against_common(path, tmp_path / "common.db", expected_version=version)
+    with pytest.raises(ValueError, match="スキーマ版が一致しません"):
+        validate_against_common(path, tmp_path / "common.db", expected_version=SCHEMA_VERSION)
     with closing(open_database(path)) as connection:
         assert connection.execute(
             "SELECT display_order, rule_type FROM constraint_rules WHERE display_order IN (4, 5) "
@@ -585,6 +600,46 @@ def test_v5_migration_failure_rolls_back_all_steps(
                 "SELECT name FROM sqlite_master WHERE name = 'shift_month_versions'"
             ).fetchone()
             is None
+        )
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "_migrate_v1_to_v2",
+        "_migrate_v2_to_v3",
+        "_migrate_v3_to_v4",
+        "_migrate_v4_to_v5",
+        "_migrate_v5_to_v6",
+    ],
+)
+def test_v1_migration_rolls_back_every_completed_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(1)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute("PRAGMA user_version = 1")
+        original_rules = connection.execute(
+            "SELECT * FROM constraint_rules ORDER BY display_order"
+        ).fetchall()
+    migrate = getattr(migrations, step)
+
+    def fail(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("移行途中の失敗")
+
+    monkeypatch.setattr(migrations, step, fail)
+    with pytest.raises(RuntimeError, match="移行途中の失敗"):
+        open_database(path)
+    with closing(connect(path)) as connection:
+        assert read_schema_version(connection) == 1
+        validate_schema_version(connection, 1)
+        assert (
+            connection.execute("SELECT * FROM constraint_rules ORDER BY display_order").fetchall()
+            == original_rules
         )
 
 
@@ -1337,6 +1392,30 @@ def test_confirmation_creates_valid_version_and_requires_current_preview(
             == 1
         )
         assert months.list_months()[0].status == "confirmed"
+        with pytest.raises(ValueError, match="作成中の月だけ"):
+            service.confirmations.preview(month_id)
+        with pytest.raises(ValueError, match="作成中の月だけ"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+            )
+        connection.execute(
+            "UPDATE shift_months SET status = 'revising', revision_started_at = ? "
+            "WHERE shift_month_id = ?",
+            ("2027-04-02T00:00:00Z", month_id),
+        )
+        with pytest.raises(ValueError, match="作成中の月だけ"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+            )
+        connection.execute(
+            "UPDATE shift_months SET status = 'confirmed', revision_started_at = NULL "
+            "WHERE shift_month_id = ?",
+            (month_id,),
+        )
         assert connection.execute(
             "SELECT version FROM shift_month_versions WHERE shift_month_id = ?",
             (month_id,),
@@ -1616,6 +1695,292 @@ def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
         assert problem.assignments[1].boundary_shift_type.name == "翌月"
 
 
+@pytest.mark.parametrize(
+    ("initially_working", "change_boundary", "late_confirmation"),
+    [(False, True, False), (True, True, False), (False, False, False), (True, True, True)],
+)
+def test_boundary_impacts_compare_persisted_versions(
+    tmp_path: Path, initially_working: bool, change_boundary: bool, late_confirmation: bool
+) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        april_id = _insert_valid_month(connection, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        repository = SQLiteConfirmationRepository(connection)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+            confirmation_repository=repository,
+        )
+        assert service.months is not None
+        assert service.confirmations is not None
+        april_target = months.list_targets(april_id)[0]
+        april_snapshot = parse_month_snapshot(months.list_months()[0].snapshot_json)
+        holiday = next(item for item in april_snapshot.shift_types if item.is_default_holiday)
+        work = replace(
+            next(item for item in april_snapshot.shift_types if not item.is_default_holiday),
+            counts_consecutive_days=True,
+        )
+        april_snapshot = replace(
+            april_snapshot,
+            shift_types=tuple(
+                work if item.shift_type_id == work.shift_type_id else item
+                for item in april_snapshot.shift_types
+            ),
+        )
+        updated_snapshot = snapshot_json(april_snapshot)
+        connection.execute(
+            "UPDATE shift_months SET snapshot_json = ?, snapshot_sha256 = ? "
+            "WHERE shift_month_id = ?",
+            (updated_snapshot, snapshot_sha256(updated_snapshot), april_id),
+        )
+        connection.execute(
+            "UPDATE shift_types SET counts_consecutive_days = 1 WHERE shift_type_id = ?",
+            (work.shift_type_id,),
+        )
+        service.months.start_drafting(april_id)
+        service.months.fill_default_holiday(april_id)
+        if initially_working:
+            service.months.save_assignments(
+                april_id, ((april_target.shift_month_target_id, "2027-04-30"),), work.shift_type_id
+            )
+        if not late_confirmation:
+            preview = service.confirmations.preview(april_id)
+            service.confirmations.confirm(
+                april_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                required_violation_reason="理由" if preview.required_violation_count else None,
+            )
+
+        rule_id = str(uuid.uuid4())
+        service.save_constraint_rule(
+            ConstraintRule(
+                rule_id, "max_consecutive_days", "all", None, "required", None, True, 0, 1
+            ),
+            is_new=True,
+        )
+        fiscal_year = service.calendar.list_fiscal_years()[0]
+        category = next(
+            item
+            for item in service.list_employment_categories()
+            if item.condition_type == "regular"
+        )
+        service.calendar.save_calendar_month_value(
+            fiscal_year.fiscal_year_id, 5, category.employment_category_id, 8, "160"
+        )
+        masters.save_target_shift_types(
+            april_target.shift_target_id,
+            (
+                TargetShiftTypePreference(holiday.shift_type_id, "normal"),
+                TargetShiftTypePreference(work.shift_type_id, "normal"),
+            ),
+        )
+        may_id = service.months.create_month("2027-05", (april_target.shift_target_id,))
+        may_target = months.list_targets(may_id)[0]
+        service.months.start_drafting(may_id)
+        service.months.fill_default_holiday(may_id)
+        service.months.save_assignments(
+            may_id, ((may_target.shift_month_target_id, "2027-05-01"),), work.shift_type_id
+        )
+        if initially_working and not late_confirmation:
+            assert any(item.rule_id == rule_id for item in service.evaluate_month(may_id).issues)
+            generation = GenerationService(
+                months,
+                masters,
+                common,
+                SQLiteGenerationRepository(connection),
+                boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+                logical_cpu_count=1,
+            )
+            options = GenerationOptions(date(2027, 5, 1), False)
+            assert generation.preview(may_id, options.start_date).previous_month_confirmed
+            prepared = generation.prepare(may_id, options).prepared
+            assert prepared.previous_month_confirmed
+            assert any(
+                item.is_boundary and item.assignment_date == "2027-04-30"
+                for item in prepared.problem.assignments
+            )
+
+            class NeverStop:
+                def is_stop_requested(self) -> bool:
+                    return False
+
+            outcome = CpSatShiftSolver().solve(
+                prepared.problem,
+                options,
+                replace(prepared.parameters, worker_count=1, time_limit_seconds=2),
+                lambda _: None,
+                NeverStop(),
+            )
+            assert outcome.status in {"OPTIMAL", "FEASIBLE"}
+            assert generation.complete(prepared, outcome).evaluator_mismatch is False
+        preview = service.confirmations.preview(may_id)
+        service.confirmations.confirm(
+            may_id,
+            expected_input_sha256=preview.input_sha256,
+            confirmed_by_staff_id=staff_id,
+            required_violation_reason="理由" if preview.required_violation_count else None,
+        )
+        assert repository.version_references(may_id, 1)[0] == (
+            None if late_confirmation else VersionReference(april_id, 1)
+        )
+        recorded = connection.execute(
+            "SELECT evaluation_json, content_sha256 FROM shift_month_versions "
+            "WHERE shift_month_id = ? AND version = 1",
+            (may_id,),
+        ).fetchone()
+        if late_confirmation:
+            preview = service.confirmations.preview(april_id)
+            service.confirmations.confirm(
+                april_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                required_violation_reason="理由" if preview.required_violation_count else None,
+            )
+            (impact,) = service.boundary_impacts(may_id)
+            assert impact.side == "previous"
+            assert impact.recorded_reference is None
+            assert impact.latest_reference == VersionReference(april_id, 1)
+            assert any(item.rule_id == rule_id for item in impact.introduced_issues)
+            assert any("前月" in item.message for item in impact.resolved_issues)
+            assert not any(
+                "前月の確定シフトがない" in item.message
+                for item in service.evaluate_month(may_id).issues
+            )
+            assert (
+                connection.execute(
+                    "SELECT evaluation_json, content_sha256 FROM shift_month_versions "
+                    "WHERE shift_month_id = ? AND version = 1",
+                    (may_id,),
+                ).fetchone()
+                == recorded
+            )
+            validate_database(tmp_path / "shift.db")
+            return
+
+        connection.execute(
+            """
+            INSERT INTO shift_month_versions
+            SELECT shift_month_id, 2, confirmed_at, confirmed_by_staff_id,
+                   confirmed_by_name_snapshot, '変更理由', required_violation_reason,
+                   unconfirmed_support_reason, snapshot_sha256, content_sha256,
+                   evaluation_json, required_violation_count, warning_count,
+                   shortage_interval_count, previous_month_id, previous_version,
+                   next_month_id, next_version
+            FROM shift_month_versions WHERE shift_month_id = ? AND version = 1
+            """,
+            (april_id,),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_version_targets
+            SELECT shift_month_id, 2, shift_month_target_id, shift_target_id, staff_id,
+                   staff_name_snapshot, display_order
+            FROM shift_version_targets WHERE shift_month_id = ? AND version = 1
+            """,
+            (april_id,),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_version_assignments
+            SELECT shift_month_id, 2, shift_month_target_id, assignment_date,
+                   shift_type_id, is_fixed
+            FROM shift_version_assignments WHERE shift_month_id = ? AND version = 1
+            """,
+            (april_id,),
+        )
+        changed_date = "2027-04-30" if change_boundary else "2027-04-01"
+        old_type = (
+            work.shift_type_id if initially_working and change_boundary else holiday.shift_type_id
+        )
+        new_type = (
+            holiday.shift_type_id if initially_working and change_boundary else work.shift_type_id
+        )
+        connection.execute(
+            "UPDATE shift_version_assignments SET shift_type_id = ? "
+            "WHERE shift_month_id = ? AND version = 2 AND assignment_date = ?",
+            (new_type, april_id, changed_date),
+        )
+        connection.execute(
+            "UPDATE shift_assignments SET shift_type_id = ? "
+            "WHERE shift_month_target_id = ? AND assignment_date = ?",
+            (new_type, april_target.shift_month_target_id, changed_date),
+        )
+        connection.execute(
+            "INSERT INTO shift_version_assignment_changes VALUES (?, 2, ?, ?, ?, ?)",
+            (april_id, april_target.shift_month_target_id, changed_date, old_type, new_type),
+        )
+        content_hash = version_content_sha256(
+            snapshot_sha256=snapshot_sha256(updated_snapshot),
+            targets=integrity_module._version_targets(connection, april_id, 2),
+            assignments=integrity_module._version_assignments(connection, april_id, 2),
+            requests=integrity_module._version_requests(connection, april_id, 2),
+            support_slots=integrity_module._version_support_slots(connection, april_id, 2),
+            previous_reference=None,
+            next_reference=None,
+        )
+        connection.execute(
+            "UPDATE shift_month_versions SET content_sha256 = ? "
+            "WHERE shift_month_id = ? AND version = 2",
+            (content_hash, april_id),
+        )
+        reader = SQLiteConfirmedAssignmentsReader(connection)
+        connection.execute("SAVEPOINT change_working_copy")
+        connection.execute(
+            "UPDATE shift_months SET status = 'revising', revision_started_at = ? "
+            "WHERE shift_month_id = ?",
+            ("2027-04-02T00:00:00Z", april_id),
+        )
+        connection.execute(
+            "UPDATE shift_assignments SET shift_type_id = ? "
+            "WHERE shift_month_target_id = ? AND assignment_date = ?",
+            (old_type, april_target.shift_month_target_id, changed_date),
+        )
+        boundary = reader.load("2027-05", (april_target.shift_target_id,))
+        assert boundary.previous_month_confirmed
+        assert (
+            next(
+                item.shift_type_id
+                for item in boundary.previous_assignments
+                if item.assignment_date == changed_date
+            )
+            == new_type
+        )
+        connection.execute("ROLLBACK TO change_working_copy")
+        connection.execute("RELEASE change_working_copy")
+        impacts = service.boundary_impacts(may_id)
+        assert len(impacts) == 1
+        impact = impacts[0]
+        assert (impact.side, impact.recorded_reference, impact.latest_reference) == (
+            "previous",
+            VersionReference(april_id, 1),
+            VersionReference(april_id, 2),
+        )
+        introduced = [item for item in impact.introduced_issues if item.rule_id == rule_id]
+        resolved = [item for item in impact.resolved_issues if item.rule_id == rule_id]
+        assert len(introduced) == (1 if change_boundary and not initially_working else 0)
+        assert len(resolved) == (1 if change_boundary and initially_working else 0)
+        if change_boundary:
+            assert (introduced or resolved)[0].date == "2027-05-01"
+        else:
+            assert not impact.introduced_issues
+            assert not impact.resolved_issues
+        assert (
+            connection.execute(
+                "SELECT evaluation_json, content_sha256 FROM shift_month_versions "
+                "WHERE shift_month_id = ? AND version = 1",
+                (may_id,),
+            ).fetchone()
+            == recorded
+        )
+    validate_database(tmp_path / "shift.db")
+
+
 def test_candidate_validation_checks_confirmed_version_and_export_history(
     tmp_path: Path,
 ) -> None:
@@ -1665,6 +2030,44 @@ def test_candidate_validation_checks_confirmed_version_and_export_history(
             "WHERE shift_month_id = ? AND version = 1",
             (original_hash, month_id),
         )
+        required_count = connection.execute(
+            "SELECT required_violation_count "
+            "FROM shift_month_versions WHERE shift_month_id = ? AND version = 1",
+            (month_id,),
+        ).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            connection.execute(
+                "UPDATE shift_month_versions SET required_violation_reason = ? "
+                "WHERE shift_month_id = ? AND version = 1",
+                (None if required_count else "不要な理由", month_id),
+            )
+        connection.execute(
+            "UPDATE shift_version_support_slots SET status = 'unconfirmed' "
+            "WHERE shift_month_id = ? AND version = 1",
+            (month_id,),
+        )
+        with pytest.raises(ValueError, match="未確定応援の有無と理由"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_version_support_slots SET status = 'confirmed' "
+            "WHERE shift_month_id = ? AND version = 1",
+            (month_id,),
+        )
+
+        connection.execute(
+            "UPDATE shift_months SET status = 'drafting' WHERE shift_month_id = ?",
+            (month_id,),
+        )
+        with pytest.raises(ValueError, match="未確定の月に確定版"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_months SET status = 'confirmed' WHERE shift_month_id = ?",
+            (month_id,),
+        )
+        connection.execute("UPDATE support_slots SET notes = '作業中の不一致'")
+        with pytest.raises(ValueError, match="作業中.*応援"):
+            validate_database(path)
+        connection.execute("UPDATE support_slots SET notes = ''")
 
         assignment = connection.execute(
             "SELECT shift_month_target_id, assignment_date, shift_type_id, is_fixed "
@@ -1708,15 +2111,176 @@ def test_candidate_validation_checks_confirmed_version_and_export_history(
             "UPDATE shift_exports SET file_name = '2027-04.csv' WHERE export_id = ?",
             (export_id,),
         )
+        for column in ("content_sha256", "file_sha256"):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                connection.execute(
+                    f"UPDATE shift_exports SET {column} = ? WHERE export_id = ?",
+                    ("g" * 64, export_id),
+                )
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            connection.execute(
+                "UPDATE shift_exports SET page_count = 1 WHERE export_id = ?", (export_id,)
+            )
+        connection.execute(
+            "UPDATE shift_exports SET exported_at = 'invalid' WHERE export_id = ?", (export_id,)
+        )
+        with pytest.raises(ValueError, match="出力日時"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_exports SET exported_at = '2027-04-01T00:00:00Z' WHERE export_id = ?",
+            (export_id,),
+        )
 
         _insert_second_version_with_assignment_change(connection, month_id)
+        connection.execute(
+            "UPDATE shift_version_targets SET staff_name_snapshot = '改名後' "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        )
+        snapshot_hash = connection.execute(
+            "SELECT snapshot_sha256 FROM shift_month_versions "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        ).fetchone()[0]
+        content_hash = version_content_sha256(
+            snapshot_sha256=snapshot_hash,
+            targets=integrity_module._version_targets(connection, month_id, 2),
+            assignments=integrity_module._version_assignments(connection, month_id, 2),
+            requests=integrity_module._version_requests(connection, month_id, 2),
+            support_slots=integrity_module._version_support_slots(connection, month_id, 2),
+            previous_reference=None,
+            next_reference=None,
+        )
+        connection.execute(
+            "UPDATE shift_month_versions SET content_sha256 = ? "
+            "WHERE shift_month_id = ? AND version = 2",
+            (content_hash, month_id),
+        )
         validate_database(path)
+        original_support_change = connection.execute(
+            "SELECT after_json FROM shift_version_support_changes "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        ).fetchone()[0]
+        connection.execute(
+            "UPDATE shift_version_support_changes SET after_json = '{}' "
+            "WHERE shift_month_id = ? AND version = 2",
+            (month_id,),
+        )
+        with pytest.raises(ValueError, match="応援枠変更履歴"):
+            validate_database(path)
+        connection.execute(
+            "UPDATE shift_version_support_changes SET after_json = ? "
+            "WHERE shift_month_id = ? AND version = 2",
+            (original_support_change, month_id),
+        )
         connection.execute(
             "UPDATE shift_version_assignment_changes SET before_shift_type_id = ? "
             "WHERE shift_month_id = ? AND version = 2",
             (str(uuid.uuid4()), month_id),
         )
         with pytest.raises(ValueError, match="割当変更履歴"):
+            validate_database(path)
+
+
+@pytest.mark.parametrize("reference", ["confirmation", "request", "export"])
+def test_candidate_rejects_missing_version_staff_references(tmp_path: Path, reference: str) -> None:
+    path = tmp_path / "shift.db"
+    common_path = tmp_path / "common.db"
+    staff_id = str(uuid.uuid4())
+    missing_staff_id = str(uuid.uuid4())
+    with closing(sqlite3.connect(common_path, autocommit=True)) as common:
+        common.execute("CREATE TABLE staff (staff_id TEXT PRIMARY KEY)")
+        common.execute("INSERT INTO staff VALUES (?)", (staff_id,))
+    with closing(open_database(path)) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        _confirm_valid_month(connection, month_id, staff_id)
+        validate_against_common(path, common_path)
+        if reference == "confirmation":
+            connection.execute(
+                "UPDATE shift_month_versions SET confirmed_by_staff_id = ? "
+                "WHERE shift_month_id = ? AND version = 1",
+                (missing_staff_id, month_id),
+            )
+        elif reference == "request":
+            target_id = SQLiteMonthRepository(connection).list_targets(month_id)[0]
+            connection.execute(
+                """
+                INSERT INTO shift_version_requests VALUES (
+                    ?, 1, ?, ?, '2027-04-15', 'day_off', NULL, NULL, NULL, 0,
+                    'high', ?, '希望入力者', '2027-04-01T00:00:00Z'
+                )
+                """,
+                (month_id, str(uuid.uuid4()), target_id.shift_month_target_id, missing_staff_id),
+            )
+            snapshot_hash = connection.execute(
+                "SELECT snapshot_sha256 FROM shift_month_versions "
+                "WHERE shift_month_id = ? AND version = 1",
+                (month_id,),
+            ).fetchone()[0]
+            content_hash = version_content_sha256(
+                snapshot_sha256=snapshot_hash,
+                targets=integrity_module._version_targets(connection, month_id, 1),
+                assignments=integrity_module._version_assignments(connection, month_id, 1),
+                requests=integrity_module._version_requests(connection, month_id, 1),
+                support_slots=integrity_module._version_support_slots(connection, month_id, 1),
+                previous_reference=None,
+                next_reference=None,
+            )
+            connection.execute(
+                "UPDATE shift_month_versions SET content_sha256 = ? "
+                "WHERE shift_month_id = ? AND version = 1",
+                (content_hash, month_id),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO shift_exports VALUES (
+                    ?, ?, 'confirmed', 1, 'csv', ?, 'shift.csv', 10, ?, NULL, ?,
+                    '出力者', '2027-04-01T00:00:00Z'
+                )
+                """,
+                (str(uuid.uuid4()), month_id, "a" * 64, "b" * 64, missing_staff_id),
+            )
+        validate_database(path)
+        with pytest.raises(ValueError, match="存在しない担当者 UUID"):
+            validate_against_common(path, common_path)
+
+
+@pytest.mark.parametrize("missing_version", [True, False])
+def test_candidate_rejects_confirmed_month_without_contiguous_versions(
+    tmp_path: Path, missing_version: bool
+) -> None:
+    path = tmp_path / "shift.db"
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(path)) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        if missing_version:
+            connection.execute(
+                "UPDATE shift_months SET status = 'confirmed', drafting_started_at = ? "
+                "WHERE shift_month_id = ?",
+                ("2027-04-01T00:00:00Z", month_id),
+            )
+        else:
+            _confirm_valid_month(connection, month_id, staff_id)
+            connection.execute("PRAGMA foreign_keys = OFF")
+            for table in (
+                "shift_version_targets",
+                "shift_version_assignments",
+                "shift_version_requests",
+                "shift_version_support_slots",
+            ):
+                connection.execute(
+                    f"UPDATE {table} SET version = 2 WHERE shift_month_id = ?", (month_id,)
+                )
+            connection.execute(
+                "UPDATE shift_month_versions SET version = 2, change_reason = '変更理由' "
+                "WHERE shift_month_id = ?",
+                (month_id,),
+            )
+            connection.execute("PRAGMA foreign_keys = ON")
+            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        with pytest.raises(ValueError, match="番号が 1 から連続"):
             validate_database(path)
 
 
@@ -1962,6 +2526,64 @@ def test_confirmation_requires_reason_for_required_violations(tmp_path: Path) ->
             == 1
         )
     validate_database(path)
+
+
+def test_confirmation_rejects_integrity_errors_and_rolls_back_partial_save(tmp_path: Path) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+
+        class FailingRepository(SQLiteConfirmationRepository):
+            def save_version(self, version: VersionDraft) -> None:
+                super().save_version(version)
+                raise RuntimeError("版の登録途中で失敗")
+
+        service = ShiftService(
+            common, masters, months, confirmation_repository=FailingRepository(connection)
+        )
+        assert service.confirmations is not None
+        assert service.months is not None
+        with pytest.raises(ValueError, match="作成中の月だけ"):
+            service.confirmations.preview(month_id)
+        service.months.start_drafting(month_id)
+        preview = service.confirmations.preview(month_id)
+        assert preview.integrity_issues
+        with pytest.raises(ValueError, match="データ整合性"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+            )
+
+        service.months.fill_default_holiday(month_id)
+        preview = service.confirmations.preview(month_id)
+        common.staff = replace(common.staff, is_active=False)
+        with pytest.raises(ValueError, match="有効な担当者"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+            )
+        common.staff = replace(common.staff, is_active=True)
+        with pytest.raises(RuntimeError, match="版の登録途中で失敗"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+                required_violation_reason="理由" if preview.required_violation_count else None,
+            )
+        for table in (
+            "shift_month_versions",
+            "shift_version_targets",
+            "shift_version_assignments",
+            "shift_version_requests",
+            "shift_version_support_slots",
+        ):
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert months.list_months()[0].status == "drafting"
 
 
 def test_confirmation_rejects_changed_evaluation_inputs(
