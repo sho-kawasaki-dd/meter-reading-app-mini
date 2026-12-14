@@ -19,12 +19,12 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTextEdit,
     QTimeEdit,
-    QVBoxLayout,
     QWidget,
 )
 
 from shift_mini.core.master_contracts import ShiftType
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ DeleteRequest = Callable[[str], None]
 ListRequests = Callable[[], tuple[ShiftRequest, ...]]
 
 
-class ShiftRequestDialog(QDialog):
+class ShiftRequestDialog(ScrollableDialog):
     def __init__(
         self,
         request_date: str,
@@ -70,7 +70,7 @@ class ShiftRequestDialog(QDialog):
         self._on_save = on_save
         self._request = request
         self.setWindowTitle("希望の編集" if request is not None else "希望の追加")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.type_combo = QComboBox(self)
         for value, label in _REQUEST_TYPES:
@@ -204,7 +204,7 @@ class ShiftRequestDialog(QDialog):
             self.accept()
 
 
-class RequestsForDayDialog(QDialog):
+class RequestsForDayDialog(ScrollableDialog):
     def __init__(
         self,
         target: ShiftMonthTarget,
@@ -226,7 +226,7 @@ class RequestsForDayDialog(QDialog):
         self._list_requests = list_requests
         self.setWindowTitle(f"{target.staff_name_snapshot} — {request_date} の希望")
         self.resize(620, 320)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(("種類", "勤務種類・時間帯", "優先度"))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -332,11 +332,11 @@ class RequestsForDayDialog(QDialog):
             self.refresh(self._list_requests())
 
 
-class MonthTargetNotesDialog(QDialog):
+class MonthTargetNotesDialog(ScrollableDialog):
     def __init__(self, target: ShiftMonthTarget, parent: QWidget) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{target.staff_name_snapshot} — 備考")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self.notes = QTextEdit(self)
         self.notes.setPlainText(target.notes)
         layout.addWidget(self.notes)

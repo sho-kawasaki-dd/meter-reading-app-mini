@@ -30,6 +30,7 @@ from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftR
 from shift_mini.core.month_service import MonthPreparationError
 from shift_mini.core.month_snapshot import MonthSnapshot
 from shift_mini.core.service import ShiftService
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.request_dialogs import (
     MonthTargetNotesDialog,
@@ -1565,13 +1566,13 @@ class ShiftMonthsPage(QWidget):
             QMessageBox.critical(self, "設定を取り直せません", "予期しないエラーが発生しました。")
 
 
-class _MonthCreationDialog(QDialog):
+class _MonthCreationDialog(ScrollableDialog):
     def __init__(self, service: ShiftService, parent: QWidget) -> None:
         super().__init__(parent)
         self._service = service
         self.setWindowTitle("対象月の作成")
         self.resize(520, 520)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.month_edit = QDateEdit(self)
         self.month_edit.setCalendarPopup(True)
@@ -1640,11 +1641,11 @@ class _MonthCreationDialog(QDialog):
             name_item.setCheckState(Qt.CheckState.Checked)
 
 
-class _MonthTargetDialog(QDialog):
+class _MonthTargetDialog(ScrollableDialog):
     def __init__(self, candidates: tuple[ShiftTarget, ...], parent: QWidget) -> None:
         super().__init__(parent)
         self.setWindowTitle("対象者の追加")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.target_combo = QComboBox(self)
         for target in candidates:

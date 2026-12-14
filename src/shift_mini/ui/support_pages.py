@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from shift_mini.core.service import ShiftService
 from shift_mini.core.support_contracts import SupportSlot
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 logger = logging.getLogger(__name__)
 _STATUSES = (
@@ -276,7 +277,7 @@ class SupportSlotsPage(QWidget):
                 self.preview_table.setItem(row, column, QTableWidgetItem(text))
 
 
-class _SupportSlotDialog(QDialog):
+class _SupportSlotDialog(ScrollableDialog):
     def __init__(
         self,
         service: ShiftService,
@@ -289,7 +290,7 @@ class _SupportSlotDialog(QDialog):
         self._service = service
         self._slot = slot
         self.setWindowTitle("受入応援枠の編集" if slot is not None else "受入応援枠の追加")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.slot_date = QDateEdit(self)
         self.slot_date.setCalendarPopup(True)

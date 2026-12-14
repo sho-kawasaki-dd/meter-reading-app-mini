@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
 
 from building_manager_mini.core.application_contracts import (
     LegacyRestoreDatabase,
@@ -510,6 +510,7 @@ def test_shift_page_exposes_skeleton_tabs_and_shared_settings_actions(
 def test_registered_app_pages_switch_between_meter_work_log_and_shift(
     qapp: QApplication,
     tmp_path: Path,
+    qtbot,
 ) -> None:
     paths = AppPaths.from_root(tmp_path)
     _create_common(paths)
@@ -544,10 +545,23 @@ def test_registered_app_pages_switch_between_meter_work_log_and_shift(
             shift_runtime.can_leave(page) if application_id == "shift" else True
         ),
     )
+    qtbot.addWidget(host)
 
     assert host.open_application("meter-reading")
     assert host.open_application("shift")
     shift_page = host.current_page
+    assert isinstance(shift_page, ShiftMainWindow)
+    assert shift_page.solver_settings_page is not None
+    shift_page.tabs.setCurrentWidget(shift_page.tab_pages["設定"])
+    host.resize(800, 400)
+    host.show()
+    qtbot.waitUntil(lambda: host.isVisible())
+    assert host.height() <= 400
+    settings_area = shift_page.tab_pages["設定"].findChild(QScrollArea)
+    assert settings_area is not None
+    qtbot.waitUntil(lambda: settings_area.verticalScrollBar().maximum() > 0)
+    settings_area.ensureWidgetVisible(shift_page.solver_settings_page)
+    assert settings_area.verticalScrollBar().value() > 0
     assert host.open_application("work-log")
     assert host.open_application("shift")
     assert host.current_page is shift_page

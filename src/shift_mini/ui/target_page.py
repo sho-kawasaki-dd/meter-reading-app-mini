@@ -7,7 +7,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -30,6 +29,7 @@ from shift_mini.core.master_contracts import (
     TargetShiftTypePreference,
 )
 from shift_mini.core.service import ShiftService
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class ShiftTargetsPage(QWidget):
             )
 
 
-class _ShiftTargetDialog(QDialog):
+class _ShiftTargetDialog(ScrollableDialog):
     def __init__(
         self,
         service: ShiftService,
@@ -198,7 +198,7 @@ class _ShiftTargetDialog(QDialog):
         self._target = target
         self.setWindowTitle("シフト対象者")
         self.resize(760, 700)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self.tabs = QTabWidget(self)
         self._build_profile_tab(available_staff)
         self._build_attributes_tab()

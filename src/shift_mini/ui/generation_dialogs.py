@@ -11,7 +11,6 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QDateEdit,
-    QDialog,
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
@@ -20,7 +19,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -33,6 +31,7 @@ from shift_mini.core.generation_contracts import (
     InfeasibilityCandidate,
 )
 from shift_mini.core.objective import OBJECTIVE_DEFINITIONS
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 _STAGE_LABELS = {
     GenerationStage.MODEL_BUILDING: "モデル構築中",
@@ -74,7 +73,7 @@ _CANDIDATE_SCOPE_LABELS = {
 logger = logging.getLogger(__name__)
 
 
-class GenerationOptionsDialog(QDialog):
+class GenerationOptionsDialog(ScrollableDialog):
     def __init__(
         self,
         target_month: str,
@@ -88,7 +87,7 @@ class GenerationOptionsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("自動生成")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.start_date = QDateEdit(self)
         self.start_date.setCalendarPopup(True)
@@ -148,14 +147,14 @@ class GenerationOptionsDialog(QDialog):
         self.start_button.setEnabled(True)
 
 
-class GenerationProgressDialog(QDialog):
+class GenerationProgressDialog(ScrollableDialog):
     stop_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("自動生成中")
         self.setModal(True)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self.stage_label = QLabel("準備中", self)
         self.elapsed_label = QLabel("経過時間: 0.0 秒", self)
         self.objective_label = QLabel("最良案の評価値: —", self)
@@ -200,7 +199,7 @@ class GenerationProgressDialog(QDialog):
         self.elapsed_label.setText(f"経過時間: {self._elapsed.elapsed() / 1000:.1f} 秒")
 
 
-class GenerationResultDialog(QDialog):
+class GenerationResultDialog(ScrollableDialog):
     def __init__(
         self,
         run: GenerationRun,
@@ -213,7 +212,7 @@ class GenerationResultDialog(QDialog):
         self.setWindowTitle("自動生成結果")
         self.resize(760, 560)
         self._selected_candidate: InfeasibilityCandidate | None = None
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         summary = [
             f"状態: {_STATUS_LABELS.get(run.display_status, run.display_status)}",
             f"終了理由: {_STOP_LABELS.get(run.stop_reason or '', run.stop_reason or '—')}",
@@ -327,7 +326,7 @@ class GenerationResultDialog(QDialog):
         )
 
 
-class GenerationHistoryDialog(QDialog):
+class GenerationHistoryDialog(ScrollableDialog):
     def __init__(
         self,
         runs: tuple[GenerationRun, ...],
@@ -337,7 +336,7 @@ class GenerationHistoryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("自動生成履歴")
         self.resize(900, 520)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self.table = QTableWidget(0, 7, self)
         self.table.setHorizontalHeaderLabels(
             ("開始日時 (UTC)", "状態", "終了理由", "評価値", "所要時間 (ms)", "変更セル", "採否")

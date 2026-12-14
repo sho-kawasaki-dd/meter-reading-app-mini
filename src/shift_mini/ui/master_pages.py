@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -33,6 +32,7 @@ from shift_mini.core.master_contracts import (
     ShiftTypeBreak,
 )
 from shift_mini.core.service import ShiftService
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +240,7 @@ class ShiftTypesPage(QWidget):
             )
 
 
-class _ShiftTypeDialog(QDialog):
+class _ShiftTypeDialog(ScrollableDialog):
     def __init__(
         self,
         service: ShiftService,
@@ -256,7 +256,7 @@ class _ShiftTypeDialog(QDialog):
         self._breaks = list(shift_type.breaks)
         self.setWindowTitle("勤務種類")
         self.resize(620, 760)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.name = QLineEdit(shift_type.name, self)
         self.abbreviation = QLineEdit(shift_type.abbreviation, self)
@@ -454,12 +454,12 @@ class _ShiftTypeDialog(QDialog):
             self._reload_breaks()
 
 
-class _ShiftTypeBreakDialog(QDialog):
+class _ShiftTypeBreakDialog(ScrollableDialog):
     def __init__(self, item: ShiftTypeBreak | None, display_order: int, parent: QWidget) -> None:
         super().__init__(parent)
         self._item = item
         self.setWindowTitle("休憩・仮眠")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.break_type = QComboBox(self)
         self.break_type.addItem("休憩", "break")
@@ -788,9 +788,9 @@ class EmploymentAndAttributesPage(QWidget):
         self._show_category_dialog(self._selected_category())
 
     def _show_category_dialog(self, category: EmploymentCategory | None) -> None:
-        dialog = QDialog(self)
+        dialog = ScrollableDialog(self)
         dialog.setWindowTitle("雇用区分")
-        layout = QVBoxLayout(dialog)
+        layout = scrollable_layout(dialog)
         form = QFormLayout()
         name = QLineEdit(category.name if category else "", dialog)
         condition_type = QComboBox(dialog)
@@ -869,9 +869,9 @@ class EmploymentAndAttributesPage(QWidget):
         self._show_attribute_dialog(self._selected_attribute())
 
     def _show_attribute_dialog(self, attribute: Attribute | None) -> None:
-        dialog = QDialog(self)
+        dialog = ScrollableDialog(self)
         dialog.setWindowTitle("属性")
-        layout = QVBoxLayout(dialog)
+        layout = scrollable_layout(dialog)
         form = QFormLayout()
         name = QLineEdit(attribute.name if attribute else "", dialog)
         order = QSpinBox(dialog)
@@ -934,7 +934,7 @@ class EmploymentAndAttributesPage(QWidget):
             QMessageBox.critical(self, "保存できません", "予期しないエラーが発生しました。")
 
 
-class _MonthlyConditionsDialog(QDialog):
+class _MonthlyConditionsDialog(ScrollableDialog):
     def __init__(
         self,
         service: ShiftService,
@@ -946,7 +946,7 @@ class _MonthlyConditionsDialog(QDialog):
         self._category = category
         self.setWindowTitle(f"{category.name}の月間条件")
         self.resize(520, 600)
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         self._form = QFormLayout()
         self.controls: dict[str, QWidget] = {}
         self._add_boolean("regular_hours_range_enabled", "就業時間の下限〜上限を使用")

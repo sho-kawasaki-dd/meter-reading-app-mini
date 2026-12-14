@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
 from shift_mini.core.master_contracts import Attribute, ShiftType
 from shift_mini.core.service import ShiftService
+from shift_mini.ui import ScrollableDialog, scrollable_layout
 
 logger = logging.getLogger(__name__)
 
@@ -392,7 +393,7 @@ class ConstraintRulesPage(QWidget):
             QMessageBox.critical(self, "警告設定を保存できません", "保存に失敗しました。")
 
 
-class _ConstraintRuleDialog(QDialog):
+class _ConstraintRuleDialog(ScrollableDialog):
     def __init__(
         self,
         service: ShiftService,
@@ -405,7 +406,7 @@ class _ConstraintRuleDialog(QDialog):
         self._service = service
         self._rule = rule
         self.setWindowTitle("制約ルールの編集")
-        layout = QVBoxLayout(self)
+        layout = scrollable_layout(self)
         form = QFormLayout()
         self.rule_type = QComboBox(self)
         for code, label in _RULE_TYPES:

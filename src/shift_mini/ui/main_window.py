@@ -22,6 +22,7 @@ from shift_mini.core.generation_contracts import (
 from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.objective import effective_worker_count
 from shift_mini.core.service import ShiftService
+from shift_mini.ui import scroll_page
 from shift_mini.ui.calendar_pages import ShiftCalendarPage, StaffingRequirementsPage
 from shift_mini.ui.constraint_pages import ConstraintRulesPage
 from shift_mini.ui.generation_dialogs import (
@@ -130,6 +131,7 @@ class ShiftMainWindow(QWidget):
             elif name == "設定":
                 page = QWidget(self.tabs)
                 page_layout = QVBoxLayout(page)
+                self._settings_layout = page_layout
                 page_layout.addWidget(self.settings_page)
                 settings_common_button = QPushButton("共通設定を開く", page)
                 settings_common_button.clicked.connect(open_common_settings)
@@ -142,6 +144,7 @@ class ShiftMainWindow(QWidget):
                 page_layout.addWidget(label)
                 page_layout.addStretch()
             self.tab_pages[name] = page
+            scroll_page(page)
             self.tabs.addTab(page, name)
         layout.addWidget(self.tabs)
         self.months_page.open_support_requested.connect(self._open_support_for_month)
@@ -159,14 +162,11 @@ class ShiftMainWindow(QWidget):
         self._generation_service = generation_service
         self._on_generation_state_changed = on_state_changed
         settings_tab = self.tab_pages["設定"]
-        settings_layout = settings_tab.layout()
-        if not isinstance(settings_layout, QVBoxLayout):
-            raise RuntimeError("設定タブのレイアウトがありません。")
         self.solver_settings_page = SolverSettingsPage(
             generation_service,
             parent=settings_tab,
         )
-        settings_layout.insertWidget(1, self.solver_settings_page)
+        self._settings_layout.insertWidget(1, self.solver_settings_page)
 
     def reload(self) -> None:
         timezone = self._service.timezone()
