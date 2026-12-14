@@ -11,13 +11,14 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _SCHEMA_FILES = {
     1: "schema_v1.sql",
     2: "schema_v2.sql",
     3: "schema_v3.sql",
     4: "schema_v4.sql",
-    5: "schema.sql",
+    5: "schema_v5.sql",
+    6: "schema.sql",
 }
 _QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
@@ -135,6 +136,8 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                     _migrate_v3_to_v4(connection)
                 elif current_version == 4:
                     _migrate_v4_to_v5(connection)
+                elif current_version == 5:
+                    _migrate_v5_to_v6(connection)
                 else:
                     raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
                 current_version += 1
@@ -278,6 +281,68 @@ def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def _migrate_v5_to_v6(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TEMP TABLE _shift_v6_month_targets AS SELECT * FROM shift_month_targets"
+    )
+    connection.execute(
+        "CREATE TEMP TABLE _shift_v6_generation_runs AS SELECT * FROM shift_generation_runs"
+    )
+    shift_months_sql = next(
+        statement
+        for statement in _statements(_schema_sql(6))
+        if statement.startswith("CREATE TABLE shift_months (")
+    )
+    connection.execute(
+        shift_months_sql.replace(
+            "CREATE TABLE shift_months (",
+            "CREATE TABLE shift_months_v6 (",
+            1,
+        )
+    )
+    connection.execute(
+        """
+        INSERT INTO shift_months_v6 (
+            shift_month_id, target_month, status, snapshot_json,
+            snapshot_format_version, snapshot_sha256, snapshot_at, created_at,
+            updated_at, drafting_started_at, revision_started_at
+        )
+        SELECT shift_month_id, target_month, status, snapshot_json,
+               snapshot_format_version, snapshot_sha256, snapshot_at, created_at,
+               updated_at, drafting_started_at, NULL
+        FROM shift_months
+        """
+    )
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    connection.execute("DROP TABLE shift_months")
+    connection.execute("ALTER TABLE shift_months_v6 RENAME TO shift_months")
+    connection.execute("INSERT INTO shift_month_targets SELECT * FROM _shift_v6_month_targets")
+    connection.execute("INSERT INTO shift_generation_runs SELECT * FROM _shift_v6_generation_runs")
+    connection.execute("DROP TABLE _shift_v6_month_targets")
+    connection.execute("DROP TABLE _shift_v6_generation_runs")
+
+    new_tables = {
+        "shift_month_versions",
+        "shift_version_targets",
+        "shift_version_assignments",
+        "shift_version_requests",
+        "shift_version_assignment_changes",
+        "shift_version_support_slots",
+        "shift_version_support_changes",
+        "shift_exports",
+    }
+    for statement in _statements(_schema_sql(6)):
+        match = _TABLE_PATTERN.match(statement)
+        if (
+            match is not None
+            and match.group(1) in new_tables
+            or statement.startswith(
+                ("CREATE INDEX shift_month_versions_by_date", "CREATE INDEX shift_exports_by_month")
+            )
+        ):
+            connection.execute(statement)
 
 
 _DEFAULT_OBJECTIVE_WEIGHTS = (

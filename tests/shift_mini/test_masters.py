@@ -184,7 +184,7 @@ def test_settings_validation_and_dependency_guards(master_database) -> None:
     month_id = str(uuid.uuid4())
     connection.execute(
         "INSERT INTO shift_months VALUES (?, '2027-01', 'preparing', '{}', 1, ?, "
-        "'時刻', '時刻', '時刻', NULL)",
+        "'時刻', '時刻', '時刻', NULL, NULL)",
         (month_id, "a" * 64),
     )
     with pytest.raises(ValueError, match="対象月がある場合"):
@@ -1752,7 +1752,7 @@ def test_master_pages_edit_settings_and_add_category(qtbot, master_database) -> 
     month_id = str(uuid.uuid4())
     connection.execute(
         "INSERT INTO shift_months VALUES (?, '2027-01', 'preparing', '{}', 1, ?, "
-        "'時刻', '時刻', '時刻', NULL)",
+        "'時刻', '時刻', '時刻', NULL, NULL)",
         (month_id, "a" * 64),
     )
     settings_page.reload()

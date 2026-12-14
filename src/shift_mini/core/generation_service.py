@@ -14,6 +14,7 @@ from typing import cast
 
 from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.common_settings import CommonSettingsReader
+from shift_mini.core.confirmation_contracts import VersionReference
 from shift_mini.core.evaluator import EvaluationIssue, EvaluationResult, evaluate
 from shift_mini.core.generation_contracts import (
     ConfirmedAssignmentsReader,
@@ -43,7 +44,7 @@ from shift_mini.core.objective import (
     validate_objective_weights,
     weighted_objective_value,
 )
-from shift_mini.core.problem import ShiftProblem, build_problem
+from shift_mini.core.problem import ProblemAssignment, ShiftProblem, build_problem
 
 
 class EmptyConfirmedAssignmentsReader:
@@ -51,6 +52,12 @@ class EmptyConfirmedAssignmentsReader:
         self, target_month: str, shift_target_ids: tuple[str, ...]
     ) -> ConfirmedBoundaryAssignments:
         del target_month, shift_target_ids
+        return ConfirmedBoundaryAssignments(False, False)
+
+    def load_reference(
+        self, reference: VersionReference | None, shift_target_ids: tuple[str, ...]
+    ) -> ConfirmedBoundaryAssignments:
+        del reference, shift_target_ids
         return ConfirmedBoundaryAssignments(False, False)
 
 
@@ -386,6 +393,7 @@ class GenerationService:
             inactive_staff_ids=inactive_staff,
             previous_month_confirmed=boundary.previous_month_confirmed,
             next_month_confirmed=boundary.next_month_confirmed,
+            boundary_shift_types=boundary.boundary_shift_types,
         )
         return month, problem, targets
 
@@ -514,6 +522,12 @@ def _canonical(value: object) -> object:
         return value.value
     if isinstance(value, date):
         return value.isoformat()
+    if isinstance(value, ProblemAssignment) and value.boundary_shift_type is None:
+        return {
+            item.name: _canonical(getattr(value, item.name))
+            for item in fields(value)
+            if item.name != "boundary_shift_type"
+        }
     if is_dataclass(value) and not isinstance(value, type):
         return {item.name: _canonical(getattr(value, item.name)) for item in fields(value)}
     if isinstance(value, dict):

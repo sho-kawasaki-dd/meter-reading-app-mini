@@ -125,13 +125,22 @@ def test_ortools_is_imported_only_from_the_solver_package() -> None:
 def test_shift_core_and_db_do_not_import_qt() -> None:
     for layer in ("core", "db"):
         for path in _python_files(SHIFT / layer):
-            assert not any(_is_module_or_child(module, "PySide6") for module in _imports(path)), (
-                path
-            )
+            assert not any(
+                _is_module_or_child(module, dependency)
+                for module in _imports(path)
+                for dependency in ("PySide6", "openpyxl", "weasyprint")
+            ), path
 
 
 def test_evaluator_contracts_do_not_depend_on_service_solver_or_adapters() -> None:
-    for name in ("problem.py", "evaluator.py", "staffing.py"):
+    for name in (
+        "problem.py",
+        "evaluator.py",
+        "staffing.py",
+        "confirmation_contracts.py",
+        "confirmation_service.py",
+        "version_content.py",
+    ):
         path = SHIFT / "core" / name
         imports = _imports(path)
         assert not any(

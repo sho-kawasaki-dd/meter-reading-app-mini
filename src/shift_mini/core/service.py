@@ -9,9 +9,20 @@ from decimal import Decimal, InvalidOperation
 
 from shift_mini.core.calendar_service import ShiftCalendarService
 from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
+from shift_mini.core.confirmation_contracts import (
+    BoundaryImpact,
+    ConfirmationRepository,
+    VersionEvaluationInputs,
+    VersionReference,
+)
+from shift_mini.core.confirmation_service import ConfirmationService
 from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
 from shift_mini.core.constraint_service import ShiftConstraintService
 from shift_mini.core.evaluator import EvaluationResult, evaluate
+from shift_mini.core.generation_contracts import (
+    ConfirmedAssignmentsReader,
+    ConfirmedBoundaryAssignments,
+)
 from shift_mini.core.master_contracts import (
     Attribute,
     EmploymentCategory,
@@ -28,9 +39,10 @@ from shift_mini.core.master_contracts import (
 )
 from shift_mini.core.month_contracts import MonthRepository
 from shift_mini.core.month_service import ShiftMonthService
-from shift_mini.core.problem import build_problem
+from shift_mini.core.problem import ShiftProblem, build_problem
 from shift_mini.core.staffing import shift_type_staffing_intervals
 from shift_mini.core.support_service import ShiftSupportService
+from shift_mini.core.version_content import canonical_json
 
 _ATTRIBUTE_TYPES = frozenset({"position", "qualification", "label"})
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
@@ -47,11 +59,15 @@ class ShiftService:
         master_repository: ShiftMasterRepository,
         month_repository: MonthRepository | None = None,
         *,
+        boundary_reader: ConfirmedAssignmentsReader | None = None,
+        confirmation_repository: ConfirmationRepository | None = None,
         last_request_staff_id: str | None = None,
         save_last_request_staff_id: Callable[[str | None], None] | None = None,
     ) -> None:
         self._common_settings = common_settings
         self._masters = master_repository
+        self._boundary_reader = boundary_reader
+        self._confirmation_repository = confirmation_repository
         self._last_request_staff_id = last_request_staff_id
         self._save_last_request_staff_id = (
             save_last_request_staff_id or _ignore_request_staff_selection
@@ -60,6 +76,16 @@ class ShiftService:
             None
             if month_repository is None
             else ShiftMonthService(month_repository, master_repository, common_settings)
+        )
+        self.confirmations = (
+            None
+            if month_repository is None or confirmation_repository is None
+            else ConfirmationService(
+                month_repository,
+                confirmation_repository,
+                common_settings,
+                self._confirmation_evaluation,
+            )
         )
         self.calendar = ShiftCalendarService(
             master_repository,
@@ -88,6 +114,103 @@ class ShiftService:
         return self._common_settings.get_timezone()
 
     def evaluate_month(self, shift_month_id: str) -> EvaluationResult:
+        return self._evaluate_month(shift_month_id)
+
+    def boundary_impacts(self, shift_month_id: str) -> tuple[BoundaryImpact, ...]:
+        if self._confirmation_repository is None or self._boundary_reader is None:
+            raise RuntimeError("隣接月の版を比較する実行情報がありません。")
+        months = self.months
+        if months is None:
+            raise RuntimeError("月間シフトの実行情報がありません。")
+        month = next(
+            (item for item in months.list_months() if item.shift_month_id == shift_month_id),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        if month.status not in {"confirmed", "revising"}:
+            return ()
+        latest_version = self._confirmation_repository.latest_version(shift_month_id)
+        if latest_version < 1:
+            raise ValueError("確定版がありません。")
+        recorded = self._confirmation_repository.version_references(shift_month_id, latest_version)
+        latest = self._confirmation_repository.adjacent_references(month.target_month)
+        targets = months.list_targets(shift_month_id)
+        target_ids = tuple(item.shift_target_id for item in targets)
+        baseline = self._boundary_for_references(recorded, target_ids)
+        version_inputs = self._confirmation_repository.version_evaluation_inputs(
+            shift_month_id, latest_version
+        )
+        baseline_evaluation = evaluate(
+            self._problem_month(shift_month_id, baseline, version_inputs)
+        )
+        impacts: list[BoundaryImpact] = []
+        for index, side in enumerate(("previous", "next")):
+            recorded_reference = recorded[index]
+            latest_reference = latest[index]
+            if recorded_reference == latest_reference:
+                continue
+            references = (
+                (latest_reference, recorded[1]) if index == 0 else (recorded[0], latest_reference)
+            )
+            changed_boundary = self._boundary_for_references(references, target_ids)
+            changed_evaluation = evaluate(
+                self._problem_month(shift_month_id, changed_boundary, version_inputs)
+            )
+            before = {canonical_json(item): item for item in baseline_evaluation.issues}
+            after = {canonical_json(item): item for item in changed_evaluation.issues}
+            impacts.append(
+                BoundaryImpact(
+                    side,
+                    recorded_reference,
+                    latest_reference,
+                    tuple(after[key] for key in sorted(after.keys() - before.keys())),
+                    tuple(before[key] for key in sorted(before.keys() - after.keys())),
+                )
+            )
+        return tuple(impacts)
+
+    def _boundary_for_references(
+        self,
+        references: tuple[VersionReference | None, VersionReference | None],
+        target_ids: tuple[str, ...],
+    ) -> ConfirmedBoundaryAssignments:
+        reader = self._boundary_reader
+        if reader is None:
+            raise RuntimeError("月境界の確定版読込が設定されていません。")
+        previous = reader.load_reference(references[0], target_ids)
+        following = reader.load_reference(references[1], target_ids)
+        shift_types = {
+            item.shift_type_id: item
+            for item in (*previous.boundary_shift_types, *following.boundary_shift_types)
+        }
+        return ConfirmedBoundaryAssignments(
+            references[0] is not None,
+            references[1] is not None,
+            previous.previous_assignments,
+            following.previous_assignments,
+            tuple(shift_types[key] for key in sorted(shift_types)),
+        )
+
+    def _evaluate_month(
+        self,
+        shift_month_id: str,
+        boundary_override: ConfirmedBoundaryAssignments | None = None,
+    ) -> EvaluationResult:
+        return evaluate(self._problem_month(shift_month_id, boundary_override))
+
+    def _confirmation_evaluation(
+        self, shift_month_id: str
+    ) -> tuple[ShiftProblem, EvaluationResult]:
+        problem = self._problem_month(shift_month_id)
+        return problem, evaluate(problem)
+
+    def _problem_month(
+        self,
+        shift_month_id: str,
+        boundary_override: ConfirmedBoundaryAssignments | None = None,
+        version_inputs: VersionEvaluationInputs | None = None,
+    ) -> ShiftProblem:
         months = self.months
         if months is None:
             raise RuntimeError("月間シフトの実行情報がありません。")
@@ -108,21 +231,38 @@ class ShiftService:
             for target in targets
             for assignment in months.list_assignments(target.shift_month_target_id)
         )
+        if version_inputs is not None:
+            requests = version_inputs.requests
+            assignments = version_inputs.assignments
         inactive_staff_ids = frozenset(
             item.staff_id
             for item in self._common_settings.list_staff(include_inactive=True)
             if not item.is_active
         )
+        boundary = boundary_override
+        if boundary is None and self._boundary_reader is not None:
+            boundary = self._boundary_reader.load(
+                month.target_month, tuple(item.shift_target_id for item in targets)
+            )
         problem = build_problem(
             month,
             targets,
             requests,
             assignments,
-            self.support_slots.list_month(month.target_month),
+            self.support_slots.list_month(month.target_month)
+            if version_inputs is None
+            else version_inputs.support_slots,
+            () if boundary is None else boundary.previous_assignments,
+            () if boundary is None else boundary.next_assignments,
             timezone_name=self.timezone(),
             inactive_staff_ids=inactive_staff_ids,
+            previous_month_confirmed=(
+                False if boundary is None else boundary.previous_month_confirmed
+            ),
+            next_month_confirmed=False if boundary is None else boundary.next_month_confirmed,
+            boundary_shift_types=() if boundary is None else boundary.boundary_shift_types,
         )
-        return evaluate(problem)
+        return problem
 
     def get_last_request_staff_id(self) -> str | None:
         if self._last_request_staff_id is not None and not any(

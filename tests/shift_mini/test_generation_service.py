@@ -37,6 +37,7 @@ from shift_mini.core.month_service import ShiftMonthService
 from shift_mini.core.objective import ObjectiveTerm, default_objective_weights
 from shift_mini.core.problem import ShiftProblem
 from shift_mini.core.service import ShiftService
+from shift_mini.db import migrations
 from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import (
     _validate_generation_data,
@@ -664,8 +665,9 @@ def test_generation_history_keeps_snapshot_when_month_targets_change(
         _validate_generation_data(connection)
 
 
-def test_v4_history_migration_preserves_hash_and_missing_snapshot(
-    generation_environment, qtbot
+@pytest.mark.parametrize("version", [4, 5])
+def test_history_migration_preserves_targets_and_generation_runs(
+    generation_environment, qtbot, tmp_path: Path, version: int
 ) -> None:
     connection, generation, months, month_id = generation_environment
     old = generation.prepare(month_id, GenerationOptions(date(2027, 1, 1), False)).prepared
@@ -678,28 +680,87 @@ def test_v4_history_migration_preserves_hash_and_missing_snapshot(
         "SELECT generation_run_id, snapshot_sha256 FROM shift_generation_runs "
         "ORDER BY generation_run_id"
     ).fetchall()
-    connection.execute("ALTER TABLE shift_generation_runs DROP COLUMN snapshot_json")
-    connection.execute("PRAGMA user_version = 4")
-    validate_schema_version(connection, 4)
-    _validate_generation_data(connection, 4)
-    database_path = connection.execute("PRAGMA database_list").fetchone()[2]
-    validate_database_version(Path(database_path), 4)
+    original_targets = connection.execute(
+        "SELECT * FROM shift_month_targets WHERE shift_month_id = ? ORDER BY shift_month_target_id",
+        (month_id,),
+    ).fetchall()
+    database_path = tmp_path / f"legacy-v{version}.db"
+    with closing(sqlite3.connect(database_path, autocommit=True)) as legacy:
+        connection.backup(legacy)
+        legacy.execute("PRAGMA foreign_keys = OFF")
+        for table in (
+            "shift_exports",
+            "shift_version_support_changes",
+            "shift_version_support_slots",
+            "shift_version_assignment_changes",
+            "shift_version_requests",
+            "shift_version_assignments",
+            "shift_version_targets",
+            "shift_month_versions",
+        ):
+            legacy.execute(f"DROP TABLE {table}")
+        old_month_sql = next(
+            statement
+            for statement in migrations._statements(migrations._schema_sql(version))
+            if statement.startswith("CREATE TABLE shift_months (")
+        )
+        legacy.execute(
+            old_month_sql.replace(
+                "CREATE TABLE shift_months (",
+                "CREATE TABLE shift_months_v4 (",
+                1,
+            )
+        )
+        legacy.execute(
+            """
+            INSERT INTO shift_months_v4 (
+                shift_month_id, target_month, status, snapshot_json,
+                snapshot_format_version, snapshot_sha256, snapshot_at, created_at,
+                updated_at, drafting_started_at
+            )
+            SELECT shift_month_id, target_month, status, snapshot_json,
+                   snapshot_format_version, snapshot_sha256, snapshot_at, created_at,
+                   updated_at, drafting_started_at
+            FROM shift_months
+            """
+        )
+        legacy.execute("DROP TABLE shift_months")
+        legacy.execute("ALTER TABLE shift_months_v4 RENAME TO shift_months")
+        if version == 4:
+            legacy.execute("ALTER TABLE shift_generation_runs DROP COLUMN snapshot_json")
+        legacy.execute(f"PRAGMA user_version = {version}")
+        legacy.execute("PRAGMA foreign_keys = ON")
+        validate_schema_version(legacy, version)
+        _validate_generation_data(legacy, version)
+        validate_database_version(database_path, version)
 
-    initialize_schema(connection)
-    _validate_generation_data(connection)
-    validate_database(Path(database_path))
-    assert (
-        connection.execute(
+        initialize_schema(legacy)
+        _validate_generation_data(legacy)
+        validate_database(database_path)
+        migrated_rows = legacy.execute(
             "SELECT generation_run_id, snapshot_sha256 FROM shift_generation_runs "
             "ORDER BY generation_run_id"
         ).fetchall()
-        == original_rows
-    )
-    runs = {run.generation_run_id: run for run in generation.list_runs(month_id)}
-    assert runs[old.generation_run_id].snapshot_json is None
+        assert (
+            legacy.execute(
+                "SELECT * FROM shift_month_targets WHERE shift_month_id = ? "
+                "ORDER BY shift_month_target_id",
+                (month_id,),
+            ).fetchall()
+            == original_targets
+        )
+        assert legacy.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert migrated_rows == original_rows
+    with closing(sqlite3.connect(database_path, autocommit=True)) as migrated:
+        runs = {
+            run.generation_run_id: run
+            for run in SQLiteGenerationRepository(migrated).list_runs(month_id)
+        }
+    assert (runs[old.generation_run_id].snapshot_json is None) == (version == 4)
     assert runs[current.generation_run_id].snapshot_json is not None
     dialog = GenerationHistoryDialog((runs[old.generation_run_id],))
-    assert "過去の参照を検証できません" in dialog.details.toPlainText()
+    if version == 4:
+        assert "過去の参照を検証できません" in dialog.details.toPlainText()
     dialog.close()
 
 

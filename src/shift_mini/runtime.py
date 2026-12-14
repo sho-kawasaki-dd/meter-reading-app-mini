@@ -33,6 +33,8 @@ from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.generation_contracts import ShiftSolver
 from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.service import ShiftService
+from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
+from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.connection import connect_readonly
 from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import (
@@ -225,10 +227,13 @@ class ShiftRuntime:
             common_adapter = _CommonSettingsAdapter(SQLiteSettingsRepository(common))
             master_repository = SQLiteShiftMasterRepository(shift)
             month_repository = SQLiteMonthRepository(shift)
+            boundary_reader = SQLiteConfirmedAssignmentsReader(shift)
             service = ShiftService(
                 common_adapter,
                 master_repository,
                 month_repository,
+                boundary_reader=boundary_reader,
+                confirmation_repository=SQLiteConfirmationRepository(shift),
                 last_request_staff_id=_last_request_staff_id(self.paths),
                 save_last_request_staff_id=lambda staff_id: _save_last_request_staff_id(
                     self.paths, staff_id
@@ -239,6 +244,7 @@ class ShiftRuntime:
                 master_repository,
                 common_adapter,
                 SQLiteGenerationRepository(shift),
+                boundary_reader=boundary_reader,
                 solver_factory=self.dependencies.solver_factory,
             )
             page = self.dependencies.page_factory(
@@ -391,7 +397,7 @@ def register_application(
         database_migrations={
             _APPLICATION_ID: ApplicationDatabaseMigration(
                 current_version=SCHEMA_VERSION,
-                supported_legacy_versions=frozenset({1, 2, 3, 4}),
+                supported_legacy_versions=frozenset({1, 2, 3, 4, 5}),
                 read_schema_version=_read_schema_version,
                 validate_schema_version=validate_database_version,
                 validate_against_common=validate_against_common,

@@ -38,14 +38,15 @@ class SQLiteMonthRepository:
     def save_month(self, month: ShiftMonth) -> None:
         self._connection.execute(
             """
-            INSERT INTO shift_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO shift_months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(shift_month_id) DO UPDATE SET
                 target_month=excluded.target_month, status=excluded.status,
                 snapshot_json=excluded.snapshot_json,
                 snapshot_format_version=excluded.snapshot_format_version,
                 snapshot_sha256=excluded.snapshot_sha256, snapshot_at=excluded.snapshot_at,
                 created_at=excluded.created_at, updated_at=excluded.updated_at,
-                drafting_started_at=excluded.drafting_started_at
+                drafting_started_at=excluded.drafting_started_at,
+                revision_started_at=excluded.revision_started_at
             """,
             astuple(month),
         )

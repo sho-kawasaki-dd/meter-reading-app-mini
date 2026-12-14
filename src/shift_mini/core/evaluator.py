@@ -104,6 +104,14 @@ class EvaluationResult:
         return tuple(item for item in self.issues if item.category == "warning")
 
 
+def _assignment_shift(
+    assignment: ProblemAssignment, shifts: dict[str, ProblemShiftType]
+) -> ProblemShiftType | None:
+    if assignment.is_boundary and assignment.boundary_shift_type is not None:
+        return assignment.boundary_shift_type
+    return shifts.get(assignment.shift_type_id)
+
+
 def evaluate(problem: ShiftProblem) -> EvaluationResult:
     """問題データと割当を評価する。DB・UI・ソルバーへの依存を持たない。"""
     issues: list[EvaluationIssue] = []
@@ -265,7 +273,7 @@ def _validate_assignment(
     issues: list[EvaluationIssue],
 ) -> None:
     target = targets.get(assignment.shift_target_id)
-    shift = shift_types.get(assignment.shift_type_id)
+    shift = _assignment_shift(assignment, shift_types)
     if target is None:
         issues.append(
             _issue(
@@ -352,7 +360,7 @@ def _evaluate_requests(
             ):
                 continue
             assigned = assignments.get((target_id, request.request_date))
-            shift = None if assigned is None else shift_types.get(assigned.shift_type_id)
+            shift = None if assigned is None else _assignment_shift(assigned, shift_types)
             if request.request_type == "fixed_leave":
                 if shift is None or shift.shift_type_id != request.shift_type_id:
                     issues.append(
@@ -397,7 +405,7 @@ def _evaluate_requests(
         if assignment_date not in month_dates:
             continue
         target = targets.get(target_id)
-        shift = shift_types.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shift_types)
         if target is None or shift is None or not shift.has_working_hours:
             continue
         if target.monthly_conditions.condition_type != "part":
@@ -475,7 +483,7 @@ def _check_unavailable(
     for (assignment_target_id, assignment_date), assignment in assignments.items():
         if assignment_target_id != target_id:
             continue
-        shift = shift_types.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shift_types)
         if shift is None or not shift.has_working_hours:
             continue
         start = (date.fromisoformat(assignment_date) - month_first).days * 1440
@@ -565,7 +573,7 @@ def _month_stats(
         target = targets[target_id]
         if not _is_employed(target, date.fromisoformat(day)):
             continue
-        shift = shifts.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shifts)
         if shift is None:
             continue
         row = stats[target_id]
@@ -593,7 +601,7 @@ def _work_minutes_by_target(
         calendar.monthrange(first.year, first.month)[1],
     )
     for assignment in assignments:
-        shift = shifts.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shifts)
         target = targets.get(assignment.shift_target_id)
         if shift is None or target is None:
             continue
@@ -919,7 +927,7 @@ def _evaluate_run_rule(
     previous_day: date | None = None
     for day in dates:
         assignment = assignments.get((target.shift_target_id, day.isoformat()))
-        shift = None if assignment is None else shifts.get(assignment.shift_type_id)
+        shift = None if assignment is None else _assignment_shift(assignment, shifts)
         if rule.rule_type == "max_consecutive_shift_type":
             counting = (
                 _is_employed(target, day) and shift is not None and shift.shift_type_id in type_refs
@@ -1024,7 +1032,7 @@ def _staffing(
         current_date = date.fromisoformat(day_text)
         relevant: list[tuple[ProblemAssignment, ProblemShiftType, int]] = []
         for (target_id, assigned_day), assignment in assignments.items():
-            shift = shifts.get(assignment.shift_type_id)
+            shift = _assignment_shift(assignment, shifts)
             target = targets.get(target_id)
             if (
                 shift is None
@@ -1365,7 +1373,7 @@ def _evaluate_labor_warnings(
                     for day in window
                     if (assignment := assignments.get((target.shift_target_id, day.isoformat())))
                     is not None
-                    and (shift := shifts.get(assignment.shift_type_id)) is not None
+                    and (shift := _assignment_shift(assignment, shifts)) is not None
                     and shift.counts_as_legal_holiday
                 )
                 if legal_days < required:
@@ -1464,7 +1472,7 @@ def _weekly_minutes(
             continue
         if assignment.is_boundary and assignment_date > last and not problem.next_month_confirmed:
             continue
-        shift = shifts.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shifts)
         if shift is None:
             continue
         if problem.accounting_method == "start_day":
@@ -1553,7 +1561,7 @@ def _evaluate_dst_warnings(
     )
     for assignment in assignments.values():
         target = targets.get(assignment.shift_target_id)
-        shift = shifts.get(assignment.shift_type_id)
+        shift = _assignment_shift(assignment, shifts)
         start_date = date.fromisoformat(assignment.assignment_date)
         if (
             target is None
@@ -1652,7 +1660,7 @@ def _individual_summaries(
             weight = weights.get(request.priority or "", 1)
             total += weight
             assigned = assignments.get((target_id, request.request_date))
-            shift = None if assigned is None else shifts.get(assigned.shift_type_id)
+            shift = None if assigned is None else _assignment_shift(assigned, shifts)
             if _request_satisfied(request, shift):
                 fulfilled += weight
         requested_type_days = {
@@ -1936,7 +1944,7 @@ def _target_staffing_interval_present(
     for offset in (0, 1):
         assigned_day = (current_day - timedelta(days=offset)).isoformat()
         assignment = assignments.get((target_id, assigned_day))
-        shift = None if assignment is None else shifts.get(assignment.shift_type_id)
+        shift = None if assignment is None else _assignment_shift(assignment, shifts)
         if (
             shift is not None
             and shift.counts_for_staffing

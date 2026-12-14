@@ -831,7 +831,7 @@ class ModelBuilder:
                             shift.shift_type_id,
                         )
                         * (shift.credited_start_minutes + shift.credited_next_day_minutes)
-                        for shift in self.problem.shift_types
+                        for shift in self._shifts_for_day(target, assignment_day)
                         if self._known_assignment_day(assignment_day)
                     )
                 else:
@@ -842,7 +842,7 @@ class ModelBuilder:
                             shift.shift_type_id,
                         )
                         * shift.credited_start_minutes
-                        for shift in self.problem.shift_types
+                        for shift in self._shifts_for_day(target, credited_day)
                         if self._known_assignment_day(credited_day)
                     )
                     prior = credited_day - timedelta(days=1)
@@ -852,7 +852,7 @@ class ModelBuilder:
                                 target.shift_target_id, prior.isoformat(), shift.shift_type_id
                             )
                             * shift.credited_next_day_minutes
-                            for shift in self.problem.shift_types
+                            for shift in self._shifts_for_day(target, prior)
                         )
             total = sum(exprs)
             involved_days = tuple(
@@ -877,7 +877,7 @@ class ModelBuilder:
     ) -> _Expression:
         terms: list[_Expression] = []
         for day in dates:
-            for shift in self.problem.shift_types:
+            for shift in self._shifts_for_day(target, day):
                 credit = shift.credited_start_minutes
                 if self.problem.accounting_method == "start_day":
                     credit += shift.credited_next_day_minutes
@@ -890,7 +890,7 @@ class ModelBuilder:
                 prior = day - timedelta(days=1)
                 if not self._known_assignment_day(prior):
                     continue
-                for shift in self.problem.shift_types:
+                for shift in self._shifts_for_day(target, prior):
                     terms.append(
                         self._assignment_value(
                             target.shift_target_id, prior.isoformat(), shift.shift_type_id
@@ -904,9 +904,10 @@ class ModelBuilder:
         for day in dates:
             fixed = self.assignments.get((target.shift_target_id, day.isoformat()))
             if fixed is not None and (fixed.is_fixed or day < self.start_date):
-                total += self.shifts[fixed.shift_type_id].credited_start_minutes
+                shift = fixed.boundary_shift_type or self.shifts[fixed.shift_type_id]
+                total += shift.credited_start_minutes
                 if self.problem.accounting_method == "start_day":
-                    total += self.shifts[fixed.shift_type_id].credited_next_day_minutes
+                    total += shift.credited_next_day_minutes
             else:
                 total += max(
                     (
@@ -927,7 +928,8 @@ class ModelBuilder:
                     continue
                 fixed = self.assignments.get((target.shift_target_id, prior.isoformat()))
                 if fixed is not None and (fixed.is_fixed or prior < self.start_date):
-                    total += self.shifts[fixed.shift_type_id].credited_next_day_minutes
+                    shift = fixed.boundary_shift_type or self.shifts[fixed.shift_type_id]
+                    total += shift.credited_next_day_minutes
                 else:
                     total += max(
                         (shift.credited_next_day_minutes for shift in self.problem.shift_types),
@@ -1210,6 +1212,17 @@ class ModelBuilder:
         variable = self._variable(key[0], key[1], shift_id)
         return [] if variable is None else [variable]
 
+    def _shifts_for_day(self, target: ProblemTarget, day: date) -> tuple[ProblemShiftType, ...]:
+        if self.first <= day <= self.last:
+            return self.problem.shift_types
+        assignment = self.assignments.get((target.shift_target_id, day.isoformat()))
+        if assignment is None:
+            return ()
+        definition = assignment.boundary_shift_type or self.shifts.get(assignment.shift_type_id)
+        if definition is None:
+            raise ValueError("境界割当の勤務種類定義が見つかりません。")
+        return (definition,)
+
     def _sum_shifts(
         self,
         target: ProblemTarget,
@@ -1232,7 +1245,7 @@ class ModelBuilder:
             assignment_day = day - timedelta(days=offset)
             if not self._employed(target, day):
                 continue
-            for shift in self.problem.shift_types:
+            for shift in self._shifts_for_day(target, assignment_day):
                 if (
                     shift.counts_for_staffing
                     and shift.staffing_intervals[offset][interval]
@@ -1298,7 +1311,7 @@ class ModelBuilder:
                     self._assignment_value(
                         target.shift_target_id, request.request_date, shift.shift_type_id
                     )
-                    for shift in self.problem.shift_types
+                    for shift in self._shifts_for_day(target, day)
                     if not shift.counts_consecutive_days
                 ],
                 f"dayoff_{request.request_id}",
@@ -1333,7 +1346,7 @@ class ModelBuilder:
         result = self._or_expression(
             [
                 self._assignment_value(target.shift_target_id, day.isoformat(), shift.shift_type_id)
-                for shift in self.problem.shift_types
+                for shift in self._shifts_for_day(target, day)
                 if (
                     shift.shift_type_id in selected_ids
                     if selected_ids is not None

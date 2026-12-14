@@ -57,9 +57,8 @@ class _Common:
         return "Asia/Tokyo"
 
 
-@pytest.mark.parametrize("status", ["preparing", "drafting"])
 def test_delete_month_cascades_and_rolls_back_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with closing(open_database(tmp_path / "shift.db")) as connection:
         category_id = connection.execute(
@@ -76,14 +75,14 @@ def test_delete_month_cascades_and_rolls_back_on_failure(
         month = ShiftMonth(
             str(uuid4()),
             "2027-01",
-            status,
+            "drafting",
             "{}",
             1,
             "a" * 64,
             "時刻",
             "時刻",
             "時刻",
-            "時刻" if status == "drafting" else None,
+            "時刻",
         )
         target = ShiftMonthTarget(
             str(uuid4()), month.shift_month_id, target_id, staff_id, "担当者", 0, "", "時刻"
@@ -125,6 +124,21 @@ def test_delete_month_cascades_and_rolls_back_on_failure(
         ) == (target,)
         with pytest.raises(ValueError, match="共通担当者"):
             service.inactive_staff_targets(month.shift_month_id, ())
+        for confirmed_status in ("confirmed", "revising"):
+            confirmed_month = replace(
+                month,
+                status=confirmed_status,
+                revision_started_at=(
+                    "2027-01-15T00:00:00Z" if confirmed_status == "revising" else None
+                ),
+            )
+            with repository.transaction():
+                repository.save_month(confirmed_month)
+            assert service.inactive_staff_targets(
+                month.shift_month_id, (CommonStaff(staff_id, "担当者", False),)
+            ) == (target,)
+        with repository.transaction():
+            repository.save_month(month)
 
         delete = repository.delete_month
 
@@ -158,6 +172,8 @@ def test_delete_rejects_non_editable_month(tmp_path: Path, monkeypatch: pytest.M
         )
         with repository.transaction():
             repository.save_month(month)
+        with pytest.raises(ValueError, match="作成中"):
+            ShiftMonthService(repository).delete_month(month.shift_month_id)
         monkeypatch.setattr(
             repository, "list_months", lambda: (replace(month, status="confirmed"),)
         )
@@ -165,6 +181,33 @@ def test_delete_rejects_non_editable_month(tmp_path: Path, monkeypatch: pytest.M
             ShiftMonthService(repository).delete_month(month.shift_month_id)
         with pytest.raises(ValueError, match="準備中・作成中"):
             ShiftMonthService(repository).preview_refresh(month.shift_month_id)
+
+
+@pytest.mark.parametrize("status", ["confirmed", "revising"])
+def test_confirmed_month_rejects_snapshot_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        repository = SQLiteMonthRepository(connection)
+        month = ShiftMonth(
+            str(uuid4()), "2027-01", status, "{}", 1, "a" * 64, "時刻", "時刻", "時刻", "時刻"
+        )
+        monkeypatch.setattr(repository, "list_months", lambda: (month,))
+        service = ShiftMonthService(
+            repository, SQLiteShiftMasterRepository(connection), _Common(())
+        )
+        operations = (
+            lambda: service.delete_month(month.shift_month_id),
+            lambda: service.preview_refresh(month.shift_month_id),
+            lambda: service.add_target(month.shift_month_id, str(uuid4())),
+            lambda: service.remove_target(month.shift_month_id, str(uuid4())),
+            lambda: service.save_target_monthly_conditions(
+                month.shift_month_id, str(uuid4()), MonthlyConditions("regular")
+            ),
+        )
+        for operation in operations:
+            with pytest.raises(ValueError, match="準備中・作成中"):
+                operation()
 
 
 def test_manual_assignment_lifecycle_and_atomic_batch_edits(
