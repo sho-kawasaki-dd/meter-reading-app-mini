@@ -51,8 +51,15 @@ from meter_reading_mini.runtime import (
     read_meter_series_id,
     validate_meter_backup_against_common,
 )
+from shift_mini.core.month_contracts import ShiftRequest
 from shift_mini.db.migrations import open_database as open_shift_database
+from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.runtime import shift_backup_databases
+from tests.shift_mini.test_database import (
+    _confirm_valid_month,
+    _insert_second_version_with_assignment_change,
+    _insert_valid_month,
+)
 from tests.work_log_mini.test_integrity import _create_common
 from tests.work_log_mini.test_mail_service import FakeComposer, _ready_mail, _recipient
 from tests.work_log_mini.test_output_service import CLIENT_ID, STAFF_ID, CommonSettings, Renderer
@@ -1089,6 +1096,100 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
             archive.writestr(name, data)
     with pytest.raises(BackupBundleError, match="内容ハッシュ"):
         _prepare(tampered, databases, paths.data_dir, dependencies=dependencies)
+
+
+def test_four_database_bundle_restores_shift_versions_and_history(tmp_path: Path) -> None:
+    paths, databases = _environment(tmp_path, with_work_log=True, with_shift=True)
+    staff_id = str(uuid4())
+    with closing(open_database(paths.common_db_path)) as common:
+        common.execute(
+            "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, '担当者', 1)",
+            (staff_id,),
+        )
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        month_id = _insert_valid_month(shift, staff_id)
+        months = SQLiteMonthRepository(shift)
+        target = months.list_targets(month_id)[0]
+        months.save_request(
+            ShiftRequest(
+                str(uuid4()),
+                target.shift_month_target_id,
+                "2027-04-15",
+                "day_off",
+                None,
+                None,
+                None,
+                False,
+                "high",
+                staff_id,
+                "担当者",
+                "2027-04-01T00:00:00Z",
+            )
+        )
+        _confirm_valid_month(shift, month_id, staff_id)
+        _insert_second_version_with_assignment_change(shift, month_id)
+        shift.execute(
+            """
+            INSERT INTO shift_exports (
+                export_id, shift_month_id, export_kind, version, format,
+                content_sha256, file_name, byte_count, file_sha256, page_count,
+                exported_by_staff_id, exported_by_name_snapshot, exported_at
+            ) VALUES (?, ?, 'confirmed', 2, 'csv', ?, '2027-04.csv', 10, ?, NULL, ?,
+                      '担当者', '2027-04-02T00:00:00Z')
+            """,
+            (str(uuid4()), month_id, "a" * 64, "b" * 64, staff_id),
+        )
+    databases["shift"].validate_against_common(paths.shift_db_path, paths.common_db_path)
+    database_paths = [database.path for database in databases.values()]
+    original = {path: _dump_database(path) for path in database_paths}
+    source = tmp_path / "four-database.zip"
+    _create_bundle(source, databases)
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        shift.execute("DELETE FROM shift_exports")
+    with closing(open_database(paths.common_db_path)) as common:
+        common.execute(
+            "UPDATE staff SET display_name = '現行担当者' WHERE staff_id = ?", (staff_id,)
+        )
+
+    dependencies = {identifier: lambda: False for identifier in databases if identifier != "common"}
+    recovery_databases = {
+        identifier: RegisteredDatabase(database.path, database.validate_candidate)
+        for identifier, database in databases.items()
+    }
+
+    def validate_set() -> None:
+        for identifier, database in databases.items():
+            database.validate_candidate(database.path)
+            if identifier != "common":
+                database.validate_against_common(database.path, paths.common_db_path)
+
+    prepared = _prepare(source, databases, paths.data_dir, dependencies=dependencies)
+    apply_prepared_bundle_restore(
+        prepared,
+        databases,
+        recovery_databases,
+        paths.recovery_pending_path,
+        paths.safety_backup_root,
+        paths.backup_root,
+        paths.data_dir,
+        operation_id="c" * 32,
+        app_version="0.3.0",
+        now=lambda: NOW,
+        business_date_dependencies=dependencies,
+        skip_automatic_backup=lambda _snapshots: False,
+        copy_database=_copy_database,
+        validate_set=validate_set,
+    )
+    assert {path: _dump_database(path) for path in database_paths} == original
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        for table, count in (
+            ("shift_month_versions", 2),
+            ("shift_version_requests", 2),
+            ("shift_version_assignment_changes", 1),
+            ("shift_version_support_changes", 1),
+            ("shift_exports", 1),
+        ):
+            assert shift.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (count,)
 
 
 def test_v1_work_log_bundle_is_migrated_on_the_restore_candidate(tmp_path: Path) -> None:

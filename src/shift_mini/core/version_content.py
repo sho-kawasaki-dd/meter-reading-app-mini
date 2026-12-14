@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import fields, is_dataclass
+from datetime import date
 from decimal import Decimal
 from typing import cast
 
@@ -148,6 +149,8 @@ def _normalize(value: object) -> object:
         if not value.is_finite():
             raise ValueError("版の内容に有限でない Decimal は保存できません。")
         return format(value, "f")
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, float):
         raise TypeError("版の内容に浮動小数点数は保存できません。")
     if is_dataclass(value) and not isinstance(value, type):
@@ -172,4 +175,7 @@ def _normalize(value: object) -> object:
     if isinstance(value, (tuple, list)):
         items = cast(tuple[object, ...] | list[object], value)
         return [_normalize(item) for item in items]
+    if isinstance(value, (set, frozenset)):
+        items = cast(set[object] | frozenset[object], value)
+        return sorted((_normalize(item) for item in items), key=canonical_json)
     raise TypeError(f"版の内容に未対応の値があります: {type(value).__name__}")

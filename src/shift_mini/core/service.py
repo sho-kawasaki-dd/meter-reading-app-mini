@@ -38,7 +38,7 @@ from shift_mini.core.master_contracts import (
 )
 from shift_mini.core.month_contracts import MonthRepository
 from shift_mini.core.month_service import ShiftMonthService
-from shift_mini.core.problem import build_problem
+from shift_mini.core.problem import ShiftProblem, build_problem
 from shift_mini.core.staffing import shift_type_staffing_intervals
 from shift_mini.core.support_service import ShiftSupportService
 from shift_mini.core.version_content import canonical_json
@@ -83,7 +83,7 @@ class ShiftService:
                 month_repository,
                 confirmation_repository,
                 common_settings,
-                self.evaluate_month,
+                self._confirmation_evaluation,
             )
         )
         self.calendar = ShiftCalendarService(
@@ -189,6 +189,19 @@ class ShiftService:
         shift_month_id: str,
         boundary_override: ConfirmedBoundaryAssignments | None = None,
     ) -> EvaluationResult:
+        return evaluate(self._problem_month(shift_month_id, boundary_override))
+
+    def _confirmation_evaluation(
+        self, shift_month_id: str
+    ) -> tuple[ShiftProblem, EvaluationResult]:
+        problem = self._problem_month(shift_month_id)
+        return problem, evaluate(problem)
+
+    def _problem_month(
+        self,
+        shift_month_id: str,
+        boundary_override: ConfirmedBoundaryAssignments | None = None,
+    ) -> ShiftProblem:
         months = self.months
         if months is None:
             raise RuntimeError("月間シフトの実行情報がありません。")
@@ -235,7 +248,7 @@ class ShiftService:
             next_month_confirmed=False if boundary is None else boundary.next_month_confirmed,
             boundary_shift_types=() if boundary is None else boundary.boundary_shift_types,
         )
-        return evaluate(problem)
+        return problem
 
     def get_last_request_staff_id(self) -> str | None:
         if self._last_request_staff_id is not None and not any(

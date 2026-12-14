@@ -1857,7 +1857,10 @@ def test_confirmation_requires_reason_for_required_violations(tmp_path: Path) ->
             months,
             SQLiteConfirmationRepository(connection),
             common,
-            lambda _shift_month_id: evaluation,
+            lambda shift_month_id: (
+                ShiftService(common, masters, months)._problem_month(shift_month_id),
+                evaluation,
+            ),
         )
         preview = service.preview(month_id)
         assert preview.required_violation_count == 1
@@ -1877,6 +1880,72 @@ def test_confirmation_requires_reason_for_required_violations(tmp_path: Path) ->
             == 1
         )
     validate_database(path)
+
+
+def test_confirmation_rejects_changed_evaluation_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staff_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        common = _Common(staff_id)
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        month_service = ShiftMonthService(months, masters, common)
+        month_service.start_drafting(month_id)
+        month_service.fill_default_holiday(month_id)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            confirmation_repository=SQLiteConfirmationRepository(connection),
+        )
+        assert service.confirmations is not None
+        preview = service.confirmations.preview(month_id)
+        monkeypatch.setattr(common, "get_timezone", lambda: "UTC")
+        with pytest.raises(ValueError, match="入力が変更"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=staff_id,
+            )
+        assert connection.execute("SELECT COUNT(*) FROM shift_month_versions").fetchone() == (0,)
+        assert months.list_months()[0].status == "drafting"
+
+
+def test_confirmation_rejects_target_deactivation_after_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staff_id = str(uuid.uuid4())
+    operator_id = str(uuid.uuid4())
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        month_id = _insert_valid_month(connection, staff_id)
+        common = _Common(staff_id)
+        operator = CommonStaff(operator_id, "操作者", True)
+        monkeypatch.setattr(
+            common, "list_staff", lambda *, include_inactive=False: (common.staff, operator)
+        )
+        masters = SQLiteShiftMasterRepository(connection)
+        months = SQLiteMonthRepository(connection)
+        month_service = ShiftMonthService(months, masters, common)
+        month_service.start_drafting(month_id)
+        month_service.fill_default_holiday(month_id)
+        service = ShiftService(
+            common,
+            masters,
+            months,
+            confirmation_repository=SQLiteConfirmationRepository(connection),
+        )
+        assert service.confirmations is not None
+        preview = service.confirmations.preview(month_id)
+        common.staff = replace(common.staff, is_active=False)
+        with pytest.raises(ValueError, match="入力が変更"):
+            service.confirmations.confirm(
+                month_id,
+                expected_input_sha256=preview.input_sha256,
+                confirmed_by_staff_id=operator_id,
+            )
+        assert connection.execute("SELECT COUNT(*) FROM shift_month_versions").fetchone() == (0,)
 
 
 @pytest.mark.parametrize(

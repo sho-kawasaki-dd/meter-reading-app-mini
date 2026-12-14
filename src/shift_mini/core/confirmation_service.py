@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from collections.abc import Callable
@@ -22,7 +23,8 @@ from shift_mini.core.month_contracts import (
     ShiftMonth,
     ShiftRequest,
 )
-from shift_mini.core.version_content import evaluation_json, version_content_sha256
+from shift_mini.core.problem import ShiftProblem
+from shift_mini.core.version_content import canonical_json, evaluation_json, version_content_sha256
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
@@ -38,6 +40,7 @@ class _ConfirmationInputs:
     next_reference: VersionReference | None
     evaluation: EvaluationResult
     input_sha256: str
+    content_sha256: str
 
 
 class ConfirmationService:
@@ -46,7 +49,7 @@ class ConfirmationService:
         month_repository: MonthRepository,
         confirmation_repository: ConfirmationRepository,
         common_settings: CommonSettingsReader,
-        evaluate_month: Callable[[str], EvaluationResult],
+        evaluate_month: Callable[[str], tuple[ShiftProblem, EvaluationResult]],
     ) -> None:
         self._months = month_repository
         self._repository = confirmation_repository
@@ -128,7 +131,7 @@ class ConfirmationService:
                     required_reason,
                     unconfirmed_reason,
                     inputs.month.snapshot_sha256,
-                    inputs.input_sha256,
+                    inputs.content_sha256,
                     evaluation_json(inputs.evaluation),
                     required_count,
                     len(inputs.evaluation.warnings),
@@ -188,8 +191,8 @@ class ConfirmationService:
             for slot in self._repository.list_support_slots(month.target_month)
         )
         previous, following = self._repository.adjacent_references(month.target_month)
-        evaluation = self._evaluate_month(shift_month_id)
-        input_hash = version_content_sha256(
+        problem, evaluation = self._evaluate_month(shift_month_id)
+        content_hash = version_content_sha256(
             snapshot_sha256=month.snapshot_sha256,
             targets=version_targets,
             assignments=assignments,
@@ -198,6 +201,11 @@ class ConfirmationService:
             previous_reference=_reference_tuple(previous),
             next_reference=_reference_tuple(following),
         )
+        input_hash = hashlib.sha256(
+            canonical_json(
+                {"format_version": 1, "content_sha256": content_hash, "problem": problem}
+            ).encode("utf-8")
+        ).hexdigest()
         return _ConfirmationInputs(
             month,
             version_targets,
@@ -208,6 +216,7 @@ class ConfirmationService:
             following,
             evaluation,
             input_hash,
+            content_hash,
         )
 
 
