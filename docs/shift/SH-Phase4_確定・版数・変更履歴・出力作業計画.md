@@ -206,7 +206,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 ### PR ① 確定の基盤・DB v6
 
-- [ ] 本書を最初のコミットに含める。
+- [x] 本書を最初のコミットに含める。
 - [ ] 要件定義の冒頭を「要件確定 (SH-Phase 4 着手)」に改め、8 章の PDF の記載と 11 章の SH-Phase 4 の行を U1 に合わせて改め、11 章から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
 - [ ] 3.3 節のとおり `schema_v5.sql` を凍結し、v6 を `schema.sql` に定義して `SCHEMA_VERSION = 6`・`SCHEMA_SPECS`・v5 → v6 の移行を追加する。v1〜v5 の DB が v6 へ移行できること、各段階の失敗で全体が戻ること、版別検査が v1〜v6 の差異を検出すること、`shift_months` の再作成で `shift_month_targets`・`shift_generation_runs` の行と外部キーが保たれることをテストする。共通基盤の起動時安全移行の登録を v6 に更新する。
 - [ ] `version_content.py`: 版の内容の正規化・内容ハッシュ (写し・対象者・割当・希望・受入応援枠・隣接月参照版。キー・配列の順序の固定、Decimal の plain decimal)、割当・受入応援枠の差分、評価結果の正規化 JSON (`required`・`preferred`・`warning`) を実装し、順序に依存しないこと・固定フラグだけの変更を差分に数えないことをテストする。
