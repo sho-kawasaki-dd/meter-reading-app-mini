@@ -12,9 +12,12 @@ from shift_mini.core.calendar_contracts import (
     StaffingRequirement,
 )
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.month_contracts import ShiftMonth
 from shift_mini.core.service import ShiftService
+from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
+from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.main_window import ShiftMainWindow
 from shift_mini.ui.support_pages import SupportSlotsPage, _SupportSlotDialog
@@ -38,7 +41,12 @@ def _cell_text(table: QTableWidget, row: int, column: int) -> str:
 def support_database(tmp_path: Path):
     path = tmp_path / "shift.db"
     connection = open_database(path)
-    service = ShiftService(_CommonSettings(), SQLiteShiftMasterRepository(connection))
+    service = ShiftService(
+        _CommonSettings(),
+        SQLiteShiftMasterRepository(connection),
+        SQLiteMonthRepository(connection),
+        confirmation_repository=SQLiteConfirmationRepository(connection),
+    )
     try:
         yield connection, path, service
     finally:
@@ -80,6 +88,60 @@ def _prepare_calendar(service: ShiftService) -> tuple[str, str]:
         day_type.day_type_id, attribute_id, _attribute_requirements(attribute_id, 2)
     )
     return day.calendar_day_id, attribute_id
+
+
+def _save_month_and_version(
+    connection,
+    year_month: str,
+    status: str,
+    support_slot_id: str,
+) -> str:
+    month_id = str(uuid4())
+    timestamp = "2027-04-01T00:00:00Z"
+    months = SQLiteMonthRepository(connection)
+    with months.transaction():
+        months.save_month(
+            ShiftMonth(
+                month_id,
+                year_month,
+                status,
+                "{}",
+                1,
+                "a" * 64,
+                timestamp,
+                timestamp,
+                timestamp,
+                timestamp,
+                timestamp if status == "revising" else None,
+            )
+        )
+    connection.execute(
+        """
+        INSERT INTO shift_month_versions (
+            shift_month_id, version, confirmed_at, confirmed_by_staff_id,
+            confirmed_by_name_snapshot, change_reason, required_violation_reason,
+            unconfirmed_support_reason, snapshot_sha256, content_sha256,
+            evaluation_json, required_violation_count, warning_count,
+            shortage_interval_count, previous_month_id, previous_version,
+            next_month_id, next_version
+        ) VALUES (?, 1, ?, ?, '担当者', NULL, NULL, NULL, ?, ?, '{}', 0, 0, 0,
+                  NULL, NULL, NULL, NULL)
+        """,
+        (month_id, timestamp, str(uuid4()), "b" * 64, "c" * 64),
+    )
+    connection.execute(
+        """
+        INSERT INTO shift_version_support_slots (
+            shift_month_id, version, support_slot_id, slot_date, start_time,
+            end_time, staff_count, source_name, staff_name, notes, status, attributes_json
+        )
+        SELECT ?, 1, support_slot_id, slot_date, start_time, end_time,
+               staff_count, source_name, staff_name, notes, status, '[]'
+        FROM support_slots WHERE support_slot_id = ?
+        """,
+        (month_id, support_slot_id),
+    )
+    return month_id
 
 
 def _save(
@@ -141,6 +203,113 @@ def test_support_slots_crud_month_listing_and_integrity(support_database) -> Non
     service.support_slots.delete(support_id)
     assert service.support_slots.list_month("2027-04") == ()
     validate_database(path)
+
+
+def test_confirmed_month_rejects_support_slot_changes(support_database) -> None:
+    connection, _path, service = support_database
+    _prepare_calendar(service)
+    support_id = _save(service)
+    outside_support_id = service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-03-20",
+        start_time="09:00",
+        end_time="10:00",
+        staff_count=1,
+        source_name="他月の派遣元",
+        staff_name=None,
+        notes="",
+        status="confirmed",
+        attribute_ids=(),
+    )
+    _save_month_and_version(connection, "2027-04", "confirmed", support_id)
+
+    with pytest.raises(ValueError, match="確定済み"):
+        _save(service, status="confirmed")
+    with pytest.raises(ValueError, match="確定済み"):
+        service.support_slots.save(
+            support_slot_id=support_id,
+            slot_date="2027-04-02",
+            start_time="09:00",
+            end_time="10:00",
+            staff_count=2,
+            source_name="派遣元",
+            staff_name=None,
+            notes="編集",
+            status="confirmed",
+            attribute_ids=(),
+        )
+    with pytest.raises(ValueError, match="確定済み"):
+        service.support_slots.set_status(support_id, "cancelled")
+    with pytest.raises(ValueError, match="確定済み"):
+        service.support_slots.delete(support_id)
+    with pytest.raises(ValueError, match="確定済み"):
+        service.support_slots.save(
+            support_slot_id=outside_support_id,
+            slot_date="2027-04-04",
+            start_time="09:00",
+            end_time="10:00",
+            staff_count=1,
+            source_name="他月の派遣元",
+            staff_name=None,
+            notes="確定月への移動",
+            status="confirmed",
+            attribute_ids=(),
+        )
+
+
+def test_revising_month_allows_same_month_updates_and_new_slot_deletion(
+    support_database,
+) -> None:
+    connection, _path, service = support_database
+    _prepare_calendar(service)
+    support_id = _save(service)
+    _save_month_and_version(connection, "2027-04", "revising", support_id)
+
+    service.support_slots.save(
+        support_slot_id=support_id,
+        slot_date="2027-04-03",
+        start_time="10:00",
+        end_time="11:00",
+        staff_count=3,
+        source_name="更新した派遣元",
+        staff_name="応援者",
+        notes="同月内の変更",
+        status="confirmed",
+        attribute_ids=(),
+    )
+    assert service.support_slots.list_month("2027-04")[0].slot_date == "2027-04-03"
+    with pytest.raises(ValueError, match="変更編集中"):
+        service.support_slots.save(
+            support_slot_id=support_id,
+            slot_date="2027-05-01",
+            start_time="10:00",
+            end_time="11:00",
+            staff_count=3,
+            source_name="更新した派遣元",
+            staff_name="応援者",
+            notes="月外への移動",
+            status="confirmed",
+            attribute_ids=(),
+        )
+    with pytest.raises(ValueError, match="中止"):
+        service.support_slots.delete(support_id)
+
+    added_id = service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-04",
+        start_time="09:00",
+        end_time="10:00",
+        staff_count=1,
+        source_name="今回追加",
+        staff_name=None,
+        notes="",
+        status="unconfirmed",
+        attribute_ids=(),
+    )
+    service.support_slots.delete(added_id)
+    assert all(
+        item.support_slot_id != added_id for item in service.support_slots.list_month("2027-04")
+    )
 
 
 @pytest.mark.parametrize(

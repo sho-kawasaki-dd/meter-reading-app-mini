@@ -1297,6 +1297,21 @@ def test_request_service_validates_and_records_request_editor(tmp_path: Path) ->
         fixed_type = next(item for item in snapshot.shift_types if item.fixed_preference)
         regular_type = next(item for item in snapshot.shift_types if not item.fixed_preference)
 
+        with pytest.raises(ValueError, match="作成中または変更編集中"):
+            month_service.save_request(
+                month_id,
+                month_target.shift_month_target_id,
+                request_date="2027-04-05",
+                request_type="unavailable",
+                shift_type_id=None,
+                start_time=None,
+                end_time=None,
+                ends_next_day=False,
+                priority=None,
+                entered_by_staff_id=primary.staff_id,
+            )
+        month_service.start_drafting(month_id)
+
         whole_day_id = month_service.save_request(
             month_id,
             month_target.shift_month_target_id,

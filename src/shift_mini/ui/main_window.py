@@ -3,6 +3,7 @@ import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
+from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
@@ -14,12 +15,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.evaluator import evaluate
 from shift_mini.core.generation_contracts import (
     GenerationOutcome,
     PreparedGeneration,
 )
-from shift_mini.core.generation_service import GenerationService
+from shift_mini.core.generation_service import (
+    GenerationService,
+    default_generation_start_date,
+)
 from shift_mini.core.objective import effective_worker_count
 from shift_mini.core.service import ShiftService
 from shift_mini.ui import scroll_page
@@ -222,11 +227,12 @@ class ShiftMainWindow(QWidget):
             service is None
             or month is None
             or month.shift_month_id != shift_month_id
-            or month.status != "drafting"
+            or month.status not in {"drafting", "revising"}
             or self._generation_active
         ):
             return
-        start_date = date.fromisoformat(f"{month.target_month}-01")
+        today = utc_now().astimezone(ZoneInfo(self._service.timezone())).date()
+        start_date = default_generation_start_date(month.target_month, today)
         try:
             settings = service.get_settings()
             preview = service.preview(shift_month_id, start_date)

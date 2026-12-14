@@ -8,7 +8,9 @@ from datetime import date
 
 from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.calendar_service import ShiftCalendarService
+from shift_mini.core.confirmation_contracts import ConfirmationRepository
 from shift_mini.core.master_contracts import Attribute, ShiftMasterRepository
+from shift_mini.core.month_contracts import MonthRepository
 from shift_mini.core.support_contracts import SupportSlot, SupportStaffingPreview
 
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
@@ -22,10 +24,15 @@ class ShiftSupportService:
         repository: ShiftMasterRepository,
         calendar: ShiftCalendarService,
         list_attributes: Callable[[str], tuple[Attribute, ...]],
+        *,
+        month_repository: MonthRepository | None = None,
+        confirmation_repository: ConfirmationRepository | None = None,
     ) -> None:
         self._repository = repository
         self._calendar = calendar
         self._list_attributes = list_attributes
+        self._months = month_repository
+        self._confirmations = confirmation_repository
 
     def list_month(self, year_month: str) -> tuple[SupportSlot, ...]:
         try:
@@ -83,6 +90,7 @@ class ShiftSupportService:
                 raise ValueError("応援枠の識別子が既に使われています。")
             if support_slot_id is not None and existing is None:
                 raise ValueError("受入応援枠が見つかりません。")
+            self._ensure_slot_mutable(existing, slot_date)
 
             old_attributes = set(() if existing is None else existing.attribute_ids)
             available_attributes = {
@@ -123,6 +131,7 @@ class ShiftSupportService:
             slot = self._repository.get_support_slot(support_slot_id)
             if slot is None:
                 raise ValueError("受入応援枠が見つかりません。")
+            self._ensure_slot_mutable(slot, slot.slot_date)
             self._repository.save_support_slot(
                 replace(slot, status=status, updated_at=_utc_timestamp()),
                 is_new=False,
@@ -131,9 +140,50 @@ class ShiftSupportService:
     def delete(self, support_slot_id: str) -> None:
         _validate_uuid(support_slot_id)
         with self._repository.transaction():
-            if self._repository.get_support_slot(support_slot_id) is None:
+            slot = self._repository.get_support_slot(support_slot_id)
+            if slot is None:
                 raise ValueError("受入応援枠が見つかりません。")
+            self._ensure_slot_mutable(slot, slot.slot_date, deleting=True)
             self._repository.delete_support_slot(support_slot_id)
+
+    def _ensure_slot_mutable(
+        self,
+        existing: SupportSlot | None,
+        new_date: str,
+        *,
+        deleting: bool = False,
+    ) -> None:
+        if self._months is None:
+            return
+        months = {item.target_month: item for item in self._months.list_months()}
+        relevant = {
+            month.target_month: month
+            for value in (None if existing is None else existing.slot_date, new_date)
+            if value is not None
+            if (month := months.get(value[:7])) is not None
+        }
+        if any(month.status == "confirmed" for month in relevant.values()):
+            raise ValueError(
+                "確定済みの月に関わる応援枠は変更できません。変更編集を開始してください。"
+            )
+
+        if (
+            existing is not None
+            and any(month.status == "revising" for month in relevant.values())
+            and existing.slot_date[:7] != new_date[:7]
+        ):
+            raise ValueError("変更編集中は応援枠を月をまたいで移動できません。")
+
+        slot_id = None if existing is None else existing.support_slot_id
+        is_versioned = (
+            slot_id is not None
+            and self._confirmations is not None
+            and self._confirmations.support_slot_in_any_version(slot_id)
+        )
+        if is_versioned and existing is not None and existing.slot_date[:7] != new_date[:7]:
+            raise ValueError("確定版に記録された応援枠の日付を対象月外へ変更できません。")
+        if deleting and is_versioned:
+            raise ValueError("確定版に記録された応援枠は削除できません。中止で記録してください。")
 
     def preview(self, slot_date: str) -> tuple[SupportStaffingPreview, ...]:
         _validate_date(slot_date)

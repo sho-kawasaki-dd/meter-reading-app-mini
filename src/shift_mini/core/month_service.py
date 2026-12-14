@@ -451,7 +451,7 @@ class ShiftMonthService:
             raise ValueError("在籍期間外の日付の扱いが不正です。")
 
         with self._repository.transaction():
-            month = self._require_drafting_month(shift_month_id)
+            month = self._require_assignable_month(shift_month_id)
             snapshot = self._read_snapshot(month)
             shift_types = {item.shift_type_id for item in snapshot.shift_types}
             if shift_type_id is not None and shift_type_id not in shift_types:
@@ -514,7 +514,7 @@ class ShiftMonthService:
 
     def fill_default_holiday(self, shift_month_id: str) -> int:
         with self._repository.transaction():
-            month = self._require_drafting_month(shift_month_id)
+            month = self._require_assignable_month(shift_month_id)
             snapshot = self._read_snapshot(month)
             holiday_types = [item for item in snapshot.shift_types if item.is_default_holiday]
             if len(holiday_types) != 1:
@@ -554,7 +554,7 @@ class ShiftMonthService:
         self, shift_month_id: str, shift_month_target_id: str, notes: str
     ) -> None:
         with self._repository.transaction():
-            self._require_editable_month(shift_month_id)
+            self._require_assignable_month(shift_month_id)
             target = self._require_month_target(shift_month_id, shift_month_target_id)
             self._repository.save_target(replace(target, notes=notes))
 
@@ -649,7 +649,7 @@ class ShiftMonthService:
         request_id: str | None = None,
     ) -> str:
         with self._repository.transaction():
-            month = self._require_editable_month(shift_month_id)
+            month = self._require_assignable_month(shift_month_id)
             target_row = self._require_month_target(shift_month_id, shift_month_target_id)
             snapshot = self._read_snapshot(month)
             target = next(
@@ -785,7 +785,7 @@ class ShiftMonthService:
         self, shift_month_id: str, shift_month_target_id: str, request_id: str
     ) -> None:
         with self._repository.transaction():
-            self._require_editable_month(shift_month_id)
+            self._require_assignable_month(shift_month_id)
             self._require_month_target(shift_month_id, shift_month_target_id)
             if not any(
                 item.shift_request_id == request_id
@@ -1366,4 +1366,19 @@ class ShiftMonthService:
         month = self._require_editable_month(shift_month_id)
         if month.status != "drafting":
             raise ValueError("割当は作成中の対象月だけ編集できます。")
+        return month
+
+    def _require_assignable_month(self, shift_month_id: str) -> ShiftMonth:
+        month = next(
+            (
+                item
+                for item in self._repository.list_months()
+                if item.shift_month_id == shift_month_id
+            ),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        if month.status not in {"drafting", "revising"}:
+            raise ValueError("割当・希望・備考を編集できるのは作成中または変更編集中の月だけです。")
         return month

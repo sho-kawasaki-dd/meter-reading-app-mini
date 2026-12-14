@@ -101,6 +101,8 @@ class ConfirmationRepository(Protocol):
 
     def set_month_status(self, shift_month_id: str, status: str, updated_at: str) -> None: ...
 
+    def start_revision(self, shift_month_id: str, started_at: str) -> None: ...
+
     def latest_version(self, shift_month_id: str) -> int: ...
 
     def version_references(
@@ -110,3 +112,25 @@ class ConfirmationRepository(Protocol):
     def version_evaluation_inputs(
         self, shift_month_id: str, version: int
     ) -> VersionEvaluationInputs: ...
+
+    def version_support_slots(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionSupportSlot, ...]: ...
+
+    def save_revision_changes(
+        self,
+        shift_month_id: str,
+        version: int,
+        assignment_changes: tuple[dict[str, object], ...],
+        support_changes: tuple[dict[str, object], ...],
+    ) -> None: ...
+
+    def restore_revision(
+        self,
+        shift_month_id: str,
+        assignments: tuple[ShiftAssignment, ...],
+        support_slots: tuple[SupportSlot, ...],
+        updated_at: str,
+    ) -> None: ...
+
+    def support_slot_in_any_version(self, support_slot_id: str) -> bool: ...
