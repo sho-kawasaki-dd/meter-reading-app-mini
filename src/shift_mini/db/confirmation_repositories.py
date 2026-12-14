@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date
 
-from shift_mini.core.confirmation_contracts import VersionDraft, VersionReference
+from shift_mini.core.confirmation_contracts import (
+    VersionDraft,
+    VersionEvaluationInputs,
+    VersionReference,
+)
+from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.core.version_content import canonical_json
 from shift_mini.db.connection import transaction
@@ -235,3 +241,107 @@ class SQLiteConfirmationRepository:
         previous = None if row[0] is None else VersionReference(str(row[0]), int(row[1]))
         following = None if row[2] is None else VersionReference(str(row[2]), int(row[3]))
         return previous, following
+
+    def version_evaluation_inputs(
+        self, shift_month_id: str, version: int
+    ) -> VersionEvaluationInputs:
+        row = self._connection.execute(
+            "SELECT confirmed_at FROM shift_month_versions "
+            "WHERE shift_month_id = ? AND version = ?",
+            (shift_month_id, version),
+        ).fetchone()
+        if row is None:
+            raise ValueError("確定版が見つかりません。")
+        confirmed_at = str(row[0])
+        assignments = tuple(
+            ShiftAssignment(str(target), str(day), str(shift), bool(fixed), confirmed_at)
+            for target, day, shift, fixed in self._connection.execute(
+                """
+                SELECT shift_month_target_id, assignment_date, shift_type_id, is_fixed
+                FROM shift_version_assignments
+                WHERE shift_month_id = ? AND version = ?
+                ORDER BY shift_month_target_id, assignment_date
+                """,
+                (shift_month_id, version),
+            )
+        )
+        request_rows = self._connection.execute(
+            """
+            SELECT shift_request_id, shift_month_target_id, request_date, request_type,
+                   shift_type_id, start_time, end_time, ends_next_day, priority,
+                   entered_by_staff_id, entered_by_name_snapshot, entered_at
+            FROM shift_version_requests
+            WHERE shift_month_id = ? AND version = ?
+            ORDER BY shift_month_target_id, request_date, shift_request_id
+            """,
+            (shift_month_id, version),
+        )
+        requests = tuple(
+            ShiftRequest(
+                str(request_id),
+                str(target),
+                str(day),
+                str(kind),
+                None if shift is None else str(shift),
+                None if start is None else str(start),
+                None if end is None else str(end),
+                bool(next_day),
+                None if priority is None else str(priority),
+                str(staff),
+                str(name),
+                str(entered_at),
+            )
+            for (
+                request_id,
+                target,
+                day,
+                kind,
+                shift,
+                start,
+                end,
+                next_day,
+                priority,
+                staff,
+                name,
+                entered_at,
+            ) in request_rows
+        )
+        slot_rows = self._connection.execute(
+            """
+            SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+                   source_name, staff_name, notes, status, attributes_json
+            FROM shift_version_support_slots
+            WHERE shift_month_id = ? AND version = ?
+            ORDER BY slot_date, support_slot_id
+            """,
+            (shift_month_id, version),
+        )
+        slots = tuple(
+            SupportSlot(
+                str(slot_id),
+                str(day),
+                str(start),
+                str(end),
+                int(count),
+                str(source),
+                None if name is None else str(name),
+                str(notes),
+                str(status),
+                tuple(str(attribute[0]) for attribute in json.loads(str(attributes))),
+                confirmed_at,
+                confirmed_at,
+            )
+            for (
+                slot_id,
+                day,
+                start,
+                end,
+                count,
+                source,
+                name,
+                notes,
+                status,
+                attributes,
+            ) in slot_rows
+        )
+        return VersionEvaluationInputs(assignments, requests, slots)

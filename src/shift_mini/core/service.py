@@ -12,6 +12,7 @@ from shift_mini.core.common_settings import CommonSettingsReader, CommonStaff
 from shift_mini.core.confirmation_contracts import (
     BoundaryImpact,
     ConfirmationRepository,
+    VersionEvaluationInputs,
     VersionReference,
 )
 from shift_mini.core.confirmation_service import ConfirmationService
@@ -137,7 +138,12 @@ class ShiftService:
         targets = months.list_targets(shift_month_id)
         target_ids = tuple(item.shift_target_id for item in targets)
         baseline = self._boundary_for_references(recorded, target_ids)
-        baseline_evaluation = self._evaluate_month(shift_month_id, baseline)
+        version_inputs = self._confirmation_repository.version_evaluation_inputs(
+            shift_month_id, latest_version
+        )
+        baseline_evaluation = evaluate(
+            self._problem_month(shift_month_id, baseline, version_inputs)
+        )
         impacts: list[BoundaryImpact] = []
         for index, side in enumerate(("previous", "next")):
             recorded_reference = recorded[index]
@@ -148,7 +154,9 @@ class ShiftService:
                 (latest_reference, recorded[1]) if index == 0 else (recorded[0], latest_reference)
             )
             changed_boundary = self._boundary_for_references(references, target_ids)
-            changed_evaluation = self._evaluate_month(shift_month_id, changed_boundary)
+            changed_evaluation = evaluate(
+                self._problem_month(shift_month_id, changed_boundary, version_inputs)
+            )
             before = {canonical_json(item): item for item in baseline_evaluation.issues}
             after = {canonical_json(item): item for item in changed_evaluation.issues}
             impacts.append(
@@ -201,6 +209,7 @@ class ShiftService:
         self,
         shift_month_id: str,
         boundary_override: ConfirmedBoundaryAssignments | None = None,
+        version_inputs: VersionEvaluationInputs | None = None,
     ) -> ShiftProblem:
         months = self.months
         if months is None:
@@ -222,6 +231,9 @@ class ShiftService:
             for target in targets
             for assignment in months.list_assignments(target.shift_month_target_id)
         )
+        if version_inputs is not None:
+            requests = version_inputs.requests
+            assignments = version_inputs.assignments
         inactive_staff_ids = frozenset(
             item.staff_id
             for item in self._common_settings.list_staff(include_inactive=True)
@@ -237,7 +249,9 @@ class ShiftService:
             targets,
             requests,
             assignments,
-            self.support_slots.list_month(month.target_month),
+            self.support_slots.list_month(month.target_month)
+            if version_inputs is None
+            else version_inputs.support_slots,
             () if boundary is None else boundary.previous_assignments,
             () if boundary is None else boundary.next_assignments,
             timezone_name=self.timezone(),

@@ -34,6 +34,13 @@ class VersionSupportSlot:
 
 
 @dataclass(frozen=True, slots=True)
+class VersionEvaluationInputs:
+    assignments: tuple[ShiftAssignment, ...]
+    requests: tuple[ShiftRequest, ...]
+    support_slots: tuple[SupportSlot, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class VersionDraft:
     shift_month_id: str
     version: int
@@ -99,3 +106,7 @@ class ConfirmationRepository(Protocol):
     def version_references(
         self, shift_month_id: str, version: int
     ) -> tuple[VersionReference | None, VersionReference | None]: ...
+
+    def version_evaluation_inputs(
+        self, shift_month_id: str, version: int
+    ) -> VersionEvaluationInputs: ...

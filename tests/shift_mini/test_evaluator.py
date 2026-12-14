@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,12 +11,15 @@ from shift_mini.core.calendar_contracts import StaffingAttributeRequirement
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.evaluator import evaluate
+from shift_mini.core.generation_contracts import GenerationOptions, GenerationParameters
+from shift_mini.core.generation_service import _canonical
 from shift_mini.core.master_contracts import (
     TargetMonthlyConditionOverrides,
     TargetShiftTypePreference,
 )
 from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.month_snapshot import parse_month_snapshot, snapshot_json, snapshot_sha256
+from shift_mini.core.objective import default_objective_weights
 from shift_mini.core.problem import (
     ProblemAssignment,
     ProblemAvailability,
@@ -40,6 +44,7 @@ from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.solver.cp_sat import CpSatShiftSolver
 
 
 class _Common:
@@ -721,6 +726,76 @@ def test_confirmed_next_month_assignment_extends_consecutive_window() -> None:
     known_issue = next(item for item in known_next.issues if item.rule_id == "max-same")
     assert (unknown_issue.date, unknown_issue.quantity) == ("2027-01-31", 1)
     assert (known_issue.date, known_issue.quantity) == ("2027-01-31", 2)
+
+
+@pytest.mark.parametrize("previous_id", ["day", "legacy"])
+def test_boundary_definitions_are_independent_for_evaluation_and_solver(previous_id: str) -> None:
+    current = _shift("day", credit=480)
+    previous = _shift(previous_id, credit=0, next_credit=120, consecutive=False)
+    following = _shift("day", credit=240, consecutive=True)
+    rule = ConstraintRule(
+        "max-days", "max_consecutive_days", "all", None, "required", None, True, 0, 1
+    )
+    target = _target(employment_start=None, employment_end=None, preferences=(("day", "normal"),))
+    assignments = (
+        ProblemAssignment(
+            "target-1", "2026-12-31", previous_id, is_boundary=True, boundary_shift_type=previous
+        ),
+        ProblemAssignment("target-1", "2027-01-01", "day"),
+        ProblemAssignment("target-1", "2027-01-31", "day"),
+        ProblemAssignment(
+            "target-1", "2027-02-01", "day", is_boundary=True, boundary_shift_type=following
+        ),
+    )
+    problem = _problem(
+        targets=(target,),
+        shifts=(current,),
+        assignments=assignments,
+        rules=(rule,),
+        previous_confirmed=True,
+        next_confirmed=True,
+    )
+    result = evaluate(problem)
+    assert result.individuals[0].work_minutes == 1080
+    assert [issue.date for issue in result.issues if issue.rule_id == "max-days"] == ["2027-01-31"]
+
+    limited_target = replace(
+        target, employment_start_date="2026-12-31", employment_end_date="2027-01-01"
+    )
+    candidate = replace(problem, targets=(limited_target,), assignments=assignments[:1])
+
+    class NeverStop:
+        def is_stop_requested(self) -> bool:
+            return False
+
+    def solve(candidate_problem: ShiftProblem) -> str:
+        return (
+            CpSatShiftSolver()
+            .solve(
+                candidate_problem,
+                GenerationOptions(date(2027, 1, 1), False),
+                GenerationParameters(2, 1, 1, 0, default_objective_weights()),
+                lambda _: None,
+                NeverStop(),
+            )
+            .status
+        )
+
+    assert solve(candidate) in {"OPTIMAL", "FEASIBLE"}
+    counted_previous = replace(previous, counts_consecutive_days=True)
+    assert (
+        solve(
+            replace(
+                candidate,
+                assignments=(replace(assignments[0], boundary_shift_type=counted_previous),),
+            )
+        )
+        == "INFEASIBLE"
+    )
+    ordinary = _canonical(assignments[1])
+    boundary = _canonical(assignments[0])
+    assert isinstance(ordinary, dict) and "boundary_shift_type" not in ordinary
+    assert isinstance(boundary, dict) and "boundary_shift_type" in boundary
 
 
 def test_sequence_forbidden_is_reported_but_missing_required_following_is_not() -> None:

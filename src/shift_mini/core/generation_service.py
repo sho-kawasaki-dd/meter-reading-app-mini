@@ -44,7 +44,7 @@ from shift_mini.core.objective import (
     validate_objective_weights,
     weighted_objective_value,
 )
-from shift_mini.core.problem import ShiftProblem, build_problem
+from shift_mini.core.problem import ProblemAssignment, ShiftProblem, build_problem
 
 
 class EmptyConfirmedAssignmentsReader:
@@ -522,6 +522,12 @@ def _canonical(value: object) -> object:
         return value.value
     if isinstance(value, date):
         return value.isoformat()
+    if isinstance(value, ProblemAssignment) and value.boundary_shift_type is None:
+        return {
+            item.name: _canonical(getattr(value, item.name))
+            for item in fields(value)
+            if item.name != "boundary_shift_type"
+        }
     if is_dataclass(value) and not isinstance(value, type):
         return {item.name: _canonical(getattr(value, item.name)) for item in fields(value)}
     if isinstance(value, dict):

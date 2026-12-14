@@ -130,6 +130,7 @@ class ProblemAssignment:
     shift_type_id: str
     is_fixed: bool = False
     is_boundary: bool = False
+    boundary_shift_type: ProblemShiftType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,14 +232,7 @@ def build_problem(
         for item in snapshot.shift_types
     }
     shifts = list(shifts_by_id.values())
-    shift_indexes = {item.shift_type_id: index for index, item in enumerate(shifts)}
-    for boundary_type in boundary_shift_types:
-        index = shift_indexes.get(boundary_type.shift_type_id)
-        if index is None:
-            shift_indexes[boundary_type.shift_type_id] = len(shifts)
-            shifts.append(boundary_type)
-        else:
-            shifts[index] = boundary_type
+    boundary_types = {item.shift_type_id: item for item in boundary_shift_types}
     targets = tuple(
         _problem_target(
             item,
@@ -251,14 +245,24 @@ def build_problem(
     shift_ids = {item.shift_type_id for item in shifts}
     target_ids = set(snapshot_targets)
 
-    problem_assignments = [replace(item, is_boundary=True) for item in previous_assignments]
+    def boundary_assignment(item: ProblemAssignment) -> ProblemAssignment:
+        definition = (
+            item.boundary_shift_type
+            or boundary_types.get(item.shift_type_id)
+            or shifts_by_id.get(item.shift_type_id)
+        )
+        if definition is None or definition.shift_type_id != item.shift_type_id:
+            raise ValueError("境界割当の勤務種類定義が見つかりません。")
+        return replace(item, is_boundary=True, boundary_shift_type=definition)
+
+    problem_assignments = [boundary_assignment(item) for item in previous_assignments]
     problem_assignments.extend(_problem_assignment(item, target_rows) for item in assignments)
-    problem_assignments.extend(replace(item, is_boundary=True) for item in next_assignments)
+    problem_assignments.extend(boundary_assignment(item) for item in next_assignments)
     for item in problem_assignments:
         if item.shift_target_id not in target_ids:
             raise ValueError("割当が写しにない対象者を参照しています。")
         _validate_iso_date(item.assignment_date, "割当日")
-        if item.shift_type_id not in shift_ids:
+        if item.boundary_shift_type is None and item.shift_type_id not in shift_ids:
             raise ValueError("割当が写しにない勤務種類を参照しています。")
 
     problem_requests = tuple(

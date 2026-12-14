@@ -18,8 +18,6 @@ class SQLiteConfirmedAssignmentsReader:
     def load(
         self, target_month: str, shift_target_ids: tuple[str, ...]
     ) -> ConfirmedBoundaryAssignments:
-        if not shift_target_ids:
-            return ConfirmedBoundaryAssignments(False, False)
         previous_month, next_month = _adjacent_months(target_month)
         previous, previous_types = self._load_month(previous_month, shift_target_ids)
         following, following_types = self._load_month(next_month, shift_target_ids)
@@ -94,7 +92,7 @@ class SQLiteConfirmedAssignmentsReader:
         previous: bool = True,
     ) -> ConfirmedBoundaryAssignments:
         if not shift_target_ids:
-            return ConfirmedBoundaryAssignments(False, False)
+            return ConfirmedBoundaryAssignments(previous, not previous)
         placeholders = ", ".join("?" for _ in shift_target_ids)
         rows = self._connection.execute(
             f"""
@@ -111,6 +109,12 @@ class SQLiteConfirmedAssignmentsReader:
             """,
             (month_id, version, *shift_target_ids),
         )
+        snapshot = parse_month_snapshot(raw_snapshot)
+        conversion_unit = 1 if snapshot.settings.conversion_unit == "0.5" else 2
+        definitions_by_id = {
+            item.shift_type_id: problem_shift_type(item, conversion_unit)
+            for item in snapshot.shift_types
+        }
         assignments = tuple(
             ProblemAssignment(
                 str(shift_target_id),
@@ -118,17 +122,12 @@ class SQLiteConfirmedAssignmentsReader:
                 str(shift_type_id),
                 bool(is_fixed),
                 True,
+                definitions_by_id[str(shift_type_id)],
             )
             for shift_target_id, assignment_date, shift_type_id, is_fixed in rows
         )
-        snapshot = parse_month_snapshot(raw_snapshot)
-        conversion_unit = 1 if snapshot.settings.conversion_unit == "0.5" else 2
         used_types = {item.shift_type_id for item in assignments}
-        definitions = tuple(
-            problem_shift_type(item, conversion_unit)
-            for item in snapshot.shift_types
-            if item.shift_type_id in used_types
-        )
+        definitions = tuple(definitions_by_id[identifier] for identifier in sorted(used_types))
         return ConfirmedBoundaryAssignments(
             previous,
             not previous,

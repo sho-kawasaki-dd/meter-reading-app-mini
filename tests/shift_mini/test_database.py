@@ -465,7 +465,7 @@ def test_v1_schema_migration_rolls_back_partial_rebuild(
         validate_schema_version(connection, 1)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_old_schema_migrates_seed_only_and_validates_by_version(
     tmp_path: Path, version: int
 ) -> None:
@@ -1409,6 +1409,30 @@ def test_confirmation_creates_valid_version_and_requires_current_preview(
         assert no_impacts[0].latest_reference == VersionReference("previous-month", 2)
         assert not no_impacts[0].introduced_issues
         assert not no_impacts[0].resolved_issues
+
+        version_inputs = confirmation_repository.version_evaluation_inputs(month_id, 1)
+        assert version_inputs.requests == (request,)
+        assert version_inputs.support_slots[0].attribute_ids == (attribute_id,)
+        connection.execute("SAVEPOINT change_working_copy")
+        connection.execute(
+            "UPDATE shift_months SET status = 'revising', revision_started_at = ? "
+            "WHERE shift_month_id = ?",
+            ("2027-04-02T00:00:00Z", month_id),
+        )
+        connection.execute(
+            "DELETE FROM shift_requests WHERE shift_request_id = ?", (request.shift_request_id,)
+        )
+        connection.execute(
+            "DELETE FROM shift_assignments WHERE shift_month_target_id = ?",
+            (target.shift_month_target_id,),
+        )
+        connection.execute(
+            "UPDATE support_slots SET status = 'cancelled' WHERE support_slot_id = ?",
+            (support_slot_id,),
+        )
+        assert impact_service.boundary_impacts(month_id) == impacts
+        connection.execute("ROLLBACK TO change_working_copy")
+        connection.execute("RELEASE change_working_copy")
     validate_database(tmp_path / "shift.db")
 
 
@@ -1491,6 +1515,58 @@ def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
             """,
             (month_id_for_prev, shift_month_target_id, versioned_type),
         )
+        next_month_id = str(uuid.uuid4())
+        next_snapshot_json = snapshot_json(
+            replace(
+                previous_snapshot,
+                target_month="2027-05",
+                calendar_days=tuple(
+                    replace(previous_snapshot.calendar_days[0], calendar_date=f"2027-05-{day:02}")
+                    for day in range(1, 32)
+                ),
+                monthly_values=tuple(
+                    replace(value, month=5) for value in previous_snapshot.monthly_values
+                ),
+                shift_types=(
+                    replace(previous_snapshot.shift_types[0], name="翌月"),
+                    *previous_snapshot.shift_types[1:],
+                ),
+            )
+        )
+        next_snapshot_hash = snapshot_sha256(next_snapshot_json)
+        connection.execute(
+            """
+            INSERT INTO shift_months
+            SELECT ?, '2027-05', 'revising', ?, snapshot_format_version, ?,
+                   snapshot_at, created_at, updated_at, drafting_started_at, updated_at
+            FROM shift_months WHERE shift_month_id = ?
+            """,
+            (next_month_id, next_snapshot_json, next_snapshot_hash, month_id_for_prev),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_month_versions
+            SELECT ?, version, confirmed_at, confirmed_by_staff_id, confirmed_by_name_snapshot,
+                   change_reason, required_violation_reason, unconfirmed_support_reason, ?,
+                   content_sha256, evaluation_json, required_violation_count, warning_count,
+                   shortage_interval_count, NULL, NULL, NULL, NULL
+            FROM shift_month_versions WHERE shift_month_id = ? AND version = 1
+            """,
+            (next_month_id, next_snapshot_hash, month_id_for_prev),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_version_targets
+            SELECT ?, version, shift_month_target_id, shift_target_id, staff_id,
+                   staff_name_snapshot, display_order
+            FROM shift_version_targets WHERE shift_month_id = ? AND version = 1
+            """,
+            (next_month_id, month_id_for_prev),
+        )
+        connection.execute(
+            "INSERT INTO shift_version_assignments VALUES (?, 1, ?, '2027-05-01', ?, 0)",
+            (next_month_id, shift_month_target_id, versioned_type),
+        )
         connection.execute(
             "INSERT INTO shift_assignments VALUES (?, '2027-04-01', ?, 0, '時刻')",
             (shift_month_target_id, current_type),
@@ -1500,18 +1576,18 @@ def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
             VersionReference(month_id_for_prev, 1), (shift_target_id,)
         )
         assert boundary.previous_month_confirmed
-        assert not boundary.next_month_confirmed
+        assert boundary.next_month_confirmed
         assert len(boundary.previous_assignments) == 1
         assert boundary.previous_assignments[0].shift_type_id == versioned_type
         assert boundary.previous_assignments[0].is_boundary
         assert referenced.previous_assignments == boundary.previous_assignments
         assert versioned_type in {item.shift_type_id for item in boundary.boundary_shift_types}
         reader = SQLiteConfirmedAssignmentsReader(connection)
-        assert reader.load("2027-04", ()) == ConfirmedBoundaryAssignments(False, False)
+        assert reader.load("2027-04", ()) == ConfirmedBoundaryAssignments(True, True)
         assert reader.load_reference(None, ()) == ConfirmedBoundaryAssignments(False, False)
         assert reader.load_reference(
             VersionReference(month_id_for_prev, 1), ()
-        ) == ConfirmedBoundaryAssignments(False, False)
+        ) == ConfirmedBoundaryAssignments(True, False)
         with pytest.raises(ValueError, match="確定版参照が見つかりません"):
             reader.load_reference(VersionReference(str(uuid.uuid4()), 1), (shift_target_id,))
         current_month = next(
@@ -1525,13 +1601,19 @@ def test_confirmed_boundary_reader_uses_latest_version_not_working_copy(
             (),
             (),
             previous_assignments=boundary.previous_assignments,
+            next_assignments=boundary.next_assignments,
             previous_month_confirmed=boundary.previous_month_confirmed,
+            next_month_confirmed=boundary.next_month_confirmed,
             boundary_shift_types=boundary.boundary_shift_types,
         )
-        assert (
-            next(item for item in problem.shift_types if item.shift_type_id == versioned_type).name
-            == "旧"
+        current_definition = next(
+            item for item in problem.shift_types if item.shift_type_id == versioned_type
         )
+        assert current_definition.name == snapshot_shift_types[0].name
+        assert problem.assignments[0].boundary_shift_type is not None
+        assert problem.assignments[0].boundary_shift_type.name == "旧"
+        assert problem.assignments[1].boundary_shift_type is not None
+        assert problem.assignments[1].boundary_shift_type.name == "翌月"
 
 
 def test_candidate_validation_checks_confirmed_version_and_export_history(

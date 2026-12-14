@@ -183,6 +183,33 @@ def test_delete_rejects_non_editable_month(tmp_path: Path, monkeypatch: pytest.M
             ShiftMonthService(repository).preview_refresh(month.shift_month_id)
 
 
+@pytest.mark.parametrize("status", ["confirmed", "revising"])
+def test_confirmed_month_rejects_snapshot_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    with closing(open_database(tmp_path / "shift.db")) as connection:
+        repository = SQLiteMonthRepository(connection)
+        month = ShiftMonth(
+            str(uuid4()), "2027-01", status, "{}", 1, "a" * 64, "時刻", "時刻", "時刻", "時刻"
+        )
+        monkeypatch.setattr(repository, "list_months", lambda: (month,))
+        service = ShiftMonthService(
+            repository, SQLiteShiftMasterRepository(connection), _Common(())
+        )
+        operations = (
+            lambda: service.delete_month(month.shift_month_id),
+            lambda: service.preview_refresh(month.shift_month_id),
+            lambda: service.add_target(month.shift_month_id, str(uuid4())),
+            lambda: service.remove_target(month.shift_month_id, str(uuid4())),
+            lambda: service.save_target_monthly_conditions(
+                month.shift_month_id, str(uuid4()), MonthlyConditions("regular")
+            ),
+        )
+        for operation in operations:
+            with pytest.raises(ValueError, match="準備中・作成中"):
+                operation()
+
+
 def test_manual_assignment_lifecycle_and_atomic_batch_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
