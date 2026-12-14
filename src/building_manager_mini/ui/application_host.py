@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from typing import TypeGuard
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -111,6 +111,7 @@ class ApplicationHostWindow(QMainWindow):
         self._pages: dict[str, QWidget] = {}
         self._current_application: str | None = None
         self._transition_in_progress = False
+        self._close_without_confirmation = False
 
         self.setWindowTitle("建物管理 mini")
         application_icon = QIcon(str(bundled_icon_path("building-manager-mini.ico")))
@@ -155,6 +156,37 @@ class ApplicationHostWindow(QMainWindow):
         if self._current_application is None:
             return None
         return self._pages[self._current_application]
+
+    def close_without_confirmation(self) -> bool:
+        self._close_without_confirmation = True
+        try:
+            return self.close()
+        finally:
+            self._close_without_confirmation = False
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._close_without_confirmation:
+            event.accept()
+            return
+        if self._transition_in_progress or QApplication.activeModalWidget() is not None:
+            event.ignore()
+            return
+        if self._current_application is None:
+            event.accept()
+            return
+        try:
+            can_leave = self._can_leave(
+                self._current_application,
+                self._pages[self._current_application],
+            )
+        except Exception as error:
+            event.ignore()
+            self._on_error(error)
+            return
+        if can_leave:
+            event.accept()
+        else:
+            event.ignore()
 
     def open_application(self, application_id: str) -> bool:
         if (

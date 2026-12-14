@@ -796,7 +796,7 @@ def run_host(
                         nonlocal host_closed
                         if not host_closed:
                             host_closed = True
-                            if not host.close():
+                            if not host.close_without_confirmation():
                                 raise RuntimeError("アプリ選択画面を終了できませんでした。")
 
                     resources.callback(close_host_once)

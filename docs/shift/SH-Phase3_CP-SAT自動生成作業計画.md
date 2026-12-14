@@ -171,7 +171,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 | ①   | `feature/sh-phase3-solver-foundation`  | 文書、`ortools` 依存、`solver/` の骨格と依存境界、生成の契約、配布からの除外、CI ゲート | 実装済み (ローカル検証済み・必須 CI／初回コミット待ち) |
 | ②   | `feature/sh-phase3-cp-sat-model`       | CP-SAT モデル (必須条件・評価項目)、評価器との照合、標準試料と性能計測、重みの既定値    | 未着手                                                 |
 | ③   | `feature/sh-phase3-generation-service` | DB v4 (`auto_assignable`・重み・生成履歴)、写しの形式版 2、生成 Service、矛盾候補、採用 | 実装済み (ローカル検証済み、CI 待ち)                  |
-| ④   | `feature/sh-phase3-generation-ui`      | 共通基盤の `closeEvent`、生成・進捗・結果・履歴のダイアログ、ソルバー設定、遷移の禁止   | 未着手                                                 |
+| ④   | `feature/sh-phase3-generation-ui`      | 共通基盤の `closeEvent`、生成・進捗・結果・履歴のダイアログ、ソルバー設定、遷移の禁止   | A 実装済み (検証済み)、B 未着手                         |
 | ⑤   | `feature/sh-phase3-completion`         | 通し確認、性能の再計測、文書の統合、フェーズ完了                                        | 未着手                                                 |
 
 ### PR ① 基盤・依存境界
@@ -223,8 +223,8 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 #### A. 共通基盤
 
-- [ ] ホストウィンドウ (`ApplicationHostWindow`) に `closeEvent` と、確認をスキップして閉じるプログラム終了用メソッド (`close_without_confirmation` 相当) を追加する。利用者操作による `closeEvent` では、モーダルダイアログ表示中または遷移中のクローズを拒否し、アプリ表示中は表示中のアプリの `leave_confirmation` が真を返したときだけ閉じる (U3)。アプリ選択画面では従来どおり閉じる。確認中の例外は既存の `on_error` で通知して閉じない。`host_runner.py` の `close_host_once()` (通常終了・バックアップ復元時の `application.quit()` 後・例外終了) は確認なし終了を使い、`shutdown()` 済みランタイムへの `leave_confirmation` 再呼出しや `RuntimeError` を防ぐ。検針・業務日誌の未保存確認が × ボタンでも働くこと、拒否で閉じないこと、承認で従来の終了処理 (`shutdown`) が呼ばれること、一括復元の終了経路が影響を受けないことを UI テストで確認する。
-- [ ] 共通基盤の UI・カバレッジのゲートを確認し、[業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章のアプリ登録契約の説明 (`leave_confirmation` が呼ばれる場面) を更新する。
+- [x] ホストウィンドウ (`ApplicationHostWindow`) に `closeEvent` と、確認をスキップして閉じるプログラム終了用メソッド (`close_without_confirmation` 相当) を追加する。利用者操作による `closeEvent` では、モーダルダイアログ表示中または遷移中のクローズを拒否し、アプリ表示中は表示中のアプリの `leave_confirmation` が真を返したときだけ閉じる (U3)。アプリ選択画面では従来どおり閉じる。確認中の例外は既存の `on_error` で通知して閉じない。`host_runner.py` の `close_host_once()` (通常終了・バックアップ復元時の `application.quit()` 後・例外終了) は確認なし終了を使い、`shutdown()` 済みランタイムへの `leave_confirmation` 再呼出しや `RuntimeError` を防ぐ。検針・業務日誌の未保存確認が × ボタンでも働くこと、拒否で閉じないこと、承認で従来の終了処理 (`shutdown`) が呼ばれること、一括復元の終了経路が影響を受けないことを UI テストで確認する。
+- [x] 共通基盤の UI・カバレッジのゲートを確認し、[業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章のアプリ登録契約の説明 (`leave_confirmation` が呼ばれる場面) を更新する。全体テスト 3,968 件成功・1 件 skip、全体カバレッジ 90%、共通 core 94%・db 90% を確認し、最終修正後の共通基盤テスト 442 件も成功した。
 
 #### B. シフト管理
 
