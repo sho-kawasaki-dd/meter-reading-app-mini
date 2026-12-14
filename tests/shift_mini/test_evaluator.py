@@ -250,7 +250,10 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
             display_order=0,
             is_active=True,
             attribute_ids=(),
-            shift_type_preferences=(TargetShiftTypePreference(day_shift.shift_type_id, "normal"),),
+            shift_type_preferences=tuple(
+                TargetShiftTypePreference(item.shift_type_id, "normal")
+                for item in service.list_shift_types()
+            ),
             monthly_overrides=TargetMonthlyConditionOverrides("regular"),
             availability=(),
         )
@@ -268,6 +271,20 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
             "2027-04-01T00:00:00Z",
         )
         problem = build_problem(month, month_targets, (), (assignment,))
+        assert {
+            item.name
+            for item in service.list_shift_types()
+            if item.fixed_preference or (item.category == "work" and not item.counts_for_staffing)
+        } == {"有休", "半休・午前", "半休・午後", "特休", "研修", "派遣応援"}
+        legacy_flags = {
+            item.shift_type_id: not (
+                item.fixed_preference or (item.category == "work" and not item.counts_for_staffing)
+            )
+            for item in service.list_shift_types()
+        }
+        assert {item.shift_type_id: item.auto_assignable for item in problem.shift_types} == {
+            item.shift_type_id: legacy_flags[item.shift_type_id] for item in problem.shift_types
+        }
         assert (
             problem.shift_types[
                 next(
@@ -1025,6 +1042,25 @@ def test_requested_day_only_part_requires_a_matching_availability_request() -> N
     assert not any(
         item.message == "割当の拘束時間が希望日の勤務可能時間帯に含まれません。"
         for item in contained.issues
+    )
+    later_date = "2027-01-19"
+    later_evaluation = evaluate(
+        _problem(
+            targets=(replace(target, employment_end_date=later_date),),
+            assignments=(replace(assignment, assignment_date=later_date),),
+            requests=(
+                replace(
+                    request,
+                    request_date=later_date,
+                    start_minute=18 * 1440 + 480,
+                    end_minute=18 * 1440 + 1020,
+                ),
+            ),
+        )
+    )
+    assert not any(
+        item.message == "割当の拘束時間が希望日の勤務可能時間帯に含まれません。"
+        for item in later_evaluation.issues
     )
 
 

@@ -30,6 +30,8 @@ class EvaluationIssue:
     quantity_unit: str
     priority: int | None
     message: str
+    objective_term: str | None = None
+    objective_quantity: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +386,10 @@ def _evaluate_requests(
                             "努力目標の希望が充足していません。",
                             weight,
                             "重み",
+                            objective_term=_preference_objective_term(
+                                request.request_type, request.priority
+                            ),
+                            objective_quantity=1,
                         )
                     )
 
@@ -535,11 +541,12 @@ def _shift_fits_request(
         or request.end_minute is None
     ):
         return True
-    request_day_offset = (
-        date.fromisoformat(assignment.assignment_date) - date.fromisoformat(request.request_date)
-    ).days
-    shift_start = request_day_offset * 1440 + shift.start_minute
-    shift_end = request_day_offset * 1440 + shift.end_minute
+    request_date = date.fromisoformat(request.request_date)
+    assignment_date = date.fromisoformat(assignment.assignment_date)
+    month_start = request_date.replace(day=1)
+    day_offset = (assignment_date - month_start).days
+    shift_start = day_offset * 1440 + shift.start_minute
+    shift_end = day_offset * 1440 + shift.end_minute
     return request.start_minute <= shift_start and shift_end <= request.end_minute
 
 
@@ -793,16 +800,24 @@ def _evaluate_sequence_rules(
         if rule.rule_type == "qualification":
             _evaluate_qualification_rule(rule, assignments, targets, shifts, issues, month_dates)
         elif rule.rule_type == "preference":
-            _evaluate_preference_rule(rule, assignments, targets, issues, month_dates)
+            _evaluate_preference_rule(
+                rule, assignments, targets, problem.requests, issues, month_dates
+            )
 
 
 def _evaluate_preference_rule(
     rule: ConstraintRule,
     assignments: dict[tuple[str, str], ProblemAssignment],
     targets: dict[str, ProblemTarget],
+    requests: tuple[ProblemRequest, ...],
     issues: list[EvaluationIssue],
     month_dates: tuple[str, ...],
 ) -> None:
+    requested_type_days = {
+        (request.shift_target_id, request.request_date)
+        for request in requests
+        if request.request_type in {"shift_type_want", "shift_type_avoid"}
+    }
     for (target_id, day), assignment in assignments.items():
         target = targets.get(target_id)
         if (
@@ -811,6 +826,7 @@ def _evaluate_preference_rule(
             and _is_employed(target, date.fromisoformat(day))
             and _rule_applies(rule, target)
             and dict(target.shift_type_preferences).get(assignment.shift_type_id) == "avoid"
+            and (target_id, day) not in requested_type_days
         ):
             issues.append(
                 _issue(
@@ -822,6 +838,7 @@ def _evaluate_preference_rule(
                     1,
                     "個人の選好で避けたい勤務種類が割り当てられています。",
                     rule.priority,
+                    objective_term="shift_avoidance",
                 )
             )
 
@@ -872,6 +889,7 @@ def _evaluate_pair_rule(
                     if forbidden
                     else "必須の勤務の続きが満たされていません。",
                     rule.priority,
+                    objective_term="soft_rule_violation" if rule.strength != "required" else None,
                 )
             )
 
@@ -921,9 +939,14 @@ def _evaluate_run_rule(
     for _start, run_days in runs:
         if len(run_days) <= maximum:
             continue
-        reported_day = max(run_days[maximum], first)
-        if not (first <= reported_day <= last):
+        violating_windows = [
+            run_days[index : index + maximum + 1]
+            for index in range(len(run_days) - maximum)
+            if any(first <= day <= last for day in run_days[index : index + maximum + 1])
+        ]
+        if not violating_windows:
             continue
+        reported_day = min(max(violating_windows[0][maximum], first), last)
         issues.append(
             _issue(
                 _rule_category(rule),
@@ -931,11 +954,12 @@ def _evaluate_run_rule(
                 target.shift_target_id,
                 reported_day.isoformat(),
                 "日",
-                len(run_days) - maximum,
+                len(violating_windows),
                 "最大連勤日数を超えています。"
                 if rule.rule_type == "max_consecutive_days"
                 else "同一勤務種類の最大連続数を超えています。",
                 rule.priority,
+                objective_term="soft_rule_violation" if rule.strength != "required" else None,
             )
         )
 
@@ -1249,15 +1273,18 @@ def _append_interval_runs(
     if not bad_intervals:
         return
     start, prior, quantity = bad_intervals[0][0], bad_intervals[0][0], bad_intervals[0][1]
+    objective_quantity = bad_intervals[0][1]
     for interval, count in bad_intervals[1:]:
         if interval == prior + 1:
             prior = interval
             quantity = max(quantity, count)
+            objective_quantity += count
             continue
-        _append_interval_issue(rule, day, start, prior, quantity, issues)
+        _append_interval_issue(rule, day, start, prior, quantity, objective_quantity, issues)
         start = prior = interval
         quantity = count
-    _append_interval_issue(rule, day, start, prior, quantity, issues)
+        objective_quantity = count
+    _append_interval_issue(rule, day, start, prior, quantity, objective_quantity, issues)
 
 
 def _append_interval_issue(
@@ -1266,6 +1293,7 @@ def _append_interval_issue(
     start: int,
     end: int,
     quantity: int,
+    objective_quantity: int,
     issues: list[EvaluationIssue],
 ) -> None:
     issues.append(
@@ -1282,6 +1310,8 @@ def _append_interval_issue(
             rule.priority,
             interval_start=start * 30,
             interval_end=(end + 1) * 30,
+            objective_term="soft_rule_violation" if rule.strength != "required" else None,
+            objective_quantity=objective_quantity,
         )
     )
 
@@ -1793,6 +1823,7 @@ def _condition_issue(
             unit,
             quantity,
             message,
+            objective_term="monthly_condition_deviation" if strength == "preferred" else None,
         )
     )
 
@@ -1803,6 +1834,9 @@ def _request_issue(
     message: str,
     quantity: int,
     unit: str,
+    *,
+    objective_term: str | None = None,
+    objective_quantity: int | None = None,
 ) -> EvaluationIssue:
     priority = {"high": 1, "medium": 2, "low": 3}.get(request.priority or "")
     return _issue(
@@ -1814,6 +1848,8 @@ def _request_issue(
         quantity,
         message,
         priority,
+        objective_term=objective_term,
+        objective_quantity=objective_quantity,
     )
 
 
@@ -1829,6 +1865,8 @@ def _issue(
     *,
     interval_start: int | None = None,
     interval_end: int | None = None,
+    objective_term: str | None = None,
+    objective_quantity: int | None = None,
 ) -> EvaluationIssue:
     return EvaluationIssue(
         category,
@@ -1841,7 +1879,19 @@ def _issue(
         unit,
         priority,
         message,
+        objective_term,
+        objective_quantity,
     )
+
+
+def _preference_objective_term(request_type: str, priority: str | None) -> str:
+    suffix = priority or "low"
+    prefix = {
+        "day_off": "day_off_preference",
+        "shift_type_want": "shift_type_want",
+        "shift_type_avoid": "shift_type_avoid",
+    }[request_type]
+    return f"{prefix}_{suffix}"
 
 
 def _is_employed(target: ProblemTarget, day: date) -> bool:

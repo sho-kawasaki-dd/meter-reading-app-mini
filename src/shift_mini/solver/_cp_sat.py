@@ -13,9 +13,17 @@ def create_solver() -> cp_model.CpSolver:
     return cp_model.CpSolver()
 
 
-def solve(model: cp_model.CpModel, solver: cp_model.CpSolver) -> cp_model.CpSolverStatus:
-    return solver.solve(model)
+def solve(
+    model: cp_model.CpModel,
+    solver: cp_model.CpSolver,
+    callback: cp_model.CpSolverSolutionCallback | None = None,
+) -> cp_model.CpSolverStatus:
+    return solver.solve(model, callback)
 
 
 def status_name(solver: cp_model.CpSolver, status: cp_model.CpSolverStatus) -> str:
     return solver.status_name(status)
+
+
+def stop_search(solver: cp_model.CpSolver) -> None:
+    solver.stop_search()

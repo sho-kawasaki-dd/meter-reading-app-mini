@@ -391,6 +391,8 @@ src/shift_mini/db/schema_v2.sql
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py
+src/shift_mini/solver/cp_sat.py
+src/shift_mini/solver/model.py
 src/shift_mini/ui/calendar_pages.py
 src/shift_mini/ui/constraint_pages.py
 src/shift_mini/ui/support_pages.py
@@ -511,7 +513,9 @@ tests/meter_reading_mini/test_windows_launcher.py
 tests/meter_reading_mini/test_windows_packaging.py
 tests/meter_reading_mini/test_work_package_download_service.py
 tests/shift_mini/__init__.py
+tests/shift_mini/scenario.py
 tests/shift_mini/test_architecture.py
+tests/shift_mini/test_cp_sat_model.py
 tests/shift_mini/test_generation_contracts.py
 tests/shift_mini/test_solver_boundary.py
 tests/shift_mini/test_solver_coexistence.py
