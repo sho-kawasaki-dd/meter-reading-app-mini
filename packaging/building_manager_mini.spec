@@ -162,6 +162,8 @@ analysis = Analysis(
         "immutabledict",
         "dateutil",
         "typing_extensions",
+        "openpyxl",
+        "et_xmlfile",
     ],
     noarchive=False,
 )

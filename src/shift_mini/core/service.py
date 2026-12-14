@@ -122,6 +122,31 @@ class ShiftService:
     def evaluate_month(self, shift_month_id: str) -> EvaluationResult:
         return self._evaluate_month(shift_month_id)
 
+    def build_export_problem(
+        self,
+        shift_month_id: str,
+        *,
+        version_inputs: VersionEvaluationInputs | None = None,
+        references: tuple[VersionReference | None, VersionReference | None] | None = None,
+    ) -> ShiftProblem:
+        if references is None:
+            return self._problem_month(shift_month_id, version_inputs=version_inputs)
+        if references == (None, None):
+            boundary = ConfirmedBoundaryAssignments(False, False, (), (), ())
+        else:
+            months = self.months
+            if months is None:
+                raise RuntimeError("月間シフトの実行情報がありません。")
+            boundary = self._boundary_for_references(
+                references,
+                tuple(item.shift_target_id for item in months.list_targets(shift_month_id)),
+            )
+        return self._problem_month(
+            shift_month_id,
+            boundary_override=boundary,
+            version_inputs=version_inputs,
+        )
+
     def boundary_impacts(self, shift_month_id: str) -> tuple[BoundaryImpact, ...]:
         if self._confirmation_repository is None or self._boundary_reader is None:
             raise RuntimeError("隣接月の版を比較する実行情報がありません。")

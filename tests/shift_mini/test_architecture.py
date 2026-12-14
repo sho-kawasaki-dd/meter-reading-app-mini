@@ -132,6 +132,17 @@ def test_shift_core_and_db_do_not_import_qt() -> None:
             ), path
 
 
+def test_openpyxl_is_confined_to_the_xlsx_export_boundary() -> None:
+    for path in _python_files(SHIFT):
+        if path == SHIFT / "xlsx_export" / "writer.py":
+            continue
+        assert not any(
+            _is_module_or_child(module, name)
+            for module in _imports(path)
+            for name in ("openpyxl", "et_xmlfile")
+        ), path
+
+
 def test_evaluator_contracts_do_not_depend_on_service_solver_or_adapters() -> None:
     for name in (
         "problem.py",

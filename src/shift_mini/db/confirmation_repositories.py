@@ -15,6 +15,7 @@ from shift_mini.core.confirmation_contracts import (
     VersionReference,
     VersionSupportChange,
     VersionSupportSlot,
+    VersionTarget,
 )
 from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.support_contracts import SupportSlot
@@ -347,6 +348,29 @@ class SQLiteConfirmationRepository:
         previous = None if row[0] is None else VersionReference(str(row[0]), int(row[1]))
         following = None if row[2] is None else VersionReference(str(row[2]), int(row[3]))
         return previous, following
+
+    def version_targets(self, shift_month_id: str, version: int) -> tuple[VersionTarget, ...]:
+        return tuple(
+            VersionTarget(
+                str(target_id),
+                str(shift_target_id),
+                str(staff_id),
+                str(name),
+                int(display_order),
+            )
+            for target_id, shift_target_id, staff_id, name, display_order in (
+                self._connection.execute(
+                    """
+                SELECT shift_month_target_id, shift_target_id, staff_id,
+                       staff_name_snapshot, display_order
+                FROM shift_version_targets
+                WHERE shift_month_id = ? AND version = ?
+                ORDER BY display_order, shift_month_target_id
+                """,
+                    (shift_month_id, version),
+                )
+            )
+        )
 
     def version_evaluation_inputs(
         self, shift_month_id: str, version: int

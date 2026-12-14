@@ -12,6 +12,7 @@ from shift_mini.core.confirmation_contracts import (
     ConfirmationPreview,
     ConfirmationRepository,
     VersionDraft,
+    VersionEvaluationInputs,
     VersionHistoryEntry,
     VersionReference,
     VersionSupportSlot,
@@ -101,6 +102,33 @@ class ConfirmationService:
     def version_history(self, shift_month_id: str) -> tuple[VersionHistoryEntry, ...]:
         self._month(shift_month_id)
         return self._repository.version_history(shift_month_id)
+
+    def version_evaluation_inputs(
+        self, shift_month_id: str, version: int
+    ) -> VersionEvaluationInputs:
+        self._month(shift_month_id)
+        return self._repository.version_evaluation_inputs(shift_month_id, version)
+
+    def version_support_slots(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionSupportSlot, ...]:
+        self._month(shift_month_id)
+        return self._repository.version_support_slots(shift_month_id, version)
+
+    def version_targets(self, shift_month_id: str, version: int) -> tuple[VersionTarget, ...]:
+        self._month(shift_month_id)
+        return self._repository.version_targets(shift_month_id, version)
+
+    def version_references(
+        self, shift_month_id: str, version: int
+    ) -> tuple[VersionReference | None, VersionReference | None]:
+        self._month(shift_month_id)
+        return self._repository.version_references(shift_month_id, version)
+
+    def adjacent_references(
+        self, target_month: str
+    ) -> tuple[VersionReference | None, VersionReference | None]:
+        return self._repository.adjacent_references(target_month)
 
     def revision_discard_counts(self, shift_month_id: str) -> tuple[int, int]:
         month = self._month(shift_month_id)

@@ -1,0 +1,579 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from dataclasses import replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from openpyxl import load_workbook
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.export_contracts import ExportDocument
+from shift_mini.core.export_service import ShiftExportService
+from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.service import ShiftService
+from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
+from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
+from shift_mini.db.export_repositories import SQLiteExportRepository
+from shift_mini.db.migrations import open_database
+from shift_mini.db.month_repositories import SQLiteMonthRepository
+from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.ui.export_dialogs import ShiftExportDialog
+from shift_mini.xlsx_export.writer import render_xlsx
+
+
+class _Common:
+    def __init__(self, staff_id: str) -> None:
+        self.staff = CommonStaff(staff_id, "出力担当", True)
+
+    def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
+        return (self.staff,) if include_inactive or self.staff.is_active else ()
+
+    def get_timezone(self) -> str:
+        return "Asia/Tokyo"
+
+
+@pytest.fixture
+def export_environment(tmp_path: Path):
+    staff_id = str(uuid4())
+    common = _Common(staff_id)
+    connection = open_database(tmp_path / "shift.db")
+    masters = SQLiteShiftMasterRepository(connection)
+    months = SQLiteMonthRepository(connection)
+    base = ShiftService(common, masters, months)
+    base.save_settings(replace(base.get_settings(), accounting_method="split"))
+    fiscal_year = base.calendar.create_fiscal_year(2027)
+    category = next(
+        item for item in base.list_employment_categories() if item.condition_type == "regular"
+    )
+    target_id = base.save_shift_target(
+        target_id=None,
+        staff_id=staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(),
+        monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+        availability=(),
+    )
+    base.calendar.save_calendar_month_value(
+        fiscal_year.fiscal_year_id, 4, category.employment_category_id, 8, "160"
+    )
+    month_service = base.months
+    if month_service is None:
+        raise RuntimeError("月間シフトの準備に失敗しました。")
+    month_id = month_service.create_month("2027-04", (target_id,))
+    month_service.start_drafting(month_id)
+    month_service.fill_default_holiday(month_id)
+    service = ShiftService(
+        common,
+        masters,
+        months,
+        boundary_reader=SQLiteConfirmedAssignmentsReader(connection),
+        confirmation_repository=SQLiteConfirmationRepository(connection),
+    )
+    repo = SQLiteExportRepository(connection)
+    exporter = ShiftExportService(
+        service,
+        repo,
+        xlsx_renderer=render_xlsx,
+        clock=lambda: datetime(2027, 4, 4, 3, 5, tzinfo=UTC),
+    )
+    try:
+        yield connection, service, exporter, month_id, staff_id, common, tmp_path
+    finally:
+        connection.close()
+
+
+def _confirm(service: ShiftService, month_id: str, staff_id: str) -> None:
+    confirmations = service.confirmations
+    assert confirmations is not None
+    preview = confirmations.preview(month_id)
+    confirmations.confirm(
+        month_id,
+        expected_input_sha256=preview.input_sha256,
+        confirmed_by_staff_id=staff_id,
+        required_violation_reason=("運用上の理由" if preview.required_violation_count else None),
+    )
+
+
+def test_export_document_separates_draft_and_confirmed_version_snapshots(export_environment):
+    connection, service, exporter, month_id, staff_id, common, _tmp_path = export_environment
+    months = service.months
+    confirmations = service.confirmations
+    assert months is not None and confirmations is not None
+    target = months.list_targets(month_id)[0]
+    months.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-02",
+        request_type="day_off",
+        shift_type_id=None,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff_id,
+    )
+    request_id = months.list_requests(target.shift_month_target_id)[0].shift_request_id
+    _confirm(service, month_id, staff_id)
+    before = exporter.prepare(month_id, version=1, exported_by_staff_id=staff_id)
+    assert before.title == "シフト表 (版 1)"
+    assert before.roster_rows[0][0] == "出力担当"
+    assert len(before.day_headers) == 30
+    assert before.roster_rows[0][1]
+    assert before.roster_rows[0][-5] == "0:00"
+    assert before.roster_rows[0][-4] == Decimal("0")
+    assert before.snapshot_sha256
+    assert before.content_sha256
+
+    confirmations.start_revision(month_id)
+    months.save_request(
+        month_id,
+        target.shift_month_target_id,
+        request_date="2027-04-02",
+        request_type="shift_type_want",
+        shift_type_id=months.get_snapshot(month_id).shift_types[0].shift_type_id,
+        start_time=None,
+        end_time=None,
+        ends_next_day=False,
+        priority="high",
+        entered_by_staff_id=staff_id,
+        request_id=request_id,
+    )
+    common.staff = CommonStaff(staff_id, "現在の担当者名", True)
+    after = exporter.prepare(month_id, version=1, exported_by_staff_id=staff_id)
+    draft = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    assert after.content_sha256 == before.content_sha256
+    assert after.roster_rows == before.roster_rows
+    assert after.staffing_rows == before.staffing_rows
+    assert draft.title == "【案・未確定】(版 1 の変更案)"
+    assert draft.roster_rows[0][0] == "現在の担当者名"
+    assert draft.content_sha256 != before.content_sha256
+    assert "未確定応援" not in "\n".join(before.day_headers)
+    assert connection.execute("SELECT COUNT(*) FROM shift_exports").fetchone() == (0,)
+
+
+def test_export_document_has_daily_summaries_and_48_interval_details(export_environment):
+    _connection, _service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+
+    assert len(document.day_headers) == 30
+    assert len(document.roster_rows[0]) == 1 + 30 + 5
+    assert document.roster_rows[0][-1] is None
+    assert len(document.staffing_rows) == 7
+    assert all(len(row) == 1 + len(document.day_headers) for row in document.staffing_rows)
+    assert len(document.detail_rows) == len(document.day_headers) * 48
+    assert all(len(row) == 12 for row in document.detail_rows)
+
+
+def test_export_preserves_support_attribute_snapshots_and_marks_unconfirmed_days(
+    export_environment,
+):
+    _connection, service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    attribute_id = service.save_attribute(
+        attribute_id=None,
+        attribute_type="qualification",
+        name="旧資格名",
+        display_order=0,
+        is_active=True,
+    )
+    service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-02",
+        start_time="09:00",
+        end_time="10:00",
+        staff_count=1,
+        source_name="派遣元",
+        staff_name="応援者",
+        notes="確定枠",
+        status="confirmed",
+        attribute_ids=(attribute_id,),
+    )
+    _confirm(service, month_id, staff_id)
+    confirmed = exporter.prepare(month_id, version=1, exported_by_staff_id=staff_id)
+    assert confirmed.support_rows[0][5] == "旧資格名"
+
+    confirmations = service.confirmations
+    assert confirmations is not None
+    confirmations.start_revision(month_id)
+    service.save_attribute(
+        attribute_id=attribute_id,
+        attribute_type="qualification",
+        name="新資格名",
+        display_order=0,
+        is_active=True,
+    )
+    service.support_slots.save(
+        support_slot_id=None,
+        slot_date="2027-04-03",
+        start_time="10:00",
+        end_time="11:00",
+        staff_count=2,
+        source_name="派遣元",
+        staff_name=None,
+        notes="未確定枠",
+        status="unconfirmed",
+        attribute_ids=(attribute_id,),
+    )
+    revision = exporter.prepare(month_id, version=1, exported_by_staff_id=staff_id)
+    draft = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+
+    assert revision.support_rows[0][5] == "旧資格名"
+    assert draft.support_rows[0][5] == "新資格名"
+    assert draft.support_rows[1][6] == "未確定"
+    assert "未確定応援" in draft.day_headers[2]
+
+
+def test_export_csv_and_xlsx_keep_formula_like_values_as_text():
+    document = ExportDocument(
+        str(uuid4()),
+        "2027-04",
+        "draft",
+        None,
+        None,
+        datetime(2027, 4, 4, 12, 5, tzinfo=UTC),
+        "出力担当",
+        "a" * 64,
+        "b" * 64,
+        "【案・未確定】",
+        ("1\n木\n平日",),
+        (("=1+1", "+cmd", "-2", "@SUM(A1)", "\ttext", "\rtext", Decimal("1.5")),),
+        (("不足区間数", 1),),
+        (("2027-04-01", "00:00", "一般", 2, None, 0, 0, 0, 2, 1, 1, 0),),
+        (),
+    )
+    from shift_mini.core.csv_export import render_csv
+
+    csv_bytes = render_csv(document)
+    assert csv_bytes.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" in csv_bytes
+    assert b"'=1+1" in csv_bytes and b"'+cmd" in csv_bytes and b"'-2" in csv_bytes
+    assert b",1.5\r\n" in csv_bytes
+    csv_rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"), newline="")))
+    assert tuple(csv_rows[7]) == (
+        "'=1+1",
+        "'+cmd",
+        "'-2",
+        "'@SUM(A1)",
+        "'\ttext",
+        "'\rtext",
+        "1.5",
+    )
+
+    xlsx_bytes = render_xlsx(document)
+    workbook = load_workbook(BytesIO(xlsx_bytes), data_only=False)
+    assert workbook.sheetnames == ["シフト表", "充足詳細", "受入応援", "出力情報"]
+    roster = workbook["シフト表"]
+    assert roster.freeze_panes == "B8"
+    for column, value in enumerate(("=1+1", "+cmd", "-2", "@SUM(A1)", "\ttext"), start=1):
+        cell = roster.cell(8, column)
+        assert cell.value == value
+        assert cell.data_type == "s"
+        assert cell.quotePrefix is True
+    assert roster["F8"].data_type == "s"
+    assert roster["F8"].quotePrefix is True
+    assert str(roster["G8"].value) == "1.5"
+    assert roster["G8"].data_type == "n"
+    detail = workbook["充足詳細"]
+    assert detail["D2"].value == 2 and detail["D2"].data_type == "n"
+    assert "法的適合を保証しません" in str(workbook["出力情報"]["B9"].value)
+    workbook.close()
+
+    with zipfile.ZipFile(BytesIO(xlsx_bytes)) as archive:
+        worksheet_xml = archive.read("xl/worksheets/sheet1.xml")
+        style_xml = archive.read("xl/styles.xml")
+    assert b't="inlineStr"' in worksheet_xml
+    assert b"=1+1" in worksheet_xml
+    assert b"\rtext" in worksheet_xml
+    assert b'quotePrefix="1"' in style_xml
+
+
+def test_xlsx_module_import_does_not_load_openpyxl() -> None:
+    source = Path(__file__).resolve().parents[2] / "src"
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(source)!r}); "
+        "import shift_mini.xlsx_export.writer; "
+        "assert 'openpyxl' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_export_saves_history_and_restores_existing_file_when_replace_fails(
+    export_environment, monkeypatch: pytest.MonkeyPatch
+):
+    _connection, service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    output = exporter.render(document, format="csv", exported_by_staff_id=staff_id)
+    destination = tmp_path / "shift.csv"
+    destination.write_bytes(b"old")
+    real_replace = os.replace
+
+    def fail_install(source, target):
+        source_path = Path(source)
+        if source_path.name.startswith(".shift-export-") and not source_path.name.startswith(
+            ".shift-export-backup-"
+        ):
+            raise OSError("install failed")
+        real_replace(source, target)
+
+    monkeypatch.setattr("shift_mini.core.export_service.os.replace", fail_install)
+    with pytest.raises(OSError, match="install failed"):
+        exporter.save(output, destination)
+    assert destination.read_bytes() == b"old"
+    assert exporter.history(month_id) == ()
+    assert not list(tmp_path.glob(".shift-export-*"))
+    assert service.get_last_confirmation_staff_id() is None
+
+
+def test_export_cleans_up_when_temporary_file_write_fails(
+    export_environment, monkeypatch: pytest.MonkeyPatch
+):
+    _connection, _service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    output = exporter.render(
+        exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id),
+        format="csv",
+        exported_by_staff_id=staff_id,
+    )
+    destination = tmp_path / "existing.csv"
+    destination.write_bytes(b"old")
+    temporary_path = tmp_path / ".shift-export-write-failure"
+
+    class FailingTemporaryFile:
+        name = str(temporary_path)
+
+        def __enter__(self):
+            temporary_path.touch()
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def write(self, _data: bytes) -> None:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "shift_mini.core.export_service.tempfile.NamedTemporaryFile",
+        lambda **_kwargs: FailingTemporaryFile(),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        exporter.save(output, destination)
+
+    assert destination.read_bytes() == b"old"
+    assert not temporary_path.exists()
+    assert exporter.history(month_id) == ()
+
+
+def test_export_rolls_back_when_history_insert_fails(export_environment):
+    connection, service, _exporter, month_id, staff_id, _common, tmp_path = export_environment
+
+    class FailingRepository(SQLiteExportRepository):
+        def record_export(self, record) -> None:
+            super().record_export(record)
+            raise RuntimeError("history insert failed")
+
+    exporter = ShiftExportService(service, FailingRepository(connection), xlsx_renderer=render_xlsx)
+    output = exporter.render(
+        exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id),
+        format="csv",
+        exported_by_staff_id=staff_id,
+    )
+    destination = tmp_path / "existing.csv"
+    destination.write_bytes(b"old")
+    with pytest.raises(RuntimeError, match="history insert failed"):
+        exporter.save(output, destination)
+    assert destination.read_bytes() == b"old"
+    assert connection.execute("SELECT COUNT(*) FROM shift_exports").fetchone() == (0,)
+    assert not list(tmp_path.glob(".shift-export-*"))
+
+
+def test_export_warns_when_post_commit_operator_memory_fails(
+    export_environment, monkeypatch: pytest.MonkeyPatch
+):
+    _connection, service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    output = exporter.render(document, format="csv", exported_by_staff_id=staff_id)
+
+    def fail_remembering(_staff_id: str) -> None:
+        raise OSError("settings unavailable")
+
+    monkeypatch.setattr(service, "set_last_confirmation_staff_id", fail_remembering)
+    destination = tmp_path / "saved.csv"
+    result = exporter.save(output, destination)
+
+    assert destination.is_file()
+    assert len(exporter.history(month_id)) == 1
+    assert result.warning is not None
+    assert "出力と履歴は保存されました" in result.warning
+
+
+def test_export_rejects_stale_content_preparing_month_and_invalid_staff(export_environment):
+    connection, service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    output = exporter.render(
+        exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id),
+        format="csv",
+        exported_by_staff_id=staff_id,
+    )
+    target = service.months.list_targets(month_id)[0]
+    shift_type_id = next(
+        item.shift_type_id
+        for item in service.months.get_snapshot(month_id).shift_types
+        if not item.is_default_holiday
+    )
+    service.months.save_assignments(
+        month_id, ((target.shift_month_target_id, "2027-04-01"),), shift_type_id
+    )
+    with pytest.raises(ValueError, match="内容が変更"):
+        exporter.save(output, tmp_path / "stale.csv")
+    with pytest.raises(ValueError, match="有効な出力担当者"):
+        exporter.prepare(month_id, version=None, exported_by_staff_id=str(uuid4()))
+    with pytest.raises(ValueError, match="拡張子"):
+        exporter.save(output, tmp_path / "wrong.xlsx")
+    connection.execute(
+        "UPDATE shift_months SET status = 'preparing', drafting_started_at = NULL "
+        "WHERE shift_month_id = ?",
+        (month_id,),
+    )
+    with pytest.raises(ValueError, match="準備中"):
+        exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+
+
+def test_export_does_not_open_network_connections(export_environment):
+    _connection, _service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    observed: list[str] = []
+    active = True
+
+    def audit(event: str, _args: tuple[object, ...]) -> None:
+        if active and event.startswith(("socket.", "urllib.", "http.client.")):
+            observed.append(event)
+
+    sys.addaudithook(audit)
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    output = exporter.render(document, format="csv", exported_by_staff_id=staff_id)
+    exporter.save(output, tmp_path / "offline.csv")
+    active = False
+    assert observed == []
+
+
+def test_export_dialog_records_output_and_generation_gate(
+    export_environment, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+):
+    _connection, service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    month = service.months.list_months()[0]
+    dialog = ShiftExportDialog(service, exporter, month)
+    assert dialog.target_combo.currentData() == "draft"
+    assert dialog.staff_combo.currentData() == staff_id
+    destination = tmp_path / "dialog-output"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(destination), ""))
+    messages = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: messages.append(args))
+    dialog._save()
+    assert (tmp_path / "dialog-output.csv").is_file()
+    assert dialog.history_table.rowCount() == 1
+    assert messages
+    entry = exporter.history(month_id)[0]
+    saved = tmp_path / "dialog-output.csv"
+    assert entry.exported_by_staff_id == staff_id
+    assert entry.export_kind == "draft" and entry.version is None
+    assert entry.format == "csv"
+    assert entry.byte_count == saved.stat().st_size
+    assert entry.file_sha256 == hashlib.sha256(saved.read_bytes()).hexdigest()
+    assert entry.content_sha256
+    dialog.close()
+
+    from shift_mini.ui.month_pages import ShiftMonthsPage
+
+    page = ShiftMonthsPage(service)
+    page.configure_export(exporter)
+    page.set_generation_active(False)
+    assert page.export_button.isEnabled()
+    page.set_generation_active(True)
+    assert not page.export_button.isEnabled()
+    page.close()
+    assert QApplication.instance() is qapp
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SHIFT_LIBREOFFICE_CHECK"),
+    reason="LibreOffice の自動確認は CI 専用です。",
+)
+def test_libreoffice_import_export_keeps_formula_like_cells_text(
+    export_environment, tmp_path: Path
+) -> None:
+    soffice = shutil.which("soffice")
+    assert soffice is not None, "SHIFT_LIBREOFFICE_CHECK が有効ですが soffice がありません。"
+    _connection, _service, exporter, month_id, staff_id, _common, work = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    formulas = ("=1+1", "+cmd", "-2", "@SUM(A1)", "\ttext", "\rtext")
+    document = replace(document, roster_rows=(formulas,), day_headers=())
+    csv_path = work / "libreoffice.csv"
+    from shift_mini.core.csv_export import render_csv
+
+    csv_path.write_bytes(render_csv(document))
+    csv_converted = tmp_path / "csv-converted"
+    csv_converted.mkdir()
+    subprocess.run(
+        [
+            soffice,
+            "--headless",
+            "--convert-to",
+            "xlsx",
+            "--outdir",
+            str(csv_converted),
+            str(csv_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    imported = load_workbook(csv_converted / "libreoffice.xlsx", data_only=False)
+    worksheet = imported.active
+    assert worksheet is not None
+    imported_formula = worksheet["A8"]
+    assert imported_formula.data_type == "s"
+    assert str(imported_formula.value).removeprefix("'") == "=1+1"
+    imported.close()
+
+    xlsx_path = work / "libreoffice.xlsx"
+    xlsx_path.write_bytes(
+        exporter.render(document, format="xlsx", exported_by_staff_id=staff_id).data
+    )
+    xlsx_converted = tmp_path / "xlsx-converted"
+    xlsx_converted.mkdir()
+    subprocess.run(
+        [
+            soffice,
+            "--headless",
+            "--convert-to",
+            "csv",
+            "--outdir",
+            str(xlsx_converted),
+            str(xlsx_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    with (xlsx_converted / "libreoffice.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as converted_csv:
+        rows = list(csv.reader(converted_csv))
+    imported_values = tuple(rows[7][: len(formulas)])
+    assert tuple(value.removeprefix("'") for value in imported_values[:5]) == formulas[:5]
+    assert imported_values[5] in {"\rtext", "\ntext"}

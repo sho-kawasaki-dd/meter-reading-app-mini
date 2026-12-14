@@ -74,6 +74,10 @@ EXCLUDED_SOLVER_PATH_PARTS = frozenset(
         "typing_extensions",
     }
 )
+EXCLUDED_OPTIONAL_MODULE_ROOTS = frozenset({"openpyxl", "et_xmlfile"})
+EXCLUDED_OPTIONAL_PATH_PARTS = frozenset({"openpyxl", "et_xmlfile"})
+EXCLUDED_MODULE_ROOTS = EXCLUDED_SOLVER_MODULE_ROOTS | EXCLUDED_OPTIONAL_MODULE_ROOTS
+EXCLUDED_MODULE_PATH_PARTS = EXCLUDED_SOLVER_PATH_PARTS | EXCLUDED_OPTIONAL_PATH_PARTS
 COMMON_RESOURCES = (
     Path("assets") / "building-manager-mini.ico",
     Path("assets") / "meter-reading.png",
@@ -237,9 +241,7 @@ def _validate_distribution(directory: Path) -> None:
         or module.startswith("shift_mini.")
         or module == "jpholiday"
         or module.startswith("jpholiday.")
-        or any(
-            module == root or module.startswith(f"{root}.") for root in EXCLUDED_SOLVER_MODULE_ROOTS
-        )
+        or any(module == root or module.startswith(f"{root}.") for root in EXCLUDED_MODULE_ROOTS)
     )
     if excluded_modules:
         raise RuntimeError(f"除外対象のモジュールが PYZ.pyz に含まれています: {excluded_modules}")
@@ -249,7 +251,7 @@ def _validate_distribution(directory: Path) -> None:
         for path in internal.rglob("*")
         if path.is_file()
         and any(
-            part.casefold() in {"shift_mini", "jpholiday"} | EXCLUDED_SOLVER_PATH_PARTS
+            part.casefold() in {"shift_mini", "jpholiday"} | EXCLUDED_MODULE_PATH_PARTS
             for part in path.relative_to(internal).parts
         )
     )

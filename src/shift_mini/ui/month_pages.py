@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from shift_mini.core.confirmation_contracts import ConfirmationPreview
 from shift_mini.core.evaluator import EvaluationResult
+from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.generation_contracts import InfeasibilityCandidate
 from shift_mini.core.master_contracts import ShiftTarget, ShiftType
 from shift_mini.core.month_contracts import ShiftMonth, ShiftMonthTarget, ShiftRequest
@@ -35,6 +36,7 @@ from shift_mini.core.support_contracts import SupportSlot
 from shift_mini.ui import ScrollableDialog, scrollable_layout
 from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
 from shift_mini.ui.confirmation_dialogs import ConfirmationDialog, VersionHistoryDialog
+from shift_mini.ui.export_dialogs import ShiftExportDialog
 from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
 from shift_mini.ui.month_grid import MonthDayDecoration, MonthPersonDayGrid
 from shift_mini.ui.request_dialogs import (
@@ -88,6 +90,7 @@ class ShiftMonthsPage(QWidget):
     def __init__(self, service: ShiftService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._service = service
+        self._exporter: ShiftExportService | None = None
         self._generation_active = False
         self._months: tuple[ShiftMonth, ...] = ()
         self._targets: tuple[ShiftMonthTarget, ...] = ()
@@ -122,12 +125,14 @@ class ShiftMonthsPage(QWidget):
         self.confirm_revision_button = QPushButton("変更を確定", self)
         self.discard_revision_button = QPushButton("変更を破棄", self)
         self.version_history_button = QPushButton("版の履歴", self)
+        self.export_button = QPushButton("出力", self)
         for button in (
             self.confirm_button,
             self.start_revision_button,
             self.confirm_revision_button,
             self.discard_revision_button,
             self.version_history_button,
+            self.export_button,
         ):
             confirmation_actions.addWidget(button)
         confirmation_actions.addStretch()
@@ -319,6 +324,7 @@ class ShiftMonthsPage(QWidget):
         self.confirm_revision_button.clicked.connect(self._confirm_month)
         self.discard_revision_button.clicked.connect(self._discard_revision)
         self.version_history_button.clicked.connect(self._show_version_history)
+        self.export_button.clicked.connect(self._export_month)
         self.month_combo.currentIndexChanged.connect(self._month_changed)
         self.targets_table.itemSelectionChanged.connect(self._selection_changed)
         self.edit_monthly_conditions_button.clicked.connect(self._edit_monthly_conditions)
@@ -400,6 +406,10 @@ class ShiftMonthsPage(QWidget):
 
     def set_generation_active(self, active: bool) -> None:
         self._generation_active = active
+        self._update_enabled()
+
+    def configure_export(self, exporter: ShiftExportService) -> None:
+        self._exporter = exporter
         self._update_enabled()
 
     def _selected_month_id(self) -> str | None:
@@ -1261,6 +1271,19 @@ class ShiftMonthsPage(QWidget):
         if month is not None and not self._generation_active:
             self.history_requested.emit(month.shift_month_id)
 
+    def _export_month(self) -> None:
+        month = self._selected_month()
+        exporter = self._exporter
+        if (
+            month is None
+            or exporter is None
+            or month.status == "preparing"
+            or self._generation_active
+        ):
+            return
+        dialog = ShiftExportDialog(self._service, exporter, month, self)
+        dialog.exec()
+
     def _start_drafting(self) -> None:
         month_service = self._service.months
         month = self._selected_month()
@@ -1638,6 +1661,12 @@ class ShiftMonthsPage(QWidget):
             confirmation_available
             and month is not None
             and month.status in {"confirmed", "revising"}
+        )
+        self.export_button.setEnabled(
+            self._exporter is not None
+            and month is not None
+            and month.status != "preparing"
+            and not self._generation_active
         )
         self.staffing_date_edit.setEnabled(month is not None and not self._generation_active)
         self.open_support_button.setEnabled(month is not None and not self._generation_active)

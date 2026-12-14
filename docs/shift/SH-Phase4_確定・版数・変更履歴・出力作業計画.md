@@ -199,7 +199,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 | ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査 | 実装・ローカル検証中 |
 | ②   | `feature/sh-phase4-revision` | 変更編集の開始・編集範囲・受入応援枠の制限・再生成・変更確定・破棄 | ローカル検証済み・必須 CI 待ち |
 | ③   | `feature/sh-phase4-confirmation-ui` | 状態表示・確定 / 変更確定 / 破棄のダイアログ・版の履歴・読取専用表示・操作者の記憶・隣接月の警告 | 未着手 |
-| ④   | `feature/sh-phase4-csv-xlsx-export` | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 未着手 |
+| ④   | `feature/sh-phase4-csv-xlsx-export` | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 実装・ローカル検証済み、実ビルド・必須 CI 待ち |
 | ⑤   | `feature/sh-phase4-common-pdf-render` | WeasyPrint 部品とフォントの共通基盤への移設 (業務日誌の出力不変)、配布一覧の更新と Windows 実ビルドの確認 | 未着手 |
 | ⑥   | `feature/sh-phase4-pdf-export` | シフト表の PDF (A4 横・見出しの繰返し・行単位の改ページ) | 未着手 |
 | ⑦   | `feature/sh-phase4-completion` | 通し確認、Excel の人手確認、文書の統合、フェーズ完了 | 未着手 |
@@ -251,23 +251,26 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [x] 隣接月の影響の警告を「違反・警告」タブと月の警告欄に表示する。
 - [x] 生成中に確定・変更・破棄の操作が無効になることを確認する。出力操作の無効化は出力機能追加後の PR ④で確認する。
 - [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
-- [ ] 必須 CI の成功を確認する (PR 作成後)。
+- [x] 必須 CI の成功を確認する (PR 作成後)。
 
 ローカル検証: Windows で Ruff・整形チェック・Pyright が成功。関連テスト 219 件、全テスト 4,049 件が成功し 1 件をスキップ、総カバレッジ 90% と CI の全カバレッジゲートが成功した。シフト生成ベンチマークも成功。30 人 × 31 日の隣接月影響評価は 0.286 秒だった。必須 CI は PR 作成後に確認する。
 
 ### PR ④ CSV・xlsx 出力
 
-- [ ] `uv add openpyxl==3.1.5` で依存を追加し、`uv.lock` の差分が 3.7 節の範囲であることを確認する。Windows 開発環境で `uv sync --locked` が成功することを確認する。
-- [ ] 出力の中立モデルと `export_document.py` を実装し、確定版 (版の氏名の写し・版の希望の写し・版の応援枠属性名・記録した隣接月の参照版) と案 (現在の氏名・現在の希望・最新の隣接月) の内容、在籍期間外と空欄の記号、個人別集計列の値 (時:分・plain decimal・希望 0 件の空欄)、日別の行の値 (最大値・不足区間数・人 × 区間・上限超過・属性別)、未確定応援の日の表示をテストする。後続の変更編集で希望や属性名を変更・破棄した後も同じ版の出力が出力日時・出力者を除いて一致することをテストする。
-- [ ] CSV (UTF-8 BOM・CRLF・数式無効化) を実装し、対象の先頭文字の各セルと数値列が対象外であることをテストする。
-- [ ] `xlsx_export/` に XlsxWriter を実装し、4 シートの内容、数値型、対象セルの `data_type = "s"` と `quotePrefix` (シート XML とスタイルの検査、openpyxl での再読込) をテストする。`openpyxl` の import 境界と遅延読込を層境界テストに加え、[pyproject.toml](../../pyproject.toml) の Pyright strict と CI のカバレッジゲート (`*/shift_mini/xlsx_export/*`) へ登録する。
-- [ ] `ExportService` と出力履歴の Repository を実装する。一時ファイル・退避・置換・失敗時の復旧 (書込失敗・履歴登録の失敗・置換の失敗)、出力履歴の項目、`preparing` の月の拒否、出力者の検証をテストする。出力処理で外部通信をしないことを `sys.addaudithook` で検査する。
-- [ ] 出力ダイアログ (対象・形式・出力者・保存先・出力履歴) を実装し、UI テストで確認する。
-- [ ] 生成中に出力操作が無効になることを確認する。
-- [ ] 3.7 節の配布からの除外 (spec の `excludes`・`build_windows.py` の除外リストと検査・テストに `openpyxl`・`et_xmlfile` を追加) を実装し、開発 PC の Windows 実ビルドで `openpyxl`・`et_xmlfile` が同梱されないことを確認する。
-- [ ] Ubuntu の必須 CI に LibreOffice Calc を導入し、3.7 節の自動確認を追加する。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
+- [x] `uv add openpyxl==3.1.5` で依存を追加し、`uv.lock` の差分が `openpyxl` と `et-xmlfile` に限られることを確認する。Windows 開発環境で `uv sync --locked` が成功することを確認する。
+- [x] 出力の中立モデルと `export_document.py` を実装し、確定版の氏名・希望・応援枠属性名の写しと案の現在値、個人別集計、日別集計、48 区間詳細、未確定応援の日表示をテストする。確定版が変更編集中の現在値に影響されないことをテストする。
+- [x] CSV (UTF-8 BOM・CRLF・数式無効化) を実装し、危険な先頭文字 6 種類の処理と数値セルが対象外であることをテストする。
+- [x] `xlsx_export/` に openpyxl による xlsx 出力を実装し、4 シート、数値型、対象セルの `data_type = "s"` と `quotePrefix` (シート XML・スタイル・再読込) をテストする。遅延 import と層境界、Pyright strict、CI のカバレッジゲート (`*/shift_mini/xlsx_export/*`) を設定する。
+- [x] `ExportService` と出力履歴 Repository を実装する。一時ファイルの書込・履歴登録・置換の失敗復旧、履歴項目、`preparing` の拒否、出力者の検証をテストする。出力処理で外部通信をしないことを `sys.addaudithook` で検査する。
+- [x] 出力ダイアログ (対象・形式・出力者・保存先・出力履歴) を実装し、UI テストで確認する。
+- [x] 生成中に出力操作が無効になることを確認する。
+- [x] 3.7 節の配布からの除外として spec の `excludes`・`build_windows.py` の除外リストと検査・配布テストに `openpyxl`・`et_xmlfile` を追加する。
+- [ ] 開発 PC の Windows 実ビルドで `openpyxl`・`et_xmlfile` が同梱されないことを確認する。
+- [x] Ubuntu の必須 CI に LibreOffice Calc を導入し、CSV・xlsx の相互変換による数式無効化の自動確認を追加する。
+- [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [ ] 必須 CI の成功を確認する (PR 作成後)。
+
+ローカル検証: `uv sync --locked`、Ruff、Pyright が成功。Windows の全テストは 4,059 件成功・2 件スキップ、追加の出力・配布テストは 62 件成功・1 件スキップし、総カバレッジ 90% と全 CI カバレッジゲート (xlsx writer 99%) が成功した。Windows 実ビルドは MSYS2 UCRT64 の Pango DLL が不足しているため未実施。Ubuntu の LibreOffice テストは CI に設定したが、この Windows 環境では実行していない。必須 CI 成功は PR 作成後に確認する。
 
 ### PR ⑤ PDF 共通部品の移設
 
