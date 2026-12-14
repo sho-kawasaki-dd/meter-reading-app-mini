@@ -182,6 +182,26 @@ def test_combination_exclude_accepts_one_attribute(constraint_database, qapp) ->
         service.save_constraint_rule(_rule("combination_exclude", argument=2), is_new=True)
 
 
+def test_max_consecutive_argument_is_visible(constraint_database, qapp) -> None:
+    _connection, _path, service, *_ = constraint_database
+    page = ConstraintRulesPage(service)
+    rule = _rule(
+        "max_consecutive_days",
+        argument=5,
+        strength="preferred",
+        priority=3,
+    )
+
+    dialog = _ConstraintRuleDialog(service, rule, is_new=False, parent=page)
+    dialog.show()
+    qapp.processEvents()
+
+    assert dialog.argument_row.isVisible()
+    assert dialog.argument.isVisible()
+    assert dialog.argument.value() == 5
+    assert dialog.value().argument_integer == 5
+
+
 @pytest.mark.parametrize(
     ("rule", "message"),
     (

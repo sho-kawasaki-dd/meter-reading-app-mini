@@ -639,21 +639,19 @@ class _ConstraintRuleDialog(ScrollableDialog):
 
     def _update_fields(self) -> None:
         rule_type = str(self.rule_type.currentData())
-        self.argument_row.setVisible(
-            rule_type
-            in {
-                "max_consecutive_days",
-                "max_consecutive_shift_type",
-                "combination_exclude",
-            }
-        )
+        has_argument = rule_type in {
+            "max_consecutive_days",
+            "max_consecutive_shift_type",
+            "combination_exclude",
+        }
+        self.argument_row.setVisible(has_argument)
         labels = {
             "max_consecutive_days": "最大連勤日数 (1〜99)",
             "max_consecutive_shift_type": "最大連続数 (1〜99)",
             "combination_exclude": "同席できる最大人数 (1〜99)",
         }
         self.argument_row.setText(labels.get(rule_type, ""))
-        self.argument.setVisible(self.argument_row.isVisible())
+        self.argument.setVisible(has_argument)
         self.previous_group.setVisible(rule_type in {"sequence", "sequence_forbidden"})
         self.following_group.setVisible(rule_type in {"sequence", "sequence_forbidden"})
         self.single_shift_group.setVisible(
