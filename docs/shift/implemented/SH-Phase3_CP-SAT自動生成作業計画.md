@@ -1,9 +1,9 @@
 # SH-Phase 3 CP-SAT 自動生成 作業計画
 
-- 作成日: 2026-12-14 ／ 状態: PR ⑤ 実装済み (ローカル品質ゲート済み・CI／人手受け入れ確認待ち)
-- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 3.1 節 (依存境界・生成中の遷移禁止)、3.2 節 (DB)、4.1・4.2・4.6 節 (公出の自動割当・勤務種類・ソルバー設定)、5.2・5.3 節 (自動生成・固定セルと再生成)、6 章 (CP-SAT モデルの方針)、9 章 (非機能・依存)、11 章 (SH-Phase 3)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
-- 着手条件: [SH-Phase 2](implemented/SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md) の完了 (2026-12-14 に完了・凍結)。SH-Phase 2 の PR が `main` にマージされてから PR ① のブランチを作る。
-- 技術検証の根拠: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.2〜6.5 節 (求解時間・2 段階方式・型検査とカバレッジ・別スレッドと中断・決定性・差分の最小化・共存)
+- 作成日: 2026-12-14 ／ 状態: 完了 (凍結、2026-12-14)
+- 正本: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) (以下「要件定義」) 3.1 節 (依存境界・生成中の遷移禁止)、3.2 節 (DB)、4.1・4.2・4.6 節 (公出の自動割当・勤務種類・ソルバー設定)、5.2・5.3 節 (自動生成・固定セルと再生成)、6 章 (CP-SAT モデルの方針)、9 章 (非機能・依存)、11 章 (SH-Phase 3)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
+- 着手条件: [SH-Phase 2](SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md) の完了 (2026-12-14 に完了・凍結)。SH-Phase 2 の PR が `main` にマージされてから PR ① のブランチを作る。
+- 技術検証の根拠: [SH-Phase 0 技術検証計画](SH-Phase0_技術検証計画.md) 6.2〜6.5 節 (求解時間・2 段階方式・型検査とカバレッジ・別スレッドと中断・決定性・差分の最小化・共存)
 - ブランチ: 4 章の PR ごとに `feature/sh-phase3-<内容>` を作る。本書は PR ① (`feature/sh-phase3-solver-foundation`) の最初のコミットに含める。
 
 ## 1. 目的と今回決めた事項
@@ -120,7 +120,7 @@ src/shift_mini/
 
 - `core/generation_contracts.py` に `ShiftSolver` Protocol (`solve(problem, options, parameters, on_progress, stop_token) -> GenerationOutcome`) と停止要求の契約を置く。`solver/` はこの Protocol を実装し、`core` の契約・問題データにだけ依存する。`core` は `solver/` を import しない。
 - 評価項目の定義 (名称・単位・既定の重み・優先順) は `core/objective.py` に一本化し、ソルバーと評価器側の内訳算出の両方が参照する。評価器の出力で内訳を算出できない項目がある場合は評価器を拡張し、SH-Phase 2 の 1.2 節の定義と本書を同じ PR で更新する (SH-Phase 2 の 6 章「評価器とソルバーの定義のずれ」)。
-- 現在時刻の取得は [timeutil.py](../../src/building_manager_mini/core/timeutil.py) を使う。経過時間の計測には単調時計を使い、`solver/`・`core` での `datetime.now()` の直接使用は層境界テストで禁止したままとする。
+- 現在時刻の取得は [timeutil.py](../../../src/building_manager_mini/core/timeutil.py) を使う。経過時間の計測には単調時計を使い、`solver/`・`core` での `datetime.now()` の直接使用は層境界テストで禁止したままとする。
 
 ### 3.2 処理の流れ
 
@@ -134,7 +134,7 @@ src/shift_mini/
 
 ### 3.3 シフト DB v4
 
-PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_mini/db/schema.sql) を `schema_v3.sql` として凍結して `SCHEMA_SPECS` に登録し、v1 → v2 → v3 → v4 の段階移行を版別検査とあわせて行う。`schema_v3.sql` と新規ファイルを [source-files.txt](../../packaging/source-files.txt) に加える (シフト管理は配布ビルドから除外しているため、`bundle-files.txt`・spec・`build_windows.py`・`verify_windows_exe.ps1` の版数は変えない)。
+PR ③ で v4 を一括で定義する。現行の [schema.sql](../../../src/shift_mini/db/schema.sql) を `schema_v3.sql` として凍結して `SCHEMA_SPECS` に登録し、v1 → v2 → v3 → v4 の段階移行を版別検査とあわせて行う。`schema_v3.sql` と新規ファイルを [source-files.txt](../../../packaging/source-files.txt) に加える (シフト管理は配布ビルドから除外しているため、`bundle-files.txt`・spec・`build_windows.py`・`verify_windows_exe.ps1` の版数は変えない)。
 
 | 表・列                                 | 内容                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -174,7 +174,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 ### 3.6 依存・配布からの除外
 
 - `uv add ortools==9.15.6755` で依存を追加し、`uv.lock` の差分が `ortools` と要件定義 9 章・SH-Phase 0 6.1 節の推移依存 (`absl-py`・`numpy`・`pandas`・`protobuf`・`typing-extensions`・`immutabledict`・`python-dateutil`) に限られることを確認する。
-- 配布ビルドでは spec の `excludes` に `ortools` を加え、`build_windows.py` のビルド後検査で `_internal` と `PYZ.pyz` に `ortools` が含まれないことを確認する。`numpy`・`pandas`・`protobuf` 等の推移依存が `Pillow` / `pydantic` 等の任意 import 経由で同梱物に入らないことを、PR ① の段階で Windows 実ビルドの [bundle-files.txt](../../packaging/bundle-files.txt) との一致検査により確認する (差分が出た場合は `excludes` へ追加し、理由を本書に記録する)。
+- 配布ビルドでは spec の `excludes` に `ortools` を加え、`build_windows.py` のビルド後検査で `_internal` と `PYZ.pyz` に `ortools` が含まれないことを確認する。`numpy`・`pandas`・`protobuf` 等の推移依存が `Pillow` / `pydantic` 等の任意 import 経由で同梱物に入らないことを、PR ① の段階で Windows 実ビルドの [bundle-files.txt](../../../packaging/bundle-files.txt) との一致検査により確認する (差分が出た場合は `excludes` へ追加し、理由を本書に記録する)。
 - PySide6・WeasyPrint・OR-Tools を独立プロセスで `qt,weasyprint,solver` と `solver,weasyprint,qt` の両方の順に読み込んで小規模問題を解く検査を製品テストに加える (SH-Phase 0 6.5 節)。
 
 ## 4. PR 分割と状況
@@ -190,7 +190,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 ### PR ① 基盤・依存境界
 
 - [x] 本書を最初のコミットに含める。
-- [x] 要件定義の冒頭を「要件確定 (SH-Phase 3 着手)」に改め、11 章の SH-Phase 3 から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
+- [x] 要件定義の冒頭を「要件確定 (SH-Phase 3 着手)」に改め、11 章の SH-Phase 3 から本書へリンクし、本書を [source-files.txt](../../../packaging/source-files.txt) に追加する。
 - [x] `uv add ortools==9.15.6755` で依存を追加し、`uv.lock` の差分が 3.6 節の範囲であることを確認する。Windows 開発環境で `uv sync --locked` が成功することを確認する。
 - [x] Windows / Ubuntu の必須 CI で `uv sync --locked` が成功することを確認する (PR 作成後)。
 - [x] `core/generation_contracts.py` に生成のオプション (対象開始日・差分の最小化)・パラメータ (時間上限・設定上 / 実際のワーカー数・シード・重み)・進捗・結果 (状態・終了理由・割当・評価値・内訳・時間・矛盾候補)・停止要求・`ShiftSolver` Protocol を定義する。
@@ -198,7 +198,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [x] `solver/` パッケージと `_cp_sat.py` の骨格を作り、Pyright の `strict` に `src/shift_mini/solver` を加える。
 - [x] 層境界のテストを追加する: `ortools` を import するのは `solver/` だけ、`core`・`db`・`ui` は `solver/` を import しない (組み立て層の工場関数だけが `importlib` で読み込む)、`solver/` は `core` の契約・問題データ以外 (Service・DB・UI・PySide6) を import しない、`shift_mini.app`・`runtime`・画面を import した別プロセスで `ortools` が `sys.modules` にないこと。
 - [x] CI に `solver/` の行カバレッジ 90% のゲート (`--include="*/shift_mini/solver/*"`) を追加する。骨格の段階で 90% を満たすテストを置く。
-- [x] 3.6 節の配布からの除外 (spec の `excludes`・`build_windows.py` の検査・`bundle-files.txt` の一致) を実装し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に `ortools` の除外の検査を加える。加えて開発 PC (Windows) で `build_windows.py` の実ビルド後検査を実行し、`numpy`・`pandas`・`protobuf` 等の推移依存が混入していないことを確認する。
+- [x] 3.6 節の配布からの除外 (spec の `excludes`・`build_windows.py` の検査・`bundle-files.txt` の一致) を実装し、[test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py) に `ortools` の除外の検査を加える。加えて開発 PC (Windows) で `build_windows.py` の実ビルド後検査を実行し、`numpy`・`pandas`・`protobuf` 等の推移依存が混入していないことを確認する。
 - [x] 3.6 節の読込順の共存検査を製品テストに加える (Windows の WeasyPrint の DLL ディレクトリは CI の既存設定を使う)。
 - [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [x] 必須 CI の成功を確認する (PR 作成後)。
@@ -237,7 +237,7 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 #### A. 共通基盤
 
 - [x] ホストウィンドウ (`ApplicationHostWindow`) に `closeEvent` と、確認をスキップして閉じるプログラム終了用メソッド (`close_without_confirmation` 相当) を追加する。利用者操作による `closeEvent` では、モーダルダイアログ表示中または遷移中のクローズを拒否し、アプリ表示中は表示中のアプリの `leave_confirmation` が真を返したときだけ閉じる (U3)。アプリ選択画面では従来どおり閉じる。確認中の例外は既存の `on_error` で通知して閉じない。`host_runner.py` の `close_host_once()` (通常終了・バックアップ復元時の `application.quit()` 後・例外終了) は確認なし終了を使い、`shutdown()` 済みランタイムへの `leave_confirmation` 再呼出しや `RuntimeError` を防ぐ。検針・業務日誌の未保存確認が × ボタンでも働くこと、拒否で閉じないこと、承認で従来の終了処理 (`shutdown`) が呼ばれること、一括復元の終了経路が影響を受けないことを UI テストで確認する。
-- [x] 共通基盤の UI・カバレッジのゲートを確認し、[業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章のアプリ登録契約の説明 (`leave_confirmation` が呼ばれる場面) を更新する。全体テスト 3,968 件成功・1 件 skip、全体カバレッジ 90%、共通 core 94%・db 90% を確認し、最終修正後の共通基盤テスト 442 件も成功した。
+- [x] 共通基盤の UI・カバレッジのゲートを確認し、[業務日誌アプリ要件定義](../../building_manager/業務日誌アプリ要件定義.md) 3 章のアプリ登録契約の説明 (`leave_confirmation` が呼ばれる場面) を更新する。全体テスト 3,968 件成功・1 件 skip、全体カバレッジ 90%、共通 core 94%・db 90% を確認し、最終修正後の共通基盤テスト 442 件も成功した。
 
 #### B. シフト管理
 
@@ -255,11 +255,11 @@ PR ③ で v4 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 - [x] 開発 PC で標準試料を 5 回計測し (ワーカー 4・時間上限 10 秒)、モデル構築・最初の実行可能解通知・求解・総所要時間、結果、不足数、Qt 10 ms タイマー最大遅延を記録した。モデル構築は 5 回中 3 回が 3 秒以内 (中央値 2.749 秒)、タイマー遅延最大 22.671 ms。
 - [x] Windows / Ubuntu の CI ランナーで同じ標準試料を計測し、結果を 1.2 節へ追記する。計測用スクリプトを追加し、性能値を合否条件にはしない。
-- [x] 確定した設計 (1.1・1.2 節、3.3〜3.5 節のうち要件定義の補足となる事項) を要件定義の該当章 (3.1・3.2・4.2・4.6・5.2・5.3・6・9 章) へ反映し、[README](../../README.md) の現状の記載を更新した。
+- [x] 確定した設計 (1.1・1.2 節、3.3〜3.5 節のうち要件定義の補足となる事項) を要件定義の該当章 (3.1・3.2・4.2・4.6・5.2・5.3・6・9 章) へ反映し、[README](../../../README.md) の現状の記載を更新した。
 - [x] 一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で、月の作成から自動生成・中断・採用 / 破棄・固定セルを残した再生成・差分を小さくする再生成・対象開始日付きの再生成・矛盾候補の表示・生成履歴・ソルバー設定の変更までを人手で確認する。生成中にアプリ切替・× ボタン・バックアップ・復元が拒否されることを確認する。4 DB の ZIP の作成・復元で生成履歴・重み・`auto_assignable` が往復することを確認する。
 - [x] ローカルで Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートを確認する。全体テスト 3,984 件成功・1 件 skip (Windows では `time.tzset()` が利用できないため)、全体カバレッジ 90%、シフト `core/` 92%・`db/` 90%・`solver/` 93% を確認した。配布ビルドでシフト管理と `ortools` が除外されることもテストで確認した。
-- [ ] 必須 CI の成功を確認する (Windows / Ubuntu の性能計測とカバレッジゲートを含む)。
-- [ ] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンク・要件定義 11 章のリンク・[source-files.txt](../../packaging/source-files.txt) の登録パスを修正する。
+- [x] 必須 CI の成功を確認する (Windows / Ubuntu の性能計測とカバレッジゲートを含む)。Windows / Ubuntu の `test` ジョブが成功し、PR #164 の両必須チェックが完了した。
+- [x] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンク・要件定義 11 章のリンク・[source-files.txt](../../../packaging/source-files.txt) の登録パスを修正する。
 
 ## 5. 完了条件
 
