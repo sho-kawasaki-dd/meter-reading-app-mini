@@ -239,11 +239,14 @@ def test_shift_application_and_screens_import_without_loading_ortools() -> None:
         "shift_mini.runtime",
         "shift_mini.ui.calendar_pages",
         "shift_mini.ui.constraint_pages",
+        "shift_mini.ui.generation_dialogs",
+        "shift_mini.ui.generation_worker",
         "shift_mini.ui.main_window",
         "shift_mini.ui.master_pages",
         "shift_mini.ui.month_grid",
         "shift_mini.ui.month_pages",
         "shift_mini.ui.request_dialogs",
+        "shift_mini.ui.solver_settings_page",
         "shift_mini.ui.support_pages",
         "shift_mini.ui.target_page",
     )
@@ -283,6 +286,34 @@ def test_runtime_solver_loader_imports_ortools_only_when_called() -> None:
         "model = backend.create_model()\n"
         "solver = backend.create_solver()\n"
         "assert backend.status_name(solver, backend.solve(model, solver)) == 'OPTIMAL'\n"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), environment.get("PYTHONPATH", "")))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_runtime_solver_factory_imports_cpsat_only_when_called() -> None:
+    import os
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "import shift_mini.runtime\n"
+        "assert 'ortools' not in sys.modules\n"
+        "solver = shift_mini.runtime.create_shift_solver()\n"
+        "assert type(solver).__name__ == 'CpSatShiftSolver'\n"
+        "assert 'ortools' in sys.modules\n"
     )
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), environment.get("PYTHONPATH", "")))

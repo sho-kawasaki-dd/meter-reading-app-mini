@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 from shift_mini.core.calendar_contracts import StaffingRequirement
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule
+from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_snapshot import SnapshotDay
@@ -25,6 +27,7 @@ from shift_mini.core.service import ShiftService
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.ui.generation_dialogs import GenerationOptionsDialog
 from shift_mini.ui.main_window import ShiftMainWindow
 from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.month_pages import (
@@ -504,6 +507,100 @@ def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
     refreshed = page.assignment_grid.item(0, 2)
     assert refreshed is not None
     assert refreshed.toolTip().count("必要人員が不足しています。") == 1
+    window.close()
+
+
+def test_generation_controls_follow_month_state_and_runtime_lock(
+    month_ui_database, qapp: QApplication
+) -> None:
+    _connection, service, _common, _staff, target_ids = month_ui_database
+    months = service.months
+    assert months is not None
+    month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    assert page.generate_button.isEnabled()
+    assert page.generation_history_button.isEnabled()
+    month_controls = (
+        page.assign_button,
+        page.clear_assignment_button,
+        page.fix_assignment_button,
+        page.unfix_assignment_button,
+        page.fill_holiday_button,
+        page.staffing_date_edit,
+        page.open_support_button,
+    )
+    assert all(control.isEnabled() for control in month_controls)
+
+    window.set_generation_active(True)
+    assert not page.generate_button.isEnabled()
+    assert not page.generation_history_button.isEnabled()
+    assert not page.month_combo.isEnabled()
+    assert all(not control.isEnabled() for control in month_controls)
+
+    window.set_generation_active(False)
+    assert page.generate_button.isEnabled()
+    assert page.month_combo.isEnabled()
+    assert all(control.isEnabled() for control in month_controls)
+    window.close()
+
+
+def test_generation_options_refresh_warnings_when_start_date_changes(qapp: QApplication) -> None:
+    dialog = GenerationOptionsDialog(
+        "2027-04",
+        date(2027, 4, 1),
+        time_limit_seconds=10,
+        worker_count=2,
+        warnings=("前月未確定です。",),
+        preview_warnings=lambda selected: (
+            "前月未確定です。",
+            f"開始日前の空欄: {selected.day - 1}",
+            "形式版 1 の写しです。",
+        ),
+    )
+    assert dialog.warning_label.text() == "⚠ 前月未確定です。"
+    dialog.start_date.setDate(QDate(2027, 4, 5))
+    assert dialog.warning_label.text() == (
+        "⚠ 前月未確定です。\n⚠ 開始日前の空欄: 4\n⚠ 形式版 1 の写しです。"
+    )
+    assert dialog.start_button.isEnabled()
+
+
+def test_infeasibility_candidate_navigates_to_assignment_cell(
+    month_ui_database, qapp: QApplication
+) -> None:
+    _connection, service, _common, _staff, target_ids = month_ui_database
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-04", target_ids)
+    month_service.start_drafting(month_id)
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    target = month_service.list_targets(month_id)[0]
+
+    page.navigate_to_candidate(
+        InfeasibilityCandidate(
+            "shift_request",
+            "request-rule",
+            InfeasibilityScope.RULE_TARGET_DATE,
+            target.shift_target_id,
+            date(2027, 4, 2),
+        )
+    )
+
+    cell = page.assignment_grid.currentItem()
+    assert page.tabs.currentIndex() == 2
+    assert cell is not None
+    assert page.assignment_grid.date_at(cell.column()) == "2027-04-02"
     window.close()
 
 

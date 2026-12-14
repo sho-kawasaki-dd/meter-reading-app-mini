@@ -10,6 +10,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -29,8 +30,11 @@ from building_manager_mini.db.settings_repository import SQLiteSettingsRepositor
 from building_manager_mini.paths import AppPaths
 from building_manager_mini.settings import load_ui_settings, set_application_settings
 from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.generation_contracts import ShiftSolver
+from shift_mini.core.generation_service import GenerationService
 from shift_mini.core.service import ShiftService
 from shift_mini.db.connection import connect_readonly
+from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.integrity import (
     validate_against_common,
     validate_database,
@@ -52,6 +56,13 @@ _APPLICATION_ID = "shift"
 def load_solver_backend() -> ModuleType:
     """自動生成を開始するときにだけ CP-SAT バックエンドを読み込む。"""
     return importlib.import_module("shift_mini.solver._cp_sat")
+
+
+def create_shift_solver() -> ShiftSolver:
+    """自動生成を開始するときに CP-SAT ソルバーを遅延生成する。"""
+    backend = importlib.import_module("shift_mini.solver.cp_sat")
+    solver_type = getattr(backend, "CpSatShiftSolver")  # noqa: B009
+    return cast(ShiftSolver, solver_type())
 
 
 class _CommonSettingsAdapter:
@@ -169,6 +180,7 @@ class ShiftRuntimeDependencies:
             open_backup_restore=backup_restore,
         )
     )
+    solver_factory: Callable[[], ShiftSolver] = create_shift_solver
 
 
 class ShiftRuntime:
@@ -187,6 +199,7 @@ class ShiftRuntime:
         self._resources: ExitStack | None = None
         self._page: QWidget | None = None
         self._closed = False
+        self._generation_active = False
 
     def open_screen(self) -> QWidget:
         if self._closed:
@@ -209,20 +222,35 @@ class ShiftRuntime:
             if shift.execute("PRAGMA query_only").fetchone() not in ((0,), None):
                 raise RuntimeError("シフト DB の接続が不正です。")
 
+            common_adapter = _CommonSettingsAdapter(SQLiteSettingsRepository(common))
+            master_repository = SQLiteShiftMasterRepository(shift)
+            month_repository = SQLiteMonthRepository(shift)
             service = ShiftService(
-                _CommonSettingsAdapter(SQLiteSettingsRepository(common)),
-                SQLiteShiftMasterRepository(shift),
-                SQLiteMonthRepository(shift),
+                common_adapter,
+                master_repository,
+                month_repository,
                 last_request_staff_id=_last_request_staff_id(self.paths),
                 save_last_request_staff_id=lambda staff_id: _save_last_request_staff_id(
                     self.paths, staff_id
                 ),
             )
+            generation_service = GenerationService(
+                month_repository,
+                master_repository,
+                common_adapter,
+                SQLiteGenerationRepository(shift),
+                solver_factory=self.dependencies.solver_factory,
+            )
             page = self.dependencies.page_factory(
                 service,
-                self.open_common_settings,
-                self.open_backup_restore,
+                self._guard_shared_action(self.open_common_settings),
+                self._guard_shared_action(self.open_backup_restore),
             )
+            if isinstance(page, ShiftMainWindow):
+                page.configure_generation(
+                    generation_service,
+                    on_state_changed=self._set_generation_active,
+                )
             resources.callback(page.close)
             self._resources = resources
             self._page = page
@@ -232,7 +260,7 @@ class ShiftRuntime:
             raise
 
     def can_leave(self, page: object) -> bool:
-        if page is not self._page:
+        if page is not self._page or self._generation_active:
             return False
         has_unsaved = getattr(page, "has_unsaved_changes", None)
         return not callable(has_unsaved) or not bool(has_unsaved())
@@ -247,11 +275,33 @@ class ShiftRuntime:
         if self._closed:
             return
         self._closed = True
+        page = self._page
+        shutdown_page = getattr(page, "shutdown", None)
+        if callable(shutdown_page):
+            shutdown_page()
         resources = self._resources
         self._resources = None
         self._page = None
         if resources is not None:
             resources.close()
+
+    def _set_generation_active(self, active: bool) -> None:
+        self._generation_active = active
+
+    def _guard_shared_action(self, callback: Callable[[], None]) -> Callable[[], None]:
+        def guarded() -> None:
+            if self._generation_active:
+                from PySide6.QtWidgets import QMessageBox
+
+                QMessageBox.warning(
+                    self._page,
+                    "操作できません",
+                    "自動生成中は共通設定・バックアップを開けません。",
+                )
+                return
+            callback()
+
+        return guarded
 
 
 def create_runtime(
