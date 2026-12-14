@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from building_manager_mini.core.timeutil import utc_now
+from shift_mini.core.common_settings import CommonSettingsReader
+from shift_mini.core.confirmation_contracts import (
+    ConfirmationPreview,
+    ConfirmationRepository,
+    VersionDraft,
+    VersionReference,
+    VersionSupportSlot,
+    VersionTarget,
+)
+from shift_mini.core.evaluator import EvaluationResult
+from shift_mini.core.month_contracts import (
+    MonthRepository,
+    ShiftAssignment,
+    ShiftMonth,
+    ShiftRequest,
+)
+from shift_mini.core.version_content import evaluation_json, version_content_sha256
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfirmationInputs:
+    month: ShiftMonth
+    targets: tuple[VersionTarget, ...]
+    assignments: tuple[ShiftAssignment, ...]
+    requests: tuple[ShiftRequest, ...]
+    support_slots: tuple[VersionSupportSlot, ...]
+    previous_reference: VersionReference | None
+    next_reference: VersionReference | None
+    evaluation: EvaluationResult
+    input_sha256: str
+
+
+class ConfirmationService:
+    def __init__(
+        self,
+        month_repository: MonthRepository,
+        confirmation_repository: ConfirmationRepository,
+        common_settings: CommonSettingsReader,
+        evaluate_month: Callable[[str], EvaluationResult],
+    ) -> None:
+        self._months = month_repository
+        self._repository = confirmation_repository
+        self._common = common_settings
+        self._evaluate_month = evaluate_month
+
+    def preview(self, shift_month_id: str) -> ConfirmationPreview:
+        inputs = self._inputs(shift_month_id)
+        integrity = tuple(
+            item.message for item in inputs.evaluation.issues if item.category == "integrity"
+        )
+        return ConfirmationPreview(
+            shift_month_id,
+            inputs.input_sha256,
+            inputs.evaluation,
+            integrity,
+            sum(issue.category == "required" for issue in inputs.evaluation.issues),
+            len(inputs.evaluation.warnings),
+            _shortage_interval_count(inputs.evaluation),
+            sum(slot.slot.status == "unconfirmed" for slot in inputs.support_slots),
+            inputs.previous_reference is None,
+        )
+
+    def confirm(
+        self,
+        shift_month_id: str,
+        *,
+        expected_input_sha256: str,
+        confirmed_by_staff_id: str,
+        required_violation_reason: str | None = None,
+        unconfirmed_support_reason: str | None = None,
+    ) -> int:
+        _validate_uuid(confirmed_by_staff_id)
+        staff = next(
+            (
+                item
+                for item in self._common.list_staff(include_inactive=True)
+                if item.staff_id == confirmed_by_staff_id and item.is_active
+            ),
+            None,
+        )
+        if staff is None:
+            raise ValueError("確定操作者には有効な担当者を選択してください。")
+        with self._repository.transaction():
+            inputs = self._inputs(shift_month_id)
+            if inputs.input_sha256 != expected_input_sha256:
+                raise ValueError("確定前に入力が変更されました。評価をやり直してください。")
+            integrity_issues = tuple(
+                item for item in inputs.evaluation.issues if item.category == "integrity"
+            )
+            if integrity_issues:
+                raise ValueError("データ整合性の違反があるため確定できません。")
+            required_count = sum(item.category == "required" for item in inputs.evaluation.issues)
+            required_reason = (
+                _validated_reason(required_violation_reason, "必須条件違反の理由")
+                if required_count
+                else None
+            )
+            unconfirmed_count = sum(
+                item.slot.status == "unconfirmed" for item in inputs.support_slots
+            )
+            unconfirmed_reason = (
+                _validated_reason(unconfirmed_support_reason, "未確定応援の理由")
+                if unconfirmed_count
+                else None
+            )
+            version_number = self._repository.latest_version(shift_month_id) + 1
+            if version_number != 1:
+                raise ValueError("初回確定の対象月に既存の版があります。")
+            now = _timestamp()
+            self._repository.save_version(
+                VersionDraft(
+                    shift_month_id,
+                    version_number,
+                    now,
+                    staff.staff_id,
+                    staff.display_name,
+                    None,
+                    required_reason,
+                    unconfirmed_reason,
+                    inputs.month.snapshot_sha256,
+                    inputs.input_sha256,
+                    evaluation_json(inputs.evaluation),
+                    required_count,
+                    len(inputs.evaluation.warnings),
+                    _shortage_interval_count(inputs.evaluation),
+                    inputs.previous_reference,
+                    inputs.next_reference,
+                    inputs.targets,
+                    inputs.assignments,
+                    inputs.requests,
+                    inputs.support_slots,
+                )
+            )
+            self._repository.set_month_status(shift_month_id, "confirmed", now)
+        return version_number
+
+    def _inputs(self, shift_month_id: str) -> _ConfirmationInputs:
+        month = next(
+            (item for item in self._months.list_months() if item.shift_month_id == shift_month_id),
+            None,
+        )
+        if month is None:
+            raise ValueError("対象月が見つかりません。")
+        if month.status != "drafting":
+            raise ValueError("初回確定できるのは作成中の月だけです。")
+        targets = self._months.list_targets(shift_month_id)
+        staff_by_id = {
+            item.staff_id: item for item in self._common.list_staff(include_inactive=True)
+        }
+        version_targets = tuple(
+            VersionTarget(
+                target.shift_month_target_id,
+                target.shift_target_id,
+                target.staff_id,
+                staff_by_id[target.staff_id].display_name,
+                target.display_order,
+            )
+            for target in targets
+            if target.staff_id in staff_by_id
+        )
+        if len(version_targets) != len(targets):
+            raise ValueError("月の対象者に対応する共通担当者が見つかりません。")
+        assignments = tuple(
+            assignment
+            for target in targets
+            for assignment in self._months.list_assignments(target.shift_month_target_id)
+        )
+        requests = tuple(
+            request
+            for target in targets
+            for request in self._months.list_requests(target.shift_month_target_id)
+        )
+        slots = tuple(
+            VersionSupportSlot(
+                slot,
+                self._repository.list_support_attribute_names(slot.support_slot_id),
+            )
+            for slot in self._repository.list_support_slots(month.target_month)
+        )
+        previous, following = self._repository.adjacent_references(month.target_month)
+        evaluation = self._evaluate_month(shift_month_id)
+        input_hash = version_content_sha256(
+            snapshot_sha256=month.snapshot_sha256,
+            targets=version_targets,
+            assignments=assignments,
+            requests=requests,
+            support_slots=slots,
+            previous_reference=_reference_tuple(previous),
+            next_reference=_reference_tuple(following),
+        )
+        return _ConfirmationInputs(
+            month,
+            version_targets,
+            assignments,
+            requests,
+            slots,
+            previous,
+            following,
+            evaluation,
+            input_hash,
+        )
+
+
+def _shortage_interval_count(evaluation: EvaluationResult) -> int:
+    return len(
+        {
+            (item.date, item.interval_index, item.attribute_id)
+            for item in evaluation.staffing
+            if item.shortage > 0
+        }
+    )
+
+
+def _reference_tuple(reference: VersionReference | None) -> tuple[str, int] | None:
+    if reference is None:
+        return None
+    return reference.shift_month_id, reference.version
+
+
+def _validated_reason(value: str | None, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label}を入力してください。")
+    reason = value.strip()
+    if not 1 <= len(reason) <= 2000:
+        raise ValueError(f"{label}は 1 文字以上 2,000 文字以下で入力してください。")
+    return reason
+
+
+def _validate_uuid(value: str) -> None:
+    try:
+        parsed = uuid.UUID(value)
+    except (AttributeError, ValueError) as error:
+        raise ValueError("確定操作者の担当者 UUID が不正です。") from error
+    if str(parsed) != value or _UUID.fullmatch(value) is None:
+        raise ValueError("確定操作者の担当者 UUID が不正です。")
+
+
+def _timestamp() -> str:
+    return utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z")

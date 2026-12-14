@@ -190,8 +190,12 @@ def test_month_page_create_manage_and_refresh_controls(
     assert candidate.text() == "更新後乙"
     assert candidate.data(Qt.ItemDataRole.UserRole) == target_ids[1]
 
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
     page._delete_month()
-    assert month_service.list_months() == ()
+    assert len(month_service.list_months()) == 1
+    assert len(warnings) == 1
+    assert "作成中" in str(warnings[0][2])
     window.close()
 
 

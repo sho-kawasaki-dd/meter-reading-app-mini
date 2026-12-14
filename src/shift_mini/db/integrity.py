@@ -4,14 +4,23 @@ import hashlib
 import json
 import re
 import sqlite3
+from calendar import monthrange
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TypeGuard, cast
 
+from shift_mini.core.confirmation_contracts import (
+    VersionReference,
+    VersionSupportSlot,
+    VersionTarget,
+)
+from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
 from shift_mini.core.month_snapshot import MonthSnapshot, parse_month_snapshot, snapshot_json
+from shift_mini.core.support_contracts import SupportSlot
+from shift_mini.core.version_content import canonical_json, version_content_sha256
 from shift_mini.db.connection import connect_readonly
 from shift_mini.db.migrations import SCHEMA_VERSION, validate_schema_version
 
@@ -1206,9 +1215,11 @@ def _validate_candidate_base(
         raise ValueError(f"シフト DB の外部キー参照が不正です: {foreign_key_error}")
     _validate_seeded_data(connection, version[0])
     if version[0] >= 3:
-        _validate_months(connection)
+        _validate_months(connection, version[0])
     if version[0] >= 4:
         _validate_generation_data(connection, version[0])
+    if version[0] >= 6:
+        _validate_confirmations(connection)
 
 
 def _validate_generation_data(
@@ -1600,7 +1611,7 @@ def _validate_utc_timestamp(value: str, label: str) -> None:
         raise ValueError(f"{label}は UTC にしてください。")
 
 
-def _validate_months(connection: sqlite3.Connection) -> None:
+def _validate_months(connection: sqlite3.Connection, version: int = SCHEMA_VERSION) -> None:
     targets_by_month: dict[str, set[tuple[str, str, str, int]]] = {}
     target_rows_by_month: dict[str, dict[str, str]] = {}
     for row in connection.execute(
@@ -1632,14 +1643,25 @@ def _validate_months(connection: sqlite3.Connection) -> None:
         target_rows_by_month.setdefault(month_id, {})[target_row_id] = target_id
 
     month_ids: set[str] = set()
+    revision_started_column = "revision_started_at" if version >= 6 else "NULL"
     for row in connection.execute(
-        """
+        f"""
         SELECT shift_month_id, target_month, status, snapshot_json,
-               snapshot_format_version, snapshot_sha256
+               snapshot_format_version, snapshot_sha256, drafting_started_at,
+               {revision_started_column}
         FROM shift_months
         """
     ):
-        month_id, target_month, status, raw_snapshot, format_version, expected_hash = row
+        (
+            month_id,
+            target_month,
+            status,
+            raw_snapshot,
+            format_version,
+            expected_hash,
+            drafting_started_at,
+            revision_started_at,
+        ) = row
         if (
             not isinstance(month_id, str)
             or _UUID.fullmatch(month_id) is None
@@ -1657,8 +1679,21 @@ def _validate_months(connection: sqlite3.Connection) -> None:
             date(year, month, 1)
         except ValueError as error:
             raise ValueError("対象月が実在する年月ではありません。") from error
-        if status not in {"preparing", "drafting"}:
+        statuses = (
+            {"preparing", "drafting", "confirmed", "revising"}
+            if version >= 6
+            else {"preparing", "drafting"}
+        )
+        if status not in statuses:
             raise ValueError("月の状態が不正です。")
+        if (status == "preparing") != (drafting_started_at is None):
+            raise ValueError("月の作成開始時刻と状態が一致しません。")
+        if version >= 6 and (status == "revising") != (revision_started_at is not None):
+            raise ValueError("月の変更編集開始時刻と状態が一致しません。")
+        if drafting_started_at is not None:
+            _validate_utc_timestamp(drafting_started_at, "月の作成開始時刻")
+        if revision_started_at is not None:
+            _validate_utc_timestamp(revision_started_at, "月の変更編集開始時刻")
         if (
             not isinstance(raw_snapshot, str)
             or type(format_version) is not int
@@ -1707,6 +1742,889 @@ def _validate_months(connection: sqlite3.Connection) -> None:
         raise ValueError("月の対象者が存在しない月を参照しています。")
     if target_rows_by_month:
         raise ValueError("月の対象者が存在しない月を参照しています。")
+
+
+def _validate_confirmations(connection: sqlite3.Connection) -> None:
+    months = {
+        str(month_id): (str(target_month), str(status), str(snapshot_hash), str(snapshot))
+        for month_id, target_month, status, snapshot_hash, snapshot in connection.execute(
+            """
+            SELECT shift_month_id, target_month, status, snapshot_sha256, snapshot_json
+            FROM shift_months
+            """
+        )
+    }
+    versions_by_month: dict[str, list[int]] = {}
+    version_set: set[tuple[str, int]] = set()
+    for row in connection.execute(
+        """
+        SELECT shift_month_id, version, confirmed_at, confirmed_by_staff_id,
+               confirmed_by_name_snapshot, change_reason, required_violation_reason,
+               unconfirmed_support_reason, snapshot_sha256, content_sha256,
+               evaluation_json, required_violation_count, warning_count,
+               shortage_interval_count, previous_month_id, previous_version,
+               next_month_id, next_version
+        FROM shift_month_versions
+        ORDER BY shift_month_id, version
+        """
+    ):
+        (
+            month_id,
+            version,
+            confirmed_at,
+            operator_id,
+            operator_name,
+            change_reason,
+            required_reason,
+            unconfirmed_reason,
+            snapshot_hash,
+            content_hash,
+            raw_evaluation,
+            required_count,
+            warning_count,
+            shortage_count,
+            previous_id,
+            previous_version,
+            next_id,
+            next_version,
+        ) = row
+        key = (str(month_id), int(version))
+        month = months.get(key[0])
+        if (
+            month is None
+            or type(version) is not int
+            or version < 1
+            or key in version_set
+            or not isinstance(operator_id, str)
+            or _UUID.fullmatch(operator_id) is None
+            or not isinstance(operator_name, str)
+            or not operator_name.strip()
+            or not isinstance(snapshot_hash, str)
+            or snapshot_hash != month[2]
+            or not isinstance(content_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", content_hash) is None
+            or type(required_count) is not int
+            or type(warning_count) is not int
+            or type(shortage_count) is not int
+            or min(required_count, warning_count, shortage_count) < 0
+        ):
+            raise ValueError("確定版の識別子・写し・件数が不正です。")
+        _validate_utc_timestamp(confirmed_at, "確定日時")
+        if version == 1:
+            if change_reason is not None:
+                raise ValueError("版 1 に変更理由は設定できません。")
+        elif not _valid_optional_reason(change_reason):
+            raise ValueError("版 2 以降の変更理由が不正です。")
+
+        evaluation_value = _parse_normalized_json(raw_evaluation, "確定版の評価結果")
+        if not isinstance(evaluation_value, dict):
+            raise ValueError("確定版の評価結果の形式が不正です。")
+        evaluation = cast(dict[str, object], evaluation_value)
+        if set(evaluation) != {
+            "format_version",
+            "issues",
+            "staffing",
+            "individuals",
+            "balances",
+        }:
+            raise ValueError("確定版の評価結果の形式が不正です。")
+        issue_groups = evaluation["issues"]
+        if not isinstance(issue_groups, dict):
+            raise ValueError("確定版の評価区分が不正です。")
+        parsed_issue_groups = cast(dict[str, object], issue_groups)
+        if (
+            evaluation["format_version"] != 1
+            or set(parsed_issue_groups) != {"required", "preferred", "warning"}
+            or any(
+                not isinstance(parsed_issue_groups[key], list)
+                for key in ("required", "preferred", "warning")
+            )
+            or not isinstance(evaluation["staffing"], list)
+            or not isinstance(evaluation["individuals"], list)
+            or not isinstance(evaluation["balances"], list)
+            or len(cast(list[object], parsed_issue_groups["required"])) != required_count
+            or len(cast(list[object], parsed_issue_groups["warning"])) != warning_count
+        ):
+            raise ValueError("確定版の評価結果と件数が一致しません。")
+        if (required_count > 0 and not _valid_optional_reason(required_reason)) or (
+            required_count == 0 and required_reason is not None
+        ):
+            raise ValueError("必須条件違反の件数と理由が一致しません。")
+        support_unconfirmed = connection.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM shift_version_support_slots
+                WHERE shift_month_id = ? AND version = ? AND status = 'unconfirmed'
+            )
+            """,
+            key,
+        ).fetchone()
+        has_unconfirmed_support = support_unconfirmed == (1,)
+        if (
+            support_unconfirmed not in {(0,), (1,)}
+            or (has_unconfirmed_support and not _valid_optional_reason(unconfirmed_reason))
+            or (not has_unconfirmed_support and unconfirmed_reason is not None)
+        ):
+            raise ValueError("未確定応援の有無と理由が一致しません。")
+        staffing = cast(list[object], evaluation["staffing"])
+        if _shortage_count_from_json(staffing) != shortage_count:
+            raise ValueError("確定版の不足区間数が評価結果と一致しません。")
+
+        previous = _version_reference(previous_id, previous_version)
+        following = _version_reference(next_id, next_version)
+        _validate_adjacent_reference(connection, key[0], previous, previous=True)
+        _validate_adjacent_reference(connection, key[0], following, previous=False)
+        if key in version_set:
+            raise ValueError("確定版が重複しています。")
+        version_set.add(key)
+        versions_by_month.setdefault(key[0], []).append(key[1])
+
+        targets = _version_targets(connection, key[0], key[1])
+        assignments = _version_assignments(connection, key[0], key[1])
+        requests = _version_requests(connection, key[0], key[1])
+        support_slots = _version_support_slots(connection, key[0], key[1])
+        computed_hash = version_content_sha256(
+            snapshot_sha256=snapshot_hash,
+            targets=targets,
+            assignments=assignments,
+            requests=requests,
+            support_slots=support_slots,
+            previous_reference=_reference_hash_value(previous),
+            next_reference=_reference_hash_value(following),
+        )
+        if computed_hash != content_hash:
+            raise ValueError("確定版の内容ハッシュが一致しません。")
+
+        target_month, status, _, snapshot_json_value = month
+        snapshot = parse_month_snapshot(snapshot_json_value)
+        _validate_version_content(
+            connection,
+            key[0],
+            key[1],
+            target_month,
+            snapshot,
+            targets,
+            assignments,
+            requests,
+            support_slots,
+        )
+
+    for month_id, (target_month, status, _, _) in months.items():
+        versions = versions_by_month.get(month_id, [])
+        if status in {"preparing", "drafting"}:
+            if versions:
+                raise ValueError("未確定の月に確定版があります。")
+        elif not versions or versions != list(range(1, len(versions) + 1)):
+            raise ValueError("確定版の番号が 1 から連続していません。")
+        if status == "confirmed":
+            latest = versions[-1]
+            _validate_confirmed_working_copy(connection, month_id, latest, target_month)
+        _validate_version_changes(connection, month_id, versions)
+    _validate_export_history(connection, months, version_set)
+
+
+def _version_reference(month_id: object, version: object) -> VersionReference | None:
+    if month_id is None and version is None:
+        return None
+    if (
+        not isinstance(month_id, str)
+        or _UUID.fullmatch(month_id) is None
+        or type(version) is not int
+        or version < 1
+    ):
+        raise ValueError("隣接月の版参照が不正です。")
+    return VersionReference(month_id, version)
+
+
+def _reference_hash_value(reference: VersionReference | None) -> tuple[str, int] | None:
+    return None if reference is None else (reference.shift_month_id, reference.version)
+
+
+def _validate_adjacent_reference(
+    connection: sqlite3.Connection,
+    month_id: str,
+    reference: VersionReference | None,
+    *,
+    previous: bool,
+) -> None:
+    if reference is None:
+        return
+    source = connection.execute(
+        "SELECT target_month FROM shift_months WHERE shift_month_id = ?", (month_id,)
+    ).fetchone()
+    target = connection.execute(
+        """
+        SELECT target_month, status FROM shift_months
+        WHERE shift_month_id = ?
+        """,
+        (reference.shift_month_id,),
+    ).fetchone()
+    if source is None or target is None:
+        raise ValueError("隣接月の参照先が存在しません。")
+    adjacent = _adjacent_month(str(source[0]), previous=previous)
+    if target[0] != adjacent or target[1] not in {"confirmed", "revising"}:
+        raise ValueError("隣接月の参照先が前月 / 翌月の確定版ではありません。")
+
+
+def _adjacent_month(target_month: str, *, previous: bool) -> str:
+    year, month = (int(value) for value in target_month.split("-"))
+    if previous:
+        return f"{year - (month == 1):04d}-{12 if month == 1 else month - 1:02d}"
+    return f"{year + (month == 12):04d}-{1 if month == 12 else month + 1:02d}"
+
+
+def _valid_optional_reason(value: object) -> bool:
+    return isinstance(value, str) and value == value.strip() and 1 <= len(value) <= 2000
+
+
+def _shortage_count_from_json(staffing: object) -> int:
+    if not isinstance(staffing, list):
+        raise ValueError("評価結果の充足詳細が不正です。")
+    keys: set[tuple[object, object, object]] = set()
+    for raw_item in cast(list[object], staffing):
+        item = cast(dict[str, object], raw_item) if isinstance(raw_item, dict) else None
+        if not isinstance(item, dict):
+            raise ValueError("評価結果の充足詳細が不正です。")
+        shortage = item.get("shortage")
+        if type(shortage) is not int or shortage < 0:
+            raise ValueError("評価結果の不足人数が不正です。")
+        if shortage > 0:
+            keys.add((item.get("date"), item.get("interval_index"), item.get("attribute_id")))
+    return len(keys)
+
+
+def _version_targets(
+    connection: sqlite3.Connection, month_id: str, version: int
+) -> tuple[VersionTarget, ...]:
+    return tuple(
+        VersionTarget(str(row[0]), str(row[1]), str(row[2]), str(row[3]), int(row[4]))
+        for row in connection.execute(
+            """
+            SELECT shift_month_target_id, shift_target_id, staff_id,
+                   staff_name_snapshot, display_order
+            FROM shift_version_targets
+            WHERE shift_month_id = ? AND version = ?
+            ORDER BY shift_month_target_id
+            """,
+            (month_id, version),
+        )
+    )
+
+
+def _version_assignments(
+    connection: sqlite3.Connection, month_id: str, version: int
+) -> tuple[ShiftAssignment, ...]:
+    return tuple(
+        ShiftAssignment(str(row[0]), str(row[1]), str(row[2]), bool(row[3]), "")
+        for row in connection.execute(
+            """
+            SELECT shift_month_target_id, assignment_date, shift_type_id, is_fixed
+            FROM shift_version_assignments
+            WHERE shift_month_id = ? AND version = ?
+            ORDER BY shift_month_target_id, assignment_date
+            """,
+            (month_id, version),
+        )
+    )
+
+
+def _version_requests(
+    connection: sqlite3.Connection, month_id: str, version: int
+) -> tuple[ShiftRequest, ...]:
+    return tuple(
+        ShiftRequest(
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]),
+            None if row[4] is None else str(row[4]),
+            None if row[5] is None else str(row[5]),
+            None if row[6] is None else str(row[6]),
+            bool(row[7]),
+            None if row[8] is None else str(row[8]),
+            str(row[9]),
+            str(row[10]),
+            str(row[11]),
+        )
+        for row in connection.execute(
+            """
+            SELECT shift_request_id, shift_month_target_id, request_date, request_type,
+                   shift_type_id, start_time, end_time, ends_next_day, priority,
+                   entered_by_staff_id, entered_by_name_snapshot, entered_at
+            FROM shift_version_requests
+            WHERE shift_month_id = ? AND version = ?
+            ORDER BY shift_request_id
+            """,
+            (month_id, version),
+        )
+    )
+
+
+def _version_support_slots(
+    connection: sqlite3.Connection, month_id: str, version: int
+) -> tuple[VersionSupportSlot, ...]:
+    values: list[VersionSupportSlot] = []
+    for row in connection.execute(
+        """
+        SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+               source_name, staff_name, notes, status, attributes_json
+        FROM shift_version_support_slots
+        WHERE shift_month_id = ? AND version = ?
+        ORDER BY support_slot_id
+        """,
+        (month_id, version),
+    ):
+        attributes_value = _parse_normalized_json(row[9], "版の応援枠属性")
+        if not isinstance(attributes_value, list):
+            raise ValueError("版の応援枠属性写しが不正です。")
+        attributes_list: list[tuple[str, str]] = []
+        for raw_attribute in cast(list[object], attributes_value):
+            if not isinstance(raw_attribute, list):
+                raise ValueError("版の応援枠属性写しが不正です。")
+            attribute = cast(list[object], raw_attribute)
+            if (
+                len(attribute) != 2
+                or not isinstance(attribute[0], str)
+                or not isinstance(attribute[1], str)
+            ):
+                raise ValueError("版の応援枠属性写しが不正です。")
+            attributes_list.append((attribute[0], attribute[1]))
+        attributes = tuple(attributes_list)
+        values.append(
+            VersionSupportSlot(
+                SupportSlot(
+                    str(row[0]),
+                    str(row[1]),
+                    str(row[2]),
+                    str(row[3]),
+                    int(row[4]),
+                    str(row[5]),
+                    None if row[6] is None else str(row[6]),
+                    str(row[7]),
+                    str(row[8]),
+                    tuple(item[0] for item in attributes),
+                    "",
+                    "",
+                ),
+                attributes,
+            )
+        )
+    return tuple(values)
+
+
+def _validate_version_content(
+    connection: sqlite3.Connection,
+    month_id: str,
+    version: int,
+    target_month: str,
+    snapshot: MonthSnapshot,
+    targets: tuple[VersionTarget, ...],
+    assignments: tuple[ShiftAssignment, ...],
+    requests: tuple[ShiftRequest, ...],
+    support_slots: tuple[VersionSupportSlot, ...],
+) -> None:
+    current_targets = {
+        (str(row[0]), str(row[1]), str(row[2]), int(row[3]))
+        for row in connection.execute(
+            """
+            SELECT shift_month_target_id, shift_target_id, staff_id, display_order
+            FROM shift_month_targets WHERE shift_month_id = ?
+            """,
+            (month_id,),
+        )
+    }
+    version_target_set = {
+        (
+            item.shift_month_target_id,
+            item.shift_target_id,
+            item.staff_id,
+            item.display_order,
+        )
+        for item in targets
+    }
+    snapshot_targets = {item.shift_target_id: item for item in snapshot.targets}
+    if (
+        current_targets != version_target_set
+        or any(not item.staff_name_snapshot.strip() for item in targets)
+        or {item.shift_target_id for item in targets} != set(snapshot_targets)
+    ):
+        raise ValueError("確定版の対象者写しが月の対象者と一致しません。")
+    first = date.fromisoformat(f"{target_month}-01")
+    last = date(first.year, first.month, monthrange(first.year, first.month)[1])
+    shift_types = {item.shift_type_id for item in snapshot.shift_types}
+    request_sets: dict[str, list[_CandidateRequest]] = {}
+    assignment_keys: set[tuple[str, str]] = set()
+    target_by_row = {item.shift_month_target_id: item.shift_target_id for item in targets}
+    for item in assignments:
+        target = snapshot_targets.get(target_by_row.get(item.shift_month_target_id, ""))
+        if target is None:
+            raise ValueError("確定版の割当対象者が写しにありません。")
+        _validate_iso_date(item.assignment_date, "確定版の割当日")
+        assigned_date = date.fromisoformat(item.assignment_date)
+        if (
+            assigned_date < first
+            or assigned_date > last
+            or item.shift_type_id not in shift_types
+            or (
+                target.employment_start_date and item.assignment_date < target.employment_start_date
+            )
+            or (target.employment_end_date and item.assignment_date > target.employment_end_date)
+        ):
+            raise ValueError("確定版の割当が写し・対象期間と一致しません。")
+        assignment_keys.add((item.shift_month_target_id, item.assignment_date))
+    for target in targets:
+        snapshot_target = snapshot_targets[target.shift_target_id]
+        start = max(
+            first,
+            date.fromisoformat(snapshot_target.employment_start_date)
+            if snapshot_target.employment_start_date
+            else first,
+        )
+        end = min(
+            last,
+            date.fromisoformat(snapshot_target.employment_end_date)
+            if snapshot_target.employment_end_date
+            else last,
+        )
+        for offset in range(max(0, (end - start).days + 1)):
+            if (
+                target.shift_month_target_id,
+                (start + timedelta(days=offset)).isoformat(),
+            ) not in assignment_keys:
+                raise ValueError("確定版に在籍期間内の未割当があります。")
+
+    for request in requests:
+        snapshot_target = snapshot_targets.get(target_by_row.get(request.shift_month_target_id, ""))
+        _validate_iso_date(request.request_date, "確定版の希望日")
+        request_date = date.fromisoformat(request.request_date)
+        if (
+            _UUID.fullmatch(request.shift_request_id) is None
+            or snapshot_target is None
+            or request_date.year != first.year
+            or request_date.month != first.month
+            or (
+                snapshot_target.employment_start_date is not None
+                and request.request_date < snapshot_target.employment_start_date
+            )
+            or (
+                snapshot_target.employment_end_date is not None
+                and request.request_date > snapshot_target.employment_end_date
+            )
+            or (request.shift_type_id is not None and request.shift_type_id not in shift_types)
+            or _UUID.fullmatch(request.entered_by_staff_id) is None
+            or not request.entered_by_name_snapshot.strip()
+            or request.entered_by_name_snapshot.strip() != request.entered_by_name_snapshot
+        ):
+            raise ValueError("確定版の希望写しが不正です。")
+        _validate_utc_timestamp(request.entered_at, "確定版の希望入力日時")
+        if request.request_type not in {
+            "fixed_leave",
+            "unavailable",
+            "part_available",
+            "day_off",
+            "shift_type_want",
+            "shift_type_avoid",
+        }:
+            raise ValueError("確定版の希望種類が不正です。")
+        requires_shift = request.request_type in {
+            "fixed_leave",
+            "shift_type_want",
+            "shift_type_avoid",
+        }
+        requires_priority = request.request_type in {
+            "day_off",
+            "shift_type_want",
+            "shift_type_avoid",
+        }
+        requires_time = request.request_type == "part_available" or (
+            request.request_type == "unavailable" and request.start_time is not None
+        )
+        if (request.shift_type_id is not None) != requires_shift or (
+            request.priority is not None
+        ) != requires_priority:
+            raise ValueError("確定版の希望列が希望種類と一致しません。")
+        if request.priority not in {None, "high", "medium", "low"}:
+            raise ValueError("確定版の希望優先度が不正です。")
+        if (
+            request.request_type == "fixed_leave"
+            and not next(
+                item for item in snapshot.shift_types if item.shift_type_id == request.shift_type_id
+            ).fixed_preference
+        ):
+            raise ValueError("確定版の固定希望勤務種類に固定希望フラグがありません。")
+        if (
+            request.request_type == "part_available"
+            and snapshot_target.monthly_conditions.conditions.part_method != "requested_days_only"
+        ):
+            raise ValueError("確定版の勤務可能時間帯が希望日のみ方式以外に登録されています。")
+        if requires_time:
+            if request.start_time is None or request.end_time is None:
+                raise ValueError("確定版の希望時間帯が不完全です。")
+            start_minute = _request_time_minutes(request.start_time, "希望開始時刻")
+            end_minute = _request_time_minutes(request.end_time, "希望終了時刻")
+            if not 1 <= end_minute + (1440 if request.ends_next_day else 0) - start_minute <= 1440:
+                raise ValueError("確定版の希望時間帯は 1 分以上 24 時間以下にしてください。")
+        elif (
+            request.start_time is not None or request.end_time is not None or request.ends_next_day
+        ):
+            raise ValueError("確定版の希望に不要な時間列があります。")
+        else:
+            start_minute = end_minute = None
+        request_sets.setdefault(request.shift_month_target_id, []).append(
+            _CandidateRequest(
+                request.request_date,
+                request.request_type,
+                request.shift_type_id,
+                start_minute,
+                end_minute,
+                request.ends_next_day,
+                request.request_type == "unavailable" and request.start_time is None,
+                (request_date - first).days,
+            )
+        )
+    for candidate_requests in request_sets.values():
+        _validate_candidate_request_combinations(candidate_requests)
+
+    for item in support_slots:
+        slot = item.slot
+        _validate_iso_date(slot.slot_date, "確定版の応援枠日")
+        slot_date = date.fromisoformat(slot.slot_date)
+        if (
+            slot_date.year != first.year
+            or slot_date.month != first.month
+            or slot.status not in {"unconfirmed", "confirmed", "cancelled"}
+            or len({attribute_id for attribute_id, _ in item.attributes}) != len(item.attributes)
+        ):
+            raise ValueError("確定版の応援枠写しが不正です。")
+        if connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM support_slots WHERE support_slot_id = ?)",
+            (slot.support_slot_id,),
+        ).fetchone() != (1,):
+            raise ValueError("確定版の応援枠が存在しません。")
+
+
+def _validate_confirmed_working_copy(
+    connection: sqlite3.Connection, month_id: str, version: int, target_month: str
+) -> None:
+    working_assignments = {
+        (str(row[0]), str(row[1]), str(row[2]), int(row[3]))
+        for row in connection.execute(
+            """
+            SELECT assignment.shift_month_target_id, assignment.assignment_date,
+                   assignment.shift_type_id, assignment.is_fixed
+            FROM shift_assignments AS assignment
+            JOIN shift_month_targets AS target USING (shift_month_target_id)
+            WHERE target.shift_month_id = ?
+            """,
+            (month_id,),
+        )
+    }
+    version_assignments = {
+        (str(row[0]), str(row[1]), str(row[2]), int(row[3]))
+        for row in connection.execute(
+            """
+            SELECT shift_month_target_id, assignment_date, shift_type_id, is_fixed
+            FROM shift_version_assignments
+            WHERE shift_month_id = ? AND version = ?
+            """,
+            (month_id, version),
+        )
+    }
+    if working_assignments != version_assignments:
+        raise ValueError("確定済みの作業中割当が最新版と一致しません。")
+    first = date.fromisoformat(f"{target_month}-01")
+    next_month = date(
+        first.year + (first.month == 12), 1 if first.month == 12 else first.month + 1, 1
+    )
+    current = {
+        str(slot_id): canonical_json(_support_row_content(connection, str(slot_id)))
+        for (slot_id,) in connection.execute(
+            "SELECT support_slot_id FROM support_slots WHERE slot_date >= ? AND slot_date < ?",
+            (first.isoformat(), next_month.isoformat()),
+        )
+    }
+    versioned = {
+        str(row[0]): canonical_json(
+            _version_support_content(
+                row[1:],
+                _parse_normalized_json(row[9], "版の応援枠属性"),
+            )
+        )
+        for row in connection.execute(
+            """
+            SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+                   source_name, staff_name, notes, status, attributes_json
+            FROM shift_version_support_slots
+            WHERE shift_month_id = ? AND version = ?
+            """,
+            (month_id, version),
+        )
+    }
+    if current != versioned:
+        raise ValueError("確定済みの作業中受入応援枠が最新版と一致しません。")
+
+
+def _support_row_content(connection: sqlite3.Connection, support_slot_id: str) -> dict[str, object]:
+    row = connection.execute(
+        """
+        SELECT slot_date, start_time, end_time, staff_count, source_name,
+               staff_name, notes, status
+        FROM support_slots WHERE support_slot_id = ?
+        """,
+        (support_slot_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("受入応援枠が存在しません。")
+    attributes = tuple(
+        (str(attribute_id), str(name))
+        for attribute_id, name in connection.execute(
+            """
+            SELECT slot_attribute.attribute_id, attribute.name
+            FROM support_slot_attributes AS slot_attribute
+            JOIN attributes AS attribute USING (attribute_id)
+            WHERE slot_attribute.support_slot_id = ?
+            ORDER BY slot_attribute.attribute_id
+            """,
+            (support_slot_id,),
+        )
+    )
+    return {
+        "slot_date": row[0],
+        "start_time": row[1],
+        "end_time": row[2],
+        "staff_count": row[3],
+        "source_name": row[4],
+        "staff_name": row[5],
+        "notes": row[6],
+        "status": row[7],
+        "attributes": [list(item) for item in attributes],
+    }
+
+
+def _version_support_content(
+    slot_values: tuple[object, ...], attributes: object
+) -> dict[str, object]:
+    if not isinstance(attributes, list):
+        raise ValueError("版の応援枠属性写しが不正です。")
+    names: dict[str, str] = {}
+    for raw_attribute in cast(list[object], attributes):
+        if not isinstance(raw_attribute, list):
+            raise ValueError("版の応援枠属性写しが不正です。")
+        attribute = cast(list[object], raw_attribute)
+        if (
+            len(attribute) != 2
+            or not isinstance(attribute[0], str)
+            or not isinstance(attribute[1], str)
+        ):
+            raise ValueError("版の応援枠属性写しが不正です。")
+        names[attribute[0]] = attribute[1]
+    values = slot_values
+    return {
+        "slot_date": values[0],
+        "start_time": values[1],
+        "end_time": values[2],
+        "staff_count": values[3],
+        "source_name": values[4],
+        "staff_name": values[5],
+        "notes": values[6],
+        "status": values[7],
+        "attributes": [[key, names[key]] for key in sorted(names)],
+    }
+
+
+def _validate_version_changes(
+    connection: sqlite3.Connection, month_id: str, versions: list[int]
+) -> None:
+    for version in versions[1:]:
+        previous = {
+            (str(row[0]), str(row[1])): str(row[2])
+            for row in connection.execute(
+                """
+                SELECT shift_month_target_id, assignment_date, shift_type_id
+                FROM shift_version_assignments
+                WHERE shift_month_id = ? AND version = ?
+                """,
+                (month_id, version - 1),
+            )
+        }
+        current = {
+            (str(row[0]), str(row[1])): str(row[2])
+            for row in connection.execute(
+                """
+                SELECT shift_month_target_id, assignment_date, shift_type_id
+                FROM shift_version_assignments
+                WHERE shift_month_id = ? AND version = ?
+                """,
+                (month_id, version),
+            )
+        }
+        expected = {
+            (target_id, assignment_date): (
+                previous.get((target_id, assignment_date)),
+                current.get((target_id, assignment_date)),
+            )
+            for target_id, assignment_date in previous.keys() | current.keys()
+            if previous.get((target_id, assignment_date))
+            != current.get((target_id, assignment_date))
+        }
+        actual = {
+            (str(row[0]), str(row[1])): (row[2], row[3])
+            for row in connection.execute(
+                """
+                SELECT shift_month_target_id, assignment_date,
+                       before_shift_type_id, after_shift_type_id
+                FROM shift_version_assignment_changes
+                WHERE shift_month_id = ? AND version = ?
+                """,
+                (month_id, version),
+            )
+        }
+        if actual != expected:
+            raise ValueError("版の割当変更履歴が前版との差分と一致しません。")
+        previous_support = _version_support_content_map(connection, month_id, version - 1)
+        current_support = _version_support_content_map(connection, month_id, version)
+        expected_support: dict[str, tuple[str, str | None, str]] = {}
+        for support_id in previous_support.keys() | current_support.keys():
+            before = previous_support.get(support_id)
+            after = current_support.get(support_id)
+            if before == after:
+                continue
+            if after is None:
+                raise ValueError("版の応援枠写しから確定済みの枠が削除されています。")
+            kind = (
+                "added"
+                if before is None
+                else "cancelled"
+                if after[0].get("status") == "cancelled"
+                else "updated"
+            )
+            expected_support[support_id] = (
+                kind,
+                None if before is None else before[1],
+                after[1],
+            )
+        actual_support: dict[str, tuple[str, str | None, str]] = {}
+        for row in connection.execute(
+            """
+            SELECT support_slot_id, change_type, before_json, after_json
+            FROM shift_version_support_changes
+            WHERE shift_month_id = ? AND version = ?
+            """,
+            (month_id, version),
+        ):
+            support_id, kind, before_json, after_json = row
+            before = (
+                None
+                if before_json is None
+                else canonical_json(_parse_normalized_json(before_json, "応援枠変更前"))
+            )
+            after = canonical_json(_parse_normalized_json(after_json, "応援枠変更後"))
+            actual_support[str(support_id)] = (str(kind), before, after)
+        if actual_support != expected_support:
+            raise ValueError("版の応援枠変更履歴が前版との差分と一致しません。")
+
+
+def _version_support_content_map(
+    connection: sqlite3.Connection, month_id: str, version: int
+) -> dict[str, tuple[dict[str, object], str]]:
+    values: dict[str, tuple[dict[str, object], str]] = {}
+    for row in connection.execute(
+        """
+        SELECT support_slot_id, slot_date, start_time, end_time, staff_count,
+               source_name, staff_name, notes, status, attributes_json
+        FROM shift_version_support_slots
+        WHERE shift_month_id = ? AND version = ?
+        """,
+        (month_id, version),
+    ):
+        support_id = str(row[0])
+        raw_attributes = _parse_normalized_json(row[9], "版の応援枠属性")
+        if not isinstance(raw_attributes, list):
+            raise ValueError("版の応援枠属性写しが不正です。")
+        attributes = cast(list[object], raw_attributes)
+        attribute_ids: list[str] = []
+        for raw_attribute in attributes:
+            if not isinstance(raw_attribute, list):
+                raise ValueError("版の応援枠属性写しが不正です。")
+            attribute = cast(list[object], raw_attribute)
+            if len(attribute) != 2 or not isinstance(attribute[0], str):
+                raise ValueError("版の応援枠属性写しが不正です。")
+            attribute_ids.append(attribute[0])
+        content: dict[str, object] = {
+            "slot": {
+                "support_slot_id": support_id,
+                "slot_date": row[1],
+                "start_time": row[2],
+                "end_time": row[3],
+                "staff_count": row[4],
+                "source_name": row[5],
+                "staff_name": row[6],
+                "notes": row[7],
+                "status": row[8],
+                "attribute_ids": attribute_ids,
+            },
+            "attributes": attributes,
+        }
+        values[support_id] = (content, canonical_json(content))
+    return values
+
+
+def _validate_export_history(
+    connection: sqlite3.Connection,
+    months: dict[str, tuple[str, str, str, str]],
+    version_set: set[tuple[str, int]],
+) -> None:
+    for row in connection.execute(
+        """
+        SELECT export_id, shift_month_id, export_kind, version, format, content_sha256,
+               file_name, byte_count, file_sha256, page_count, exported_by_staff_id,
+               exported_by_name_snapshot, exported_at
+        FROM shift_exports
+        """
+    ):
+        (
+            export_id,
+            month_id,
+            kind,
+            version,
+            export_format,
+            content_hash,
+            file_name,
+            byte_count,
+            file_hash,
+            page_count,
+            operator_id,
+            operator_name,
+            exported_at,
+        ) = row
+        if (
+            not isinstance(export_id, str)
+            or _UUID.fullmatch(export_id) is None
+            or month_id not in months
+            or kind not in {"confirmed", "draft"}
+            or export_format not in {"csv", "xlsx", "pdf"}
+            or (kind == "confirmed" and type(version) is not int)
+            or (kind == "draft" and version is not None and type(version) is not int)
+            or (version is not None and (str(month_id), version) not in version_set)
+            or not isinstance(content_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", content_hash) is None
+            or not isinstance(file_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", file_hash) is None
+            or not isinstance(file_name, str)
+            or not file_name
+            or any(character in file_name for character in "/\\")
+            or any(ord(character) < 32 or ord(character) == 127 for character in file_name)
+            or type(byte_count) is not int
+            or byte_count < 0
+            or not isinstance(operator_id, str)
+            or _UUID.fullmatch(operator_id) is None
+            or not isinstance(operator_name, str)
+            or not operator_name.strip()
+        ):
+            raise ValueError("出力履歴の内容が不正です。")
+        _validate_utc_timestamp(exported_at, "出力日時")
+        if (export_format == "pdf") != (type(page_count) is int and page_count >= 1):
+            raise ValueError("出力履歴のページ数が形式と一致しません。")
 
 
 def _validate_month_requests(
@@ -1995,6 +2913,16 @@ def validate_against_common(
                     "SELECT DISTINCT entered_by_staff_id FROM shift_requests"
                 )
             )
+        if version is not None and version[0] >= 6:
+            for table, column in (
+                ("shift_month_versions", "confirmed_by_staff_id"),
+                ("shift_version_requests", "entered_by_staff_id"),
+                ("shift_exports", "exported_by_staff_id"),
+            ):
+                staff_ids.update(
+                    str(row[0])
+                    for row in candidate.execute(f"SELECT DISTINCT {column} FROM {table}")
+                )
         if staff_ids:
             with closing(connect_readonly(common_path)) as common:
                 available_staff_ids = {

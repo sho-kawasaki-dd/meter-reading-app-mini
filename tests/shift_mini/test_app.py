@@ -83,8 +83,8 @@ def test_shift_application_registration_is_lazy_and_loadable(tmp_path: Path) -> 
     assert registration.icon_path.is_file()
     assert registration.legacy_restore_database is None
     migration = registration.database_migrations["shift"]
-    assert migration.current_version == 5
-    assert migration.supported_legacy_versions == frozenset({1, 2, 3, 4})
+    assert migration.current_version == 6
+    assert migration.supported_legacy_versions == frozenset({1, 2, 3, 4, 5})
     assert set(registration.recovery_databases(tmp_path)) == {"shift"}
     assert set(registration.backup_databases(tmp_path)) == {"shift"}
     assert registration.recovery_databases(tmp_path)["shift"].path == (
@@ -170,7 +170,7 @@ def test_shift_legacy_startup_migration_creates_backup(tmp_path: Path, version: 
         "shift": version,
     }
     with closing(connect(paths.shift_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (5,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (6,)
 
 
 def test_initialize_application_requires_qapplication(tmp_path: Path) -> None:
@@ -387,7 +387,7 @@ def test_business_date_dependencies_cover_calendar_and_support_slots(
         connection.execute("DELETE FROM support_slots")
         connection.execute(
             "INSERT INTO shift_months VALUES (?, '2027-04', 'preparing', '{}', 1, ?, "
-            "'時刻', '時刻', '時刻', NULL)",
+            "'時刻', '時刻', '時刻', NULL, NULL)",
             (str(uuid.uuid4()), "a" * 64),
         )
     assert has_business_date_dependencies(paths)

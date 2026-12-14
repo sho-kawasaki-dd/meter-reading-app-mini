@@ -9,8 +9,9 @@ from datetime import date
 from enum import StrEnum
 from typing import Protocol
 
+from shift_mini.core.confirmation_contracts import VersionReference
 from shift_mini.core.objective import ObjectiveTerm
-from shift_mini.core.problem import ProblemAssignment, ShiftProblem
+from shift_mini.core.problem import ProblemAssignment, ProblemShiftType, ShiftProblem
 
 
 class GenerationStatus(StrEnum):
@@ -97,6 +98,7 @@ class ConfirmedBoundaryAssignments:
     next_month_confirmed: bool
     previous_assignments: tuple[ProblemAssignment, ...] = ()
     next_assignments: tuple[ProblemAssignment, ...] = ()
+    boundary_shift_types: tuple[ProblemShiftType, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +163,10 @@ class ShiftSolver(Protocol):
 class ConfirmedAssignmentsReader(Protocol):
     def load(
         self, target_month: str, shift_target_ids: tuple[str, ...]
+    ) -> ConfirmedBoundaryAssignments: ...
+
+    def load_reference(
+        self, reference: VersionReference | None, shift_target_ids: tuple[str, ...]
     ) -> ConfirmedBoundaryAssignments: ...
 
 

@@ -314,7 +314,9 @@ CREATE TABLE shift_months (
         target_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
         AND substr(target_month, 6, 2) BETWEEN '01' AND '12'
     ),
-    status TEXT NOT NULL CHECK (status IN ('preparing', 'drafting')),
+    status TEXT NOT NULL CHECK (
+        status IN ('preparing', 'drafting', 'confirmed', 'revising')
+    ),
     snapshot_json TEXT NOT NULL,
     snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version IN (1, 2)),
     snapshot_sha256 TEXT NOT NULL CHECK (
@@ -324,8 +326,11 @@ CREATE TABLE shift_months (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     drafting_started_at TEXT,
+    revision_started_at TEXT,
     CHECK ((status = 'preparing' AND drafting_started_at IS NULL)
-        OR (status = 'drafting' AND drafting_started_at IS NOT NULL))
+        OR (status != 'preparing' AND drafting_started_at IS NOT NULL)),
+    CHECK ((status = 'revising' AND revision_started_at IS NOT NULL)
+        OR (status != 'revising' AND revision_started_at IS NULL))
 ) STRICT;
 
 CREATE TABLE shift_month_targets (
@@ -473,3 +478,178 @@ CREATE TABLE shift_generation_runs (
 
 CREATE INDEX shift_generation_runs_by_month
     ON shift_generation_runs(shift_month_id, started_at DESC, generation_run_id);
+
+CREATE TABLE shift_month_versions (
+    shift_month_id TEXT NOT NULL REFERENCES shift_months(shift_month_id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    confirmed_at TEXT NOT NULL,
+    confirmed_by_staff_id TEXT NOT NULL,
+    confirmed_by_name_snapshot TEXT NOT NULL CHECK (length(trim(confirmed_by_name_snapshot)) > 0),
+    change_reason TEXT,
+    required_violation_reason TEXT,
+    unconfirmed_support_reason TEXT,
+    snapshot_sha256 TEXT NOT NULL CHECK (
+        length(snapshot_sha256) = 64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    content_sha256 TEXT NOT NULL CHECK (
+        length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    evaluation_json TEXT NOT NULL,
+    required_violation_count INTEGER NOT NULL CHECK (required_violation_count >= 0),
+    warning_count INTEGER NOT NULL CHECK (warning_count >= 0),
+    shortage_interval_count INTEGER NOT NULL CHECK (shortage_interval_count >= 0),
+    previous_month_id TEXT,
+    previous_version INTEGER,
+    next_month_id TEXT,
+    next_version INTEGER,
+    PRIMARY KEY (shift_month_id, version),
+    CHECK ((version = 1 AND change_reason IS NULL)
+        OR (version > 1 AND change_reason IS NOT NULL
+            AND length(trim(change_reason)) BETWEEN 1 AND 2000)),
+    CHECK ((required_violation_count = 0 AND required_violation_reason IS NULL)
+        OR (required_violation_count > 0 AND required_violation_reason IS NOT NULL
+            AND length(trim(required_violation_reason)) BETWEEN 1 AND 2000)),
+    CHECK ((previous_month_id IS NULL) = (previous_version IS NULL)),
+    CHECK ((next_month_id IS NULL) = (next_version IS NULL)),
+    FOREIGN KEY (previous_month_id, previous_version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE RESTRICT,
+    FOREIGN KEY (next_month_id, next_version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE RESTRICT
+) STRICT;
+
+CREATE TABLE shift_version_targets (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    shift_month_target_id TEXT NOT NULL,
+    shift_target_id TEXT NOT NULL,
+    staff_id TEXT NOT NULL,
+    staff_name_snapshot TEXT NOT NULL CHECK (length(trim(staff_name_snapshot)) > 0),
+    display_order INTEGER NOT NULL CHECK (display_order >= 0),
+    PRIMARY KEY (shift_month_id, version, shift_month_target_id),
+    UNIQUE (shift_month_id, version, shift_target_id),
+    FOREIGN KEY (shift_month_id, version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE CASCADE,
+    FOREIGN KEY (shift_month_target_id)
+        REFERENCES shift_month_targets(shift_month_target_id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE TABLE shift_version_assignments (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    shift_month_target_id TEXT NOT NULL,
+    assignment_date TEXT NOT NULL,
+    shift_type_id TEXT NOT NULL,
+    is_fixed INTEGER NOT NULL CHECK (is_fixed IN (0, 1)),
+    PRIMARY KEY (shift_month_id, version, shift_month_target_id, assignment_date),
+    FOREIGN KEY (shift_month_id, version, shift_month_target_id)
+        REFERENCES shift_version_targets(
+            shift_month_id, version, shift_month_target_id
+        ) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE shift_version_requests (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    shift_request_id TEXT NOT NULL,
+    shift_month_target_id TEXT NOT NULL,
+    request_date TEXT NOT NULL,
+    request_type TEXT NOT NULL CHECK (request_type IN (
+        'fixed_leave', 'unavailable', 'part_available', 'day_off',
+        'shift_type_want', 'shift_type_avoid'
+    )),
+    shift_type_id TEXT,
+    start_time TEXT,
+    end_time TEXT,
+    ends_next_day INTEGER NOT NULL CHECK (ends_next_day IN (0, 1)),
+    priority TEXT CHECK (priority IN ('high', 'medium', 'low')),
+    entered_by_staff_id TEXT NOT NULL,
+    entered_by_name_snapshot TEXT NOT NULL CHECK (length(trim(entered_by_name_snapshot)) > 0),
+    entered_at TEXT NOT NULL,
+    PRIMARY KEY (shift_month_id, version, shift_request_id),
+    FOREIGN KEY (shift_month_id, version, shift_month_target_id)
+        REFERENCES shift_version_targets(
+            shift_month_id, version, shift_month_target_id
+        ) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE shift_version_assignment_changes (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 2),
+    shift_month_target_id TEXT NOT NULL,
+    assignment_date TEXT NOT NULL,
+    before_shift_type_id TEXT,
+    after_shift_type_id TEXT,
+    PRIMARY KEY (shift_month_id, version, shift_month_target_id, assignment_date),
+    CHECK ((before_shift_type_id IS NOT NULL) != (after_shift_type_id IS NOT NULL)
+        OR before_shift_type_id != after_shift_type_id),
+    FOREIGN KEY (shift_month_id, version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE CASCADE,
+    FOREIGN KEY (shift_month_id, version, shift_month_target_id)
+        REFERENCES shift_version_targets(
+            shift_month_id, version, shift_month_target_id
+        ) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE shift_version_support_slots (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    support_slot_id TEXT NOT NULL REFERENCES support_slots(support_slot_id) ON DELETE RESTRICT,
+    slot_date TEXT NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    staff_count INTEGER NOT NULL CHECK (staff_count BETWEEN 1 AND 99),
+    source_name TEXT NOT NULL,
+    staff_name TEXT,
+    notes TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('unconfirmed', 'confirmed', 'cancelled')),
+    attributes_json TEXT NOT NULL,
+    PRIMARY KEY (shift_month_id, version, support_slot_id),
+    FOREIGN KEY (shift_month_id, version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE shift_version_support_changes (
+    shift_month_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 2),
+    support_slot_id TEXT NOT NULL REFERENCES support_slots(support_slot_id) ON DELETE RESTRICT,
+    change_type TEXT NOT NULL CHECK (change_type IN ('added', 'updated', 'cancelled')),
+    before_json TEXT,
+    after_json TEXT NOT NULL,
+    PRIMARY KEY (shift_month_id, version, support_slot_id),
+    CHECK ((change_type = 'added' AND before_json IS NULL)
+        OR (change_type != 'added' AND before_json IS NOT NULL)),
+    FOREIGN KEY (shift_month_id, version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE shift_exports (
+    export_id TEXT NOT NULL PRIMARY KEY,
+    shift_month_id TEXT NOT NULL REFERENCES shift_months(shift_month_id) ON DELETE CASCADE,
+    export_kind TEXT NOT NULL CHECK (export_kind IN ('confirmed', 'draft')),
+    version INTEGER,
+    format TEXT NOT NULL CHECK (format IN ('csv', 'xlsx', 'pdf')),
+    content_sha256 TEXT NOT NULL CHECK (
+        length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    file_name TEXT NOT NULL CHECK (length(trim(file_name)) > 0),
+    byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
+    file_sha256 TEXT NOT NULL CHECK (
+        length(file_sha256) = 64 AND file_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    page_count INTEGER,
+    exported_by_staff_id TEXT NOT NULL,
+    exported_by_name_snapshot TEXT NOT NULL CHECK (length(trim(exported_by_name_snapshot)) > 0),
+    exported_at TEXT NOT NULL,
+    CHECK ((export_kind = 'confirmed' AND version IS NOT NULL AND version >= 1)
+        OR (export_kind = 'draft' AND version IS NULL OR
+            (export_kind = 'draft' AND version >= 1))),
+    CHECK ((format = 'pdf' AND page_count IS NOT NULL AND page_count >= 1)
+        OR (format != 'pdf' AND page_count IS NULL)),
+    FOREIGN KEY (shift_month_id, version)
+        REFERENCES shift_month_versions(shift_month_id, version) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX shift_month_versions_by_date
+    ON shift_month_versions(shift_month_id, confirmed_at DESC, version DESC);
+CREATE INDEX shift_exports_by_month
+    ON shift_exports(shift_month_id, exported_at DESC, export_id);

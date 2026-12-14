@@ -17,6 +17,7 @@ class ShiftMonth:
     created_at: str
     updated_at: str
     drafting_started_at: str | None
+    revision_started_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

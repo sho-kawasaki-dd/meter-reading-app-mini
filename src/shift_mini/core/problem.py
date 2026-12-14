@@ -190,11 +190,12 @@ def build_problem(
     inactive_staff_ids: frozenset[str] = frozenset(),
     previous_month_confirmed: bool = False,
     next_month_confirmed: bool = False,
+    boundary_shift_types: tuple[ProblemShiftType, ...] = (),
 ) -> ShiftProblem:
     """DB の月・対象者・希望・割当と写しから、整数単位の不変問題を組み立てる。"""
     if _MONTH.fullmatch(month.target_month) is None:
         raise ValueError("対象月は YYYY-MM 形式で指定してください。")
-    if month.status not in {"preparing", "drafting"}:
+    if month.status not in {"preparing", "drafting", "confirmed", "revising"}:
         raise ValueError("月の状態が不正です。")
     if month.snapshot_format_version not in {1, 2}:
         raise ValueError("月の写しの形式版が不正です。")
@@ -225,7 +226,19 @@ def build_problem(
         raise ValueError("月の対象者と写しの対象者が一致しません。")
 
     conversion_unit = _conversion_unit(snapshot.settings.conversion_unit)
-    shifts = tuple(_problem_shift(item, conversion_unit) for item in snapshot.shift_types)
+    shifts_by_id = {
+        item.shift_type_id: problem_shift_type(item, conversion_unit)
+        for item in snapshot.shift_types
+    }
+    shifts = list(shifts_by_id.values())
+    shift_indexes = {item.shift_type_id: index for index, item in enumerate(shifts)}
+    for boundary_type in boundary_shift_types:
+        index = shift_indexes.get(boundary_type.shift_type_id)
+        if index is None:
+            shift_indexes[boundary_type.shift_type_id] = len(shifts)
+            shifts.append(boundary_type)
+        else:
+            shifts[index] = boundary_type
     targets = tuple(
         _problem_target(
             item,
@@ -271,7 +284,7 @@ def build_problem(
         snapshot.settings.legal_holiday_mode,
         snapshot.settings.four_week_start_date,
         days,
-        shifts,
+        tuple(shifts),
         targets,
         snapshot.constraint_rules,
         tuple(
@@ -292,7 +305,7 @@ def build_problem(
     )
 
 
-def _problem_shift(shift: ShiftType, conversion_unit: int) -> ProblemShiftType:
+def problem_shift_type(shift: ShiftType, conversion_unit: int) -> ProblemShiftType:
     start = None if shift.start_time is None else _clock_minutes(shift.start_time)
     end = (
         None

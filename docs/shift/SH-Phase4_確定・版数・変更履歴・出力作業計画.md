@@ -1,6 +1,6 @@
 # SH-Phase 4 確定・版数・変更履歴・出力 作業計画
 
-- 作成日: 2026-12-14 ／ 状態: 計画 (未着手)
+- 作成日: 2026-12-14 ／ 状態: PR ① 実装・検証中
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 2 章 (S5・S22・S28・S35)、3.2 節 (DB・復元時の検査)、3.3 節 (氏名の写し・操作者)、4.4 節 (受入応援枠の状態と確定後の変更)、5.2 節 (対象開始日付きの再生成)、5.4 節 (確定・変更)、6 章 (月境界)、8 章 (出力)、11 章 (SH-Phase 4)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章、PDF は [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) 6 章・7.1 節 (Q13) を正本とする。
 - 着手条件: [SH-Phase 3](implemented/SH-Phase3_CP-SAT自動生成作業計画.md) の完了 (必須 CI の成功・凍結)。SH-Phase 3 の PR ⑤ が `main` にマージされてから PR ① のブランチを作る。
 - 参考: 業務日誌の版・出力履歴・ファイル置換の方式 ([BM-Phase 6 出力作業計画](../building_manager/implemented/BM-Phase6_出力作業計画.md))、`openpyxl` の数式無効化の検証 ([SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 5.12・6.9 節)
@@ -196,7 +196,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 | PR  | ブランチ | 内容 | 状況 |
 | --- | -------- | ---- | ---- |
-| ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査 | 未着手 |
+| ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査 | 実装・ローカル検証中 |
 | ②   | `feature/sh-phase4-revision` | 変更編集の開始・編集範囲・受入応援枠の制限・再生成・変更確定・破棄 | 未着手 |
 | ③   | `feature/sh-phase4-confirmation-ui` | 状態表示・確定 / 変更確定 / 破棄のダイアログ・版の履歴・読取専用表示・操作者の記憶・隣接月の警告 | 未着手 |
 | ④   | `feature/sh-phase4-csv-xlsx-export` | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 未着手 |
@@ -207,9 +207,9 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 ### PR ① 確定の基盤・DB v6
 
 - [x] 本書を最初のコミットに含める。
-- [ ] 要件定義の冒頭を「要件確定 (SH-Phase 4 着手)」に改め、8 章の PDF の記載と 11 章の SH-Phase 4 の行を U1 に合わせて改め、11 章から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
+- [x] 要件定義の冒頭を「要件確定 (SH-Phase 4 着手)」に改め、8 章の PDF の記載と 11 章の SH-Phase 4 の行を U1 に合わせて改め、11 章から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
 - [ ] 3.3 節のとおり `schema_v5.sql` を凍結し、v6 を `schema.sql` に定義して `SCHEMA_VERSION = 6`・`SCHEMA_SPECS`・v5 → v6 の移行を追加する。v1〜v5 の DB が v6 へ移行できること、各段階の失敗で全体が戻ること、版別検査が v1〜v6 の差異を検出すること、`shift_months` の再作成で `shift_month_targets`・`shift_generation_runs` の行と外部キーが保たれることをテストする。共通基盤の起動時安全移行の登録を v6 に更新する。
-- [ ] `version_content.py`: 版の内容の正規化・内容ハッシュ (写し・対象者・割当・希望・受入応援枠・隣接月参照版。キー・配列の順序の固定、Decimal の plain decimal)、割当・受入応援枠の差分、評価結果の正規化 JSON (`required`・`preferred`・`warning`) を実装し、順序に依存しないこと・固定フラグだけの変更を差分に数えないことをテストする。
+- [x] `version_content.py`: 版の内容の正規化・内容ハッシュ (写し・対象者・割当・希望・受入応援枠・隣接月参照版。キー・配列の順序の固定、Decimal の plain decimal)、割当・受入応援枠の差分、評価結果の正規化 JSON (`required`・`preferred`・`warning`) を実装し、順序に依存しないこと・固定フラグだけの変更を差分に数えないことをテストする。
 - [ ] `problem.py` を `confirmed` / `revising` の月および境界割当用の勤務種類定義 (隣接月の確定版の写し) に対応させる。`ShiftService.evaluate_month` へ `boundary_reader` を注入し、`ShiftMonthService.inactive_staff_targets` を `confirmed` / `revising` でも動作するよう更新する。
 - [ ] `ConfirmationService.preview` / `confirm` (版 1) を実装する。データ整合性違反での拒否、必須違反・未確定応援 (`status = 'unconfirmed'`) の理由の要否、操作者 (無効化済みの拒否)、入力ハッシュの不一致での拒否、`drafting` 以外の拒否、記録内容 (確定時点の現在氏名の写し・希望の写し・属性名を含む受入応援枠の写し・評価結果・隣接月の参照・前月未確定) をテストする。登録の途中の例外・COMMIT 失敗で全体が戻ることをテストする。
 - [ ] `ConfirmedAssignmentsReader` を実装し、前月 / 翌月が `confirmed` / `revising` のとき最新版の割当と勤務種類定義を返し作業中の割当を返さないこと、シフト対象者 ID で対応づくこと、当月の写しに存在しない (無効化済み等の) 勤務種類を含む境界割当でも評価・生成が動作すること、確定版がない月で従来どおり空を返すことをテストする。生成 (SH-Phase 3) と評価器が月境界の確定割当を使い、「前月未確定」が消えることを確認する。
@@ -217,7 +217,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 - [ ] `drafting` 以外の月の削除の拒否、`confirmed` / `revising` での月の写しの変更 (取り直し・月間条件・対象者の追加 / 除外) の拒否をテストする。
 - [ ] 3.3 節の候補検査を加え、正常な版・希望の写し・変更履歴・出力履歴を受け入れ (月作成後や版間の改名で `shift_version_targets.staff_name_snapshot` が異なる正常ケースを含む)、各不整合を検出することをテストする。4 DB の一括バックアップ・復元で版・変更記録・出力履歴が往復することを確認する。
 - [ ] 層境界テストを更新する (`confirmation_*`・`version_content` の依存方向、`core` が PySide6・`openpyxl`・`weasyprint` を import しないこと)。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
+- [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [ ] 必須 CI の成功を確認する (PR 作成後)。
 
 ### PR ② 変更編集

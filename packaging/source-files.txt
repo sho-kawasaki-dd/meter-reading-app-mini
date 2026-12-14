@@ -362,6 +362,8 @@ src/shift_mini/__init__.py
 src/shift_mini/app.py
 src/shift_mini/core/calendar_contracts.py
 src/shift_mini/core/calendar_service.py
+src/shift_mini/core/confirmation_contracts.py
+src/shift_mini/core/confirmation_service.py
 src/shift_mini/core/constraint_contracts.py
 src/shift_mini/core/constraint_service.py
 src/shift_mini/core/support_contracts.py
@@ -381,8 +383,11 @@ src/shift_mini/core/problem.py
 src/shift_mini/core/objective.py
 src/shift_mini/core/staffing.py
 src/shift_mini/core/service.py
+src/shift_mini/core/version_content.py
 src/shift_mini/db/__init__.py
+src/shift_mini/db/boundary_repositories.py
 src/shift_mini/db/bootstrap_seeds.py
+src/shift_mini/db/confirmation_repositories.py
 src/shift_mini/db/connection.py
 src/shift_mini/db/generation_repositories.py
 src/shift_mini/db/integrity.py
@@ -394,6 +399,7 @@ src/shift_mini/db/schema_v1.sql
 src/shift_mini/db/schema_v2.sql
 src/shift_mini/db/schema_v3.sql
 src/shift_mini/db/schema_v4.sql
+src/shift_mini/db/schema_v5.sql
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py

@@ -14,6 +14,7 @@ from typing import cast
 
 from building_manager_mini.core.timeutil import utc_now
 from shift_mini.core.common_settings import CommonSettingsReader
+from shift_mini.core.confirmation_contracts import VersionReference
 from shift_mini.core.evaluator import EvaluationIssue, EvaluationResult, evaluate
 from shift_mini.core.generation_contracts import (
     ConfirmedAssignmentsReader,
@@ -51,6 +52,12 @@ class EmptyConfirmedAssignmentsReader:
         self, target_month: str, shift_target_ids: tuple[str, ...]
     ) -> ConfirmedBoundaryAssignments:
         del target_month, shift_target_ids
+        return ConfirmedBoundaryAssignments(False, False)
+
+    def load_reference(
+        self, reference: VersionReference | None, shift_target_ids: tuple[str, ...]
+    ) -> ConfirmedBoundaryAssignments:
+        del reference, shift_target_ids
         return ConfirmedBoundaryAssignments(False, False)
 
 
@@ -386,6 +393,7 @@ class GenerationService:
             inactive_staff_ids=inactive_staff,
             previous_month_confirmed=boundary.previous_month_confirmed,
             next_month_confirmed=boundary.next_month_confirmed,
+            boundary_shift_types=boundary.boundary_shift_types,
         )
         return month, problem, targets
 

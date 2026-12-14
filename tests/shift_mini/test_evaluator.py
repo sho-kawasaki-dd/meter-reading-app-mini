@@ -280,6 +280,15 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
             snapshot_sha256=snapshot_sha256(legacy_json),
         )
         problem = build_problem(legacy_month, month_targets, (), (assignment,))
+        for status in ("confirmed", "revising"):
+            status_month = replace(
+                month,
+                status=status,
+                revision_started_at="2027-04-15T00:00:00Z" if status == "revising" else None,
+            )
+            assert build_problem(status_month, month_targets, (), (assignment,)).target_month == (
+                "2027-04"
+            )
         assert {
             item.name
             for item in service.list_shift_types()
@@ -319,7 +328,7 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
 
         invalid_months = (
             (replace(month, target_month="2027/04"), month_targets, "YYYY-MM"),
-            (replace(month, status="confirmed"), month_targets, "状態"),
+            (replace(month, status="closed"), month_targets, "状態"),
             (replace(month, snapshot_format_version=3), month_targets, "形式版"),
             (replace(month, target_month="2027-05"), month_targets, "対象月"),
             (month, (), "対象者"),

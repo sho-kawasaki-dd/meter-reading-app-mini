@@ -1332,7 +1332,10 @@ class ShiftMonthService:
     def inactive_staff_targets(
         self, shift_month_id: str, staff: tuple[CommonStaff, ...]
     ) -> tuple[ShiftMonthTarget, ...]:
-        self._require_editable_month(shift_month_id)
+        if not any(
+            item.shift_month_id == shift_month_id for item in self._repository.list_months()
+        ):
+            raise ValueError("対象月が見つかりません。")
         staff_by_id = {item.staff_id: item for item in staff}
         targets = self._repository.list_targets(shift_month_id)
         if any(target.staff_id not in staff_by_id for target in targets):
@@ -1341,7 +1344,7 @@ class ShiftMonthService:
 
     def delete_month(self, shift_month_id: str) -> None:
         with self._repository.transaction():
-            self._require_editable_month(shift_month_id)
+            self._require_drafting_month(shift_month_id)
             self._repository.delete_month(shift_month_id)
 
     def _require_editable_month(self, shift_month_id: str) -> ShiftMonth:
