@@ -25,7 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
+from shift_mini.core.constraint_contracts import (
+    ConstraintRule,
+    LaborLawWarningRule,
+    sequence_pattern_steps,
+)
 from shift_mini.core.master_contracts import Attribute, ShiftType
 from shift_mini.core.service import ShiftService
 from shift_mini.ui import ScrollableDialog, scrollable_layout
@@ -501,6 +505,10 @@ class _ConstraintRuleDialog(ScrollableDialog):
         self.member_attribute_group = _group("対象属性", self.member_attribute_box, self)
         self.source_attribute_group = _group("条件となる属性", self.source_attribute, self)
         self.required_attribute_group = _group("必要な属性", self.required_attribute, self)
+        self.sequence_pattern = _SequencePatternEditor(self._shift_types, self)
+        self.sequence_pattern_group = _group(
+            "勤務パターン (各日1種類以上)", self.sequence_pattern, self
+        )
         for group in (
             self.previous_group,
             self.single_shift_group,
@@ -509,6 +517,7 @@ class _ConstraintRuleDialog(ScrollableDialog):
             self.member_attribute_group,
             self.source_attribute_group,
             self.required_attribute_group,
+            self.sequence_pattern_group,
         ):
             layout.addWidget(group)
         self.rule_type.currentIndexChanged.connect(self._update_fields)
@@ -542,6 +551,7 @@ class _ConstraintRuleDialog(ScrollableDialog):
         self.following_box.set_selected(
             identifier for role, identifier in rule.shift_type_refs if role == "following"
         )
+        self.sequence_pattern.set_steps(sequence_pattern_steps(rule))
         _select_data(
             self.single_attribute,
             next(
@@ -589,10 +599,22 @@ class _ConstraintRuleDialog(ScrollableDialog):
         shift_refs: tuple[tuple[str, str], ...] = ()
         attr_refs: tuple[tuple[str, str], ...] = ()
         if rule_type in {"sequence", "sequence_forbidden"}:
-            previous = _selected_text(self.previous_shift)
-            shift_refs = (("previous", previous),) + tuple(
-                ("following", item) for item in self.following_box.selected_ids()
+            steps = self.sequence_pattern.steps()
+            if len(steps) < 2 or len(steps) > 31 or any(not step for step in steps):
+                raise ValueError("勤務パターンは各日に勤務種類を 1 種類以上指定してください。")
+            uses_legacy_roles = bool(self._rule.shift_type_refs) and any(
+                role == "previous" for role, _identifier in self._rule.shift_type_refs
             )
+            if len(steps) == 2 and len(steps[0]) == 1 and uses_legacy_roles:
+                shift_refs = tuple(("previous", identifier) for identifier in steps[0]) + tuple(
+                    ("following", identifier) for identifier in steps[1]
+                )
+            else:
+                shift_refs = tuple(
+                    (f"step_{position}", shift_type_id)
+                    for position, step in enumerate(steps)
+                    for shift_type_id in step
+                )
         elif rule_type == "max_consecutive_shift_type":
             shift_refs = (("shift_type", _selected_text(self.single_shift)),)
         elif rule_type == "qualification":
@@ -652,8 +674,10 @@ class _ConstraintRuleDialog(ScrollableDialog):
         }
         self.argument_row.setText(labels.get(rule_type, ""))
         self.argument.setVisible(has_argument)
-        self.previous_group.setVisible(rule_type in {"sequence", "sequence_forbidden"})
-        self.following_group.setVisible(rule_type in {"sequence", "sequence_forbidden"})
+        sequence_rule = rule_type in {"sequence", "sequence_forbidden"}
+        self.previous_group.setVisible(False)
+        self.following_group.setVisible(False)
+        self.sequence_pattern_group.setVisible(sequence_rule)
         self.single_shift_group.setVisible(
             rule_type in {"max_consecutive_shift_type", "qualification"}
         )
@@ -690,6 +714,73 @@ class _CheckList(QWidget):
         selected = set(identifiers)
         for identifier, check in self._checks.items():
             check.setChecked(identifier in selected)
+
+
+class _SequencePatternEditor(QWidget):
+    def __init__(self, shift_types: tuple[ShiftType, ...], parent: QWidget) -> None:
+        super().__init__(parent)
+        self._shift_types = shift_types
+        self._step_checks: list[_CheckList] = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._steps_layout = QVBoxLayout()
+        self._steps_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(self._steps_layout)
+        actions = QHBoxLayout()
+        self.add_step_button = QPushButton("1日追加", self)
+        self.remove_step_button = QPushButton("末尾を削除", self)
+        self.add_step_button.clicked.connect(self._add_step)
+        self.remove_step_button.clicked.connect(self._remove_step)
+        actions.addWidget(self.add_step_button)
+        actions.addWidget(self.remove_step_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.set_steps(())
+
+    def steps(self) -> tuple[tuple[str, ...], ...]:
+        return tuple(checks.selected_ids() for checks in self._step_checks)
+
+    def set_steps(self, steps: tuple[tuple[str, ...], ...]) -> None:
+        while self._steps_layout.count():
+            item = self._steps_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._step_checks = []
+        source = steps or ((), ())
+        for step in source:
+            self._create_step(step)
+        self._update_buttons()
+
+    def _create_step(self, selected: tuple[str, ...]) -> None:
+        checks = _CheckList(self)
+        _fill_check_list(checks, self._shift_types)
+        checks.set_selected(selected)
+        group = QGroupBox(f"{len(self._step_checks) + 1} 日目", self)
+        group_layout = QVBoxLayout(group)
+        group_layout.addWidget(checks)
+        self._steps_layout.addWidget(group)
+        self._step_checks.append(checks)
+
+    def _add_step(self) -> None:
+        if len(self._step_checks) >= 31:
+            return
+        self._create_step(())
+        self._update_buttons()
+
+    def _remove_step(self) -> None:
+        if len(self._step_checks) <= 2:
+            return
+        item = self._steps_layout.takeAt(self._steps_layout.count() - 1)
+        widget = item.widget() if item is not None else None
+        if widget is not None:
+            widget.deleteLater()
+        self._step_checks.pop()
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        self.add_step_button.setEnabled(len(self._step_checks) < 31)
+        self.remove_step_button.setEnabled(len(self._step_checks) > 2)
 
 
 def _fill_shift_combo(combo: QComboBox, shift_types: tuple[ShiftType, ...]) -> None:
@@ -743,11 +834,20 @@ def _rule_summary(
     attribute_names: dict[str, str],
 ) -> str:
     labels = dict(_RULE_TYPES)
-    shift_names = [
-        shift_types[identifier].name
-        for _role, identifier in rule.shift_type_refs
-        if identifier in shift_types
-    ]
+    if rule.rule_type in {"sequence", "sequence_forbidden"}:
+        pattern = " → ".join(
+            "/".join(
+                shift_types[identifier].name for identifier in step if identifier in shift_types
+            )
+            for step in sequence_pattern_steps(rule)
+        )
+        shift_names = [pattern] if pattern else []
+    else:
+        shift_names = [
+            shift_types[identifier].name
+            for _role, identifier in rule.shift_type_refs
+            if identifier in shift_types
+        ]
     attrs = [
         attribute_names[identifier]
         for _role, identifier in rule.attribute_refs

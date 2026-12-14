@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from shift_mini.core.constraint_contracts import ConstraintRule
+from shift_mini.core.constraint_contracts import ConstraintRule, sequence_pattern_steps
 from shift_mini.core.problem import (
     ProblemAssignment,
     ProblemAvailability,
@@ -793,7 +793,7 @@ def _evaluate_sequence_rules(
             if not _rule_applies(rule, target):
                 continue
             if rule.rule_type in {"sequence", "sequence_forbidden"}:
-                _evaluate_pair_rule(rule, target, assignments, shifts, first, last, issues)
+                _evaluate_pattern_rule(rule, target, assignments, shifts, first, last, issues)
             else:
                 _evaluate_run_rule(rule, target, assignments, shifts, first, last, issues)
     for rule in active_rules:
@@ -843,7 +843,7 @@ def _evaluate_preference_rule(
             )
 
 
-def _evaluate_pair_rule(
+def _evaluate_pattern_rule(
     rule: ConstraintRule,
     target: ProblemTarget,
     assignments: dict[tuple[str, str], ProblemAssignment],
@@ -852,42 +852,47 @@ def _evaluate_pair_rule(
     last: date,
     issues: list[EvaluationIssue],
 ) -> None:
-    previous_ids = {identifier for role, identifier in rule.shift_type_refs if role == "previous"}
-    following_ids = {identifier for role, identifier in rule.shift_type_refs if role == "following"}
-    for day_index in range(-1, (last - first).days + 1):
-        day = first + timedelta(days=day_index)
-        next_day = day + timedelta(days=1)
-        if next_day < first or day > last:
+    pattern = tuple(set(step) for step in sequence_pattern_steps(rule))
+    if len(pattern) < 2:
+        return
+    timeline_days = (last - first).days + 1
+    for day_offset in range(-len(pattern) + 1, timeline_days):
+        window = tuple(
+            first + timedelta(days=day_offset + pattern_offset)
+            for pattern_offset in range(len(pattern))
+        )
+        if window[-1] < first or window[0] > last:
             continue
-        previous = assignments.get((target.shift_target_id, day.isoformat()))
-        following = assignments.get((target.shift_target_id, next_day.isoformat()))
-        if (
-            previous is None
-            or following is None
-            or not _is_employed(target, day)
-            or not _is_employed(target, next_day)
+        window_assignments = tuple(
+            assignments.get((target.shift_target_id, day.isoformat())) for day in window
+        )
+        if any(assignment is None for assignment in window_assignments) or any(
+            not _is_employed(target, day) for day in window
         ):
             continue
-        if previous.shift_type_id not in previous_ids:
+        assigned_ids = tuple(
+            assignment.shift_type_id for assignment in window_assignments if assignment is not None
+        )
+        matches = tuple(
+            identifier in step_ids
+            for identifier, step_ids in zip(assigned_ids, pattern, strict=True)
+        )
+        if not matches[0]:
             continue
         forbidden = rule.rule_type == "sequence_forbidden"
-        failed = (
-            following.shift_type_id in following_ids
-            if forbidden
-            else (following.shift_type_id not in following_ids)
-        )
+        failed = all(matches) if forbidden else not all(matches[1:])
         if failed:
             issues.append(
                 _issue(
                     _rule_category(rule),
                     rule.constraint_rule_id,
                     target.shift_target_id,
-                    next_day.isoformat(),
+                    window[-1].isoformat(),
                     "組",
                     1,
-                    "禁止された勤務の並びです。"
+                    "禁止された勤務パターンの並びです。"
                     if forbidden
-                    else "必須の勤務の続きが満たされていません。",
+                    else "必須の勤務パターンの続きが満たされていません。",
                     rule.priority,
                     objective_term="soft_rule_violation" if rule.strength != "required" else None,
                 )

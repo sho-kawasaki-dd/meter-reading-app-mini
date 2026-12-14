@@ -751,6 +751,46 @@ def test_sequence_forbidden_is_reported_but_missing_required_following_is_not() 
     assert not any(item.rule_id == "required" for item in required_result.issues)
 
 
+def test_multi_day_sequence_pattern_supports_multiple_shift_types_per_step() -> None:
+    target = _target(employment_end="2027-01-05")
+    rule = ConstraintRule(
+        "harsh-pattern",
+        "sequence_forbidden",
+        "all",
+        None,
+        "preferred",
+        3,
+        True,
+        0,
+        None,
+        (
+            ("step_0", "night"),
+            ("step_1", "off"),
+            ("step_2", "night"),
+            ("step_3", "off"),
+            ("step_4", "day"),
+            ("step_4", "night"),
+        ),
+    )
+    result = evaluate(
+        _problem(
+            targets=(target,),
+            shifts=(_shift("night"), _shift("day"), _off_shift()),
+            assignments=(
+                ProblemAssignment("target-1", "2027-01-01", "night"),
+                ProblemAssignment("target-1", "2027-01-02", "off"),
+                ProblemAssignment("target-1", "2027-01-03", "night"),
+                ProblemAssignment("target-1", "2027-01-04", "off"),
+                ProblemAssignment("target-1", "2027-01-05", "day"),
+            ),
+            rules=(rule,),
+        )
+    )
+
+    issue = next(item for item in result.issues if item.rule_id == "harsh-pattern")
+    assert (issue.date, issue.quantity, issue.priority) == ("2027-01-05", 1, 3)
+
+
 def test_unconfirmed_previous_boundary_does_not_extend_consecutive_run() -> None:
     target = _target(employment_start="2026-12-01", employment_end="2027-01-02")
     rule = ConstraintRule(

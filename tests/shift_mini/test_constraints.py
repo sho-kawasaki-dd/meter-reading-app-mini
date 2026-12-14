@@ -202,6 +202,55 @@ def test_max_consecutive_argument_is_visible(constraint_database, qapp) -> None:
     assert dialog.value().argument_integer == 5
 
 
+def test_sequence_dialog_saves_and_restores_multi_day_pattern(constraint_database, qapp) -> None:
+    _connection, path, service, *_ = constraint_database
+    shift_types = {item.name: item.shift_type_id for item in service.list_shift_types()}
+    rule = _rule(
+        "sequence_forbidden",
+        strength="preferred",
+        priority=3,
+        shift_refs=(
+            ("step_0", shift_types["宿直"]),
+            ("step_1", shift_types["明休"]),
+            ("step_2", shift_types["宿直"]),
+            ("step_3", shift_types["明休"]),
+            ("step_4", shift_types["日勤"]),
+            ("step_4", shift_types["宿直"]),
+        ),
+    )
+    page = ConstraintRulesPage(service)
+    dialog = _ConstraintRuleDialog(service, rule, is_new=False, parent=page)
+    dialog.show()
+    qapp.processEvents()
+
+    assert dialog.sequence_pattern_group.isVisible()
+    assert dialog.sequence_pattern.steps() == (
+        (shift_types["宿直"],),
+        (shift_types["明休"],),
+        (shift_types["宿直"],),
+        (shift_types["明休"],),
+        (shift_types["日勤"], shift_types["宿直"]),
+    )
+    assert dialog.value().shift_type_refs == rule.shift_type_refs
+
+    dialog.sequence_pattern.add_step_button.click()
+    qapp.processEvents()
+    assert len(dialog.sequence_pattern.steps()) == 6
+    with pytest.raises(ValueError, match="各日に勤務種類"):
+        dialog.value()
+    dialog.sequence_pattern.set_steps(
+        (*dialog.sequence_pattern.steps()[:5], (shift_types["公休"],))
+    )
+    service.save_constraint_rule(dialog.value(), is_new=True)
+    saved = next(
+        item
+        for item in service.list_constraint_rules()
+        if item.constraint_rule_id == rule.constraint_rule_id
+    )
+    assert len(saved.shift_type_refs) == 7
+    validate_database(path)
+
+
 @pytest.mark.parametrize(
     ("rule", "message"),
     (
@@ -237,6 +286,21 @@ def test_max_consecutive_argument_is_visible(constraint_database, qapp) -> None:
 def test_constraint_rules_reject_invalid_values(constraint_database, rule, message: str) -> None:
     _connection, _path, service, _target_id, _qualification_id, _label_ids = constraint_database
     with pytest.raises(ValueError, match=message):
+        service.save_constraint_rule(rule, is_new=True)
+
+
+@pytest.mark.parametrize("positions", ((0, 2), tuple(range(32))))
+def test_constraint_rules_reject_discontinuous_or_too_long_patterns(
+    constraint_database, positions: tuple[int, ...]
+) -> None:
+    _connection, _path, service, *_ = constraint_database
+    shift_type_id = service.list_shift_types()[0].shift_type_id
+    rule = _rule(
+        "sequence_forbidden",
+        shift_refs=tuple((f"step_{position}", shift_type_id) for position in positions),
+    )
+
+    with pytest.raises(ValueError, match="2〜31 日"):
         service.save_constraint_rule(rule, is_new=True)
 
 

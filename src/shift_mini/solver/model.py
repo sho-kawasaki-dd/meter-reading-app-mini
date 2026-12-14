@@ -10,7 +10,7 @@ from datetime import date, timedelta
 
 from ortools.sat.python import cp_model
 
-from shift_mini.core.constraint_contracts import ConstraintRule
+from shift_mini.core.constraint_contracts import ConstraintRule, sequence_pattern_steps
 from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
 from shift_mini.core.objective import ObjectiveTerm
 from shift_mini.core.problem import (
@@ -354,57 +354,41 @@ class ModelBuilder:
                 if not self._rule_applies(rule, target):
                     continue
                 if rule.rule_type in {"sequence", "sequence_forbidden"}:
-                    self._add_pair_rule(rule, target)
+                    self._add_pattern_rule(rule, target)
                 else:
                     self._add_run_rule(rule, target)
 
-    def _add_pair_rule(self, rule: ConstraintRule, target: ProblemTarget) -> None:
-        previous_ids = {
-            identifier for role, identifier in rule.shift_type_refs if role == "previous"
-        }
-        following_ids = {
-            identifier for role, identifier in rule.shift_type_refs if role == "following"
-        }
-        for day in self._timeline_dates(target):
-            next_day = day + timedelta(days=1)
-            if next_day < self.first or day > self.last:
+    def _add_pattern_rule(self, rule: ConstraintRule, target: ProblemTarget) -> None:
+        pattern = sequence_pattern_steps(rule)
+        if len(pattern) < 2:
+            return
+        timeline = self._timeline_dates(target)
+        for start_index in range(max(0, len(timeline) - len(pattern) + 1)):
+            window = timeline[start_index : start_index + len(pattern)]
+            if len(window) != len(pattern) or window[-1] < self.first or window[0] > self.last:
                 continue
-            if not self._employed(target, day) or not self._employed(target, next_day):
+            if any(not self._employed(target, day) for day in window):
                 continue
-            if (target.shift_target_id, day.isoformat()) not in self.assignments and (
-                target.shift_target_id,
-                day.isoformat(),
-            ) not in self.variable_cells:
+            if any(not self._cell_known(target, day) for day in window):
                 continue
-            if (target.shift_target_id, next_day.isoformat()) not in self.assignments and (
-                target.shift_target_id,
-                next_day.isoformat(),
-            ) not in self.variable_cells:
-                continue
-            involved = self._cell_has_variable(target, day) or self._cell_has_variable(
-                target, next_day
-            )
+            involved = self._has_variables(target, window)
             if not involved and rule.strength == "required":
                 continue
-            previous = self._or_expression(
-                [
-                    self._assignment_value(target.shift_target_id, day.isoformat(), shift_id)
-                    for shift_id in previous_ids
-                ],
-                f"sequence_previous_{rule.constraint_rule_id}_{day:%Y%m%d}",
-            )
-            following = self._or_expression(
-                [
-                    self._assignment_value(target.shift_target_id, next_day.isoformat(), shift_id)
-                    for shift_id in following_ids
-                ],
-                f"sequence_following_{rule.constraint_rule_id}_{day:%Y%m%d}",
+            matches = tuple(
+                self._or_expression(
+                    [
+                        self._assignment_value(target.shift_target_id, day.isoformat(), shift_id)
+                        for shift_id in step
+                    ],
+                    f"sequence_step_{rule.constraint_rule_id}_{window[0]:%Y%m%d}_{step_index}",
+                )
+                for step_index, (day, step) in enumerate(zip(window, pattern, strict=True))
             )
             if rule.strength == "required":
                 if rule.rule_type == "sequence_forbidden":
-                    expression = previous + following <= 1
+                    expression = sum(matches) <= len(matches) - 1
                 else:
-                    expression = previous <= following
+                    expression = matches[0] * (len(matches) - 1) <= sum(matches[1:])
                 self._add_required(
                     expression,
                     InfeasibilityCandidate(
@@ -412,25 +396,24 @@ class ModelBuilder:
                         rule.constraint_rule_id,
                         InfeasibilityScope.RULE_TARGET_DATE,
                         target.shift_target_id,
-                        day,
+                        window[0],
                     ),
                 )
                 continue
             if rule.rule_type == "sequence_forbidden":
-                violation = self._and_expression(
-                    previous,
-                    following,
-                    f"sequence_forbidden_{rule.constraint_rule_id}_{day:%Y%m%d}",
+                violation = self._and_expressions(
+                    matches,
+                    f"sequence_forbidden_{rule.constraint_rule_id}_{window[0]:%Y%m%d}",
                 )
-            elif isinstance(previous, int) and isinstance(following, int):
-                violation = int(bool(previous) and not bool(following))
             else:
-                violation = self.model.new_bool_var(
-                    f"sequence_soft_{rule.constraint_rule_id}_{day:%Y%m%d}"
+                all_following = self._and_expressions(
+                    matches[1:],
+                    f"sequence_following_{rule.constraint_rule_id}_{window[0]:%Y%m%d}",
                 )
-                self.model.add(violation <= previous)
-                self.model.add(violation + following <= 1)
-                self.model.add(violation >= previous - following)
+                violation = self._and_expressions(
+                    (matches[0], self._not_expression(all_following)),
+                    f"sequence_soft_{rule.constraint_rule_id}_{window[0]:%Y%m%d}",
+                )
             self._add_cost(ObjectiveTerm.SOFT_RULE_VIOLATION, violation, rule.priority or 1, 1)
 
     def _add_run_rule(self, rule: ConstraintRule, target: ProblemTarget) -> None:
@@ -1289,6 +1272,12 @@ class ModelBuilder:
         self.model.add(result <= left)
         self.model.add(result <= right)
         self.model.add(result >= left + right - 1)
+        return result
+
+    def _and_expressions(self, expressions: tuple[_Expression, ...], name: str) -> _Expression:
+        result = expressions[0]
+        for index, expression in enumerate(expressions[1:]):
+            result = self._and_expression(result, expression, f"{name}_{index}")
         return result
 
     def _not_expression(self, expression: _Expression) -> _Expression:

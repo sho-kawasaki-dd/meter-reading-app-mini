@@ -1040,13 +1040,23 @@ def _validate_constraint_data(connection: sqlite3.Connection) -> None:
             _validate_rule_integer(argument_integer)
             _require_candidate_refs(shifts, attrs)
         elif rule_type in {"sequence", "sequence_forbidden"}:
-            if (
-                set(shifts) != {"previous", "following"}
-                or len(shifts["previous"]) != 1
-                or not shifts["following"]
-                or attrs
-                or argument_integer is not None
-            ):
+            step_roles = {
+                int(role.removeprefix("step_")): identifiers
+                for role, identifiers in shifts.items()
+                if role.startswith("step_") and role.removeprefix("step_").isdigit()
+            }
+            valid_steps = (
+                2 <= len(step_roles) <= 31
+                and set(step_roles) == set(range(len(step_roles)))
+                and all(step_roles.values())
+                and (len(shifts) == len(step_roles))
+            )
+            valid_legacy = (
+                set(shifts) == {"previous", "following"}
+                and len(shifts["previous"]) == 1
+                and bool(shifts["following"])
+            )
+            if not (valid_steps or valid_legacy) or attrs or argument_integer is not None:
                 raise ValueError("制約ルールの勤務種類参照 (続き) が不正です。")
         elif rule_type == "max_consecutive_shift_type":
             _validate_rule_integer(argument_integer)

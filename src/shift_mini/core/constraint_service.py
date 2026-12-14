@@ -6,7 +6,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
-from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
+from shift_mini.core.constraint_contracts import (
+    ConstraintRule,
+    LaborLawWarningRule,
+    sequence_pattern_steps,
+)
 from shift_mini.core.master_contracts import (
     Attribute,
     EmploymentCategory,
@@ -286,15 +290,30 @@ def validate_rule_shape(
         _require_integer(integer)
         _require_refs(shifts, attrs)
     elif rule.rule_type in {"sequence", "sequence_forbidden"}:
-        if (
-            attrs
-            or set(shifts) != {"previous", "following"}
-            or len(shifts["previous"]) != 1
-            or not shifts["following"]
-        ):
-            raise ValueError("続きのルールには前日 1 種類と翌日 1 種類以上が必要です。")
+        step_roles = {
+            int(role.removeprefix("step_")): identifiers
+            for role, identifiers in shifts.items()
+            if role.startswith("step_") and role.removeprefix("step_").isdigit()
+        }
+        legacy_roles = set(shifts) == {"previous", "following"}
+        valid_steps = (
+            2 <= len(step_roles) <= 31
+            and set(step_roles) == set(range(len(step_roles)))
+            and len(shifts) == len(step_roles)
+            and all(step_roles.values())
+        )
+        valid_legacy = (
+            legacy_roles and len(shifts.get("previous", ())) == 1 and bool(shifts.get("following"))
+        )
+        if attrs or not (valid_steps or valid_legacy):
+            raise ValueError(
+                "並びのルールには 2〜31 日分の勤務種類を順番に 1 種類以上指定してください。"
+            )
+        steps = sequence_pattern_steps(rule)
+        if len(steps) < 2 or len(steps) > 31 or any(not step for step in steps):
+            raise ValueError("並びのルールには 2〜31 日分の勤務種類を順番に指定してください。")
         if integer is not None:
-            raise ValueError("続きのルールに整数引数は設定できません。")
+            raise ValueError("並びのルールに整数引数は設定できません。")
     elif rule.rule_type == "max_consecutive_shift_type":
         _require_integer(integer)
         if len(shifts.get("shift_type", ())) != 1 or set(shifts) != {"shift_type"} or attrs:
