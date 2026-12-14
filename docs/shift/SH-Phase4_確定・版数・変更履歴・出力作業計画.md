@@ -274,12 +274,14 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 ### PR ⑤ PDF 共通部品の移設
 
-- [ ] 3.5 節のとおり共通部品を `building_manager_mini/pdf_render/` へ移し (Pyright strict 適合とフォント URI 共通化を含む)、業務日誌の `pdf_render/` を共通部品の利用に改める。フォント・OFL・README を `git mv` で移す。
-- [ ] 移設前後で固定データの日次 / 月次 PDF のページ数・ページ寸法・本文テキストが一致すること、許可外の URL の拒否、data URL の解析、WeasyPrint 未導入時のエラーの既存テストが移設先で成功することを確認する。
-- [ ] 業務日誌・共通基盤の層境界テスト、CI のカバレッジゲート (`*/building_manager_mini/pdf_render/*` を追加)、[README](../../README.md) の該当記載を更新する。
-- [ ] spec・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・配布関連テストのフォントのパスを更新し、開発 PC の Windows 実ビルドと `--diagnose-pdf` で日次 / 月次 PDF を新しい一時出力先へ生成できることを確認する。BM-Phase 7 の進行中の確認と競合しないよう、着手前に BM-Phase 7 の状況を確認する。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
+- [x] 3.5 節のとおり共通部品を `building_manager_mini/pdf_render/` へ移し (Pyright strict 適合とフォント URI 共通化を含む)、業務日誌の `pdf_render/` を共通部品の利用に改める。フォント・OFL・README を `git mv` で移す。
+- [x] 移設前後で固定データの日次 / 月次 PDF のページ数・ページ寸法・本文テキストが一致すること、許可外の URL の拒否、data URL の解析、WeasyPrint 未導入時のエラーの既存テストが移設先で成功することを確認する。
+- [x] 業務日誌・共通基盤の層境界テスト、CI のカバレッジゲート (`*/building_manager_mini/pdf_render/*` を追加)、[README](../../README.md) の該当記載を更新する。
+- [x] spec・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・配布関連テストのフォントのパスを更新し、開発 PC の Windows 実ビルドと `--diagnose-pdf` で日次 / 月次 PDF を新しい一時出力先へ生成できることを確認する。BM-Phase 7 の進行中の確認と競合しないよう、着手前に BM-Phase 7 の状況を確認する。
+- [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [ ] 必須 CI の成功を確認する (PR 作成後)。
+
+ローカル検証: `uv run --locked ruff check`・`uv run --locked ruff format --check`・`uv run --locked pyright` が成功。Windows の全テストは 4,069 件成功・2 件スキップ、総カバレッジ 90% で全ゲートが成功し、共通 PDF 部品は 100% だった。配布・Windows パッケージ関連テストは 98 件成功した。Windows 実ビルドは Python 3.13.13・PyInstaller 6.22.3 で成功し、`--diagnose-pdf` は MSYS2 の PATH を外した状態で日次 1 ページ・月次 2 ページを生成し、日本語本文を抽出できた。実行時に必要な `typing_extensions` が配布から除外されて起動不能になる既存問題を修正し、配布検査で必須モジュールとして検証する。zlib 1.4-2 は MSYS2 pacman の署名検証後、一時 DLL ディレクトリに展開して使用した。必須 CI 成功は PR 作成後に確認する。
 
 ### PR ⑥ シフト表の PDF
 

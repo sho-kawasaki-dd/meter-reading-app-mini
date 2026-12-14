@@ -103,8 +103,8 @@ datas += collect_data_files("tzdata")
 datas += collect_data_files("weasyprint", include_py_files=False)
 datas += [
     (
-        str(work_log_package / "pdf_render" / "fonts" / "NotoSansJP[wght].ttf"),
-        str(Path("work_log_mini") / "pdf_render" / "fonts"),
+        str(common_package / "pdf_render" / "fonts" / "NotoSansJP[wght].ttf"),
+        str(Path("building_manager_mini") / "pdf_render" / "fonts"),
     )
 ]
 application_metadata = copy_metadata("building-manager-mini")
@@ -161,7 +161,6 @@ analysis = Analysis(
         "absl",
         "immutabledict",
         "dateutil",
-        "typing_extensions",
         "openpyxl",
         "et_xmlfile",
     ],

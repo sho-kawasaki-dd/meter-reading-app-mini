@@ -257,7 +257,7 @@ _internal/weasyprint/css/html5_ph.css
 _internal/weasyprint/css/html5_ua_form.css
 _internal/weasyprint/css/html5_ua.css
 _internal/weasyprint/pdf/sRGB2014.icc
-_internal/work_log_mini/pdf_render/fonts/NotoSansJP[wght].ttf
+_internal/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf
 _internal/zlib1.dll
 _internal/zopfli.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll
 _internal/zopfli/zopfli.pyd

@@ -119,7 +119,7 @@ $env:WEASYPRINT_DLL_DIRECTORIES = 'C:\msys64\ucrt64\bin'
 
 以下はリポジトリのルートで実行する共通の品質ゲートです。
 検査対象は `pyproject.toml` に定義しています。Ruff・Pyright・pytest に対象外設定はありません。
-coverage は `core/mobile_reading.py` を含むパッケージ全体を対象とし、全体・各アプリの `core/`・`db/`・業務日誌の `weather_fetch/`・`pdf_render/` の行 coverage それぞれ 90% 以上を必須にします。GitHub Actions では Windows / Ubuntu の両ジョブで各閾値を個別に検査します。
+coverage は `core/mobile_reading.py` を含むパッケージ全体を対象とし、全体・各アプリの `core/`・`db/`・業務日誌の `weather_fetch/`・共通基盤の `pdf_render/` の行 coverage それぞれ 90% 以上を必須にします。GitHub Actions では Windows / Ubuntu の両ジョブで各閾値を個別に検査します。
 
 ```powershell
 uv run playwright install chromium
