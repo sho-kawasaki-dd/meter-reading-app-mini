@@ -520,6 +520,7 @@ tests/meter_reading_mini/test_windows_packaging.py
 tests/meter_reading_mini/test_work_package_download_service.py
 tests/shift_mini/__init__.py
 tests/shift_mini/scenario.py
+tests/shift_mini/benchmark_generation.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_cp_sat_model.py
 tests/shift_mini/test_generation_contracts.py
