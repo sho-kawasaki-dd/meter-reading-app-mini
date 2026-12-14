@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
 
 from shift_mini.core.month_contracts import ShiftMonthTarget
 from shift_mini.core.month_snapshot import SnapshotDay
 
 _WEEKDAYS = ("月", "火", "水", "木", "金", "土", "日")
+
+
+@dataclass(frozen=True, slots=True)
+class MonthDayDecoration:
+    header_suffix: str
+    tooltip: str
+    background_color: str | None = None
 
 
 class MonthPersonDayGrid(QTableWidget):
@@ -35,19 +44,30 @@ class MonthPersonDayGrid(QTableWidget):
         current_staff_names: dict[str, str],
         employment_ranges: dict[str, tuple[str | None, str | None]],
         cell_texts: dict[tuple[str, str], str],
+        day_decorations: dict[str, MonthDayDecoration] | None = None,
     ) -> None:
+        decorations = day_decorations or {}
+        self.horizontalHeader().setMinimumHeight(76 if decorations else 36)
         self.setRowCount(len(targets))
         self.setColumnCount(len(calendar_days) + 1)
         self.setHorizontalHeaderItem(0, QTableWidgetItem("対象者"))
         for column, day in enumerate(calendar_days, start=1):
             day_date = date.fromisoformat(day.calendar_date)
-            header = QTableWidgetItem(f"{day_date.day:02} ({_WEEKDAYS[day_date.weekday()]})")
+            decoration = decorations.get(day.calendar_date)
+            title = f"{day_date.day:02} ({_WEEKDAYS[day_date.weekday()]})"
+            if decoration is not None and decoration.header_suffix:
+                title = f"{title}\n{decoration.header_suffix}"
+            header = QTableWidgetItem(title)
             header.setData(Qt.ItemDataRole.UserRole, day.calendar_date)
             details = [day_type_names.get(day.day_type_id, "日区分不明")]
             if day.is_holiday:
                 details.append(day.holiday_name or "祝日")
-            header.setToolTip("・".join(details))
+            if decoration is not None and decoration.tooltip:
+                details.append(decoration.tooltip)
+            header.setToolTip("\n".join(details))
             header.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if decoration is not None and decoration.background_color is not None:
+                header.setBackground(QBrush(QColor(decoration.background_color)))
             self.setHorizontalHeaderItem(column, header)
 
         for row, target in enumerate(targets):

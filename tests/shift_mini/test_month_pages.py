@@ -30,6 +30,7 @@ from shift_mini.core.service import ShiftService
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
+from shift_mini.ui.assignment_dialogs import ShiftAssignmentDialog
 from shift_mini.ui.generation_dialogs import GenerationOptionsDialog
 from shift_mini.ui.main_window import ShiftMainWindow
 from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
@@ -690,6 +691,80 @@ def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
     window.close()
 
 
+def test_assignment_cell_double_click_edits_and_clears_one_cell(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    day_shift = next(item for item in service.list_shift_types() if item.name == "日勤")
+    service.save_shift_type(
+        replace(day_shift, start_time="09:00", end_time="17:00", credited_hours_start="8")
+    )
+    months = service.months
+    assert months is not None
+    month_id = months.create_month("2027-04", target_ids)
+    target = months.list_targets(month_id)[0]
+    months.start_drafting(month_id)
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+
+    def select_day_shift(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        assert dialog.windowTitle() == "勤務種類の編集"
+        assert dialog.shift_type_combo.count() > 0
+        dialog.shift_type_combo.setCurrentIndex(
+            dialog.shift_type_combo.findData(day_shift.shift_type_id)
+        )
+        assert "必須条件違反" in dialog.warning_label.text()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", select_day_shift)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    saved = next(iter(months.list_assignments(target.shift_month_target_id)))
+    assert saved.assignment_date == "2027-04-01"
+    assert saved.shift_type_id == day_shift.shift_type_id
+    assert not saved.is_fixed
+
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-01"),),
+        None,
+        is_fixed=True,
+    )
+    page.reload()
+    holiday_shift = next(
+        item for item in months.get_snapshot(month_id).shift_types if item.is_default_holiday
+    )
+
+    def select_holiday(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        assert dialog.windowTitle() == "勤務種類の編集"
+        assert dialog.fixed_label.text() == "固定中"
+        dialog.shift_type_combo.setCurrentIndex(
+            dialog.shift_type_combo.findData(holiday_shift.shift_type_id)
+        )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", select_holiday)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    changed = next(iter(months.list_assignments(target.shift_month_target_id)))
+    assert changed.shift_type_id == holiday_shift.shift_type_id
+    assert changed.is_fixed
+
+    def clear_assignment(dialog: ShiftAssignmentDialog) -> QDialog.DialogCode:
+        dialog._clear_assignment()  # noqa: SLF001
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShiftAssignmentDialog, "exec", clear_assignment)
+    page.assignment_grid.cellDoubleClicked.emit(0, 1)
+    assert months.list_assignments(target.shift_month_target_id) == ()
+    window.close()
+
+
 def test_generation_controls_follow_month_state_and_runtime_lock(
     month_ui_database, qapp: QApplication
 ) -> None:
@@ -894,6 +969,13 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
     assert staffing_cell_text(second_interval, 8) == "1"
     assert staffing_cell_text(second_interval, 11) == "中止枠あり"
     assert page.support_slot_table.rowCount() == 2
+    support_header = page.assignment_grid.horizontalHeaderItem(2)
+    assert support_header is not None
+    assert "応援1枠" in support_header.text()
+    assert "未確1" in support_header.text()
+    assert "中止1" in support_header.text()
+    assert "未確定応援元" in support_header.toolTip()
+    assert support_header.background().color().name() == "#fde9c5"
     assert page.individual_summary_table.rowCount() == 2
     exclusions = []
     for row in range(page.balance_summary_table.rowCount()):
@@ -925,6 +1007,11 @@ def test_staffing_and_summary_reviews_refresh_after_support_changes(
     )
     assert staffing_cell_text(first_interval, 4) == "1"
     assert staffing_cell_text(first_interval, 5) == "0"
+    support_header = page.assignment_grid.horizontalHeaderItem(2)
+    assert support_header is not None
+    assert "未確" not in support_header.text()
+    assert "中止1" in support_header.text()
+    assert support_header.background().color().name() == "#e8e8e8"
     assert "未確定の受入応援を必要人員に算入しています。" not in page.warning_label.text()
     window.close()
 

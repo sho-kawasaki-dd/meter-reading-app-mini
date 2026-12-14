@@ -402,6 +402,7 @@ src/shift_mini/ui/calendar_pages.py
 src/shift_mini/ui/constraint_pages.py
 src/shift_mini/ui/support_pages.py
 src/shift_mini/ui/master_pages.py
+src/shift_mini/ui/assignment_dialogs.py
 src/shift_mini/ui/month_grid.py
 src/shift_mini/ui/month_pages.py
 src/shift_mini/ui/month_conditions_dialog.py
