@@ -1194,6 +1194,7 @@ class ShiftMonthService:
             replace(
                 month,
                 snapshot_json=payload,
+                snapshot_format_version=snapshot.format_version,
                 snapshot_sha256=snapshot_sha256(payload),
                 snapshot_at=timestamp,
                 updated_at=timestamp,

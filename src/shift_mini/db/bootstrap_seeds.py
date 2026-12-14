@@ -9,6 +9,15 @@ def _id() -> str:
 
 
 def insert_initial_data(connection: sqlite3.Connection) -> None:
+    shift_type_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(shift_types)")
+    }
+    has_auto_assignable = "auto_assignable" in shift_type_columns
+    has_objective_weights = connection.execute(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'shift_objective_weights')"
+    ).fetchone() == (1,)
+
     connection.execute(
         """
         INSERT INTO shift_settings
@@ -107,11 +116,14 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
                 "#FFFFFF",
                 order,
                 1,
+                int(not (fixed_preference or (category == "work" and not staffing))),
             )
         )
     connection.executemany(
-        "INSERT INTO shift_types VALUES (" + ",".join("?" for _ in range(22)) + ")",
-        shift_type_rows,
+        "INSERT INTO shift_types VALUES ("
+        + ",".join("?" for _ in range(23 if has_auto_assignable else 22))
+        + ")",
+        [row if has_auto_assignable else row[:-1] for row in shift_type_rows],
     )
 
     rules = {
@@ -170,3 +182,26 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
             ("part_weekly_hours", "40"),
         ],
     )
+    if has_objective_weights:
+        connection.executemany(
+            "INSERT INTO shift_objective_weights VALUES (?, ?)",
+            (
+                ("staffing_shortage", 500_000_000_000_000),
+                ("changed_cells", 500_000_000_000),
+                ("public_work", 500_000_000),
+                ("monthly_condition_deviation", 20_000),
+                ("soft_rule_violation", 20_000),
+                ("day_off_preference_high", 10_000),
+                ("work_hour_balance_range", 20),
+                ("day_off_preference_medium", 300),
+                ("day_off_preference_low", 300),
+                ("shift_type_want_high", 300),
+                ("shift_type_want_medium", 300),
+                ("shift_type_want_low", 300),
+                ("shift_type_avoid_high", 300),
+                ("shift_type_avoid_medium", 300),
+                ("shift_type_avoid_low", 300),
+                ("shift_avoidance", 4),
+                ("staffing_excess", 1),
+            ),
+        )

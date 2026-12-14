@@ -17,6 +17,7 @@ from shift_mini.core.generation_contracts import (
     GenerationStage,
     GenerationStatus,
     GenerationStopReason,
+    InfeasibilityCandidate,
     ProgressCallback,
     StopToken,
 )
@@ -85,11 +86,28 @@ class CpSatShiftSolver:
                 self._elapsed_ms(solve_started),
             )
         if feasibility_status == cp_model.INFEASIBLE:
+            initial_solve_ms = self._elapsed_ms(solve_started)
+            candidates: tuple[InfeasibilityCandidate, ...] = ()
+            candidate_build_ms = 0
+            candidate_solve_ms = 0
+            if not stop_token.is_stop_requested():
+                (
+                    candidates,
+                    candidate_build_ms,
+                    candidate_solve_ms,
+                ) = self._find_infeasibility_candidates(
+                    problem,
+                    options,
+                    parameters,
+                    on_progress,
+                    stop_token,
+                )
             return self._empty_outcome(
                 GenerationStatus.INFEASIBLE,
                 self._stop_reason(stop_token, solve_started, parameters.time_limit_seconds),
-                build_ms,
-                self._elapsed_ms(solve_started),
+                build_ms + candidate_build_ms,
+                initial_solve_ms + candidate_solve_ms,
+                candidates,
             )
         if feasibility_status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
             return self._empty_outcome(
@@ -236,6 +254,56 @@ class CpSatShiftSolver:
             raise monitor_error[0]
         return result
 
+    def _find_infeasibility_candidates(
+        self,
+        problem: ShiftProblem,
+        options: GenerationOptions,
+        parameters: GenerationParameters,
+        on_progress: ProgressCallback,
+        stop_token: StopToken,
+    ) -> tuple[tuple[InfeasibilityCandidate, ...], int, int]:
+        on_progress(GenerationProgress(GenerationStage.INFEASIBILITY_SEARCH, 0.0, None))
+        build_started = time.monotonic()
+        _builder, built = build_cp_sat_model(
+            problem,
+            start_date=options.start_date,
+            minimize_changes=options.minimize_changes,
+            objective_weights=parameters.objective_weights,
+            with_assumptions=True,
+        )
+        build_ms = self._elapsed_ms(build_started)
+        if stop_token.is_stop_requested():
+            return (), build_ms, 0
+
+        solve_started = time.monotonic()
+        solver = create_solver()
+        solver.parameters.cp_model_presolve = True
+        callback = _ProgressCallback(
+            solver,
+            on_progress,
+            stop_token,
+            GenerationStage.INFEASIBILITY_SEARCH,
+            solve_started,
+            has_objective=False,
+        )
+        status = self._solve_stage(
+            built.model,
+            solver,
+            callback,
+            stop_token,
+            max(0.001, float(parameters.time_limit_seconds)),
+            1,
+            parameters.random_seed,
+        )
+        if status != cp_model.INFEASIBLE:
+            return (), build_ms, self._elapsed_ms(solve_started)
+        candidates = tuple(
+            built.assumption_candidates[index]
+            for index in solver.sufficient_assumptions_for_infeasibility()
+            if index in built.assumption_candidates
+        )
+        return candidates, build_ms, self._elapsed_ms(solve_started)
+
     def _make_assignments(
         self,
         built: CpSatModel,
@@ -277,8 +345,18 @@ class CpSatShiftSolver:
         stop_reason: GenerationStopReason,
         build_ms: int,
         solve_ms: int,
+        infeasibility_candidates: tuple[InfeasibilityCandidate, ...] = (),
     ) -> GenerationOutcome:
-        return GenerationOutcome(status, stop_reason, (), None, (), build_ms, solve_ms)
+        return GenerationOutcome(
+            status,
+            stop_reason,
+            (),
+            None,
+            (),
+            build_ms,
+            solve_ms,
+            infeasibility_candidates,
+        )
 
     def _stop_reason(
         self,

@@ -374,6 +374,7 @@ src/shift_mini/core/month_service.py
 src/shift_mini/core/month_snapshot.py
 src/shift_mini/core/evaluator.py
 src/shift_mini/core/generation_contracts.py
+src/shift_mini/core/generation_service.py
 src/shift_mini/core/problem.py
 src/shift_mini/core/objective.py
 src/shift_mini/core/staffing.py
@@ -381,6 +382,7 @@ src/shift_mini/core/service.py
 src/shift_mini/db/__init__.py
 src/shift_mini/db/bootstrap_seeds.py
 src/shift_mini/db/connection.py
+src/shift_mini/db/generation_repositories.py
 src/shift_mini/db/integrity.py
 src/shift_mini/db/migrations.py
 src/shift_mini/db/month_repositories.py
@@ -388,6 +390,7 @@ src/shift_mini/db/repositories.py
 src/shift_mini/db/schema.sql
 src/shift_mini/db/schema_v1.sql
 src/shift_mini/db/schema_v2.sql
+src/shift_mini/db/schema_v3.sql
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py
@@ -517,6 +520,7 @@ tests/shift_mini/scenario.py
 tests/shift_mini/test_architecture.py
 tests/shift_mini/test_cp_sat_model.py
 tests/shift_mini/test_generation_contracts.py
+tests/shift_mini/test_generation_service.py
 tests/shift_mini/test_solver_boundary.py
 tests/shift_mini/test_solver_coexistence.py
 tests/shift_mini/test_app.py

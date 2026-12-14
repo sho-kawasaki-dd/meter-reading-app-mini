@@ -209,6 +209,7 @@ class ShiftTypesPage(QWidget):
             display_color="#FFFFFF",
             display_order=len(self._service.list_shift_types()),
             is_active=True,
+            auto_assignable=True,
         )
         self._show_dialog(shift_type, is_new=True)
 
@@ -280,6 +281,8 @@ class _ShiftTypeDialog(QDialog):
         self.fixed_preference = QCheckBox("固定希望に指定できる", self)
         self.counts_for_staffing = QCheckBox("必要人員に数える", self)
         self.show_in_daily_report = QCheckBox("日報に表示する", self)
+        self.auto_assignable = QCheckBox("自動生成で割り当てる", self)
+        self.auto_assignable.setChecked(shift_type.auto_assignable)
         self.display_color = QLineEdit(shift_type.display_color, self)
         self.display_order = QSpinBox(self)
         self.display_order.setRange(0, 9999)
@@ -295,6 +298,7 @@ class _ShiftTypeDialog(QDialog):
             (self.fixed_preference, shift_type.fixed_preference),
             (self.counts_for_staffing, shift_type.counts_for_staffing),
             (self.show_in_daily_report, shift_type.show_in_daily_report),
+            (self.auto_assignable, shift_type.auto_assignable),
         ):
             control.setChecked(value)
         for label, control in (
@@ -316,6 +320,7 @@ class _ShiftTypeDialog(QDialog):
             ("", self.fixed_preference),
             ("", self.counts_for_staffing),
             ("", self.show_in_daily_report),
+            ("", self.auto_assignable),
             ("表示色 (#RRGGBB)", self.display_color),
             ("表示順", self.display_order),
             ("", self.is_active),
@@ -388,6 +393,7 @@ class _ShiftTypeDialog(QDialog):
             display_order=self.display_order.value(),
             is_active=self.is_active.isChecked(),
             breaks=tuple(self._breaks),
+            auto_assignable=self.auto_assignable.isChecked(),
         )
 
     def _update_time_controls(self) -> None:

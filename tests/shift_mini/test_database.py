@@ -237,7 +237,7 @@ def test_v1_schema_migration_rolls_back_partial_rebuild(
         validate_schema_version(connection, 1)
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 def test_old_schema_migrates_seed_only_and_validates_by_version(
     tmp_path: Path, version: int
 ) -> None:
@@ -270,14 +270,17 @@ def test_old_schema_migrates_seed_only_and_validates_by_version(
         assert connection.execute(
             "SELECT display_order, rule_type FROM constraint_rules WHERE display_order IN (4, 5) "
             "ORDER BY display_order"
-        ).fetchall() == [(4, "sequence_forbidden"), (5, "sequence")]
-        validate_schema_version(connection, 3)
+        ).fetchall() == [
+            (4, "sequence_forbidden" if version < 3 else "sequence"),
+            (5, "sequence"),
+        ]
+        validate_schema_version(connection, 4)
         with pytest.raises(ShiftSchemaError):
             validate_schema_version(connection, version)
     validate_database(path)
 
 
-@pytest.mark.parametrize(("actual", "claimed"), [(1, 2), (2, 1), (2, 3), (3, 2)])
+@pytest.mark.parametrize(("actual", "claimed"), [(1, 2), (2, 1), (2, 3), (3, 2), (3, 4), (4, 3)])
 def test_versioned_schema_rejects_other_versions(actual: int, claimed: int) -> None:
     with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
         for statement in migrations._statements(migrations._schema_sql(actual)):
@@ -686,6 +689,72 @@ def test_validate_database_checks_seeded_table_invariants(tmp_path: Path) -> Non
         validate_database(path)
 
 
+def test_v3_to_v4_migration_initializes_generation_data_and_auto_assignment(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(3)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute("PRAGMA user_version = 3")
+
+    with closing(open_database(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        rows = {
+            str(name): auto_assignable
+            for name, auto_assignable in connection.execute(
+                "SELECT name, auto_assignable FROM shift_types"
+            )
+        }
+        assert {name for name, enabled in rows.items() if enabled == 0} == {
+            "有休",
+            "半休・午前",
+            "半休・午後",
+            "特休",
+            "研修",
+            "派遣応援",
+        }
+        assert rows["公休"] == 1
+        assert connection.execute("SELECT COUNT(*) FROM shift_objective_weights").fetchone() == (
+            len(migrations._DEFAULT_OBJECTIVE_WEIGHTS),
+        )
+        assert connection.execute("SELECT COUNT(*) FROM shift_generation_runs").fetchone() == (0,)
+        validate_schema_version(connection, 4)
+
+
+def test_v3_to_v4_migration_failure_rolls_back_schema_and_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(3)):
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 3")
+    migrate = migrations._migrate_v3_to_v4
+
+    def fail_after_migration(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("v4 migration failure")
+
+    monkeypatch.setattr(migrations, "_migrate_v3_to_v4", fail_after_migration)
+    with pytest.raises(RuntimeError, match="v4 migration failure"):
+        open_database(path)
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert (
+            connection.execute("PRAGMA table_info(shift_types)").fetchall()[-1][1]
+            != "auto_assignable"
+        )
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'shift_generation_runs'"
+            ).fetchone()
+            is None
+        )
+        validate_schema_version(connection, 3)
+
+
 @pytest.mark.parametrize(
     ("statement", "message"),
     [
@@ -1091,7 +1160,7 @@ def test_validate_schema_rejects_wrong_version_and_modified_schema(tmp_path: Pat
     with closing(open_database(path)) as connection:
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         with pytest.raises(ShiftSchemaError, match="一致しません"):
-            validate_schema_version(connection, 3)
+            validate_schema_version(connection, 4)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.execute("DROP INDEX one_active_default_holiday_shift_type")
         with pytest.raises(ShiftSchemaError, match="一致しません"):

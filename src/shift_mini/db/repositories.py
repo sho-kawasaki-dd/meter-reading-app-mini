@@ -582,7 +582,8 @@ class SQLiteShiftMasterRepository:
                    credited_hours_next_day, conversion_value, counts_consecutive_days,
                    counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
                    is_default_holiday, fixed_preference, counts_for_staffing,
-                   show_in_daily_report, display_color, display_order, is_active
+                   show_in_daily_report, display_color, display_order, is_active,
+                   auto_assignable
             FROM shift_types ORDER BY display_order, name
             """
         )
@@ -626,6 +627,7 @@ class SQLiteShiftMasterRepository:
             shift_type.display_color,
             shift_type.display_order,
             int(shift_type.is_active),
+            int(shift_type.auto_assignable),
         )
         if update:
             self._connection.execute(
@@ -639,7 +641,7 @@ class SQLiteShiftMasterRepository:
                     counts_as_public_work = ?, is_default_holiday = ?,
                     fixed_preference = ?, counts_for_staffing = ?,
                     show_in_daily_report = ?, display_color = ?, display_order = ?,
-                    is_active = ?
+                    is_active = ?, auto_assignable = ?
                 WHERE shift_type_id = ?
                 """,
                 (*values, shift_type.shift_type_id),
@@ -653,8 +655,9 @@ class SQLiteShiftMasterRepository:
                     credited_hours_next_day, conversion_value, counts_consecutive_days,
                     counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
                     is_default_holiday, fixed_preference, counts_for_staffing,
-                    show_in_daily_report, display_color, display_order, is_active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    show_in_daily_report, display_color, display_order, is_active,
+                    auto_assignable
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (shift_type.shift_type_id, *values),
             )
@@ -732,6 +735,7 @@ class SQLiteShiftMasterRepository:
             display_order=int(str(row[20])),
             is_active=bool(row[21]),
             breaks=breaks,
+            auto_assignable=bool(row[22]),
         )
 
     def list_day_types(self) -> tuple[DayType, ...]:

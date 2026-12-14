@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -83,6 +84,61 @@ class GenerationOutcome:
     infeasibility_candidates: tuple[InfeasibilityCandidate, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class SolverSettings:
+    time_limit_seconds: int
+    worker_limit: int
+    objective_weights: tuple[tuple[ObjectiveTerm, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedBoundaryAssignments:
+    previous_month_confirmed: bool
+    next_month_confirmed: bool
+    previous_assignments: tuple[ProblemAssignment, ...] = ()
+    next_assignments: tuple[ProblemAssignment, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedGeneration:
+    generation_run_id: str
+    problem: ShiftProblem
+    options: GenerationOptions
+    parameters: GenerationParameters
+    input_sha256: str
+    previous_month_confirmed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationRun:
+    generation_run_id: str
+    shift_month_id: str
+    started_at: str
+    finished_at: str | None
+    input_sha256: str
+    input_format_version: int
+    snapshot_sha256: str
+    options: GenerationOptions
+    parameters: GenerationParameters
+    status: str
+    stop_reason: str | None
+    objective_value: int | None
+    objective_breakdown: tuple[tuple[ObjectiveTerm, int], ...] | None
+    build_ms: int | None
+    solve_ms: int | None
+    changed_cells: int | None
+    previous_month_confirmed: bool
+    evaluator_mismatch: bool | None
+    infeasibility_candidates: tuple[InfeasibilityCandidate, ...] | None
+    adoption_status: str
+    adoption_decided_at: str | None
+    assignments: tuple[ProblemAssignment, ...] = ()
+
+    @property
+    def display_status(self) -> str:
+        return "error" if self.status == "running" else self.status
+
+
 class StopToken(Protocol):
     def is_stop_requested(self) -> bool: ...
 
@@ -99,3 +155,23 @@ class ShiftSolver(Protocol):
         on_progress: ProgressCallback,
         stop_token: StopToken,
     ) -> GenerationOutcome: ...
+
+
+class ConfirmedAssignmentsReader(Protocol):
+    def load(
+        self, target_month: str, shift_target_ids: tuple[str, ...]
+    ) -> ConfirmedBoundaryAssignments: ...
+
+
+class GenerationRepository(Protocol):
+    def transaction(self) -> AbstractContextManager[None]: ...
+
+    def get_settings(self) -> SolverSettings: ...
+
+    def save_settings(self, settings: SolverSettings) -> None: ...
+
+    def save_run(self, run: GenerationRun) -> None: ...
+
+    def get_run(self, generation_run_id: str) -> GenerationRun | None: ...
+
+    def list_runs(self, shift_month_id: str) -> tuple[GenerationRun, ...]: ...

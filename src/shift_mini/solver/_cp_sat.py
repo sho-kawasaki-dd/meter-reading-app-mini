@@ -27,3 +27,7 @@ def status_name(solver: cp_model.CpSolver, status: cp_model.CpSolverStatus) -> s
 
 def stop_search(solver: cp_model.CpSolver) -> None:
     solver.stop_search()
+
+
+def only_enforce_if(constraint: cp_model.Constraint, literal: cp_model.IntVar) -> None:
+    constraint.only_enforce_if(literal)  # pyright: ignore[reportUnknownMemberType]  # OR-Tools の型情報不足

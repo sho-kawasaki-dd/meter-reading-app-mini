@@ -1585,6 +1585,9 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
     _connection, service = master_database
     page = ShiftTypesPage(service)
     qtbot.addWidget(page)
+    default_holiday = next(item for item in service.list_shift_types() if item.is_default_holiday)
+    with pytest.raises(ValueError, match="自動生成の割当対象から外せません"):
+        service.save_shift_type(replace(default_holiday, auto_assignable=False))
 
     def complete_break_dialog() -> None:
         dialog = QApplication.activeModalWidget()
@@ -1606,6 +1609,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
         dialog.credited_start.setText("4")
         dialog.credited_next_day.setText("2")
         dialog.counts_for_staffing.setChecked(True)
+        dialog.auto_assignable.setChecked(False)
         QTimer.singleShot(0, complete_break_dialog)
         dialog.add_break_button.click()
         next(
@@ -1617,6 +1621,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
     created = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務")
     assert len(created.breaks) == 1
     assert created.breaks[0].start_time == "22:15"
+    assert not created.auto_assignable
 
     row = next(
         index
@@ -1629,13 +1634,15 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
         dialog = QApplication.activeModalWidget()
         assert isinstance(dialog, _ShiftTypeDialog)
         dialog.name.setText("UI 深夜勤務・更新")
+        dialog.auto_assignable.setChecked(True)
         next(
             button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
         ).click()
 
     QTimer.singleShot(0, complete_edit_dialog)
     page.edit_button.click()
-    assert any(item.name == "UI 深夜勤務・更新" for item in service.list_shift_types())
+    updated = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新")
+    assert updated.auto_assignable
     page.toggle_button.click()
     updated = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新")
     assert not updated.is_active

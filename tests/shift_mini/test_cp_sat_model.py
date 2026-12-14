@@ -16,6 +16,7 @@ from shift_mini.core.generation_contracts import (
     GenerationParameters,
     GenerationStage,
     GenerationStatus,
+    InfeasibilityScope,
 )
 from shift_mini.core.objective import (
     ObjectiveTerm,
@@ -148,7 +149,17 @@ def test_solver_maps_non_solution_statuses(
 ) -> None:
     import shift_mini.solver.cp_sat as cp_sat
 
-    monkeypatch.setattr(cp_sat, "solve", lambda _model, _solver, _callback: solver_status)
+    original_solve = cp_sat.solve
+    calls = 0
+
+    def report_status_or_solve(model, solver, callback):
+        nonlocal calls
+        calls += 1
+        if calls == 1 or solver_status != cp_model.INFEASIBLE:
+            return solver_status
+        return original_solve(model, solver, callback)
+
+    monkeypatch.setattr(cp_sat, "solve", report_status_or_solve)
 
     outcome = CpSatShiftSolver().solve(
         build_small_problem(),
@@ -160,6 +171,190 @@ def test_solver_maps_non_solution_statuses(
 
     assert outcome.status == expected_status
     assert outcome.assignments == ()
+
+
+def test_infeasible_solve_extracts_grouped_assumption_core_candidates() -> None:
+    problem = build_problem(
+        target_count=1,
+        attributes=(frozenset(),),
+        requests=(
+            ProblemRequest(
+                "target-1", "fixed-night", "2027-01-01", "fixed_leave", "night", None, None, None
+            ),
+        ),
+        rules=(
+            _rule(
+                "qualification",
+                shift_refs=(("shift_type", "night"),),
+                attribute_refs=(("attribute", "qualified"),),
+            ),
+        ),
+    )
+    progress = []
+    outcome = CpSatShiftSolver().solve(
+        problem,
+        GenerationOptions(date(2027, 1, 1), False),
+        _parameters(),
+        progress.append,
+        _NeverStop(),
+    )
+
+    assert outcome.status == GenerationStatus.INFEASIBLE
+    assert outcome.assignments == ()
+    assert outcome.objective_value is None
+    assert GenerationStage.INFEASIBILITY_SEARCH in {item.stage for item in progress}
+    assert any(
+        item.rule_type == "qualification"
+        and item.rule_id == "rule-qualification-required"
+        and item.scope == InfeasibilityScope.RULE_DATE
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+    assert any(
+        item.rule_type == "fixed_leave"
+        and item.scope == InfeasibilityScope.TARGET_DATE
+        and item.shift_target_id == "target-1"
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+
+
+def test_infeasibility_core_identifies_fixed_leave_conflicting_with_zero_days_off() -> None:
+    problem = build_problem(
+        target_count=1,
+        requests=(
+            ProblemRequest(
+                "target-1", "fixed-paid", "2027-01-01", "fixed_leave", "paid", None, None, None
+            ),
+        ),
+    )
+    target = replace(
+        problem.targets[0],
+        monthly_conditions=replace(
+            problem.targets[0].monthly_conditions,
+            fixed_days_off_enabled=True,
+            fixed_days_off=0,
+        ),
+    )
+    problem = replace(
+        problem,
+        targets=(target,),
+        shift_types=tuple(
+            replace(item, counts_as_day_off=True) if item.shift_type_id == "paid" else item
+            for item in problem.shift_types
+        ),
+    )
+
+    outcome = CpSatShiftSolver().solve(
+        problem,
+        GenerationOptions(date(2027, 1, 1), False),
+        _parameters(),
+        lambda _: None,
+        _NeverStop(),
+    )
+
+    assert outcome.status == GenerationStatus.INFEASIBLE
+    assert any(
+        item.rule_id == "fixed_days_off"
+        and item.scope == InfeasibilityScope.RULE_TARGET
+        and item.shift_target_id == "target-1"
+        for item in outcome.infeasibility_candidates
+    )
+    assert any(
+        item.rule_type == "fixed_leave"
+        and item.scope == InfeasibilityScope.TARGET_DATE
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+
+
+def test_infeasibility_core_identifies_qualification_and_unavailability_conflict() -> None:
+    problem = build_problem(
+        target_count=1,
+        attributes=(frozenset(),),
+        requests=(
+            ProblemRequest(
+                "target-1", "unavailable-day", "2027-01-01", "unavailable", None, 540, 1020, None
+            ),
+        ),
+        rules=(
+            _rule(
+                "qualification",
+                shift_refs=(("shift_type", "night"),),
+                attribute_refs=(("attribute", "qualified"),),
+            ),
+        ),
+    )
+    problem = replace(
+        problem,
+        shift_types=tuple(
+            replace(item, auto_assignable=item.shift_type_id in {"day", "night"})
+            for item in problem.shift_types
+        ),
+    )
+
+    outcome = CpSatShiftSolver().solve(
+        problem,
+        GenerationOptions(date(2027, 1, 1), False),
+        _parameters(),
+        lambda _: None,
+        _NeverStop(),
+    )
+
+    assert outcome.status == GenerationStatus.INFEASIBLE
+    assert any(
+        item.rule_type == "qualification"
+        and item.scope == InfeasibilityScope.RULE_DATE
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+    assert any(
+        item.rule_type == "unavailable"
+        and item.scope == InfeasibilityScope.TARGET_DATE
+        and item.shift_target_id == "target-1"
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+
+
+def test_infeasibility_core_identifies_required_sequence_and_fixed_leave_conflict() -> None:
+    problem = build_problem(
+        target_count=1,
+        assignments=(ProblemAssignment("target-1", "2027-01-01", "night", is_fixed=True),),
+        requests=(
+            ProblemRequest(
+                "target-1", "fixed-paid", "2027-01-02", "fixed_leave", "paid", None, None, None
+            ),
+        ),
+        rules=(
+            _rule(
+                "sequence",
+                shift_refs=(("previous", "night"), ("following", "day")),
+            ),
+        ),
+    )
+
+    outcome = CpSatShiftSolver().solve(
+        problem,
+        GenerationOptions(date(2027, 1, 1), False),
+        _parameters(),
+        lambda _: None,
+        _NeverStop(),
+    )
+
+    assert outcome.status == GenerationStatus.INFEASIBLE
+    assert any(
+        item.rule_type == "sequence"
+        and item.scope == InfeasibilityScope.RULE_TARGET_DATE
+        and item.assignment_date == date(2027, 1, 1)
+        for item in outcome.infeasibility_candidates
+    )
+    assert any(
+        item.rule_type == "fixed_leave"
+        and item.scope == InfeasibilityScope.TARGET_DATE
+        and item.assignment_date == date(2027, 1, 2)
+        for item in outcome.infeasibility_candidates
+    )
 
 
 def test_solver_keeps_the_feasible_solution_when_improvement_finds_no_solution(

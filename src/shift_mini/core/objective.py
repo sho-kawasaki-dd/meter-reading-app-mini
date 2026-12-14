@@ -74,11 +74,46 @@ _DEFINITIONS = (
 )
 
 OBJECTIVE_DEFINITIONS: tuple[ObjectiveDefinition, ...] = _DEFINITIONS
+_OBJECTIVE_QUANTITY_UPPER_BOUNDS = {
+    ObjectiveTerm.STAFFING_SHORTAGE: 5_952,
+    ObjectiveTerm.CHANGED_CELLS: 930,
+    ObjectiveTerm.PUBLIC_WORK: 930,
+    ObjectiveTerm.MONTHLY_CONDITION_DEVIATION: 55_800,
+    ObjectiveTerm.SOFT_RULE_VIOLATION: 4_464_000,
+    ObjectiveTerm.DAY_OFF_PREFERENCE_HIGH: 930,
+    ObjectiveTerm.WORK_HOUR_BALANCE_RANGE: 90_000,
+    ObjectiveTerm.DAY_OFF_PREFERENCE_MEDIUM: 930,
+    ObjectiveTerm.DAY_OFF_PREFERENCE_LOW: 930,
+    ObjectiveTerm.SHIFT_TYPE_WANT_HIGH: 930,
+    ObjectiveTerm.SHIFT_TYPE_WANT_MEDIUM: 930,
+    ObjectiveTerm.SHIFT_TYPE_WANT_LOW: 930,
+    ObjectiveTerm.SHIFT_TYPE_AVOID_HIGH: 930,
+    ObjectiveTerm.SHIFT_TYPE_AVOID_MEDIUM: 930,
+    ObjectiveTerm.SHIFT_TYPE_AVOID_LOW: 930,
+    ObjectiveTerm.SHIFT_AVOIDANCE: 930,
+    ObjectiveTerm.STAFFING_EXCESS: 44_640,
+}
 
 
 def default_objective_weights() -> tuple[tuple[ObjectiveTerm, int], ...]:
     """生成で使用する既定重みを優先順に返す。"""
     return tuple((item.term, item.default_weight) for item in OBJECTIVE_DEFINITIONS)
+
+
+def validate_objective_weights(
+    weights: tuple[tuple[ObjectiveTerm, int], ...],
+) -> None:
+    """重みを固定設計上界で検証する。"""
+    configured = dict(weights)
+    if len(configured) != len(weights) or set(configured) != set(ObjectiveTerm):
+        raise ValueError("評価項目ごとの重みを全て指定してください。")
+    if any(type(weight) is not int or weight <= 0 for weight in configured.values()):
+        raise ValueError("評価項目の重みは正の整数にしてください。")
+    upper_bound = sum(
+        _OBJECTIVE_QUANTITY_UPPER_BOUNDS[term] * configured[term] for term in ObjectiveTerm
+    )
+    if upper_bound >= 1 << 62:
+        raise ValueError("評価値の設計上界が 2^62 以上になる重みは保存できません。")
 
 
 def effective_worker_count(

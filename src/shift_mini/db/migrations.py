@@ -11,8 +11,13 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 3
-_SCHEMA_FILES = {1: "schema_v1.sql", 2: "schema_v2.sql", 3: "schema.sql"}
+SCHEMA_VERSION = 4
+_SCHEMA_FILES = {
+    1: "schema_v1.sql",
+    2: "schema_v2.sql",
+    3: "schema_v3.sql",
+    4: "schema.sql",
+}
 _QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
 
@@ -41,12 +46,15 @@ def _schema_sql(version: int = SCHEMA_VERSION) -> str:
 
 
 def _schema_objects(connection: sqlite3.Connection) -> list[tuple[str, str, str, str]]:
+    def normalized_sql(value: str) -> str:
+        return " ".join(_QUOTED_TABLE_NAME.sub(r"\1 \2", value).split())
+
     return [
         (
             str(row[0]),
             str(row[1]),
             str(row[2]),
-            _QUOTED_TABLE_NAME.sub(r"\1 \2", str(row[3])),
+            normalized_sql(str(row[3])),
         )
         for row in connection.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "
@@ -122,6 +130,8 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                     _migrate_v1_to_v2(connection)
                 elif current_version == 2:
                     _migrate_v2_to_v3(connection)
+                elif current_version == 3:
+                    _migrate_v3_to_v4(connection)
                 else:
                     raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
                 current_version += 1
@@ -196,6 +206,82 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
           )
         """
     )
+
+
+def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        ALTER TABLE shift_types
+        ADD COLUMN auto_assignable INTEGER NOT NULL DEFAULT 1
+            CHECK (auto_assignable IN (0, 1))
+        """
+    )
+    connection.execute(
+        """
+        UPDATE shift_types SET auto_assignable = CASE
+            WHEN fixed_preference = 1 OR (category = 'work' AND counts_for_staffing = 0)
+            THEN 0 ELSE 1 END
+        """
+    )
+
+    shift_months_sql = next(
+        statement
+        for statement in _statements(_schema_sql(4))
+        if statement.startswith("CREATE TABLE shift_months (")
+    )
+    connection.execute(
+        shift_months_sql.replace(
+            "CREATE TABLE shift_months (",
+            "CREATE TABLE shift_months_v4 (",
+            1,
+        )
+    )
+    connection.execute(
+        """
+        INSERT INTO shift_months_v4
+        SELECT shift_month_id, target_month, status, snapshot_json,
+               snapshot_format_version, snapshot_sha256, snapshot_at, created_at,
+               updated_at, drafting_started_at
+        FROM shift_months
+        """
+    )
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    connection.execute("DROP TABLE shift_months")
+    connection.execute("ALTER TABLE shift_months_v4 RENAME TO shift_months")
+
+    statements = _statements(_schema_sql(4))
+    for statement in statements:
+        match = _TABLE_PATTERN.match(statement)
+        if (
+            match is not None
+            and match.group(1) in {"shift_objective_weights", "shift_generation_runs"}
+        ) or statement.startswith("CREATE INDEX shift_generation_runs_by_month"):
+            connection.execute(statement)
+    connection.executemany(
+        "INSERT INTO shift_objective_weights VALUES (?, ?)",
+        _DEFAULT_OBJECTIVE_WEIGHTS,
+    )
+
+
+_DEFAULT_OBJECTIVE_WEIGHTS = (
+    ("staffing_shortage", 500_000_000_000_000),
+    ("changed_cells", 500_000_000_000),
+    ("public_work", 500_000_000),
+    ("monthly_condition_deviation", 20_000),
+    ("soft_rule_violation", 20_000),
+    ("day_off_preference_high", 10_000),
+    ("work_hour_balance_range", 20),
+    ("day_off_preference_medium", 300),
+    ("day_off_preference_low", 300),
+    ("shift_type_want_high", 300),
+    ("shift_type_want_medium", 300),
+    ("shift_type_want_low", 300),
+    ("shift_type_avoid_high", 300),
+    ("shift_type_avoid_medium", 300),
+    ("shift_type_avoid_low", 300),
+    ("shift_avoidance", 4),
+    ("staffing_excess", 1),
+)
 
 
 def open_database(path: Path) -> sqlite3.Connection:

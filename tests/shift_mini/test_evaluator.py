@@ -15,6 +15,7 @@ from shift_mini.core.master_contracts import (
     TargetShiftTypePreference,
 )
 from shift_mini.core.month_contracts import ShiftAssignment, ShiftRequest
+from shift_mini.core.month_snapshot import parse_month_snapshot, snapshot_json, snapshot_sha256
 from shift_mini.core.problem import (
     ProblemAssignment,
     ProblemAvailability,
@@ -270,7 +271,15 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
             False,
             "2027-04-01T00:00:00Z",
         )
-        problem = build_problem(month, month_targets, (), (assignment,))
+        legacy_snapshot = replace(parse_month_snapshot(month.snapshot_json), format_version=1)
+        legacy_json = snapshot_json(legacy_snapshot)
+        legacy_month = replace(
+            month,
+            snapshot_json=legacy_json,
+            snapshot_format_version=1,
+            snapshot_sha256=snapshot_sha256(legacy_json),
+        )
+        problem = build_problem(legacy_month, month_targets, (), (assignment,))
         assert {
             item.name
             for item in service.list_shift_types()
@@ -311,7 +320,7 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
         invalid_months = (
             (replace(month, target_month="2027/04"), month_targets, "YYYY-MM"),
             (replace(month, status="confirmed"), month_targets, "状態"),
-            (replace(month, snapshot_format_version=2), month_targets, "形式版"),
+            (replace(month, snapshot_format_version=3), month_targets, "形式版"),
             (replace(month, target_month="2027-05"), month_targets, "対象月"),
             (month, (), "対象者"),
             (month, month_targets + month_targets, "ID が重複"),
