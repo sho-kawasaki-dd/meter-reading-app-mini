@@ -534,6 +534,8 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
         assert preview.current_snapshot.format_version == 1
         assert preview.proposed_snapshot.format_version == 2
         assert "勤務種類" in preview.changed_sections
+        assert "自動生成で割り当てる設定" in preview.changed_sections
+        assert "写しの形式版 1 → 2" in preview.changed_sections
         assert next(
             item
             for item in preview.current_snapshot.shift_types
@@ -970,7 +972,9 @@ def test_prepare_month_prerequisites_and_monthly_values(
         serialized = snapshot_json(snapshot)
         assert parse_month_snapshot(serialized) == snapshot
         assert len(snapshot_sha256(serialized)) == 64
-        legacy_snapshot = parse_month_snapshot(snapshot_json(replace(snapshot, format_version=1)))
+        legacy_json = snapshot_json(replace(snapshot, format_version=1))
+        assert all("auto_assignable" not in item for item in json.loads(legacy_json)["shift_types"])
+        legacy_snapshot = parse_month_snapshot(legacy_json)
         assert legacy_snapshot.format_version == 1
         assert all(
             item.auto_assignable
