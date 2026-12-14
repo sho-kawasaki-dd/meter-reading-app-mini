@@ -10,7 +10,10 @@ from PySide6.QtCore import QDate, QEvent, Qt, QTime
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QDialog,
+    QLineEdit,
     QMessageBox,
     QTableWidgetSelectionRange,
     QWidget,
@@ -20,7 +23,7 @@ from shift_mini.core.calendar_contracts import StaffingRequirement
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule
 from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
-from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.master_contracts import MonthlyConditions, TargetMonthlyConditionOverrides
 from shift_mini.core.month_contracts import ShiftMonthTarget, ShiftRequest
 from shift_mini.core.month_snapshot import SnapshotDay
 from shift_mini.core.service import ShiftService
@@ -29,6 +32,7 @@ from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.ui.generation_dialogs import GenerationOptionsDialog
 from shift_mini.ui.main_window import ShiftMainWindow
+from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
 from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.month_pages import (
     ShiftMonthsPage,
@@ -245,6 +249,182 @@ def test_preference_weights_apply_to_new_snapshot_only(
     may_id = month_service.create_month("2027-05", target_ids)
     assert month_service.get_snapshot(may_id).settings.preference_weight_high == 7
     window.close()
+
+
+def test_month_target_conditions_edit_the_month_snapshot_only(
+    month_ui_database, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    month_service = service.months
+    assert month_service is not None
+    before_overrides = service.get_target_monthly_overrides(target_ids[0])
+    month_id = month_service.create_month("2027-04", target_ids)
+    original_hash = month_service.list_months()[0].snapshot_sha256
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page.reload()
+    page.targets_table.selectRow(0)
+    assert page.edit_monthly_conditions_button.isEnabled()
+
+    def edit_conditions(dialog: MonthConditionsDialog) -> QDialog.DialogCode:
+        for key in (
+            "regular_hours_range_enabled",
+            "regular_hours_target_enabled",
+            "regular_days_range_enabled",
+            "fixed_days_off_enabled",
+            "public_work_auto_assignment",
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QCheckBox)
+            control.setChecked(True)
+        for key, value in (
+            ("regular_hours_min", "120"),
+            ("regular_hours_max", "180"),
+            ("regular_hours_target", "160"),
+            ("regular_hours_tolerance", "8"),
+            ("regular_days_min", "20"),
+            ("regular_days_max", "20"),
+            ("fixed_days_off", "9"),
+            ("monthly_public_work_limit", "2"),
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QLineEdit)
+            control.setText(value)
+        for key, value in (
+            ("hours_target_source", "fixed"),
+            ("days_off_source", "fixed"),
+            ("condition_strength", "required"),
+        ):
+            control = dialog.controls[key]
+            assert isinstance(control, QComboBox)
+            control.setCurrentIndex(control.findData(value))
+        dialog._save()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(MonthConditionsDialog, "exec", edit_conditions)
+    page._edit_monthly_conditions()
+
+    month = month_service.list_months()[0]
+    target_snapshot = month_service.get_snapshot(month_id).targets[0]
+    conditions = target_snapshot.monthly_conditions
+    assert conditions.conditions.regular_days_min == 20
+    assert conditions.conditions.regular_days_max == 20
+    assert conditions.effective_days_off == 9
+    assert conditions.effective_work_hours == "160"
+    assert conditions.conditions.monthly_public_work_limit == 2
+    assert "月間就業日数が下限を下回っています。" in {
+        item.message for item in service.evaluate_month(month_id).issues
+    }
+    assert service.get_target_monthly_overrides(target_ids[0]) == before_overrides
+    assert month.snapshot_sha256 != original_hash
+    assert "対象者の月間条件" in month_service.preview_refresh(month_id).changed_sections
+
+    with pytest.raises(ValueError, match="不正"):
+        month_service.save_target_monthly_conditions(
+            month_id,
+            month_service.list_targets(month_id)[0].shift_month_target_id,
+            replace(
+                conditions.conditions,
+                regular_days_min=21,
+                regular_days_max=19,
+            ),
+        )
+    assert month_service.get_snapshot(month_id).targets[0].monthly_conditions == conditions
+
+    next_month_id = month_service.create_month("2027-05", target_ids)
+    assert (
+        month_service.get_snapshot(next_month_id)
+        .targets[0]
+        .monthly_conditions.conditions.regular_days_range_enabled
+        is not True
+    )
+    category_id = service.list_shift_targets()[0].employment_category_id
+    defaults = service.get_monthly_conditions(category_id)
+    service.save_monthly_conditions(
+        category_id,
+        replace(
+            defaults,
+            regular_days_range_enabled=True,
+            regular_days_min=18,
+            regular_days_max=22,
+        ),
+    )
+    assert month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions == (
+        target_snapshot.monthly_conditions.conditions
+    )
+    assert (
+        month_service.get_snapshot(next_month_id)
+        .targets[0]
+        .monthly_conditions.conditions.regular_days_range_enabled
+        is not True
+    )
+    assert "対象者の月間条件" in month_service.preview_refresh(month_id).changed_sections
+    window.close()
+
+
+def test_month_conditions_dialog_reads_part_hour_limits(qapp: QApplication) -> None:
+    assert QApplication.instance() is qapp
+    values = MonthlyConditions(
+        condition_type="part",
+        days_off_source="calendar",
+        hours_target_source="calendar",
+        condition_strength="preferred",
+        public_work_auto_assignment=False,
+        part_method="requested_days_only",
+        part_monthly_hours_limit="120",
+        part_weekly_hours_limit="36",
+    )
+    parent = QWidget()
+    dialog = MonthConditionsDialog("パート対象者", values, lambda _values: None, parent)
+    assert dialog._read_values() == values
+
+
+def test_part_month_conditions_save_to_month_snapshot(month_ui_database) -> None:
+    _, service, _, staff, target_ids = month_ui_database
+    part_category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "part"
+    )
+    service.save_shift_target(
+        target_id=target_ids[0],
+        staff_id=staff[0].staff_id,
+        employment_category_id=part_category.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(),
+        monthly_overrides=TargetMonthlyConditionOverrides(
+            "part",
+            part_method="requested_days_only",
+        ),
+        availability=(),
+    )
+    month_service = service.months
+    assert month_service is not None
+    month_id = month_service.create_month("2027-04", (target_ids[0],))
+    month_target = month_service.list_targets(month_id)[0]
+    original = month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions
+    updated = replace(
+        original,
+        part_monthly_hours_limit="120",
+        part_weekly_hours_limit="36",
+    )
+
+    month_service.save_target_monthly_conditions(
+        month_id,
+        month_target.shift_month_target_id,
+        updated,
+    )
+
+    saved = month_service.get_snapshot(month_id).targets[0].monthly_conditions.conditions
+    assert saved.part_monthly_hours_limit == "120"
+    assert saved.part_weekly_hours_limit == "36"
 
 
 def test_request_grid_marks_dates_outside_employment_as_not_editable(

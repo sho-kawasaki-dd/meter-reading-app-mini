@@ -31,6 +31,7 @@ from shift_mini.core.month_service import MonthPreparationError
 from shift_mini.core.month_snapshot import MonthSnapshot
 from shift_mini.core.service import ShiftService
 from shift_mini.ui import ScrollableDialog, scrollable_layout
+from shift_mini.ui.month_conditions_dialog import MonthConditionsDialog
 from shift_mini.ui.month_grid import MonthPersonDayGrid
 from shift_mini.ui.request_dialogs import (
     MonthTargetNotesDialog,
@@ -115,6 +116,8 @@ class ShiftMonthsPage(QWidget):
         target_page = QWidget(self.tabs)
         target_layout = QVBoxLayout(target_page)
         target_layout.addWidget(self.targets_table)
+        self.edit_monthly_conditions_button = QPushButton("月間条件を編集", target_page)
+        target_layout.addWidget(self.edit_monthly_conditions_button)
         self.edit_notes_button = QPushButton("備考を編集", target_page)
         target_layout.addWidget(self.edit_notes_button)
         self.tabs.addTab(target_page, _SUBTABS[0])
@@ -279,6 +282,7 @@ class ShiftMonthsPage(QWidget):
         self.refresh_button.clicked.connect(self._refresh_month)
         self.month_combo.currentIndexChanged.connect(self._month_changed)
         self.targets_table.itemSelectionChanged.connect(self._selection_changed)
+        self.edit_monthly_conditions_button.clicked.connect(self._edit_monthly_conditions)
         self.edit_notes_button.clicked.connect(self._edit_notes)
         self.request_staff_combo.currentIndexChanged.connect(self._request_staff_changed)
         self.request_grid.cellDoubleClicked.connect(self._edit_requests_for_cell)
@@ -1201,6 +1205,9 @@ class ShiftMonthsPage(QWidget):
         self.add_target_button.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
         self.remove_target_button.setEnabled(editable and self._selected_target() is not None)
+        self.edit_monthly_conditions_button.setEnabled(
+            editable and self._selected_target() is not None
+        )
         self.edit_notes_button.setEnabled(editable and self._selected_target() is not None)
         self.staffing_date_edit.setEnabled(month is not None and not self._generation_active)
         self.open_support_button.setEnabled(month is not None and not self._generation_active)
@@ -1273,6 +1280,44 @@ class ShiftMonthsPage(QWidget):
             and month.status in {"preparing", "drafting"}
             and self._selected_target() is not None
         )
+        self.edit_monthly_conditions_button.setEnabled(
+            self._service.months is not None
+            and not self._generation_active
+            and month is not None
+            and month.status in {"preparing", "drafting"}
+            and self._selected_target() is not None
+        )
+
+    def _edit_monthly_conditions(self) -> None:
+        month_service = self._service.months
+        month = self._selected_month()
+        target = self._selected_target()
+        if month_service is None or month is None or target is None:
+            return
+        try:
+            snapshot = month_service.get_snapshot(month.shift_month_id)
+            snapshot_target = next(
+                item for item in snapshot.targets if item.shift_target_id == target.shift_target_id
+            )
+            dialog = MonthConditionsDialog(
+                target.staff_name_snapshot,
+                snapshot_target.monthly_conditions.conditions,
+                lambda values: month_service.save_target_monthly_conditions(
+                    month.shift_month_id,
+                    target.shift_month_target_id,
+                    values,
+                ),
+                self,
+            )
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.reload()
+        except ValueError as error:
+            QMessageBox.warning(self, "月間条件を編集できません", str(error))
+        except Exception:
+            logger.exception("月の月間条件編集に失敗しました。")
+            QMessageBox.critical(
+                self, "月間条件を編集できません", "予期しないエラーが発生しました。"
+            )
 
     def _edit_notes(self) -> None:
         month_service = self._service.months
