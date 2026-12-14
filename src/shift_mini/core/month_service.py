@@ -209,9 +209,23 @@ def _changed_snapshot_sections(current: MonthSnapshot, proposed: MonthSnapshot) 
         ("constraint_rules", "制約ルール"),
         ("labor_law_warning_rules", "労働基準法の警告ルール"),
     )
-    return tuple(
+    changed = [
         label for field, label in sections if getattr(current, field) != getattr(proposed, field)
-    )
+    ]
+    current_auto_assignable = {
+        item.shift_type_id: item.auto_assignable for item in current.shift_types
+    }
+    proposed_auto_assignable = {
+        item.shift_type_id: item.auto_assignable for item in proposed.shift_types
+    }
+    if any(
+        current_auto_assignable[shift_type_id] != proposed_auto_assignable[shift_type_id]
+        for shift_type_id in current_auto_assignable.keys() & proposed_auto_assignable.keys()
+    ):
+        changed.append("自動生成で割り当てる設定")
+    if current.format_version != proposed.format_version:
+        changed.append(f"写しの形式版 {current.format_version} → {proposed.format_version}")
+    return tuple(changed)
 
 
 class MonthPreparationError(ValueError):
@@ -1194,6 +1208,7 @@ class ShiftMonthService:
             replace(
                 month,
                 snapshot_json=payload,
+                snapshot_format_version=snapshot.format_version,
                 snapshot_sha256=snapshot_sha256(payload),
                 snapshot_at=timestamp,
                 updated_at=timestamp,

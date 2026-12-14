@@ -83,6 +83,7 @@ CREATE TABLE shift_types (
     display_color TEXT NOT NULL,
     display_order INTEGER NOT NULL,
     is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    auto_assignable INTEGER NOT NULL DEFAULT 1 CHECK (auto_assignable IN (0, 1)),
     CHECK (
         (has_working_hours = 1 AND start_time IS NOT NULL AND end_time IS NOT NULL
             AND credited_hours_start IS NOT NULL)
@@ -315,7 +316,7 @@ CREATE TABLE shift_months (
     ),
     status TEXT NOT NULL CHECK (status IN ('preparing', 'drafting')),
     snapshot_json TEXT NOT NULL,
-    snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version = 1),
+    snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version IN (1, 2)),
     snapshot_sha256 TEXT NOT NULL CHECK (
         length(snapshot_sha256) = 64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
     ),
@@ -379,3 +380,95 @@ CREATE TABLE shift_assignments (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (shift_month_target_id, assignment_date)
 ) STRICT;
+
+CREATE TABLE shift_objective_weights (
+    objective_term TEXT NOT NULL PRIMARY KEY CHECK (objective_term IN (
+        'staffing_shortage', 'changed_cells', 'public_work',
+        'monthly_condition_deviation', 'soft_rule_violation',
+        'day_off_preference_high', 'work_hour_balance_range',
+        'day_off_preference_medium', 'day_off_preference_low',
+        'shift_type_want_high', 'shift_type_want_medium', 'shift_type_want_low',
+        'shift_type_avoid_high', 'shift_type_avoid_medium', 'shift_type_avoid_low',
+        'shift_avoidance', 'staffing_excess'
+    )),
+    weight INTEGER NOT NULL CHECK (weight > 0)
+) STRICT;
+
+CREATE TABLE shift_generation_runs (
+    generation_run_id TEXT NOT NULL PRIMARY KEY,
+    shift_month_id TEXT NOT NULL REFERENCES shift_months(shift_month_id) ON DELETE CASCADE,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    input_sha256 TEXT NOT NULL CHECK (
+        length(input_sha256) = 64 AND input_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    input_format_version INTEGER NOT NULL CHECK (input_format_version = 1),
+    snapshot_sha256 TEXT NOT NULL CHECK (
+        length(snapshot_sha256) = 64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    start_date TEXT NOT NULL,
+    minimize_changes INTEGER NOT NULL CHECK (minimize_changes IN (0, 1)),
+    time_limit_seconds INTEGER NOT NULL CHECK (time_limit_seconds > 0),
+    configured_worker_count INTEGER NOT NULL CHECK (configured_worker_count > 0),
+    worker_count INTEGER NOT NULL CHECK (worker_count > 0),
+    random_seed INTEGER NOT NULL CHECK (random_seed >= 0),
+    objective_weights_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('running', 'optimal', 'feasible', 'infeasible', 'unknown', 'error')
+    ),
+    stop_reason TEXT CHECK (stop_reason IN ('completed', 'time_limit', 'user_stop')),
+    objective_value INTEGER CHECK (objective_value IS NULL OR objective_value >= 0),
+    objective_breakdown_json TEXT,
+    assignments_json TEXT,
+    build_ms INTEGER CHECK (build_ms IS NULL OR build_ms >= 0),
+    solve_ms INTEGER CHECK (solve_ms IS NULL OR solve_ms >= 0),
+    changed_cells INTEGER CHECK (changed_cells IS NULL OR changed_cells >= 0),
+    previous_month_confirmed INTEGER NOT NULL CHECK (previous_month_confirmed IN (0, 1)),
+    evaluator_mismatch INTEGER CHECK (evaluator_mismatch IN (0, 1)),
+    infeasibility_candidates_json TEXT,
+    adoption_status TEXT NOT NULL CHECK (
+        adoption_status IN ('pending', 'adopted', 'discarded', 'no_solution')
+    ),
+    adoption_decided_at TEXT,
+    CHECK (
+        (status = 'running'
+            AND finished_at IS NULL AND stop_reason IS NULL
+            AND objective_value IS NULL AND objective_breakdown_json IS NULL
+            AND assignments_json IS NULL
+            AND build_ms IS NULL AND solve_ms IS NULL AND changed_cells IS NULL
+            AND evaluator_mismatch IS NULL AND infeasibility_candidates_json IS NULL
+            AND adoption_status = 'pending' AND adoption_decided_at IS NULL)
+        OR
+        (status IN ('optimal', 'feasible')
+            AND finished_at IS NOT NULL AND stop_reason IS NOT NULL
+            AND objective_value IS NOT NULL AND objective_breakdown_json IS NOT NULL
+            AND assignments_json IS NOT NULL
+            AND build_ms IS NOT NULL AND solve_ms IS NOT NULL AND changed_cells IS NOT NULL
+            AND evaluator_mismatch IS NOT NULL
+            AND adoption_status IN ('pending', 'adopted', 'discarded')
+            AND ((adoption_status = 'pending' AND adoption_decided_at IS NULL)
+                OR (adoption_status IN ('adopted', 'discarded')
+                    AND adoption_decided_at IS NOT NULL)))
+        OR
+        (status IN ('infeasible', 'unknown')
+            AND finished_at IS NOT NULL AND stop_reason IS NOT NULL
+            AND objective_value IS NULL AND objective_breakdown_json IS NULL
+            AND assignments_json IS NULL
+            AND build_ms IS NOT NULL AND solve_ms IS NOT NULL AND changed_cells IS NULL
+            AND evaluator_mismatch IS NULL AND adoption_status = 'no_solution'
+            AND adoption_decided_at IS NULL
+            AND (status = 'infeasible' OR infeasibility_candidates_json IS NULL))
+        OR
+        (status = 'error'
+            AND finished_at IS NOT NULL
+            AND (stop_reason IS NULL OR stop_reason IN ('completed', 'user_stop'))
+            AND objective_value IS NULL AND objective_breakdown_json IS NULL
+            AND assignments_json IS NULL
+            AND changed_cells IS NULL
+            AND evaluator_mismatch IS NULL AND adoption_status = 'no_solution'
+            AND adoption_decided_at IS NULL)
+    )
+) STRICT;
+
+CREATE INDEX shift_generation_runs_by_month
+    ON shift_generation_runs(shift_month_id, started_at DESC, generation_run_id);

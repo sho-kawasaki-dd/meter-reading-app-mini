@@ -501,6 +501,8 @@ class ShiftService:
     def save_shift_type(self, shift_type: ShiftType, *, is_new: bool = False) -> str:
         with self._masters.transaction():
             _validate_shift_type(shift_type, self._masters.get_settings().conversion_unit)
+            if shift_type.is_default_holiday and not shift_type.auto_assignable:
+                raise ValueError("既定の休日種別は自動生成の割当対象から外せません。")
             normalized = _normalize_shift_type(shift_type)
             existing = next(
                 (
@@ -998,6 +1000,7 @@ def _validate_shift_type(shift_type: ShiftType, conversion_unit: str) -> None:
         (shift_type.counts_for_staffing, "必要人員に数える"),
         (shift_type.show_in_daily_report, "日報に表示する"),
         (shift_type.is_active, "有効状態"),
+        (shift_type.auto_assignable, "自動生成で割り当てる"),
     ):
         if type(value) is not bool:
             raise ValueError(f"{label}の値が不正です。")

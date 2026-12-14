@@ -88,6 +88,7 @@ class ShiftType:
     display_order: int
     is_active: bool
     breaks: tuple[ShiftTypeBreak, ...] = ()
+    auto_assignable: bool = True
 
 
 def is_shift_type_configured(shift_type: ShiftType) -> bool:

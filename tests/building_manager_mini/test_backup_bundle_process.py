@@ -8,10 +8,11 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
+from uuid import uuid4
 
 import pytest
 
@@ -31,9 +32,17 @@ from meter_reading_mini.db.connection import connect
 from meter_reading_mini.db.migrations import SCHEMA_VERSION
 from meter_reading_mini.db.migrations import open_database as open_meter_database
 from meter_reading_mini.runtime import meter_backup_databases
+from shift_mini.core.common_settings import CommonStaff
+from shift_mini.core.generation_contracts import GenerationOptions
+from shift_mini.core.generation_service import GenerationService
+from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
+from shift_mini.core.service import ShiftService
 from shift_mini.db.connection import connect as connect_shift
 from shift_mini.db.connection import transaction as shift_transaction
+from shift_mini.db.generation_repositories import SQLiteGenerationRepository
 from shift_mini.db.migrations import open_database as open_shift_database
+from shift_mini.db.month_repositories import SQLiteMonthRepository
+from shift_mini.db.repositories import SQLiteShiftMasterRepository
 from shift_mini.runtime import shift_backup_databases
 from tests.meter_reading_mini.test_initial_migration import (
     _create_v6_database,
@@ -442,7 +451,9 @@ def _prepare_three_database_state(data_dir: Path, bundle_path: Path) -> ThreeDat
     return ThreeDatabaseState(paths, bundle_path, backup_dumps, current_dumps)
 
 
-def _prepare_four_database_state(data_dir: Path, bundle_path: Path) -> FourDatabaseState:
+def _prepare_four_database_state(
+    data_dir: Path, bundle_path: Path, *, include_generation_data: bool = False
+) -> FourDatabaseState:
     pair = _prepare_pair(data_dir, bundle_path)
     paths = pair.paths
     create_work_log_database(paths.work_log_db_path)
@@ -453,6 +464,8 @@ def _prepare_four_database_state(data_dir: Path, bundle_path: Path) -> FourDatab
         work_log.execute("UPDATE work_log_settings SET max_photo_count = 12")
     with closing(open_shift_database(paths.shift_db_path)) as shift:
         shift.execute("UPDATE shift_settings SET week_start_day = 0")
+        if include_generation_data:
+            _seed_shift_generation_data(shift, paths.common_db_path)
 
     backup_paths = (
         paths.common_db_path,
@@ -487,6 +500,66 @@ def _prepare_four_database_state(data_dir: Path, bundle_path: Path) -> FourDatab
     current_dumps = {path: _dump(path) for path in backup_paths}
     _close_test_databases(paths)
     return FourDatabaseState(paths, bundle_path, backup_dumps, current_dumps)
+
+
+def _seed_shift_generation_data(connection: sqlite3.Connection, common_db_path: Path) -> None:
+    staff = CommonStaff(str(uuid4()), "テスト担当者", True)
+    with closing(open_database(common_db_path)) as common_connection:
+        common_connection.execute(
+            "INSERT INTO staff (staff_id, display_name, is_active, sender_address) "
+            "VALUES (?, ?, 1, '')",
+            (staff.staff_id, staff.display_name),
+        )
+
+    class CommonSettings:
+        def list_staff(self, *, include_inactive: bool = False) -> tuple[CommonStaff, ...]:
+            return (staff,) if include_inactive or staff.is_active else ()
+
+        def get_timezone(self) -> str:
+            return "Asia/Tokyo"
+
+    common = CommonSettings()
+    masters = SQLiteShiftMasterRepository(connection)
+    months = SQLiteMonthRepository(connection)
+    service = ShiftService(common, masters, months)
+    service.save_settings(replace(service.get_settings(), accounting_method="split"))
+    service.calendar.create_fiscal_year(2027)
+    category = next(
+        item for item in service.list_employment_categories() if item.condition_type == "regular"
+    )
+    target_id = service.save_shift_target(
+        target_id=None,
+        staff_id=staff.staff_id,
+        employment_category_id=category.employment_category_id,
+        employment_start_date=None,
+        employment_end_date=None,
+        display_order=0,
+        is_active=True,
+        attribute_ids=(),
+        shift_type_preferences=(),
+        monthly_overrides=TargetMonthlyConditionOverrides("regular"),
+        availability=(),
+    )
+    assert service.months is not None
+    month_id = service.months.create_month("2027-04", (target_id,))
+    service.months.start_drafting(month_id)
+    generation = GenerationService(
+        months,
+        masters,
+        common,
+        SQLiteGenerationRepository(connection),
+        logical_cpu_count=4,
+    )
+    settings = generation.get_settings()
+    generation.save_settings(
+        replace(
+            settings,
+            objective_weights=tuple(
+                (term, weight + 1) for term, weight in settings.objective_weights
+            ),
+        )
+    )
+    generation.prepare(month_id, GenerationOptions(date(2027, 4, 1), minimize_changes=True))
 
 
 def _replace_with_common_v1(path: Path) -> None:
@@ -1232,7 +1305,9 @@ def test_bundle_restore_round_trip_and_automatic_backup_restore(tmp_path: Path) 
 def test_four_database_backup_round_trip_estimate_and_automatic_restore(
     tmp_path: Path,
 ) -> None:
-    state = _prepare_four_database_state(tmp_path / "data", tmp_path / "initial.zip")
+    state = _prepare_four_database_state(
+        tmp_path / "data", tmp_path / "initial.zip", include_generation_data=True
+    )
     paths = state.paths
     databases = _registered_databases(paths, include_work_log=True, include_shift=True)
     output = tmp_path / "estimated-four-database.zip"
@@ -1302,6 +1377,11 @@ def test_four_database_backup_round_trip_estimate_and_automatic_restore(
     assert restored.restore_dialog_opened
     _close_test_databases(paths)
     assert {path: _dump(path) for path in state.current_dumps} == state.current_dumps
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
+        assert shift.execute(
+            "SELECT COUNT(*) FROM shift_generation_runs WHERE status = 'running'"
+        ).fetchone() == (1,)
+        assert shift.execute("SELECT COUNT(*) FROM shift_objective_weights").fetchone()[0] > 0
     automatic_backups = list(paths.backup_root.glob("automatic-*.zip"))
     assert len(automatic_backups) == 1
     assert {

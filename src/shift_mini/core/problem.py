@@ -196,7 +196,7 @@ def build_problem(
         raise ValueError("対象月は YYYY-MM 形式で指定してください。")
     if month.status not in {"preparing", "drafting"}:
         raise ValueError("月の状態が不正です。")
-    if month.snapshot_format_version != 1:
+    if month.snapshot_format_version not in {1, 2}:
         raise ValueError("月の写しの形式版が不正です。")
     if snapshot_sha256(month.snapshot_json) != month.snapshot_sha256:
         raise ValueError("月の写しの SHA-256 が一致しません。")
@@ -330,7 +330,7 @@ def _problem_shift(shift: ShiftType, conversion_unit: int) -> ProblemShiftType:
         shift_type_staffing_intervals(shift),
         breaks,
         shift.is_default_holiday,
-        _legacy_auto_assignable(shift),
+        shift.auto_assignable,
     )
 
 
@@ -383,12 +383,6 @@ def _problem_target(
         month_conditions,
         None if row is None else row.staff_id not in inactive_staff_ids,
         bool(values.public_work_auto_assignment),
-    )
-
-
-def _legacy_auto_assignable(shift: ShiftType) -> bool:
-    return not (
-        shift.fixed_preference or (shift.category == "work" and not shift.counts_for_staffing)
     )
 
 

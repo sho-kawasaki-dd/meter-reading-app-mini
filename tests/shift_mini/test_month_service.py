@@ -378,9 +378,33 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
         )
         holiday_type = next(item for item in service.list_shift_types() if item.name == "公休")
         day_type = next(item for item in service.list_shift_types() if item.name == "日勤")
+        auto_assignable_type = replace(
+            day_type,
+            shift_type_id=str(uuid4()),
+            name="生成候補",
+            abbreviation="生",
+            display_order=100,
+            breaks=(),
+        )
+        service.save_shift_type(auto_assignable_type, is_new=True)
         month_repository = SQLiteMonthRepository(connection)
         month_service = ShiftMonthService(month_repository, masters, common)
         month_id = month_service.create_month("2027-04", (regular_target_id, part_target_id))
+        created_month = month_repository.list_months()[0]
+        assert created_month.snapshot_format_version == 2
+        legacy_snapshot = replace(
+            parse_month_snapshot(created_month.snapshot_json), format_version=1
+        )
+        legacy_json = snapshot_json(legacy_snapshot)
+        with month_repository.transaction():
+            month_repository.save_month(
+                replace(
+                    created_month,
+                    snapshot_json=legacy_json,
+                    snapshot_format_version=1,
+                    snapshot_sha256=snapshot_sha256(legacy_json),
+                )
+            )
         common.staff = (staff_regular, staff_part, staff_new)
         new_master_target_id = service.save_shift_target(
             target_id=None,
@@ -496,6 +520,10 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
             "UPDATE shift_types SET is_active = 0 WHERE shift_type_id = ?",
             (day_type.shift_type_id,),
         )
+        connection.execute(
+            "UPDATE shift_types SET auto_assignable = 0 WHERE shift_type_id = ?",
+            (auto_assignable_type.shift_type_id,),
+        )
         common.staff = (
             staff_regular,
             replace(staff_part, display_name="パート更新"),
@@ -503,6 +531,21 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
         )
 
         preview = month_service.preview_refresh(month_id)
+        assert preview.current_snapshot.format_version == 1
+        assert preview.proposed_snapshot.format_version == 2
+        assert "勤務種類" in preview.changed_sections
+        assert "自動生成で割り当てる設定" in preview.changed_sections
+        assert "写しの形式版 1 → 2" in preview.changed_sections
+        assert next(
+            item
+            for item in preview.current_snapshot.shift_types
+            if item.shift_type_id == auto_assignable_type.shift_type_id
+        ).auto_assignable
+        assert not next(
+            item
+            for item in preview.proposed_snapshot.shift_types
+            if item.shift_type_id == auto_assignable_type.shift_type_id
+        ).auto_assignable
         assert {item.shift_target_id for item in preview.proposed_snapshot.targets} == {
             part_target_id
         }
@@ -571,6 +614,8 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
             )
         ) == ("2027-04-13",)
         refreshed_snapshot = parse_month_snapshot(refreshed_month.snapshot_json)
+        assert refreshed_month.snapshot_format_version == 2
+        assert refreshed_snapshot.format_version == 2
         assert refreshed_snapshot.targets[0].staff_name_snapshot == "パート更新"
 
         service.save_shift_target(
@@ -927,6 +972,17 @@ def test_prepare_month_prerequisites_and_monthly_values(
         serialized = snapshot_json(snapshot)
         assert parse_month_snapshot(serialized) == snapshot
         assert len(snapshot_sha256(serialized)) == 64
+        legacy_json = snapshot_json(replace(snapshot, format_version=1))
+        assert all("auto_assignable" not in item for item in json.loads(legacy_json)["shift_types"])
+        legacy_snapshot = parse_month_snapshot(legacy_json)
+        assert legacy_snapshot.format_version == 1
+        assert all(
+            item.auto_assignable
+            is not (
+                item.fixed_preference or (item.category == "work" and not item.counts_for_staffing)
+            )
+            for item in legacy_snapshot.shift_types
+        )
         damaged = json.loads(serialized)
         damaged["targets"][0]["shift_type_preferences"] = [
             {"shift_type_id": "missing", "preference": "normal"}
@@ -938,7 +994,7 @@ def test_prepare_month_prerequisites_and_monthly_values(
         with pytest.raises(ValueError, match="JSON 形式"):
             parse_month_snapshot(json.dumps(damaged))
         damaged = json.loads(serialized)
-        damaged["format_version"] = 2
+        damaged["format_version"] = 3
         with pytest.raises(ValueError, match="形式版"):
             parse_month_snapshot(json.dumps(damaged))
         damaged = json.loads(serialized)
@@ -983,8 +1039,19 @@ def test_prepare_month_prerequisites_and_monthly_values(
 
         month_id = month_service.create_month("2027-04", (target_id,))
         month = month_repository.list_months()[0]
+        assert month.snapshot_format_version == 2
         assert month.snapshot_sha256 == snapshot_sha256(month.snapshot_json)
         assert parse_month_snapshot(month.snapshot_json).targets[0].shift_target_id == target_id
+        legacy_snapshot = replace(parse_month_snapshot(month.snapshot_json), format_version=1)
+        legacy_json = snapshot_json(legacy_snapshot)
+        month = replace(
+            month,
+            snapshot_json=legacy_json,
+            snapshot_format_version=1,
+            snapshot_sha256=snapshot_sha256(legacy_json),
+        )
+        with month_repository.transaction():
+            month_repository.save_month(month)
         with pytest.raises(ValueError, match="既に作成"):
             month_service.create_month("2027-04", (target_id,))
 
@@ -1051,6 +1118,8 @@ def test_prepare_month_prerequisites_and_monthly_values(
         month_service.add_target(month_id, second_id)
         updated_month = month_repository.list_months()[0]
         updated_snapshot = parse_month_snapshot(updated_month.snapshot_json)
+        assert updated_month.snapshot_format_version == 1
+        assert updated_snapshot.format_version == 1
         assert updated_month.snapshot_sha256 == snapshot_sha256(updated_month.snapshot_json)
         assert updated_snapshot.calendar_days == previous_snapshot.calendar_days
         assert updated_snapshot.shift_types == previous_snapshot.shift_types
@@ -1133,6 +1202,7 @@ def test_prepare_month_prerequisites_and_monthly_values(
         assert (
             len(parse_month_snapshot(month_repository.list_months()[0].snapshot_json).targets) == 1
         )
+        assert month_repository.list_months()[0].snapshot_format_version == 1
         first_target = month_repository.list_targets(month_id)[0]
         month_service.remove_target(month_id, first_target.shift_month_target_id)
         final_snapshot = parse_month_snapshot(month_repository.list_months()[0].snapshot_json)

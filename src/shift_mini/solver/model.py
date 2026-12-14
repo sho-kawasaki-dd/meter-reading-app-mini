@@ -11,6 +11,7 @@ from datetime import date, timedelta
 from ortools.sat.python import cp_model
 
 from shift_mini.core.constraint_contracts import ConstraintRule
+from shift_mini.core.generation_contracts import InfeasibilityCandidate, InfeasibilityScope
 from shift_mini.core.objective import ObjectiveTerm
 from shift_mini.core.problem import (
     ProblemAssignment,
@@ -19,6 +20,7 @@ from shift_mini.core.problem import (
     ProblemTarget,
     ShiftProblem,
 )
+from shift_mini.solver._cp_sat import only_enforce_if
 
 type _Expression = cp_model.LinearExpr | cp_model.IntVar | int
 type _Cell = tuple[str, str]
@@ -34,6 +36,7 @@ class CpSatModel:
     fixed_assignments: dict[_Cell, ProblemAssignment]
     objective_terms: dict[ObjectiveTerm, tuple[_Expression, ...]]
     objective_upper_bound: int
+    assumption_candidates: dict[int, InfeasibilityCandidate]
 
 
 class ModelBuilder:
@@ -44,10 +47,12 @@ class ModelBuilder:
         start_date: date,
         minimize_changes: bool,
         objective_weights: tuple[tuple[ObjectiveTerm, int], ...],
+        with_assumptions: bool = False,
     ) -> None:
         self.problem = problem
         self.start_date = start_date
         self.minimize_changes = minimize_changes
+        self.with_assumptions = with_assumptions
         self.weights = dict(objective_weights)
         if set(self.weights) != set(ObjectiveTerm) or any(
             type(weight) is not int or weight <= 0 for weight in self.weights.values()
@@ -76,6 +81,8 @@ class ModelBuilder:
         self.cost_upper_bounds: dict[ObjectiveTerm, int] = {term: 0 for term in ObjectiveTerm}
         self._presence_cache: dict[tuple[str, date, int], _Expression] = {}
         self._consecutive_cache: dict[tuple[str, date, tuple[str, ...] | None], _Expression] = {}
+        self._assumption_literals: dict[InfeasibilityCandidate, cp_model.IntVar] = {}
+        self.assumption_candidates: dict[int, InfeasibilityCandidate] = {}
         self._prepare_assignments()
 
     def build(self) -> CpSatModel:
@@ -104,7 +111,23 @@ class ModelBuilder:
             self.assignments,
             {term: tuple(items) for term, items in self.costs.items()},
             upper_bound,
+            self.assumption_candidates,
         )
+
+    def _add_required(
+        self,
+        expression: cp_model.BoundedLinearExpression | bool,
+        candidate: InfeasibilityCandidate,
+    ) -> None:
+        constraint = self.model.add(expression)
+        if self.with_assumptions:
+            literal = self._assumption_literals.get(candidate)
+            if literal is None:
+                literal = self.model.new_bool_var(f"assumption_{len(self._assumption_literals)}")
+                self._assumption_literals[candidate] = literal
+                self.assumption_candidates[literal.index] = candidate
+                self.model.add_assumption(literal)
+            only_enforce_if(constraint, literal)
 
     def objective_expression(self, built: CpSatModel) -> _Expression:
         return sum(
@@ -173,14 +196,32 @@ class ModelBuilder:
                         (target.shift_target_id, day.isoformat(), shift.shift_type_id)
                     ] = variable
                     variables.append(variable)
-                self.model.add(sum(variables) == 1)
+                self._add_required(
+                    sum(variables) == 1,
+                    InfeasibilityCandidate(
+                        "assignment",
+                        None,
+                        InfeasibilityScope.TARGET_DATE,
+                        key[0],
+                        date.fromisoformat(key[1]),
+                    ),
+                )
                 if fixed_request is not None:
                     matching = (
                         []
                         if fixed_request.shift_type_id is None
                         else self._cell_shift_variables(key, fixed_request.shift_type_id)
                     )
-                    self.model.add(sum(matching) == 1)
+                    self._add_required(
+                        sum(matching) == 1,
+                        InfeasibilityCandidate(
+                            "fixed_leave",
+                            None,
+                            InfeasibilityScope.TARGET_DATE,
+                            key[0],
+                            date.fromisoformat(key[1]),
+                        ),
+                    )
                 self.variable_cells.add(key)
 
     def _add_unavailability(self) -> None:
@@ -207,7 +248,16 @@ class ModelBuilder:
                         target.shift_target_id, day.isoformat(), shift.shift_type_id
                     )
                     if variable is not None:
-                        self.model.add(variable == 0)
+                        self._add_required(
+                            variable == 0,
+                            InfeasibilityCandidate(
+                                "unavailable",
+                                None,
+                                InfeasibilityScope.TARGET_DATE,
+                                target.shift_target_id,
+                                day,
+                            ),
+                        )
 
     def _add_part_availability(self) -> None:
         part_requests: dict[_Cell, list[ProblemRequest]] = defaultdict(list)
@@ -249,7 +299,16 @@ class ModelBuilder:
                             target.shift_target_id, day_text, shift.shift_type_id
                         )
                         if variable is not None:
-                            self.model.add(variable == 0)
+                            self._add_required(
+                                variable == 0,
+                                InfeasibilityCandidate(
+                                    "part_availability",
+                                    None,
+                                    InfeasibilityScope.TARGET_DATE,
+                                    target.shift_target_id,
+                                    day,
+                                ),
+                            )
 
     def _add_qualification_rules(self) -> None:
         for rule in self.problem.constraint_rules:
@@ -272,7 +331,15 @@ class ModelBuilder:
                     for shift_id in shift_ids:
                         variable = self._variable(target.shift_target_id, day.isoformat(), shift_id)
                         if variable is not None:
-                            self.model.add(variable == 0)
+                            self._add_required(
+                                variable == 0,
+                                InfeasibilityCandidate(
+                                    "qualification",
+                                    rule.constraint_rule_id,
+                                    InfeasibilityScope.RULE_DATE,
+                                    assignment_date=day,
+                                ),
+                            )
 
     def _add_sequence_rules(self) -> None:
         for rule in self.problem.constraint_rules:
@@ -335,9 +402,19 @@ class ModelBuilder:
             )
             if rule.strength == "required":
                 if rule.rule_type == "sequence_forbidden":
-                    self.model.add(previous + following <= 1)
+                    expression = previous + following <= 1
                 else:
-                    self.model.add(previous <= following)
+                    expression = previous <= following
+                self._add_required(
+                    expression,
+                    InfeasibilityCandidate(
+                        rule.rule_type,
+                        rule.constraint_rule_id,
+                        InfeasibilityScope.RULE_TARGET_DATE,
+                        target.shift_target_id,
+                        day,
+                    ),
+                )
                 continue
             if rule.rule_type == "sequence_forbidden":
                 violation = self._and_expression(
@@ -385,7 +462,16 @@ class ModelBuilder:
                 continue
             total = sum(counted[index : index + maximum + 1])
             if rule.strength == "required":
-                self.model.add(total <= maximum)
+                self._add_required(
+                    total <= maximum,
+                    InfeasibilityCandidate(
+                        rule.rule_type,
+                        rule.constraint_rule_id,
+                        InfeasibilityScope.RULE_TARGET_DATE,
+                        target.shift_target_id,
+                        window_dates[0],
+                    ),
+                )
             else:
                 violation = self.model.new_int_var(
                     0, 1, f"run_soft_{rule.constraint_rule_id}_{index}"
@@ -458,7 +544,15 @@ class ModelBuilder:
                         total = sum(members)
                         if rule.strength == "required":
                             if any(self._expression_has_variable(item) for item in members):
-                                self.model.add(total <= limit)
+                                self._add_required(
+                                    total <= limit,
+                                    InfeasibilityCandidate(
+                                        rule.rule_type,
+                                        rule.constraint_rule_id,
+                                        InfeasibilityScope.RULE_DATE,
+                                        assignment_date=day,
+                                    ),
+                                )
                         else:
                             violation = self.model.new_int_var(
                                 0,
@@ -506,7 +600,15 @@ class ModelBuilder:
                             if self._expression_has_variable(
                                 source
                             ) or self._expression_has_variable(required):
-                                self.model.add(source <= required)
+                                self._add_required(
+                                    source <= required,
+                                    InfeasibilityCandidate(
+                                        rule.rule_type,
+                                        rule.constraint_rule_id,
+                                        InfeasibilityScope.RULE_DATE,
+                                        assignment_date=day,
+                                    ),
+                                )
                         else:
                             violation = self._and_expression(
                                 source,
@@ -563,7 +665,15 @@ class ModelBuilder:
                 and conditions.fixed_days_off is not None
                 and self._has_variables(target, target_dates)
             ):
-                self.model.add(days_off == conditions.fixed_days_off)
+                self._add_required(
+                    days_off == conditions.fixed_days_off,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        "fixed_days_off",
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
 
             if conditions.regular_hours_range_enabled:
                 minimum = conditions.regular_hours_min_minutes
@@ -576,6 +686,7 @@ class ModelBuilder:
                     maximum,
                     conditions.condition_strength,
                     self._max_work_minutes(target, target_dates),
+                    rule_id="regular_hours_range",
                 )
             if conditions.regular_days_range_enabled:
                 factor = 2 // self.problem.conversion_unit
@@ -601,6 +712,7 @@ class ModelBuilder:
                         default=0,
                     )
                     * len(target_dates),
+                    rule_id="regular_days_range",
                 )
             if (
                 conditions.regular_hours_target_enabled
@@ -621,13 +733,29 @@ class ModelBuilder:
             if conditions.monthly_public_work_limit is not None and self._has_variables(
                 target, target_dates
             ):
-                self.model.add(public_days <= conditions.monthly_public_work_limit)
+                self._add_required(
+                    public_days <= conditions.monthly_public_work_limit,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        "monthly_public_work_limit",
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
             if (
                 conditions.condition_type == "part"
                 and conditions.part_monthly_hours_limit_minutes is not None
                 and self._has_variables(target, target_dates)
             ):
-                self.model.add(work_minutes <= conditions.part_monthly_hours_limit_minutes)
+                self._add_required(
+                    work_minutes <= conditions.part_monthly_hours_limit_minutes,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        "part_monthly_hours_limit",
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
             if (
                 conditions.condition_type == "part"
                 and conditions.part_weekly_hours_limit_minutes is not None
@@ -643,14 +771,32 @@ class ModelBuilder:
         maximum: int | None,
         strength: str,
         upper_bound: int,
+        *,
+        rule_id: str,
     ) -> None:
         if strength == "required":
             if not self._has_variables(target, dates):
                 return
             if minimum is not None:
-                self.model.add(expression >= minimum)
+                self._add_required(
+                    expression >= minimum,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        rule_id,
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
             if maximum is not None:
-                self.model.add(expression <= maximum)
+                self._add_required(
+                    expression <= maximum,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        rule_id,
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
             return
         self._add_soft_deviation(
             expression,
@@ -732,7 +878,15 @@ class ModelBuilder:
                 if self.first <= day <= self.last and self._employed(target, day)
             )
             if involved_days and self._has_variables(target, involved_days):
-                self.model.add(total <= limit)
+                self._add_required(
+                    total <= limit,
+                    InfeasibilityCandidate(
+                        "monthly_condition",
+                        "part_weekly_hours_limit",
+                        InfeasibilityScope.RULE_TARGET,
+                        target.shift_target_id,
+                    ),
+                )
             start += timedelta(days=7)
 
     def _work_minutes_expression(
@@ -1323,6 +1477,7 @@ def build_cp_sat_model(
     start_date: date,
     minimize_changes: bool,
     objective_weights: tuple[tuple[ObjectiveTerm, int], ...],
+    with_assumptions: bool = False,
 ) -> tuple[ModelBuilder, CpSatModel]:
     """モデルとその構築情報を返す。"""
     builder = ModelBuilder(
@@ -1330,6 +1485,7 @@ def build_cp_sat_model(
         start_date=start_date,
         minimize_changes=minimize_changes,
         objective_weights=objective_weights,
+        with_assumptions=with_assumptions,
     )
     return builder, builder.build()
 
