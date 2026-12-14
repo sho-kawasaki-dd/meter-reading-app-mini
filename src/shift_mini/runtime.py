@@ -238,6 +238,10 @@ class ShiftRuntime:
                 save_last_request_staff_id=lambda staff_id: _save_last_request_staff_id(
                     self.paths, staff_id
                 ),
+                last_confirmation_staff_id=_last_confirmation_staff_id(self.paths),
+                save_last_confirmation_staff_id=lambda staff_id: _save_last_confirmation_staff_id(
+                    self.paths, staff_id
+                ),
             )
             generation_service = GenerationService(
                 month_repository,
@@ -430,4 +434,22 @@ def _save_last_request_staff_id(paths: AppPaths, staff_id: str | None) -> None:
         values.pop("last_request_staff_id", None)
     else:
         values["last_request_staff_id"] = staff_id
+    set_application_settings(paths.ui_settings_path, _APPLICATION_ID, values)
+
+
+def _last_confirmation_staff_id(paths: AppPaths) -> str | None:
+    value = (
+        load_ui_settings(paths.ui_settings_path)
+        .applications.get(_APPLICATION_ID, {})
+        .get("last_confirmation_staff_id")
+    )
+    return value if isinstance(value, str) else None
+
+
+def _save_last_confirmation_staff_id(paths: AppPaths, staff_id: str | None) -> None:
+    values = dict(load_ui_settings(paths.ui_settings_path).applications.get(_APPLICATION_ID, {}))
+    if staff_id is None:
+        values.pop("last_confirmation_staff_id", None)
+    else:
+        values["last_confirmation_staff_id"] = staff_id
     set_application_settings(paths.ui_settings_path, _APPLICATION_ID, values)

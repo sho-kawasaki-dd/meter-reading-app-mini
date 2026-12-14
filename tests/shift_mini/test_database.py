@@ -1542,6 +1542,8 @@ def test_revision_confirmation_records_differences_and_rolls_back_failures(
         current_assignment = months.list_assignments(target.shift_month_target_id)[0]
         months.save_assignment(replace(current_assignment, is_fixed=True))
         fixed_only_preview = service.confirmations.preview(month_id)
+        assert fixed_only_preview.assignment_changes == ()
+        assert service.confirmations.revision_discard_counts(month_id) == (1, 0)
         with pytest.raises(ValueError, match="変更がありません"):
             service.confirmations.confirm_revision(
                 month_id,
@@ -1568,6 +1570,9 @@ def test_revision_confirmation_records_differences_and_rolls_back_failures(
         )
         service.support_slots.set_status(support_slot_id, "cancelled")
         preview = service.confirmations.preview(month_id)
+        assert len(preview.assignment_changes) == 1
+        assert len(preview.support_changes) == 1
+        assert service.confirmations.revision_discard_counts(month_id) == (1, 1)
         required_reason = "業務上の理由" if preview.required_violation_count else None
         with pytest.raises(ValueError, match="変更理由"):
             service.confirmations.confirm_revision(
@@ -1660,6 +1665,16 @@ def test_revision_confirmation_records_differences_and_rolls_back_failures(
             "WHERE shift_month_id = ? AND version = 2 AND support_slot_id = ?",
             (month_id, support_slot_id),
         ).fetchone() == ("cancelled",)
+        history = service.confirmations.version_history(month_id)
+        assert [item.version for item in history] == [2, 1]
+        assert history[0].assignment_changes[0].staff_name_snapshot
+        assert history[0].assignment_changes[0].before_shift_type_id == (
+            current_assignment.shift_type_id
+        )
+        assert history[0].assignment_changes[0].after_shift_type_id == alternate_type
+        assert history[0].support_changes[0].change_type == "cancelled"
+        assert history[0].previous_reference is None
+        assert history[0].evaluation_json
         validate_database(tmp_path / "shift.db")
 
 

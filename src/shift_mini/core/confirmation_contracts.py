@@ -75,6 +75,47 @@ class ConfirmationPreview:
     shortage_interval_count: int
     unconfirmed_support_count: int
     previous_month_unconfirmed: bool
+    assignment_changes: tuple[dict[str, object], ...]
+    support_changes: tuple[dict[str, object], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VersionAssignmentChange:
+    shift_month_target_id: str
+    staff_name_snapshot: str
+    assignment_date: str
+    before_shift_type_id: str | None
+    after_shift_type_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class VersionSupportChange:
+    support_slot_id: str
+    change_type: str
+    before_json: str | None
+    after_json: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class VersionHistoryEntry:
+    shift_month_id: str
+    version: int
+    confirmed_at: str
+    confirmed_by_staff_id: str
+    confirmed_by_name_snapshot: str
+    change_reason: str | None
+    required_violation_reason: str | None
+    unconfirmed_support_reason: str | None
+    snapshot_sha256: str
+    content_sha256: str
+    evaluation_json: str
+    required_violation_count: int
+    warning_count: int
+    shortage_interval_count: int
+    previous_reference: VersionReference | None
+    next_reference: VersionReference | None
+    assignment_changes: tuple[VersionAssignmentChange, ...]
+    support_changes: tuple[VersionSupportChange, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +145,8 @@ class ConfirmationRepository(Protocol):
     def start_revision(self, shift_month_id: str, started_at: str) -> None: ...
 
     def latest_version(self, shift_month_id: str) -> int: ...
+
+    def version_history(self, shift_month_id: str) -> tuple[VersionHistoryEntry, ...]: ...
 
     def version_references(
         self, shift_month_id: str, version: int

@@ -70,6 +70,9 @@ class SupportSlotsPage(QWidget):
         month_row.addWidget(self.reload_button)
         month_row.addStretch()
         layout.addLayout(month_row)
+        self.edit_status_label = QLabel(self)
+        self.edit_status_label.setWordWrap(True)
+        layout.addWidget(self.edit_status_label)
 
         self.table = QTableWidget(0, 8, self)
         self.table.setHorizontalHeaderLabels(
@@ -93,6 +96,7 @@ class SupportSlotsPage(QWidget):
         self.edit_button.clicked.connect(self._edit)
         self.delete_button.clicked.connect(self._delete)
         self.reload_button.clicked.connect(self.reload)
+        self.month_edit.dateChanged.connect(self.reload)
         self.table.itemSelectionChanged.connect(self._selection_changed)
 
         preview_row = QHBoxLayout()
@@ -120,16 +124,32 @@ class SupportSlotsPage(QWidget):
         selected_id = self._selected_slot_id()
         year_month = self.month_edit.date().toString("yyyy-MM")
         try:
+            months = () if self._service.months is None else self._service.months.list_months()
+            selected_month = next(
+                (item for item in months if item.target_month == year_month),
+                None,
+            )
             self._slots = self._service.support_slots.list_month(year_month)
+            attributes = {
+                item.attribute_id: item
+                for kind, _label in _ATTRIBUTE_TYPES
+                for item in self._service.list_attributes(kind)
+            }
         except Exception:
             logger.exception("受入応援枠の一覧を読み込めませんでした。")
             QMessageBox.critical(self, "受入応援枠を表示できません", "一覧を読み込めませんでした。")
             return
-        attributes = {
-            item.attribute_id: item
-            for kind, _label in _ATTRIBUTE_TYPES
-            for item in self._service.list_attributes(kind)
-        }
+        if selected_month is not None and selected_month.status == "confirmed":
+            self.edit_status_label.setText(
+                "確定済みの月の受入応援枠は編集できません。月間シフトで変更編集を開始してください。"
+            )
+        elif selected_month is not None and selected_month.status == "revising":
+            self.edit_status_label.setText(
+                "変更編集中の月です。変更確定または変更破棄で反映してください。"
+            )
+        else:
+            self.edit_status_label.clear()
+        self.add_button.setEnabled(selected_month is None or selected_month.status != "confirmed")
         self.table.setRowCount(len(self._slots))
         for row, slot in enumerate(self._slots):
             values = (
@@ -170,9 +190,24 @@ class SupportSlotsPage(QWidget):
         return next((slot for slot in self._slots if slot.support_slot_id == identifier), None)
 
     def _selection_changed(self) -> None:
-        selected = self._selected_slot() is not None
-        self.edit_button.setEnabled(selected)
-        self.delete_button.setEnabled(selected)
+        slot = self._selected_slot()
+        locked = slot is not None and self._is_confirmed_month(slot.slot_date)
+        if locked:
+            self.edit_status_label.setText(
+                "この受入応援枠は確定済みの月に属するため編集できません。変更編集を開始してください。"
+            )
+        self.edit_button.setEnabled(slot is not None and not locked)
+        self.delete_button.setEnabled(slot is not None and not locked)
+
+    def _is_confirmed_month(self, slot_date: str) -> bool:
+        months = self._service.months
+        if months is None:
+            return False
+        target_month = slot_date[:7]
+        return any(
+            item.target_month == target_month and item.status == "confirmed"
+            for item in months.list_months()
+        )
 
     def _add(self) -> None:
         dialog = _SupportSlotDialog(
