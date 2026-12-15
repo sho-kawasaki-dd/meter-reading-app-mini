@@ -374,6 +374,7 @@ src/shift_mini/core/support_service.py
 src/shift_mini/core/common_settings.py
 src/shift_mini/core/export_contracts.py
 src/shift_mini/core/export_document.py
+src/shift_mini/core/export_html.py
 src/shift_mini/core/export_service.py
 src/shift_mini/core/__init__.py
 src/shift_mini/core/errors.py

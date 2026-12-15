@@ -116,6 +116,21 @@ def _render_xlsx(document: ExportDocument) -> bytes:
     return render_xlsx(document)
 
 
+def _render_pdf(document: ExportDocument) -> tuple[bytes, int]:
+    from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
+    from shift_mini.core.export_html import PAGE_WIDTH_MM, build_export_html
+
+    html, stylesheet = build_export_html(document)
+    renderer = WeasyPrintRenderer()
+    layout = renderer.render_layout(html, stylesheet)
+    return renderer.write_pdf(
+        layout,
+        title=document.title,
+        expected_width_mm=PAGE_WIDTH_MM,
+        max_height_pt=600,
+    )
+
+
 def shift_recovery_databases(data_root: Path) -> Mapping[str, RegisteredDatabase]:
     paths = AppPaths.from_root(data_root)
 
@@ -271,6 +286,7 @@ class ShiftRuntime:
                         service,
                         SQLiteExportRepository(shift),
                         xlsx_renderer=_render_xlsx,
+                        pdf_renderer=_render_pdf,
                     )
                 )
                 page.configure_generation(
