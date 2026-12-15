@@ -1199,6 +1199,10 @@ def _validate_shift_type(shift_type: ShiftType, conversion_unit: str) -> None:
     ):
         if type(value) is not bool:
             raise ValueError(f"{label}の値が不正です。")
+    if type(
+        shift_type.paid_leave_half_units
+    ) is not int or shift_type.paid_leave_half_units not in {0, 1, 2}:
+        raise ValueError("有休取得日数は 0 日・0.5 日・1 日のいずれかにしてください。")
     if type(shift_type.display_order) is not int or shift_type.display_order < 0:
         raise ValueError("表示順は 0 以上の整数にしてください。")
     if _COLOR.fullmatch(shift_type.display_color) is None:

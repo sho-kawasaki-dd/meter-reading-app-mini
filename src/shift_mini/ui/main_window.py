@@ -271,8 +271,10 @@ class ShiftMainWindow(QWidget):
                     f"未確定の受入応援 {selected.unconfirmed_support_count} 件を"
                     "必要人員に算入します。"
                 )
-            if selected.snapshot_format_version == 1:
-                warnings.append("形式版 1 の写しです。取り直しで勤務種類の設定が反映されます。")
+            if selected.snapshot_format_version < 3:
+                warnings.append(
+                    "有休取得日数の設定がない形式の写しです。有休数は 0 として集計されます。"
+                )
             warnings.append("対象開始日より前の割当は固定され、空欄は空欄のまま残ります。")
             return tuple(warnings)
 

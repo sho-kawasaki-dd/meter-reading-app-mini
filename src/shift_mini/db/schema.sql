@@ -84,6 +84,8 @@ CREATE TABLE shift_types (
     display_order INTEGER NOT NULL,
     is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
     auto_assignable INTEGER NOT NULL DEFAULT 1 CHECK (auto_assignable IN (0, 1)),
+    paid_leave_half_units INTEGER NOT NULL DEFAULT 0
+        CHECK (paid_leave_half_units IN (0, 1, 2)),
     CHECK (
         (has_working_hours = 1 AND start_time IS NOT NULL AND end_time IS NOT NULL
             AND credited_hours_start IS NOT NULL)
@@ -318,7 +320,7 @@ CREATE TABLE shift_months (
         status IN ('preparing', 'drafting', 'confirmed', 'revising')
     ),
     snapshot_json TEXT NOT NULL,
-    snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version IN (1, 2)),
+    snapshot_format_version INTEGER NOT NULL CHECK (snapshot_format_version IN (1, 2, 3)),
     snapshot_sha256 TEXT NOT NULL CHECK (
         length(snapshot_sha256) = 64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
     ),

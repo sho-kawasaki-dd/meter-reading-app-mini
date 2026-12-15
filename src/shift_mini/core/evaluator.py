@@ -63,6 +63,7 @@ class IndividualSummary:
     preference_fulfillment_per_mille: int | None
     preferred_shift_count: int
     avoided_shift_count: int
+    paid_leave_half_units: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1644,6 +1645,14 @@ def _individual_summaries(
     output: list[IndividualSummary] = []
     for target_id, target in targets.items():
         fulfilled = total = preferred_count = avoided_count = 0
+        paid_leave_half_units = 0
+        for day in month_dates:
+            if not _is_employed(target, date.fromisoformat(day)):
+                continue
+            assignment = assignments.get((target_id, day))
+            shift = None if assignment is None else _assignment_shift(assignment, shifts)
+            if shift is not None:
+                paid_leave_half_units += shift.paid_leave_half_units
         day_requests = requests.get(target_id, ())
         for request in day_requests:
             if (
@@ -1693,6 +1702,7 @@ def _individual_summaries(
                 None if total == 0 else fulfilled * 1000 // total,
                 preferred_count,
                 avoided_count,
+                paid_leave_half_units,
             )
         )
     return tuple(output)

@@ -189,10 +189,16 @@ class ConfirmationDialog(ScrollableDialog):
         self.unconfirmed_reason = QPlainTextEdit(self)
         if is_revision:
             form.addRow("変更理由", self.change_reason)
+        else:
+            self.change_reason.hide()
         if preview.required_violation_count:
             form.addRow("必須条件違反の理由", self.required_reason)
+        else:
+            self.required_reason.hide()
         if preview.unconfirmed_support_count:
             form.addRow("未確定応援を含める理由", self.unconfirmed_reason)
+        else:
+            self.unconfirmed_reason.hide()
         layout.addLayout(form)
         layout.addWidget(QLabel("労働基準法の警告は、法的な適合を保証しません。", self))
         self.validation_label = QLabel(self)

@@ -745,6 +745,7 @@ class _SequencePatternEditor(QWidget):
             item = self._steps_layout.takeAt(0)
             widget = item.widget() if item is not None else None
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._step_checks = []
         source = steps or ((), ())

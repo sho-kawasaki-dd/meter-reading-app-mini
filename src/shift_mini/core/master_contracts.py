@@ -89,6 +89,7 @@ class ShiftType:
     is_active: bool
     breaks: tuple[ShiftTypeBreak, ...] = ()
     auto_assignable: bool = True
+    paid_leave_half_units: int = 0
 
 
 def is_shift_type_configured(shift_type: ShiftType) -> bool:

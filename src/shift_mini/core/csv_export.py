@@ -7,7 +7,14 @@ from decimal import Decimal
 from shift_mini.core.export_contracts import ExportCell, ExportDocument
 
 _FORMULA_PREFIXES = frozenset({"=", "+", "-", "@", "\t", "\r"})
-_ROSTER_SUMMARY_HEADERS = ("就業時間", "就業日数", "公休数", "公出数", "希望充足率（％）")
+_ROSTER_SUMMARY_HEADERS = (
+    "就業時間",
+    "就業日数",
+    "公休数",
+    "公出数",
+    "有休数（日）",
+    "希望充足率（％）",
+)
 
 
 def render_csv(document: ExportDocument) -> bytes:

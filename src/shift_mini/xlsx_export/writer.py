@@ -12,7 +12,14 @@ if TYPE_CHECKING:
     from openpyxl.worksheet.worksheet import Worksheet
 
 _FORMULA_PREFIXES = frozenset({"=", "+", "-", "@", "\t", "\r"})
-_ROSTER_SUMMARY_HEADERS = ("就業時間", "就業日数", "公休数", "公出数", "希望充足率（％）")
+_ROSTER_SUMMARY_HEADERS = (
+    "就業時間",
+    "就業日数",
+    "公休数",
+    "公出数",
+    "有休数（日）",
+    "希望充足率（％）",
+)
 _DETAIL_HEADERS = (
     "日付",
     "開始時刻",

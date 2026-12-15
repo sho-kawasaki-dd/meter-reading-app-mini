@@ -256,9 +256,9 @@ class ShiftMonthsPage(QWidget):
         summary_page = QWidget(self.tabs)
         summary_layout = QVBoxLayout(summary_page)
         summary_layout.addWidget(QLabel("対象者別集計", summary_page))
-        self.individual_summary_table = QTableWidget(0, 6, summary_page)
+        self.individual_summary_table = QTableWidget(0, 7, summary_page)
         self.individual_summary_table.setHorizontalHeaderLabels(
-            ("対象者", "就業時間", "就業日数", "公休数", "公出数", "希望充足率")
+            ("対象者", "就業時間", "就業日数", "公休数", "公出数", "有休数（日）", "希望充足率")
         )
         self.individual_summary_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.individual_summary_table.horizontalHeader().setStretchLastSection(True)
@@ -833,6 +833,7 @@ class ShiftMonthsPage(QWidget):
                 _format_workday_units(summary.workday_units, conversion_unit),
                 str(summary.days_off),
                 str(summary.public_work_days),
+                ("0", "0.5", "1")[summary.paid_leave_half_units],
                 preference_rate,
             )
             for column, value in enumerate(values):
@@ -1560,6 +1561,10 @@ class ShiftMonthsPage(QWidget):
             self.warning_label.clear()
             return
         warnings: list[str] = []
+        if month.snapshot_format_version < 3:
+            warnings.append(
+                "有休取得日数の設定がない形式の写しです。有休数は 0 として集計されます。"
+            )
         staff_by_id = {
             staff.staff_id: staff for staff in self._service.list_staff(include_inactive=True)
         }

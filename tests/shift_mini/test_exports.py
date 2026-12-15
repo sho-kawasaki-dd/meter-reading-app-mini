@@ -32,6 +32,7 @@ from shift_mini.core.service import ShiftService
 from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
 from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.export_repositories import SQLiteExportRepository
+from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
@@ -80,6 +81,27 @@ def export_environment(tmp_path: Path):
     base.calendar.save_calendar_month_value(
         fiscal_year.fiscal_year_id, 4, category.employment_category_id, 8, "160"
     )
+    for shift_type in base.list_shift_types():
+        if shift_type.name == "有休":
+            base.save_shift_type(replace(shift_type, credited_hours_start="0"))
+        elif shift_type.name == "半休・午前":
+            base.save_shift_type(
+                replace(
+                    shift_type,
+                    start_time="13:00",
+                    end_time="17:00",
+                    credited_hours_start="4",
+                )
+            )
+        elif shift_type.name == "半休・午後":
+            base.save_shift_type(
+                replace(
+                    shift_type,
+                    start_time="09:00",
+                    end_time="13:00",
+                    credited_hours_start="4",
+                )
+            )
     month_service = base.months
     if month_service is None:
         raise RuntimeError("月間シフトの準備に失敗しました。")
@@ -144,8 +166,9 @@ def test_export_document_separates_draft_and_confirmed_version_snapshots(export_
     assert before.roster_rows[0][0] == "出力担当"
     assert len(before.day_headers) == 30
     assert before.roster_rows[0][1]
-    assert before.roster_rows[0][-5] == "0:00"
-    assert before.roster_rows[0][-4] == Decimal("0")
+    assert before.roster_rows[0][-6] == "0:00"
+    assert before.roster_rows[0][-5] == Decimal("0")
+    assert before.roster_rows[0][-2] == Decimal("0")
     assert before.snapshot_sha256
     assert before.content_sha256
 
@@ -181,12 +204,49 @@ def test_export_document_has_daily_summaries_and_48_interval_details(export_envi
     document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
 
     assert len(document.day_headers) == 30
-    assert len(document.roster_rows[0]) == 1 + 30 + 5
+    assert len(document.roster_rows[0]) == 1 + 30 + 6
     assert document.roster_rows[0][-1] is None
     assert len(document.staffing_rows) == 7
     assert all(len(row) == 1 + len(document.day_headers) for row in document.staffing_rows)
     assert len(document.detail_rows) == len(document.day_headers) * 48
     assert all(len(row) == 12 for row in document.detail_rows)
+
+
+def test_paid_leave_summary_flows_to_csv_xlsx_and_pdf(export_environment):
+    _connection, service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    month_service = service.months
+    assert month_service is not None
+    target = month_service.list_targets(month_id)[0]
+    shift_types = {item.name: item for item in month_service.get_snapshot(month_id).shift_types}
+    month_service.save_assignments(
+        month_id, ((target.shift_month_target_id, "2027-04-01"),), shift_types["有休"].shift_type_id
+    )
+    month_service.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-02"),),
+        shift_types["半休・午前"].shift_type_id,
+    )
+
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    assert document.roster_rows[0][-2] == Decimal("1.5")
+
+    csv_data = exporter.render(document, format="csv", exported_by_staff_id=staff_id).data.decode(
+        "utf-8-sig"
+    )
+    assert "有休数（日）" in csv_data
+    assert ",1.5," in csv_data
+
+    xlsx_data = exporter.render(document, format="xlsx", exported_by_staff_id=staff_id).data
+    worksheet = load_workbook(BytesIO(xlsx_data), data_only=True)["シフト表"]
+    headers = tuple(cell.value for cell in worksheet[7])
+    paid_leave_column = headers.index("有休数（日）") + 1
+    assert worksheet.cell(8, paid_leave_column).value == 1.5
+
+    html_text, _stylesheet = build_export_html(document)
+    assert "有休数（日）" in html_text
+    assert "1.5" in html_text
+    pdf_data = exporter.render(document, format="pdf", exported_by_staff_id=staff_id).data
+    assert "1.5" in PdfReader(BytesIO(pdf_data)).pages[0].extract_text()
 
 
 @pytest.mark.parametrize("target_count", [30, 60])
@@ -205,6 +265,7 @@ def test_pdf_export_layout_repeats_headers_and_keeps_rows_together(
             Decimal("20"),
             8,
             1,
+            Decimal("0.5"),
             Decimal("80"),
         )
         for index in range(target_count)
@@ -518,6 +579,21 @@ def test_export_rolls_back_when_history_insert_fails(export_environment):
     assert destination.read_bytes() == b"old"
     assert connection.execute("SELECT COUNT(*) FROM shift_exports").fetchone() == (0,)
     assert not list(tmp_path.glob(".shift-export-*"))
+
+
+def test_xlsx_export_history_timestamp_passes_database_validation(export_environment):
+    _connection, _service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    output = exporter.render(document, format="xlsx", exported_by_staff_id=staff_id)
+
+    exporter.save(output, tmp_path / "schedule.xlsx")
+
+    exported_at = _connection.execute(
+        "SELECT exported_at FROM shift_exports WHERE shift_month_id = ?",
+        (month_id,),
+    ).fetchone()[0]
+    assert exported_at == "2027-04-04T03:05:00Z"
+    validate_database(tmp_path / "shift.db")
 
 
 def test_export_warns_when_post_commit_operator_memory_fails(

@@ -583,7 +583,7 @@ class SQLiteShiftMasterRepository:
                    counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
                    is_default_holiday, fixed_preference, counts_for_staffing,
                    show_in_daily_report, display_color, display_order, is_active,
-                   auto_assignable
+                   auto_assignable, paid_leave_half_units
             FROM shift_types ORDER BY display_order, name
             """
         )
@@ -628,6 +628,7 @@ class SQLiteShiftMasterRepository:
             shift_type.display_order,
             int(shift_type.is_active),
             int(shift_type.auto_assignable),
+            shift_type.paid_leave_half_units,
         )
         if update:
             self._connection.execute(
@@ -641,7 +642,7 @@ class SQLiteShiftMasterRepository:
                     counts_as_public_work = ?, is_default_holiday = ?,
                     fixed_preference = ?, counts_for_staffing = ?,
                     show_in_daily_report = ?, display_color = ?, display_order = ?,
-                    is_active = ?, auto_assignable = ?
+                    is_active = ?, auto_assignable = ?, paid_leave_half_units = ?
                 WHERE shift_type_id = ?
                 """,
                 (*values, shift_type.shift_type_id),
@@ -656,8 +657,8 @@ class SQLiteShiftMasterRepository:
                     counts_as_legal_holiday, counts_as_day_off, counts_as_public_work,
                     is_default_holiday, fixed_preference, counts_for_staffing,
                     show_in_daily_report, display_color, display_order, is_active,
-                    auto_assignable
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    auto_assignable, paid_leave_half_units
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (shift_type.shift_type_id, *values),
             )
@@ -736,6 +737,7 @@ class SQLiteShiftMasterRepository:
             is_active=bool(row[21]),
             breaks=breaks,
             auto_assignable=bool(row[22]),
+            paid_leave_half_units=int(str(row[23])),
         )
 
     def list_day_types(self) -> tuple[DayType, ...]:

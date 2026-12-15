@@ -97,6 +97,7 @@ def build_export_document(
                 Decimal(summary.workday_units) * Decimal(problem.conversion_unit) / Decimal(2),
                 summary.days_off,
                 summary.public_work_days,
+                Decimal(summary.paid_leave_half_units) / Decimal(2),
                 None
                 if summary.preference_fulfillment_per_mille is None
                 else Decimal(summary.preference_fulfillment_per_mille) / 10,

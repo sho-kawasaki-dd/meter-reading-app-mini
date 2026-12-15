@@ -282,7 +282,7 @@ def build_month_snapshot(
         (included if scope_ok and refs_ok else excluded).append(normalized)
     used_day_types = {item.day_type_id for item in days}
     snapshot = MonthSnapshot(
-        2,
+        3,
         target_month,
         masters.get_settings(),
         tuple(
@@ -339,6 +339,9 @@ def snapshot_json(snapshot: MonthSnapshot) -> str:
     if snapshot.format_version == 1:
         for shift in value["shift_types"]:
             shift.pop("auto_assignable")
+    if snapshot.format_version < 3:
+        for shift in value["shift_types"]:
+            shift.pop("paid_leave_half_units")
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -359,19 +362,27 @@ def parse_month_snapshot(value: str) -> MonthSnapshot:
         raw: object = json.loads(value, object_pairs_hook=reject_duplicate_keys)
     except (json.JSONDecodeError, RecursionError) as error:
         raise ValueError("月の写しの JSON 形式が不正です。") from error
-    if isinstance(raw, dict) and cast(dict[str, object], raw).get("format_version") == 1:
+    if isinstance(raw, dict):
         snapshot_data = cast(dict[str, object], raw)
+        snapshot_format = snapshot_data.get("format_version")
         shift_types = snapshot_data.get("shift_types")
-        if not isinstance(shift_types, list):
-            raise ValueError("月の写しの勤務種類が不正です。")
-        for raw_shift in cast(list[object], shift_types):
-            if not isinstance(raw_shift, dict):
+        if type(snapshot_format) is int and snapshot_format in {1, 2, 3}:
+            if not isinstance(shift_types, list):
                 raise ValueError("月の写しの勤務種類が不正です。")
-            shift = cast(dict[str, object], raw_shift)
-            shift["auto_assignable"] = not (
-                shift.get("fixed_preference") is True
-                or (shift.get("category") == "work" and shift.get("counts_for_staffing") is False)
-            )
+            for raw_shift in cast(list[object], shift_types):
+                if not isinstance(raw_shift, dict):
+                    raise ValueError("月の写しの勤務種類が不正です。")
+                shift = cast(dict[str, object], raw_shift)
+                if snapshot_format == 1:
+                    shift["auto_assignable"] = not (
+                        shift.get("fixed_preference") is True
+                        or (
+                            shift.get("category") == "work"
+                            and shift.get("counts_for_staffing") is False
+                        )
+                    )
+                if snapshot_format in {1, 2}:
+                    shift["paid_leave_half_units"] = 0
     decoded = _decode_snapshot_value(cast(object, raw), MonthSnapshot)
     if not isinstance(decoded, MonthSnapshot):
         raise ValueError("月の写しの JSON 形式が不正です。")
@@ -431,7 +442,7 @@ def _decode_snapshot_value(value: object, annotation: object) -> object:
 
 
 def _validate_snapshot(snapshot: MonthSnapshot) -> None:
-    if snapshot.format_version not in {1, 2}:
+    if snapshot.format_version not in {1, 2, 3}:
         raise ValueError("月の写しの形式版が不正です。")
     if re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", snapshot.target_month) is None:
         raise ValueError("月の写しの対象月が不正です。")
@@ -482,6 +493,12 @@ def _validate_snapshot(snapshot: MonthSnapshot) -> None:
     for shift in snapshot.shift_types:
         if type(shift.auto_assignable) is not bool:
             raise ValueError("月の写しの自動生成割当設定が不正です。")
+        if (
+            type(shift.paid_leave_half_units) is not int
+            or shift.paid_leave_half_units not in {0, 1, 2}
+            or (snapshot.format_version < 3 and shift.paid_leave_half_units != 0)
+        ):
+            raise ValueError("勤務種類の有休取得日数の設定が不正です。")
         if not shift.is_active or not is_shift_type_configured(shift):
             raise ValueError("月の写しに使用できない勤務種類があります。")
         _validate_hours(shift.credited_hours_start, "計上時間")

@@ -11,14 +11,15 @@ from tempfile import TemporaryDirectory
 from shift_mini.db.bootstrap_seeds import insert_initial_data
 from shift_mini.db.connection import connect, connect_readonly, transaction
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _SCHEMA_FILES = {
     1: "schema_v1.sql",
     2: "schema_v2.sql",
     3: "schema_v3.sql",
     4: "schema_v4.sql",
     5: "schema_v5.sql",
-    6: "schema.sql",
+    6: "schema_v6.sql",
+    7: "schema.sql",
 }
 _QUOTED_TABLE_NAME = re.compile(r'^(CREATE TABLE) "([a-z_]+)"')
 
@@ -138,6 +139,8 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                     _migrate_v4_to_v5(connection)
                 elif current_version == 5:
                     _migrate_v5_to_v6(connection)
+                elif current_version == 6:
+                    _migrate_v6_to_v7(connection)
                 else:
                     raise ShiftSchemaError(f"シフト DB のスキーマ版が未対応です: {current_version}")
                 current_version += 1
@@ -343,6 +346,75 @@ def _migrate_v5_to_v6(connection: sqlite3.Connection) -> None:
             )
         ):
             connection.execute(statement)
+
+
+def _migrate_v6_to_v7(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        ALTER TABLE shift_types
+        ADD COLUMN paid_leave_half_units INTEGER NOT NULL DEFAULT 0
+            CHECK (paid_leave_half_units IN (0, 1, 2))
+        """
+    )
+    connection.execute(
+        """
+        UPDATE shift_types
+        SET paid_leave_half_units = CASE name
+            WHEN '有休' THEN 2
+            WHEN '半休・午前' THEN 1
+            WHEN '半休・午後' THEN 1
+            ELSE 0
+        END
+        """
+    )
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    preserved_tables = (
+        "shift_month_targets",
+        "shift_requests",
+        "shift_assignments",
+        "shift_generation_runs",
+        "shift_month_versions",
+        "shift_version_targets",
+        "shift_version_assignments",
+        "shift_version_requests",
+        "shift_version_assignment_changes",
+        "shift_version_support_slots",
+        "shift_version_support_changes",
+        "shift_exports",
+    )
+    for table in preserved_tables:
+        connection.execute(f"CREATE TEMP TABLE _shift_v7_{table} AS SELECT * FROM {table}")
+    connection.execute(
+        """
+        UPDATE shift_month_versions
+        SET previous_month_id = NULL, previous_version = NULL,
+            next_month_id = NULL, next_version = NULL
+        """
+    )
+    connection.execute("DELETE FROM shift_month_versions")
+    connection.execute("DELETE FROM shift_month_targets")
+    connection.execute("DELETE FROM shift_generation_runs")
+    connection.execute("DELETE FROM shift_exports")
+    connection.execute("CREATE TEMP TABLE _shift_v7_months AS SELECT * FROM shift_months")
+    shift_months_sql = next(
+        statement
+        for statement in _statements(_schema_sql(7))
+        if statement.startswith("CREATE TABLE shift_months (")
+    )
+    connection.execute(
+        shift_months_sql.replace(
+            "CREATE TABLE shift_months (",
+            "CREATE TABLE shift_months_v7 (",
+            1,
+        )
+    )
+    connection.execute("INSERT INTO shift_months_v7 SELECT * FROM _shift_v7_months")
+    connection.execute("DROP TABLE shift_months")
+    connection.execute("ALTER TABLE shift_months_v7 RENAME TO shift_months")
+    for table in preserved_tables:
+        connection.execute(f"INSERT INTO {table} SELECT * FROM _shift_v7_{table}")
+        connection.execute(f"DROP TABLE _shift_v7_{table}")
+    connection.execute("DROP TABLE _shift_v7_months")
 
 
 _DEFAULT_OBJECTIVE_WEIGHTS = (

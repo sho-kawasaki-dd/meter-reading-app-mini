@@ -408,6 +408,7 @@ src/shift_mini/db/schema_v2.sql
 src/shift_mini/db/schema_v3.sql
 src/shift_mini/db/schema_v4.sql
 src/shift_mini/db/schema_v5.sql
+src/shift_mini/db/schema_v6.sql
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py
