@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QMessageBox
 
 from shift_mini.core.common_settings import CommonStaff
 from shift_mini.core.constraint_contracts import ConstraintRule, LaborLawWarningRule
@@ -249,6 +249,28 @@ def test_sequence_dialog_saves_and_restores_multi_day_pattern(constraint_databas
     )
     assert len(saved.shift_type_refs) == 7
     validate_database(path)
+
+
+def test_sequence_editor_hides_old_day_labels_when_rebuilding(constraint_database, qapp) -> None:
+    _connection, _path, service, *_ = constraint_database
+    shift_types = {item.name: item.shift_type_id for item in service.list_shift_types()}
+    dialog = _ConstraintRuleDialog(
+        service,
+        _rule(
+            "sequence_forbidden",
+            shift_refs=(("step_0", shift_types["宿直"]), ("step_1", shift_types["明休"])),
+        ),
+        is_new=False,
+        parent=ConstraintRulesPage(service),
+    )
+    dialog.show()
+    qapp.processEvents()
+
+    old_day_groups = dialog.sequence_pattern.findChildren(QGroupBox)
+    dialog.sequence_pattern.set_steps(((shift_types["公休"],), (shift_types["日勤"],)))
+
+    assert old_day_groups
+    assert all(group.isHidden() for group in old_day_groups)
 
 
 @pytest.mark.parametrize(
