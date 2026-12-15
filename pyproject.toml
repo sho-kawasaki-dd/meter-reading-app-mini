@@ -78,6 +78,7 @@ strict = [
     "src/shift_mini/db",
     "src/shift_mini/solver",
     "src/shift_mini/xlsx_export",
+    "src/shift_mini/public_api",
 ]
 
 [tool.pytest.ini_options]

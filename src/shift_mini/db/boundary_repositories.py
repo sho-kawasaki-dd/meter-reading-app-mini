@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import date
 
 from shift_mini.core.confirmation_contracts import VersionReference
@@ -9,6 +10,49 @@ from shift_mini.core.generation_contracts import (
 )
 from shift_mini.core.month_snapshot import parse_month_snapshot
 from shift_mini.core.problem import ProblemAssignment, ProblemShiftType, problem_shift_type
+
+
+@dataclass(frozen=True, slots=True)
+class LatestConfirmedMonthVersion:
+    shift_month_id: str
+    target_month: str
+    month_status: str
+    month_snapshot_json: str
+    month_snapshot_sha256: str
+    version: int
+    confirmed_at: str
+    version_snapshot_sha256: str
+
+
+def read_latest_confirmed_month_version(
+    connection: sqlite3.Connection, target_month: str
+) -> LatestConfirmedMonthVersion | None:
+    row = connection.execute(
+        """
+        SELECT month.shift_month_id, month.target_month, month.status,
+               month.snapshot_json, month.snapshot_sha256, version.version,
+               version.confirmed_at, version.snapshot_sha256
+        FROM shift_months AS month
+        JOIN shift_month_versions AS version
+          ON version.shift_month_id = month.shift_month_id
+        WHERE month.target_month = ? AND month.status IN ('confirmed', 'revising')
+        ORDER BY version.version DESC
+        LIMIT 1
+        """,
+        (target_month,),
+    ).fetchone()
+    if row is None:
+        return None
+    return LatestConfirmedMonthVersion(
+        shift_month_id=str(row[0]),
+        target_month=str(row[1]),
+        month_status=str(row[2]),
+        month_snapshot_json=str(row[3]),
+        month_snapshot_sha256=str(row[4]),
+        version=int(row[5]),
+        confirmed_at=str(row[6]),
+        version_snapshot_sha256=str(row[7]),
+    )
 
 
 class SQLiteConfirmedAssignmentsReader:
@@ -35,23 +79,14 @@ class SQLiteConfirmedAssignmentsReader:
     def _load_month(
         self, target_month: str, shift_target_ids: tuple[str, ...]
     ) -> tuple[tuple[ProblemAssignment, ...] | None, tuple[ProblemShiftType, ...]]:
-        row = self._connection.execute(
-            """
-            SELECT month.shift_month_id, version.version, month.snapshot_json
-            FROM shift_months AS month
-            JOIN shift_month_versions AS version
-              ON version.shift_month_id = month.shift_month_id
-            WHERE month.target_month = ? AND month.status IN ('confirmed', 'revising')
-            ORDER BY version.version DESC
-            LIMIT 1
-            """,
-            (target_month,),
-        ).fetchone()
-        if row is None:
+        version = read_latest_confirmed_month_version(self._connection, target_month)
+        if version is None:
             return None, ()
-        month_id, version, raw_snapshot = row
         boundary = self._load_version(
-            str(month_id), int(version), str(raw_snapshot), shift_target_ids
+            version.shift_month_id,
+            version.version,
+            version.month_snapshot_json,
+            shift_target_ids,
         )
         return (
             boundary.previous_assignments,

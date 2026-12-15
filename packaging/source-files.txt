@@ -25,6 +25,7 @@ docs/periodic_work/定期作業記録アプリ要件定義.md
 docs/shift/implemented/SH-Phase1_アプリ骨格・マスタ作業計画.md
 docs/shift/implemented/SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md
 docs/shift/シフト管理アプリ要件定義.md
+docs/shift/SH-Phase5_日報連携作業計画.md
 docs/shift/implemented/SH-Phase3_CP-SAT自動生成作業計画.md
 docs/shift/implemented/SH-Phase4_確定・版数・変更履歴・出力作業計画.md
 docs/shift/implemented/月別対象者月間条件編集作業計画.md
@@ -409,6 +410,10 @@ src/shift_mini/db/schema_v3.sql
 src/shift_mini/db/schema_v4.sql
 src/shift_mini/db/schema_v5.sql
 src/shift_mini/db/schema_v6.sql
+src/shift_mini/public_api/__init__.py
+src/shift_mini/public_api/contracts.py
+src/shift_mini/public_api/reader.py
+src/shift_mini/public_api/roster.py
 src/shift_mini/runtime.py
 src/shift_mini/solver/__init__.py
 src/shift_mini/solver/_cp_sat.py
@@ -563,6 +568,7 @@ tests/shift_mini/test_month_pages.py
 tests/shift_mini/test_month_service.py
 tests/shift_mini/test_evaluator.py
 tests/shift_mini/test_exports.py
+tests/shift_mini/test_public_api.py
 tests/work_log_mini/__init__.py
 tests/work_log_mini/test_architecture.py
 tests/work_log_mini/test_connection.py

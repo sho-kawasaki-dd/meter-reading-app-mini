@@ -1,6 +1,6 @@
 # SH-Phase 5 日報連携 作業計画
 
-- 作成日: 2026-12-15 ／ 状態: 計画 (着手条件の充足待ち)
+- 作成日: 2026-12-15 ／ 状態: PR ① ローカル実装・検証済み (必須 CI 待ち)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 2 章 (S4・S5)、3.1 節 (依存方向)、3.2 節 (復元時の差異は業務日誌の差分注記で示す)、3.3 節 (氏名の写し)、4.2 節 (勤務種類の「日報に表示するか」)、7 章 (業務日誌との連携)、11 章 (SH-Phase 5)。業務日誌側は [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) (以下「日誌計画書」) D5・D6・D24・4.1 (記載事項の検索)・4.2 (版数)・5.2 (差分注記)・6 章 (出力)、共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章を正本とする。
 - 着手条件: [SH-Phase 4](implemented/SH-Phase4_確定・版数・変更履歴・出力作業計画.md) の完了 (必須 CI の成功・凍結)。BM-Phase 4・6 は完了済み。BM-Phase 7 (配布、実施中) とは並行して進める (U6)。
 - 参考: 公開読取 API・写し・差分注記の方式は [BM-Phase 4 検針データ取込作業計画](../building_manager/implemented/BM-Phase4_検針データ取込作業計画.md)、出力直前の再比較・出力の組立は [BM-Phase 6 出力作業計画](../building_manager/implemented/BM-Phase6_出力作業計画.md)、開いたときの自動取得と「現状維持」の判定は [BM-Phase 5 天気作業計画](../building_manager/implemented/BM-Phase5_天気作業計画.md) に従う。
@@ -159,7 +159,7 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 
 | PR  | ブランチ (予定)                       | 内容                                                                                                    | 状況   |
 | --- | ------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------ |
-| ①   | `feature/sh-phase5-shift-public-api`  | 文書、シフトの公開読取 API・日別内容ハッシュ・層境界・型検査とカバレッジのゲート                        | 未着手 |
+| ①   | `feature/sh-phase5-shift-public-api`  | 文書、シフトの公開読取 API・日別内容ハッシュ・層境界・型検査とカバレッジのゲート                        | ローカル検証済み・必須 CI 待ち |
 | ②   | `feature/sh-phase5-work-log-db-v8`    | 業務日誌 DB v8・移行・版別検査・候補検査 (構造)・配布物の更新と Windows 実ビルド                        | 未着手 |
 | ③   | `feature/sh-phase5-shift-import`      | 業務日誌の読取契約・組立層・連携の有効判定・クライアント設定・自動 / 手動取込・保存・外す・内容ハッシュ・検索 | 未着手 |
 | ④   | `feature/sh-phase5-shift-diff-notes`  | 再比較・差分注記・最新値に更新・現状維持・復元後の差異                                                  | 未着手 |
@@ -170,13 +170,15 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 
 ### PR ① シフトの公開読取 API
 
-- [ ] 本書を最初のコミットに含め、[source-files.txt](../../packaging/source-files.txt) に登録する。要件定義の冒頭の状態と 11 章の SH-Phase 5 の行を更新し、本書へリンクする (SH-Phase 4 の計画書が `implemented/` へ移動済みであれば本書のリンクも直す)。
-- [ ] `public_api/contracts.py`: 要求・応答 (業務日ごとの状態・勤務種類・勤務者・日別内容ハッシュ・補足)・エラー区分・API 版を定義する。標準ライブラリだけに依存することをテストする。
-- [ ] `public_api/roster.py`: 日別の正規化データと日別内容ハッシュを純粋関数で実装する。並び順 (同順時の ID 順を含む)・勤務者 0 人の勤務種類の除外・「日報に表示しない」勤務種類の除外・未確定の理由がハッシュに入らないこと・月 ID / 版数が変わってもハッシュが変わらないことをテストする。
-- [ ] `public_api/reader.py`: 読取専用接続・版の確認・1 つの読取トランザクションでの `read_days` を実装し、最新版の特定を [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) と共通の関数にする。`shift_months.snapshot_json` と `shift_month_versions.snapshot_sha256` の一致も検証する。`tmp_path` のファイル DB で次をテストする: 月なし・`preparing`・`drafting` は「シフト未確定」、`confirmed` は版 1、`revising` は作業中の割当でなく最新版、版 2 の確定で変更していない日の日別内容ハッシュが不変・変更した日は変化、日付またぎ勤務は開始日だけ、月またぎの範囲 (2 か月の読取)、31 日超の拒否、DB なし・旧版・将来版・破損した写し・`snapshot_sha256` 不一致のエラー、DB と `user_version` を変更しないこと、別接続の書込中でも一貫して読めること。
-- [ ] 層境界テスト: `shift_mini.public_api` は PySide6・`ortools`・`openpyxl`・`weasyprint` を import しない。契約の import でシフトの `core`・`db` が読み込まれない。シフト管理は業務日誌を import しない。外部通信をしない。
-- [ ] [pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% のゲートに `shift_mini/public_api` を加え、新規ファイルを [source-files.txt](../../packaging/source-files.txt) に登録する (シフト管理は配布除外のため `bundle-files.txt`・[building_manager_mini.spec](../../packaging/building_manager_mini.spec) は変えない)。
-- [ ] Ruff・Pyright・対象テストをローカルで確認し、PR の必須 CI の成功を確認する。
+- [x] 本書を [source-files.txt](../../packaging/source-files.txt) に登録し、要件定義の冒頭の状態と 11 章の SH-Phase 5 の行を更新して本書へリンクする。SH-Phase 4 の完了済み計画書へのリンクも `implemented/` に合わせる。
+- [ ] 本書を最初のコミットに含める。
+- [x] `public_api/contracts.py`: 要求・応答 (業務日ごとの状態・勤務種類・勤務者・日別内容ハッシュ・補足)・エラー区分・API 版を定義する。標準ライブラリだけに依存することをテストする。
+- [x] `public_api/roster.py`: 日別の正規化データと日別内容ハッシュを純粋関数で実装する。並び順 (同順時の ID 順を含む)・勤務者 0 人の勤務種類の除外・「日報に表示しない」勤務種類の除外・未確定の理由がハッシュに入らないこと・月 ID / 版数が変わってもハッシュが変わらないことをテストする。
+- [x] `public_api/reader.py`: 読取専用接続・版の確認・1 つの読取トランザクションでの `read_days` を実装し、最新版の特定を [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) と共通の関数にする。`shift_months.snapshot_json` と `shift_month_versions.snapshot_sha256` の一致も検証する。`tmp_path` のファイル DB で月なし・`preparing`・`drafting`、`confirmed` / `revising` の最新版、日別ハッシュの安定性、月またぎ、31 日超、DB 不在・旧版・将来版・破損写し・ハッシュ不一致、読取中の DB 不変と別接続の書込中の一貫性をテストする。
+- [x] 層境界テスト: `shift_mini.public_api` は PySide6・`ortools`・`openpyxl`・`weasyprint` を import しない。契約の import でシフトの `core`・`db` が読み込まれない。シフト管理は業務日誌を import しない。外部通信をしない。
+- [x] [pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% のゲートに `shift_mini/public_api` を加え、新規ファイルを [source-files.txt](../../packaging/source-files.txt) に登録する (シフト管理は配布除外のため `bundle-files.txt`・[building_manager_mini.spec](../../packaging/building_manager_mini.spec) は変えない)。
+- [x] Ruff・Pyright・対象テストをローカルで確認する。
+- [ ] PR の必須 CI の成功を確認する。
 
 ### PR ② 業務日誌 DB v8
 

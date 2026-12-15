@@ -175,6 +175,49 @@ def test_jpholiday_is_confined_to_holiday_source() -> None:
             assert path == SHIFT / "core" / "holiday_source.py"
 
 
+def test_public_api_contracts_use_only_the_standard_library() -> None:
+    contracts = SHIFT / "public_api" / "contracts.py"
+    assert all(
+        module.split(".", maxsplit=1)[0] in sys.stdlib_module_names
+        for module in _imports(contracts)
+    )
+    for path in _python_files(SHIFT / "public_api"):
+        imports = _imports(path)
+        assert not any(
+            _is_module_or_child(module, root)
+            for module in imports
+            for root in ("PySide6", "ortools", "openpyxl", "weasyprint", "work_log_mini")
+        ), path
+
+
+def test_importing_public_api_contracts_does_not_load_shift_core_or_db() -> None:
+    import os
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "import shift_mini.public_api.contracts\n"
+        "assert not any(name == 'shift_mini.core' or name.startswith('shift_mini.core.') "
+        "for name in sys.modules)\n"
+        "assert not any(name == 'shift_mini.db' or name.startswith('shift_mini.db.') "
+        "for name in sys.modules)\n"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), environment.get("PYTHONPATH", "")))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_common_and_other_apps_do_not_import_shift() -> None:
     for package in ("building_manager_mini", "meter_reading_mini", "work_log_mini"):
         for path in _python_files(SOURCE / package):
