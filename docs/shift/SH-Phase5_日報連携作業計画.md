@@ -161,7 +161,7 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 | PR  | ブランチ (予定)                      | 内容                                                                                                          | 状況                                                  |
 | --- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | ①   | `feature/sh-phase5-shift-public-api` | 文書、シフトの公開読取 API・日別内容ハッシュ・層境界・型検査とカバレッジのゲート                              | ローカル検証済み・必須 CI 待ち                        |
-| ②   | `feature/sh-phase5-work-log-db-v8`   | 業務日誌 DB v8・移行・版別検査・候補検査 (構造)・配布物の更新と Windows 実ビルド                              | ローカル検証済み・exe 移行確認、U6 連絡、必須 CI 待ち |
+| ②   | `feature/sh-phase5-work-log-db-v8`     | 業務日誌 DB v8・移行・版別検査・候補検査 (構造)・配布物の更新と Windows 実ビルド                              | ローカル検証済み・U6 を BM-Phase 7 計画書へ記録済み・必須 CI 待ち |
 | ③   | `feature/sh-phase5-shift-import`     | 業務日誌の読取契約・組立層・連携の有効判定・クライアント設定・自動 / 手動取込・保存・外す・内容ハッシュ・検索 | 未着手                                                |
 | ④   | `feature/sh-phase5-shift-diff-notes` | 再比較・差分注記・最新値に更新・現状維持・復元後の差異                                                        | 未着手                                                |
 | ⑤   | `feature/sh-phase5-shift-output`     | 日次 HTML・PDF、月次 PDF への記載、出力直前の再比較と警告                                                     | 未着手                                                |
@@ -187,7 +187,8 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 - [x] 共通基盤の起動時安全移行の登録を v8 に更新し、v7 の業務日誌 DB を持つ環境での起動時移行 (保全 → 自動保全 ZIP → 中断記録 → 移行 → 完了検査) をテストする。
 - [x] 候補検査 (`integrity.py`) に v8 の表の構造検査 (CHECK で表せない組合せ・JSON の再正規化・ハッシュの形式と再計算) を加え、`validate_against_common` にクライアント別設定のクライアント UUID と確認記録の担当者 UUID を加える (`version >= 8` の分岐)。内容ハッシュの算出関数は PR ③ で変更し、PR ② では写しのない日誌のハッシュが v7 と同じことだけを確認する。
 - [x] 配布物 ([building_manager_mini.spec](../../packaging/building_manager_mini.spec)・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・`verify_windows_exe.ps1`) を更新し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) と Windows 実ビルドを通す。
-- [ ] 開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行されることを確認し、BM-Phase 7 の担当にビルドの更新を伝える (U6)。
+- [x] 開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行され、移行前の自動保全 ZIP が保持されることを確認する。
+- [x] [BM-Phase 7 配布作業計画書](../building_manager/BM-Phase7_配布作業計画.md) に v7→v8 の exe 検証結果と Sandbox 用ビルドへの引継ぎを記録する (U6)。
 - [x] Ruff・Pyright・`uv run pytest --cov --deselect=tests/shift_mini/test_masters.py::test_shift_dialog_initial_size_fits_available_screen` と全カバレッジゲートをローカルで確認する。除外した既存 UI テストは、複数モニター環境で対象画面が負の X 座標に配置されるため単独実行でも失敗する。
 - [ ] 必須 CI の成功を確認する。
 

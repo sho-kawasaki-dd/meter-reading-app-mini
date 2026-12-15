@@ -2140,6 +2140,7 @@ with sqlite3.connect(database, autocommit=True) as connection:
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile
 
