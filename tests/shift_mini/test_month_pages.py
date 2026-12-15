@@ -1038,6 +1038,47 @@ def test_confirmation_revision_and_version_history_ui(
     window.close()
 
 
+@pytest.mark.parametrize("is_revision", [False, True])
+@pytest.mark.parametrize("required_count,unconfirmed_count", [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_confirmation_dialog_shows_only_required_reason_editors(
+    confirmation_ui_database,
+    qapp: QApplication,
+    is_revision: bool,
+    required_count: int,
+    unconfirmed_count: int,
+) -> None:
+    _connection, service, _common, staff, target_ids = confirmation_ui_database
+    months = service.months
+    confirmations = service.confirmations
+    assert months is not None and confirmations is not None
+    month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
+    preview = replace(
+        confirmations.preview(month_id),
+        required_violation_count=required_count,
+        unconfirmed_support_count=unconfirmed_count,
+    )
+    parent = QWidget()
+    dialog = ConfirmationDialog(
+        preview,
+        staff=staff,
+        preferred_staff_id=None,
+        targets=(),
+        shift_types=(),
+        attribute_names={},
+        support_slots=(),
+        is_revision=is_revision,
+        parent=parent,
+    )
+    dialog.show()
+    qapp.processEvents()
+
+    assert dialog.change_reason.isVisible() == is_revision
+    assert dialog.required_reason.isVisible() == bool(required_count)
+    assert dialog.unconfirmed_reason.isVisible() == bool(unconfirmed_count)
+    dialog.close()
+
+
 def test_confirmation_dialog_blocks_integrity_issues_and_navigates_to_cell(
     confirmation_ui_database,
     qapp: QApplication,
