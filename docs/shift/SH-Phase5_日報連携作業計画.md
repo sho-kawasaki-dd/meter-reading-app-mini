@@ -47,8 +47,8 @@
 | 版上げの理由                 | `journal_revisions.reason` に `shift_imported` を加える。1 回の保存で複数の写しが変わる場合の優先順は `meter_imported` > `shift_imported` > `weather_updated` > `journal_saved` とする。                                                                                                                                                                                                                                                                                                                              |
 | 日誌の内容ハッシュ           | 写しがある日誌だけ正規化内容に `shift_roster` (状態と、勤務種類名・勤務者の氏名の配列を表示順に並べたもの) を加える。ID・月・版数・日別内容ハッシュ・取得日時・確認記録・「自動取込しない」記録は含めない。写しがない日誌の内容ハッシュは変えず、`content_hash_version = 1` を据え置く。既存日誌は移行で版上げしない。                                                                                                                                                                                                       |
 | 画面・出力の位置と表記       | 編集ダイアログに「シフト」タブを「天気」の後に追加する。HTML・PDF では「勤務者 (シフト)」の節を天気の後・出典 / 注記の前に置き、写しがある日誌だけ出力する。各行は `勤務種類名: 氏名・氏名` とし、「シフト未確定」「（該当なし）」は文字で示す。表示文字列は画面と出力で同じ関数から作る。                                                                                                                                                                                                                                             |
-| 出力直前の再比較             | 日次・月次とも、写しがある全日誌をシフトの最新値と再比較する。月次は 1 回の `read_days` で読む。`差分あり` (未確認)・`取得失敗`・再比較不能 (連携無効)・写しが「シフト未確定」のまま、および設定が ON で写しのない日誌 (「シフト未取込」) を警告一覧に業務日・理由とともに示す。利用者が続行を選んだ場合は保存済みの内容と版数で出力し、再取得した値で置き換えない (D6)。シフトには提出許可の概念がないため、出力の中止条件は追加しない。                                                                                          |
-| 記載事項の検索               | 写しの表示文字列 (勤務種類名・氏名・「シフト未確定」) を検索対象に加える。検索のためにシフト DB を読まない。                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| 出力直前の再比較             | 日次・月次とも、写しがある全日誌をシフトの最新値と再比較する。月次は 1 回の `read_days` で読む。`差分あり` (未確認)・`取得失敗`・再比較不能 (連携無効)・写しが「シフト未確定」のまま、および設定が ON で写しのない日誌 (「シフト未取込」) を警告一覧に業務日・理由とともに示す。ただし利用者が「シフトを日誌から外す」を実行した日誌 (`journal_shift_auto_import_opt_outs` あり) と連携無効の配布版では「シフト未取込」を出さない。写しが「シフト未確定」のまま最新値と `差分あり` (未確認) や `取得失敗` の場合は、それぞれ独立した警告として示す (「現状維持 (確認済み)」しても「シフト未確定」の警告は残す)。利用者が続行を選んだ場合は保存済みの内容と版数で出力し、再取得した値で置き換えない (D6)。シフトには提出許可の概念がないため、出力の中止条件は追加しない。 |
+| 記載事項の検索               | 写しの表示文字列 (勤務種類名・氏名・「シフト未確定」・「（該当なし）」) を検索対象に加える。検索のためにシフト DB を読まない。                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 担当者 UUID の参照検査       | 写しの担当者 UUID は表示用の写しであり、共通 DB との参照検査の対象にしない (改名・無効化後も表示を変えない)。確認記録の担当者は既存どおり共通 DB との参照検査に含める。クライアント別設定のクライアント UUID も共通 DB との参照検査に含める。                                                                                                                                                                                                                                                                                               |
 
 ## 2. 範囲
@@ -94,6 +94,7 @@ src/work_log_mini/
 ├─ db/
 │  ├─ schema.sql (v8)・schema_v7.sql (凍結)・migrations.py・integrity.py・repositories.py
 ├─ ui/
+│  ├─ work_log_page.py             # シフト設定ダイアログの導線 (連携無効時は非表示)
 │  ├─ journal_editor_dialog.py     # 「シフト」タブ・自動取込・差分注記
 │  └─ shift_settings_dialog.py     # クライアント別の ON / OFF (新規)
 ├─ shift_adapter.py                # 組立層: shift_mini.public_api の遅延読込と業務日誌の契約への変換 (新規)
@@ -103,12 +104,12 @@ src/work_log_mini/
 - `shift_mini.public_api.contracts` は標準ライブラリだけに依存し、`shift_mini` の `core`・`db`、PySide6、`ortools`、`openpyxl`、`weasyprint` を import しない。`reader.py` はシフトの `db.connection`・`db.migrations`・`core.month_snapshot` を利用してよい。
 - 業務日誌で `shift_mini` を import できるのは `work_log_mini/shift_adapter.py` だけとし、関数内で `shift_mini.public_api` だけを遅延 import する。`runtime.py` は `shift_adapter.py` を通じて読取器を得る。業務日誌の `core`・`db`・`ui` はシフト管理を import しない。シフト管理・検針・共通基盤は業務日誌を import しない。これらを層境界テストで検査する。
 - 業務日誌の起動・画面表示の時点で `shift_mini` が `sys.modules` にないことを別プロセスで検査する (初回の取込・再比較で読み込む)。
-- `src/shift_mini/public_api` を Pyright strict と CI の行カバレッジ 90% 以上のゲートに加える。
+- `src/shift_mini/public_api` と `src/work_log_mini/shift_adapter.py` を Pyright strict と CI の行カバレッジ 90% 以上のゲートに加える。
 
 ### 3.2 シフトの公開読取 API
 
 - `create_reader(database_path)` が読取器を返す。`describe()` は `PRAGMA user_version` と API 版 (`SHIFT_PUBLIC_API_VERSION = 1`) を返す。
-- `read_days(start, end)` は 1 つの読取トランザクションで、範囲が属する各月の `shift_months` の状態と、`confirmed` / `revising` の月の最新版 (`shift_month_versions` の版の最大値) を読み、`shift_version_targets`・`shift_version_assignments` と月の写し (`parse_month_snapshot`) から業務日ごとの勤務者を組み立てる。SH-Phase 4 の [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) の最新版の特定と同じ条件を使い、二重定義しない (共通の問い合わせ関数へ切り出す)。
+- `read_days(start, end)` は 1 つの読取トランザクションで、範囲が属する各月の `shift_months` の状態と、`confirmed` / `revising` の月の最新版 (`shift_month_versions` の版の最大値) を読み、`shift_version_targets`・`shift_version_assignments` と `shift_months.snapshot_json` (`parse_month_snapshot`) から業務日ごとの勤務者を組み立てる。`shift_months.snapshot_json` の SHA-256 と最新版の `shift_month_versions.snapshot_sha256` の一致も検証し、不一致ならデータ不整合のエラーとする。SH-Phase 4 の [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) の最新版の特定と同じ条件を使い、二重定義しない (共通の問い合わせ関数へ切り出す)。
 - 応答は業務日ごとに、状態・勤務種類の一覧・日別内容ハッシュ・正規化データの形式版と、補足 (対象月・月 ID・月の状態・版数・確定日時 (UTC)・未確定の理由) を持つ。業務日誌は補足を表示と診断にだけ使い、差分判定には使わない。
 - 範囲は `start <= end` かつ 31 日以内とし、それ以外は要求エラーとする。版の割当が写しにない勤務種類を参照する等、写しの整合が取れない場合はデータ不整合のエラーとする (推測で補わない)。
 - エラーは「DB がない」「移行が必要」「対応外の版」「読取不能」「データ不整合」「要求不正」の区分と理由を持つ契約の例外に変換する。
@@ -126,13 +127,13 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 | 表・列                                | 内容                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `client_shift_settings`               | クライアント UUID (主キー)・日報にシフトを記載する (`0`・`1`)・更新日時 (UTC)。行がなければ OFF (U5)。                                                                                                                                                                                                                                                  |
-| `journal_shift_snapshots`             | 日誌 ID (主キー、`ON DELETE CASCADE`)・取得元 (`shift`)・取得元スキーマ版・API 版・状態 (`confirmed`・`unconfirmed`)・対象月・月 ID・版数・確定日時 (状態 `confirmed` のときだけ非 `NULL`)・未確定の理由 (`unconfirmed` のときだけ非 `NULL`)・正規化データ JSON (`value_json`)・日別内容ハッシュ (`daily_content_hash`)・取得日時 (UTC)。 |
+| `journal_shift_snapshots`             | 日誌 ID (主キー、`ON DELETE CASCADE`)・取得元 (`shift`)・取得元スキーマ版・API 版・状態 (`confirmed`・`unconfirmed`)・対象月 (`target_month`、常に非 `NULL`)・月 ID (`shift_month_id`、`confirmed` または未確定の理由が `preparing` / `drafting` のとき非 `NULL`、月なし `no_month` のとき `NULL`)・版数 (`version`、`confirmed` のときだけ非 `NULL`)・確定日時 (`confirmed_at`、`confirmed` のときだけ非 `NULL`)・未確定の理由 (`unconfirmed_reason`、`unconfirmed` のときだけ非 `NULL`)・正規化データ JSON (`value_json`)・日別内容ハッシュ (`daily_content_hash`)・取得日時 (UTC)。 |
 | `journal_shift_reviews`               | 日誌 ID・連番 (複合主キー、写しへの `ON DELETE CASCADE`)・選択 (`kept`・`updated`)・確認時の比較状態 (`match`・`changed`)・確認した写しのハッシュ・確認した最新値のハッシュ・担当者 UUID と氏名の写し・確認日時。                                                                                                                                       |
 | `journal_shift_auto_import_opt_outs`  | 日誌 ID (主キー、`ON DELETE CASCADE`)・記録日時。利用者が写しを外した日誌の自動取込を止める記録 (1.2 節)。                                                                                                                                                                                                                                              |
-| `journal_revisions.reason`            | CHECK に `shift_imported` を加える。`journal_export_entries` が `journal_revisions` を参照するため、v4 → v5 と同じ表の再作成手順で行い、既存の行・外部キーを保つ。                                                                                                                                                                                     |
+| `journal_revisions.reason`            | CHECK に `shift_imported` を加える。`journal_export_entries` と `mail_dispatches` が `journal_revisions` を参照し、さらに `journal_export_photos`・`mail_dispatch_recipients` へ外部キーが連鎖するため、これら 5 表を一時テーブル経由で再作成するか、トランザクション外で `PRAGMA foreign_keys = OFF` とする SQLite 標準の表再作成手順と移行後の `PRAGMA foreign_key_check` で既存の行・外部キーを保つ。 |
 
 - 正規化データ JSON は保存時・比較時・候補検査時に同じ関数で正規化する。Decimal は含まない。
-- 配布物: `schema_v7.sql` を spec・[build_windows.py](../../scripts/build_windows.py)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に加える (業務日誌は配布対象のため)。
+- 配布物: `schema_v7.sql` を [building_manager_mini.spec](../../packaging/building_manager_mini.spec)・[build_windows.py](../../scripts/build_windows.py)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に加える (業務日誌は配布対象のため)。
 - 共通基盤の起動時安全移行の登録 (`ApplicationDatabaseMigration`) に現行 v8・旧版 v1〜v7 を反映する。`has_business_date_dependencies`・`validate_database_version`・`validate_against_common(..., expected_version=...)` が各版に存在しない表・列を参照しないことをテストする。
 - 業務日依存データの判定は変えない (写しは日誌に従属するため)。
 
@@ -146,7 +147,7 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 ### 3.6 出力
 
 - 組立データに「勤務者 (シフト)」(状態・勤務種類名と氏名の行) を加える。ID・ハッシュ・確認記録・取得日時は組立データの型に持たせない。
-- 出力前の確認 ([output_service.py](../../src/work_log_mini/core/output_service.py) の `OutputPlan`・`OutputWork`) にシフトの再比較計画と結果を加え、ワーカーで読み取り、UI スレッドで照合して 1.2 節の警告を作る。
+- 出力前の確認 ([output_service.py](../../src/work_log_mini/core/output_service.py) の `OutputPlan`・`OutputWork`) にシフトの再比較計画・結果と、クライアントのシフト設定・写し・最新確認記録を加える。ワーカーで読み取り、UI スレッドの `_validate_plan` で準備〜確認の間に設定・写し・確認記録が変わっていないことを検証した上で 1.2 節の警告を作る (「現状維持 (確認済み)」は日誌の版数を上げないため、確認記録の照合を必須とする)。
 
 ### 3.7 バックアップ・復元
 
@@ -172,28 +173,28 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 - [ ] 本書を最初のコミットに含め、[source-files.txt](../../packaging/source-files.txt) に登録する。要件定義の冒頭の状態と 11 章の SH-Phase 5 の行を更新し、本書へリンクする (SH-Phase 4 の計画書が `implemented/` へ移動済みであれば本書のリンクも直す)。
 - [ ] `public_api/contracts.py`: 要求・応答 (業務日ごとの状態・勤務種類・勤務者・日別内容ハッシュ・補足)・エラー区分・API 版を定義する。標準ライブラリだけに依存することをテストする。
 - [ ] `public_api/roster.py`: 日別の正規化データと日別内容ハッシュを純粋関数で実装する。並び順 (同順時の ID 順を含む)・勤務者 0 人の勤務種類の除外・「日報に表示しない」勤務種類の除外・未確定の理由がハッシュに入らないこと・月 ID / 版数が変わってもハッシュが変わらないことをテストする。
-- [ ] `public_api/reader.py`: 読取専用接続・版の確認・1 つの読取トランザクションでの `read_days` を実装し、最新版の特定を [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) と共通の関数にする。`tmp_path` のファイル DB で次をテストする: 月なし・`preparing`・`drafting` は「シフト未確定」、`confirmed` は版 1、`revising` は作業中の割当でなく最新版、版 2 の確定で変更していない日の日別内容ハッシュが不変・変更した日は変化、日付またぎ勤務は開始日だけ、月またぎの範囲 (2 か月の読取)、31 日超の拒否、DB なし・旧版・将来版・破損した写しのエラー、DB と `user_version` を変更しないこと、別接続の書込中でも一貫して読めること。
+- [ ] `public_api/reader.py`: 読取専用接続・版の確認・1 つの読取トランザクションでの `read_days` を実装し、最新版の特定を [boundary_repositories.py](../../src/shift_mini/db/boundary_repositories.py) と共通の関数にする。`shift_months.snapshot_json` と `shift_month_versions.snapshot_sha256` の一致も検証する。`tmp_path` のファイル DB で次をテストする: 月なし・`preparing`・`drafting` は「シフト未確定」、`confirmed` は版 1、`revising` は作業中の割当でなく最新版、版 2 の確定で変更していない日の日別内容ハッシュが不変・変更した日は変化、日付またぎ勤務は開始日だけ、月またぎの範囲 (2 か月の読取)、31 日超の拒否、DB なし・旧版・将来版・破損した写し・`snapshot_sha256` 不一致のエラー、DB と `user_version` を変更しないこと、別接続の書込中でも一貫して読めること。
 - [ ] 層境界テスト: `shift_mini.public_api` は PySide6・`ortools`・`openpyxl`・`weasyprint` を import しない。契約の import でシフトの `core`・`db` が読み込まれない。シフト管理は業務日誌を import しない。外部通信をしない。
-- [ ] [pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% のゲートに `shift_mini/public_api` を加え、新規ファイルを [source-files.txt](../../packaging/source-files.txt) に登録する (シフト管理は配布除外のため `bundle-files.txt`・spec は変えない)。
+- [ ] [pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% のゲートに `shift_mini/public_api` を加え、新規ファイルを [source-files.txt](../../packaging/source-files.txt) に登録する (シフト管理は配布除外のため `bundle-files.txt`・[building_manager_mini.spec](../../packaging/building_manager_mini.spec) は変えない)。
 - [ ] Ruff・Pyright・対象テストをローカルで確認し、PR の必須 CI の成功を確認する。
 
 ### PR ② 業務日誌 DB v8
 
-- [ ] 3.4 節のとおり `schema_v7.sql` を凍結し、v8 を `schema.sql` に定義して移行を追加する。v1〜v7 の DB が v8 へ移行できること、`journal_revisions` の再作成で既存の行・`journal_export_entries` の外部キーが保たれること (`PRAGMA foreign_key_check`)、各段階の失敗で全体が戻ること、版別検査が v7 と v8 の差異を検出することをテストする。
+- [ ] 3.4 節のとおり `schema_v7.sql` を凍結し、v8 を `schema.sql` に定義して移行を追加する。v1〜v7 の DB が v8 へ移行できること、`journal_export_entries`・`journal_export_photos`・`mail_dispatches`・`mail_dispatch_recipients` に実データが入った v7 DB でも `journal_revisions` の再作成で既存の行・外部キーがすべて保たれること (`PRAGMA foreign_key_check`)、各段階の失敗で全体が戻ること、版別検査が v7 と v8 の差異を検出することをテストする。
 - [ ] 共通基盤の起動時安全移行の登録を v8 に更新し、v7 の業務日誌 DB を持つ環境での起動時移行 (保全 → 自動保全 ZIP → 中断記録 → 移行 → 完了検査) をテストする。
 - [ ] 候補検査 (`integrity.py`) に v8 の表の構造検査 (CHECK で表せない組合せ・JSON の再正規化・ハッシュの形式と再計算) を加え、`validate_against_common` にクライアント別設定のクライアント UUID と確認記録の担当者 UUID を加える (`version >= 8` の分岐)。内容ハッシュの算出関数は PR ③ で変更し、PR ② では写しのない日誌のハッシュが v7 と同じことだけを確認する。
-- [ ] 配布物 (spec・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・`verify_windows_exe.ps1`) を更新し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行されることを確認する。BM-Phase 7 の担当にビルドの更新を伝える (U6)。
+- [ ] 配布物 ([building_manager_mini.spec](../../packaging/building_manager_mini.spec)・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・`verify_windows_exe.ps1`) を更新し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行されることを確認する。BM-Phase 7 の担当にビルドの更新を伝える (U6)。
 - [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
 
 ### PR ③ 取込・保存・設定
 
-- [ ] `core/shift_contracts.py`・`shift_adapter.py`・`runtime.py` の注入と連携の有効判定 (3.3 節・1.2 節) を実装する。偽の読取器による Service のテストと、実際のシフト DB (`tmp_path`) を使う組立層のテストを分ける。`find_spec` が `None` の場合に読取器が注入されず、設定・取込の操作が出ないことをテストする。
+- [ ] `core/shift_contracts.py`・`shift_adapter.py`・`runtime.py` の注入と連携の有効判定 (3.3 節・1.2 節) を実装する。[pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% ゲートに `work_log_mini/shift_adapter.py` を加える。偽の読取器による Service のテストと、実際のシフト DB (`tmp_path`) を使う組立層のテストを分ける。`find_spec` が `None` の場合に読取器が注入されず、設定・取込の操作が出ないことをテストする。
 - [ ] 層境界テストを更新する: 業務日誌の `core`・`db`・`ui` はシフト管理を import しない。`shift_mini` を import できるのは `shift_adapter.py` の関数内の `shift_mini.public_api` だけ。業務日誌の起動・画面表示で `shift_mini` が読み込まれないことを別プロセスで検査する。
-- [ ] クライアント別設定の Service・Repository と設定ダイアログ (`shift_settings_dialog.py`) を実装する。初期値 OFF、設定変更が既存の日誌を版上げしないこと、無効化済みクライアントの表示をテストする。
+- [ ] クライアント別設定の Service・Repository と設定ダイアログ (`shift_settings_dialog.py`)、および [work_log_page.py](../../src/work_log_mini/ui/work_log_page.py) からの設定導線 (連携無効時は非表示) を実装する。初期値 OFF、設定変更が既存の日誌を版上げしないこと、無効化済みクライアントの表示をテストする。
 - [ ] 編集ダイアログの「シフト」タブ: 自動取込 (1.2 節の全条件と、条件を 1 つでも欠く場合に取得しないこと)、手動の「シフトを取込」、取得失敗の表示、「シフトを日誌から外す」と「自動取込しない」記録、閲覧専用クライアントの操作無効、未保存の変更としての閉じる確認を実装し、UI テストを追加する。
-- [ ] 保存: 写し・「自動取込しない」記録を既存の保存トランザクションに含め、`shift_roster` を内容ハッシュに加えて版上げの理由 (`shift_imported` と優先順) を実装する。写しのない日誌のハッシュが変わらないこと、個別対応事項の変更による版上げ・候補検査の再計算でも `shift_roster` が含まれること、保存中の例外で全体が戻ることをテストする。
+- [ ] 保存: 写し・「自動取込しない」記録を既存の保存トランザクションに含め、`shift_roster` を内容ハッシュに加えて版上げの理由 (`shift_imported` と優先順) を実装する。`integrity.py` の `_journal_content` は `_read_schema_version(connection) >= 8` で分岐して v1〜v7 の `validate_against_common(..., expected_version=...)` を保つ。写しのない日誌のハッシュが変わらないこと、個別対応事項の変更による版上げ・候補検査の再計算でも `shift_roster` が含まれること、保存中の例外で全体が戻ることをテストする。
 - [ ] 記載事項の検索に写しの表示文字列を加え、検索でシフト DB を読まないことをテストする。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
+- [ ] 新規のソース・テストファイルを [source-files.txt](../../packaging/source-files.txt) に登録する。Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
 
 ### PR ④ 差分注記
 
@@ -201,13 +202,13 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 - [ ] 「最新値に更新」(未保存の変更として置換、保存で版上げ・確認記録 `updated`) と「現状維持 (確認済み)」(確認記録 `kept` だけを即時保存し、版・内容ハッシュ・最終変更日時を変えない) を実装する。最新値・写しのどちらかが確認後に変われば再び要確認になること、`取得失敗` と閲覧専用で両操作が無効なことをテストする。
 - [ ] シフト側の通し試験: 確定 → 取込 → 変更編集で別の日だけを変えて変更確定 → 差分なし、同じ日を変えて変更確定 → 差分あり、未確定の写し → 月の確定 → 差分あり、を実際のシフト DB と業務日誌 DB (`tmp_path`) で確認する。
 - [ ] 復元後の差異: シフト DB を含む 4 DB の ZIP を復元して写しと差異が生じても復元が成功し、差分注記で示されることをテストする。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
+- [ ] 新規のテストファイルを [source-files.txt](../../packaging/source-files.txt) に登録する。Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
 
 ### PR ⑤ 出力
 
 - [ ] 組立データ・HTML・PDF に「勤務者 (シフト)」の節を加える (1.2 節の位置と表記)。写しのない日誌の出力が変わらないこと、確定・未確定・該当なしの表記、氏名のエスケープ、組立データの型に ID・ハッシュ・確認記録がないことをテストする。
-- [ ] 出力直前の再比較と警告 (1.2 節の 5 種類) を日次・月次に加える。月次が 1 回の `read_days` で読むこと、続行時に保存済みの内容と版数で出力すること、連携無効の環境で写しを持つ日誌を出力できること (再比較不能の警告付き) をテストする。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
+- [ ] 出力直前の再比較と警告 (1.2 節の 5 種類と境界条件: 外した日誌・連携無効時は「シフト未取込」を出さない、「シフト未確定」と `差分あり` / `取得失敗` は独立に出す)、および `_validate_plan` でのシフト設定・写し・最新確認記録の変更検知を日次・月次に加える。月次が 1 回の `read_days` で読むこと、続行時に保存済みの内容と版数で出力すること、連携無効の環境で写しを持つ日誌を出力できること (再比較不能の警告付き) をテストする。
+- [ ] 新規のテストファイルを [source-files.txt](../../packaging/source-files.txt) に登録する。Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
 
 ### PR ⑥ フェーズ完了
 
@@ -225,13 +226,13 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 4. 日次 HTML・PDF、月次 PDF に勤務者が記載され、出力直前の再比較で未確認の差分等が警告される。
 5. 業務日誌 DB v1〜v7 から v8 への安全移行と候補検査が動作し、4 DB の一括バックアップ・復元で往復する。
 6. シフト管理を含まない配布版で業務日誌が起動・出力でき、シフト連携が表示されない。import 境界・遅延読込・外部通信なしを自動テストで検査する。
-7. `shift_mini/public_api` を含む各 `core`・`db` 等が Pyright strict と行カバレッジ 90% 以上の CI ゲートを満たす。新規のスキップ・検査の無効化・閾値の引下げを行わず、必須 CI が成功している。
+7. `shift_mini/public_api`・`work_log_mini/shift_adapter.py` を含む各 `core`・`db` 等が Pyright strict と行カバレッジ 90% 以上の CI ゲートを満たす。新規のスキップ・検査の無効化・閾値の引下げを行わず、必須 CI が成功している。
 
 ## 6. リスク・留意点
 
 - 日別内容ハッシュの算出の二重化: シフト側が算出し、業務日誌側が同じ正規化で再計算して検証する。正規化の規則 (キー順・区切り・`ensure_ascii=False`) を本書と両側のテストで固定し、片方だけの変更を検出できるよう、同じ固定データから同じハッシュになることを両側でテストする。
 - 形式版の変更: 正規化データの項目を将来変えると全日の差分が出る。形式版を上げる場合は、旧形式の写しとの比較方法を別途計画する。
-- `journal_revisions` の再作成: 出力履歴 (`journal_export_entries`) が参照しているため、再作成の手順を誤ると出力履歴が失われる。移行テストで行数と外部キーの検査を必須とする。
+- `journal_revisions` の再作成: 出力履歴 (`journal_export_entries`・`journal_export_photos`) とメール送付履歴 (`mail_dispatches`・`mail_dispatch_recipients`) が外部キーで連鎖して参照しているため、再作成の手順を誤ると履歴が失われるか移行が失敗する。実データ入りの v7 DB で移行テストを行い、行数と `PRAGMA foreign_key_check` の検査を必須とする。
 - 自動取込による未保存の変更: 開くたびに未保存の変更が生じると、閉じる確認が増える。写しがある日誌・外した日誌・設定 OFF のクライアントでは自動取込しないことをテストで保証する。
 - BM-Phase 7 との並行: 業務日誌 DB v8 と配布物の変更が BM-Phase 7 の検証対象に影響する。PR ② の着手前と完了時に BM-Phase 7 の状況を確認し、Sandbox 検証に使うビルドを合わせる。
 - 連携無効の配布版: 開発環境で作った写しを含む DB を復元すると、配布版では再比較できない。写しは表示・出力でき、再比較不能を警告として示す。
