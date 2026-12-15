@@ -129,6 +129,9 @@ jobs:
       - name: Check shift XLSX export coverage threshold
         run: uv run coverage report --include="*/shift_mini/xlsx_export/*" --fail-under=90
 
+      - name: Check shift public API coverage threshold
+        run: uv run coverage report --include="*/shift_mini/public_api/*" --fail-under=90
+
       - name: Check common paths coverage threshold
         run: uv run coverage report --include="*/building_manager_mini/paths.py" --fail-under=90
 

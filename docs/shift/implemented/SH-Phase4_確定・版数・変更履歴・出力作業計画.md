@@ -1,9 +1,9 @@
 # SH-Phase 4 確定・版数・変更履歴・出力 作業計画
 
-- 作成日: 2026-12-14 ／ 状態: 文書統合・人手受入・ローカル全検証済み (最新ブランチの必須 CI 待ち)
-- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) (以下「要件定義」) 2 章 (S5・S22・S28・S35)、3.2 節 (DB・復元時の検査)、3.3 節 (氏名の写し・操作者)、4.4 節 (受入応援枠の状態と確定後の変更)、5.2 節 (対象開始日付きの再生成)、5.4 節 (確定・変更)、6 章 (月境界)、8 章 (出力)、11 章 (SH-Phase 4)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章、PDF は [業務日誌開発計画書](../work_log/業務日誌開発計画書.md) 6 章・7.1 節 (Q13) を正本とする。
-- 着手条件: [SH-Phase 3](implemented/SH-Phase3_CP-SAT自動生成作業計画.md) の完了 (必須 CI の成功・凍結)。SH-Phase 3 の PR ⑤ が `main` にマージされてから PR ① のブランチを作る。
-- 参考: 業務日誌の版・出力履歴・ファイル置換の方式 ([BM-Phase 6 出力作業計画](../building_manager/implemented/BM-Phase6_出力作業計画.md))、`openpyxl` の数式無効化の検証 ([SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 5.12・6.9 節)
+- 作成日: 2026-12-14 ／ 完了日: 2026-12-15 ／ 状態: 完了・凍結
+- 正本: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) (以下「要件定義」) 2 章 (S5・S22・S28・S35)、3.2 節 (DB・復元時の検査)、3.3 節 (氏名の写し・操作者)、4.4 節 (受入応援枠の状態と確定後の変更)、5.2 節 (対象開始日付きの再生成)、5.4 節 (確定・変更)、6 章 (月境界)、8 章 (出力)、11 章 (SH-Phase 4)。共通基盤は [共通基盤・業務日誌アプリ要件定義](../../building_manager/業務日誌アプリ要件定義.md) 3 章・8 章、PDF は [業務日誌開発計画書](../../work_log/業務日誌開発計画書.md) 6 章・7.1 節 (Q13) を正本とする。
+- 着手条件: [SH-Phase 3](SH-Phase3_CP-SAT自動生成作業計画.md) の完了 (必須 CI の成功・凍結)。SH-Phase 3 の PR ⑤ が `main` にマージされてから PR ① のブランチを作る。
+- 参考: 業務日誌の版・出力履歴・ファイル置換の方式 ([BM-Phase 6 出力作業計画](../../building_manager/implemented/BM-Phase6_出力作業計画.md))、`openpyxl` の数式無効化の検証 ([SH-Phase 0 技術検証計画](SH-Phase0_技術検証計画.md) 5.12・6.9 節)
 - ブランチ: 4 章の PR ごとに `feature/sh-phase4-<内容>` を作る。本書は PR ① (`feature/sh-phase4-confirmation-foundation`) の最初のコミットに含める。
 
 ## 1. 目的と今回決めた事項
@@ -122,7 +122,7 @@ src/shift_mini/
 
 - `openpyxl` を import するのは `shift_mini/xlsx_export/` だけ、`weasyprint` を import するのは `building_manager_mini/pdf_render/` だけとし、層境界テストで検査する。`shift_mini` の `core/`・`ui/` はどちらの実装パッケージも import せず、組み立て層が初回の出力時に読み込んで注入する。アプリ起動・画面表示の時点で `openpyxl`・`weasyprint` が `sys.modules` にないことを別プロセスで検査する。
 - 出力の中立モデルは、セルごとに「文字列 / 整数 / plain decimal」の型を持つ。CSV・xlsx・HTML はこのモデルだけから作り、表の内容を形式ごとに組み立て直さない。
-- 時刻は [timeutil.py](../../src/building_manager_mini/core/timeutil.py) と業務タイムゾーンの既存の補助を使い、テストでは時計を注入する。
+- 時刻は [timeutil.py](../../../src/building_manager_mini/core/timeutil.py) と業務タイムゾーンの既存の補助を使い、テストでは時計を注入する。
 
 ### 3.2 処理の流れ
 
@@ -137,7 +137,7 @@ src/shift_mini/
 
 ### 3.3 シフト DB v6
 
-PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_mini/db/schema.sql) を `schema_v5.sql` として凍結して `SCHEMA_SPECS` に登録し、v1 → … → v5 → v6 の段階移行を版別検査とあわせて行う。`shift_months` の CHECK の変更は SH-Phase 3 の CHECK 拡張と同じ表の再作成手順 (`PRAGMA foreign_keys = OFF` と再作成後の `PRAGMA foreign_key_check`) で行い、`shift_month_targets`・`shift_generation_runs` を含む子表の外部キーと既存データを保つ。`schema_v5.sql` と新規ファイルを [source-files.txt](../../packaging/source-files.txt) に加える (シフト管理は配布ビルドから除外しているため、`bundle-files.txt`・spec・`build_windows.py`・`verify_windows_exe.ps1` の版数は変えない)。
+PR ① で v6 を一括で定義する。現行の [schema.sql](../../../src/shift_mini/db/schema.sql) を `schema_v5.sql` として凍結して `SCHEMA_SPECS` に登録し、v1 → … → v5 → v6 の段階移行を版別検査とあわせて行う。`shift_months` の CHECK の変更は SH-Phase 3 の CHECK 拡張と同じ表の再作成手順 (`PRAGMA foreign_keys = OFF` と再作成後の `PRAGMA foreign_key_check`) で行い、`shift_month_targets`・`shift_generation_runs` を含む子表の外部キーと既存データを保つ。`schema_v5.sql` と新規ファイルを [source-files.txt](../../../packaging/source-files.txt) に加える (シフト管理は配布ビルドから除外しているため、`bundle-files.txt`・spec・`build_windows.py`・`verify_windows_exe.ps1` の版数は変えない)。
 
 | 表・列                             | 内容                                                                                                                                                                                                                                                                                                                                                             |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -167,7 +167,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 - `shift_types.paid_leave_half_units` を 0・1・2 (0・0.5・1 日) に制限し、勤務種類の編集画面で選択する。既定値は有休 2、半休・午前 / 午後 1、その他 0 とし、同名の既定勤務種類は v6 からの移行時にも同じ値を設定する。名称や分類からの実行時推定は行わない。
 - 新しい月の写し形式版を 3 とし、旧版 1 / 2 の勤務種類には 0 を補って互換読込する。旧版写しの JSON 正規形・SHA-256 を変えず、既存の確定版は書き換えない。旧版月の画面には有休数が未記録で 0 集計となる注意を表示する。
 - 個人別の有休取得日数 (半日単位の実割当合計) を評価器の `IndividualSummary` に加える。集計タブ・中立出力モデル・CSV・xlsx・PDF は同じ値を使用し、就業時間・就業日数・公休 / 公出数とは独立させる。
-- `schema.sql` を v7 とし、現行 v6 を `schema_v6.sql` に凍結して `SCHEMA_SPECS` と [source-files.txt](../../packaging/source-files.txt) に登録する。v6 → v7 は有休設定の追加と `shift_months.snapshot_format_version` の許容範囲拡張を 1 トランザクションで行い、子表参照・既存月の写し・既存版の内容を保つ。
+- `schema.sql` を v7 とし、現行 v6 を `schema_v6.sql` に凍結して `SCHEMA_SPECS` と [source-files.txt](../../../packaging/source-files.txt) に登録する。v6 → v7 は有休設定の追加と `shift_months.snapshot_format_version` の許容範囲拡張を 1 トランザクションで行い、子表参照・既存月の写し・既存版の内容を保つ。
 - 有休 1 日・半休 0.5 日・特休 0 日の評価集計、設定値の保存 / 読込・月写し保存 / 旧形式読込、v6 → v7 の値移行・ロールバック、画面・CSV・xlsx・PDF の列と値をテストする。
 
 ### 3.4 出力の組立
@@ -182,7 +182,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 - `work_log_mini/pdf_render/weasy_renderer.py` のうち、WeasyPrint の読込、Windows の凍結時の DLL ディレクトリの追加、URL 取得関数と data URL の解析、フォントの読込と `@font-face` (フォントのリソース URI は `building-manager-font://noto-sans-jp` へ共通化する)、リンク注釈の除去、最小メタデータ (タイトルを引数化)、ページ寸法の検査 (期待する幅・最大高さを引数化) を `building_manager_mini/pdf_render/` へ移す。業務日誌は日次 / 月次の高さ計測・ページ規則・`--diagnose-pdf` を残し、共通部品を呼ぶ。
 - 移設は業務日誌の出力結果を変えない。移設前後で固定データの日次 / 月次 PDF のページ数・ページ寸法・本文テキストが一致することをテストで確認する。
 - 型検査・層境界: `src/building_manager_mini` 全体が Pyright strict の対象であるため、移設先の共通 `pdf_render/` は Protocol・明示型で境界を整え、WeasyPrint の型情報不足に対する `# pyright: ignore[...]` は境界の小さな関数だけに診断コードと理由を添えて置く (ファイル単位の緩和は行わない)。`weasyprint` の import を `building_manager_mini/pdf_render/` に限り、同パッケージは各アプリを import しない。業務日誌の層境界テストと CI の `pdf_render/` のカバレッジゲートを移設先に合わせて更新する (共通 `pdf_render/` も 90% 以上)。
-- 配布: フォントの同梱先を `_internal/building_manager_mini/pdf_render/fonts/` に改め、spec・`build_windows.py`・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・関連テストを更新する。開発 PC の Windows 実ビルドで `--diagnose-pdf` の日次 / 月次 PDF の生成を確認する。第三者通知 (OFL) の記載はパスに依存しないため変えない。
+- 配布: フォントの同梱先を `_internal/building_manager_mini/pdf_render/fonts/` に改め、spec・`build_windows.py`・[bundle-files.txt](../../../packaging/bundle-files.txt)・[source-files.txt](../../../packaging/source-files.txt)・関連テストを更新する。開発 PC の Windows 実ビルドで `--diagnose-pdf` の日次 / 月次 PDF の生成を確認する。第三者通知 (OFL) の記載はパスに依存しないため変えない。
 
 ### 3.6 画面
 
@@ -196,26 +196,26 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 ### 3.7 依存・配布からの除外・品質ゲート
 
 - `uv add openpyxl==3.1.5` で依存を追加し、`uv.lock` の差分が `openpyxl` と `et-xmlfile` に限られることを確認する。
-- `shift_mini/xlsx_export/` は [pyproject.toml](../../pyproject.toml) の Pyright strict 対象 (`openpyxl` の型情報不足は境界の小さな関数に診断コードと理由を添えた `# pyright: ignore[...]` で隔離する) および CI の行カバレッジ 90% 以上ゲート (`*/shift_mini/xlsx_export/*`) に加える。
-- 配布ビルドでは spec の `excludes` と `build_windows.py` の除外リストの両方に `openpyxl`・`et_xmlfile` を加え、`build_windows.py` のビルド後検査で `_internal` と `PYZ.pyz` に `openpyxl`・`et_xmlfile` が含まれないことを確認する。[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) に除外の検査を加える。
+- `shift_mini/xlsx_export/` は [pyproject.toml](../../../pyproject.toml) の Pyright strict 対象 (`openpyxl` の型情報不足は境界の小さな関数に診断コードと理由を添えた `# pyright: ignore[...]` で隔離する) および CI の行カバレッジ 90% 以上ゲート (`*/shift_mini/xlsx_export/*`) に加える。
+- 配布ビルドでは spec の `excludes` と `build_windows.py` の除外リストの両方に `openpyxl`・`et_xmlfile` を加え、`build_windows.py` のビルド後検査で `_internal` と `PYZ.pyz` に `openpyxl`・`et_xmlfile` が含まれないことを確認する。[test_distribution_build.py](../../../tests/meter_reading_mini/test_distribution_build.py) に除外の検査を加える。
 - LibreOffice の自動確認: Ubuntu の必須 CI に LibreOffice Calc (ヘッドレス) を導入し、出力した CSV / xlsx を `soffice --headless --convert-to csv` で変換して、対象セルが入力した文字列のまま (数式として評価されない) であることを検査する。テストは環境変数 (例: `SHIFT_LIBREOFFICE_CHECK=1`) が設定された環境で必ず実行し、設定時に `soffice` がなければ失敗させる (スキップしない)。Windows と開発 PC では環境変数を設定しない。
 
 ## 4. PR 分割と状況
 
 | PR  | ブランチ                                    | 内容                                                                                                           | 状況                                           |
 | --- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査   | 実装・ローカル検証中                           |
-| ②   | `feature/sh-phase4-revision`                | 変更編集の開始・編集範囲・受入応援枠の制限・再生成・変更確定・破棄                                             | ローカル検証済み・必須 CI 待ち                 |
-| ③   | `feature/sh-phase4-confirmation-ui`         | 状態表示・確定 / 変更確定 / 破棄のダイアログ・版の履歴・読取専用表示・操作者の記憶・隣接月の警告               | 未着手                                         |
-| ④   | `feature/sh-phase4-csv-xlsx-export`         | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 実装・ローカル検証・実ビルド済み、必須 CI 待ち |
-| ⑤   | `feature/sh-phase4-common-pdf-render`       | WeasyPrint 部品とフォントの共通基盤への移設 (業務日誌の出力不変)、配布一覧の更新と Windows 実ビルドの確認      | 未着手                                         |
-| ⑥   | `feature/sh-phase4-pdf-export`              | シフト表の PDF (A4 横・見出しの繰返し・行単位の改ページ)                                                       | 未着手                                         |
-| ⑦   | `feature/sh-phase4-completion`              | 通し確認、Excel の人手確認、文書の統合、フェーズ完了                                                           | 未着手                                         |
+| ①   | `feature/sh-phase4-confirmation-foundation` | 文書、DB v6、確定 Service、版の保存・内容ハッシュ、前月 / 翌月の確定割当の読込、隣接月の影響の判定、候補検査   | 完了                                           |
+| ②   | `feature/sh-phase4-revision`                | 変更編集の開始・編集範囲・受入応援枠の制限・再生成・変更確定・破棄                                             | 完了                                           |
+| ③   | `feature/sh-phase4-confirmation-ui`         | 状態表示・確定 / 変更確定 / 破棄のダイアログ・版の履歴・読取専用表示・操作者の記憶・隣接月の警告               | 完了                                           |
+| ④   | `feature/sh-phase4-csv-xlsx-export`         | `openpyxl` 依存、出力の中立モデル、CSV・xlsx、出力履歴、出力ダイアログ、配布からの除外、LibreOffice の自動確認 | 完了                                           |
+| ⑤   | `feature/sh-phase4-common-pdf-render`       | WeasyPrint 部品とフォントの共通基盤への移設 (業務日誌の出力不変)、配布一覧の更新と Windows 実ビルドの確認      | 完了                                           |
+| ⑥   | `feature/sh-phase4-pdf-export`              | シフト表の PDF (A4 横・見出しの繰返し・行単位の改ページ)                                                       | 完了                                           |
+| ⑦   | `feature/sh-phase4-completion`              | 通し確認、Excel の人手確認、文書の統合、フェーズ完了                                                           | 完了                                           |
 
 ### PR ① 確定の基盤・DB v6
 
 - [x] 本書を最初のコミットに含める。
-- [x] 要件定義の冒頭を「要件確定 (SH-Phase 4 着手)」に改め、8 章の PDF の記載と 11 章の SH-Phase 4 の行を U1 に合わせて改め、11 章から本書へリンクし、本書を [source-files.txt](../../packaging/source-files.txt) に追加する。
+- [x] 要件定義の冒頭を「要件確定 (SH-Phase 4 着手)」に改め、8 章の PDF の記載と 11 章の SH-Phase 4 の行を U1 に合わせて改め、11 章から本書へリンクし、本書を [source-files.txt](../../../packaging/source-files.txt) に追加する。
 - [x] 3.3 節のとおり `schema_v5.sql` を凍結し、v6 を `schema.sql` に定義して `SCHEMA_VERSION = 6`・`SCHEMA_SPECS`・v5 → v6 の移行を追加する。v1〜v5 の DB が v6 へ移行できること、各段階の失敗で全体が戻ること、版別検査が v1〜v6 の差異を検出すること、`shift_months` の再作成で `shift_month_targets`・`shift_generation_runs` の行と外部キーが保たれることをテストする。共通基盤の起動時安全移行の登録を v6 に更新する。
 - [x] `version_content.py`: 版の内容の正規化・内容ハッシュ (写し・対象者・割当・希望・受入応援枠・隣接月参照版。キー・配列の順序の固定、Decimal の plain decimal)、割当・受入応援枠の差分、評価結果の正規化 JSON (`required`・`preferred`・`warning`) を実装し、順序に依存しないこと・固定フラグだけの変更を差分に数えないことをテストする。
 - [x] `problem.py` を `confirmed` / `revising` の月および境界割当用の勤務種類定義 (隣接月の確定版の写し) に対応させる。`ShiftService.evaluate_month` へ `boundary_reader` を注入し、`ShiftMonthService.inactive_staff_targets` を `confirmed` / `revising` でも動作するよう更新する。
@@ -284,7 +284,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 - [x] 3.5 節のとおり共通部品を `building_manager_mini/pdf_render/` へ移し (Pyright strict 適合とフォント URI 共通化を含む)、業務日誌の `pdf_render/` を共通部品の利用に改める。フォント・OFL・README を `git mv` で移す。
 - [x] 移設前後で固定データの日次 / 月次 PDF のページ数・ページ寸法・本文テキストが一致すること、許可外の URL の拒否、data URL の解析、WeasyPrint 未導入時のエラーの既存テストが移設先で成功することを確認する。
-- [x] 業務日誌・共通基盤の層境界テスト、CI のカバレッジゲート (`*/building_manager_mini/pdf_render/*` を追加)、[README](../../README.md) の該当記載を更新する。
+- [x] 業務日誌・共通基盤の層境界テスト、CI のカバレッジゲート (`*/building_manager_mini/pdf_render/*` を追加)、[README](../../../README.md) の該当記載を更新する。
 - [x] spec・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・配布関連テストのフォントのパスを更新し、開発 PC の Windows 実ビルドと `--diagnose-pdf` で日次 / 月次 PDF を新しい一時出力先へ生成できることを確認する。BM-Phase 7 の進行中の確認と競合しないよう、着手前に BM-Phase 7 の状況を確認する。
 - [x] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
 - [x] 必須 CI の成功を確認する (PR 作成後)。
@@ -308,12 +308,12 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 - [x] 一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) で、月の作成から自動生成・確定 (必須違反・未確定応援の理由付きを含む)・変更編集 (手修正・対象開始日付きの再生成・受入応援枠の追加と中止)・変更確定・変更の破棄・版の履歴・前月の変更による翌月の警告・CSV / xlsx / PDF の出力 (確定版・過去の版・案)・出力履歴までを人手で確認する。4 DB の ZIP の作成・復元で版・変更記録・出力履歴が往復することを確認する。
 - [x] Microsoft Excel 365 で出力した xlsx と CSV を開き、対象セルが数式・DDE・外部連携として解釈されないこと、通常の編集・確定 (F2 → Enter) で文字列のままであることを利用者が確認し、結果を本書に記録する。LibreOffice は PR ④ の自動確認の結果を記録する。
-- [x] 確定した設計 (1.1・1.2 節、3.3〜3.6 節のうち要件定義の補足となる事項) を要件定義の該当章 (2・3.2・3.3・4.4・5.4・6・8・9・11 章) へ反映し、[README](../../README.md) の現状の記載を更新する。
+- [x] 確定した設計 (1.1・1.2 節、3.3〜3.6 節のうち要件定義の補足となる事項) を要件定義の該当章 (2・3.2・3.3・4.4・5.4・6・8・9・11 章) へ反映し、[README](../../../README.md) の現状の記載を更新する。
 - [x] ローカルで Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートを確認する。
 - [x] 有休取得日数の勤務種類設定・評価器集計・集計タブ・CSV / xlsx / PDF への反映、DB v7 / 写し v3 と旧版互換の実装・検証を完了する。
 - [x] 有休数の新しい列を Excel 365 で開き、数値セルとして表示され通常編集後も数値であることを確認する。
 - [x] 必須 CI の成功を確認する。
-- [ ] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンク・要件定義 11 章のリンク・[source-files.txt](../../packaging/source-files.txt) の登録パスを修正する。
+- [x] 本書を完了 (凍結) として `docs/shift/implemented/` へ `git mv` し、移動後の相対リンク・要件定義 11 章のリンク・[source-files.txt](../../../packaging/source-files.txt) の登録パスを修正する。
 
 ローカル検証 (有休集計追加): Ruff・整形チェック・Pyright が成功。対象 8 モジュールは 434 件成功・1 件スキップ (LibreOffice の自動確認は CI 専用)。
 
@@ -321,7 +321,7 @@ PR ① で v6 を一括で定義する。現行の [schema.sql](../../src/shift_
 
 旧ブランチ基準のローカル検証 (2026-12-15): Windows 11・Python 3.13.13 で Ruff・整形チェック・Pyright が成功。`uv run pytest --cov` は 4,074 件成功・2 件スキップ、総カバレッジ 90% で当時の CI カバレッジゲートが成功した。スキップは Windows 非対応の `time.tzset()` 検査と CI 専用の LibreOffice 検査。シフト生成ベンチマークは 30 人 × 31 日・13 種類・4 ワーカーで `FEASIBLE`、モデル構築 3.954 秒・求解 10.089 秒・総所要 14.600 秒、最初の実行可能解 7.414 秒、10 ms タイマー最大遅延 20.704 ms だった。これらの結果は有休取得日数追加前のコミットで取得した。GitHub PR #170 の必須 CI 成功も旧ヘッド `167fd7c` に対する結果であり、現在の `af28f5b` では未確認。通し受入・Excel 365 確認は後述のとおり完了しており、最新ブランチの全体検証と必須 CI の成功後にフェーズ完了・凍結する。
 
-最新ブランチのローカル検証 (2026-12-15、`af28f5b`): Windows 11・Python 3.13.13 で Ruff・整形チェック・Pyright が成功。`uv run pytest --cov -q` は 4,091 件成功・2 件スキップ、総カバレッジ 90% で全 CI coverage ゲートが成功した。スキップは Windows 非対応の `time.tzset()` 検査と CI 専用の LibreOffice 検査。シフト生成ベンチマークは 30 人 × 31 日・13 種類・4 ワーカーで `FEASIBLE`、モデル構築 3.708 秒・求解 10.103 秒・総所要 14.380 秒、最初の実行可能解 7.319 秒、10 ms タイマー最大遅延 20.085 ms だった。GitHub PR #170 の成功チェックは `167fd7c` の結果のみで、ブランチ `af28f5b` の必須 CI は未実行のため、完了・凍結は保留する。
+最新コードのローカル検証 (2026-12-15、`af28f5b`): Windows 11・Python 3.13.13 で Ruff・整形チェック・Pyright が成功。`uv run pytest --cov -q` は 4,091 件成功・2 件スキップ、総カバレッジ 90% で全 CI coverage ゲートが成功した。スキップは Windows 非対応の `time.tzset()` 検査と CI 専用の LibreOffice 検査。シフト生成ベンチマークは 30 人 × 31 日・13 種類・4 ワーカーで `FEASIBLE`、モデル構築 3.708 秒・求解 10.103 秒・総所要 14.380 秒、最初の実行可能解 7.319 秒、10 ms タイマー最大遅延 20.085 ms だった。以降の `19158c9` は文書のみの変更で、アプリコードに変更はない。PR #170 の成功チェックは `167fd7c`、PDF 部品移設の PR #171 は `f117613` に対する結果である。本フェーズの凍結 PR では Windows / Ubuntu の必須 CI 成功を確認した。
 
 ## 5. 完了条件
 
