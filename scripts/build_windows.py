@@ -46,6 +46,7 @@ WORK_LOG_SCHEMA_V1 = Path("db") / "schema_v1.sql"
 WORK_LOG_SCHEMA_V4 = Path("db") / "schema_v4.sql"
 WORK_LOG_SCHEMA_V5 = Path("db") / "schema_v5.sql"
 WORK_LOG_SCHEMA_V6 = Path("db") / "schema_v6.sql"
+WORK_LOG_SCHEMA_V7 = Path("db") / "schema_v7.sql"
 COMMON_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
 EXCLUDED_SOLVER_MODULE_ROOTS = frozenset(
@@ -120,6 +121,7 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V4,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V5,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V6,
+    INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V7,
     INTERNAL / "building_manager_mini" / COMMON_PDF_FONT,
     INTERNAL / "weasyprint" / "css" / "html5_ua.css",
     INTERNAL / "weasyprint" / "pdf" / "sRGB2014.icc",
@@ -327,6 +329,10 @@ def _validate_distribution(directory: Path) -> None:
     source_work_log_schema_v6 = ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA_V6
     if work_log_schema_v6.read_bytes() != source_work_log_schema_v6.read_bytes():
         raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v6}")
+    work_log_schema_v7 = directory / INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V7
+    source_work_log_schema_v7 = ROOT / "src" / "work_log_mini" / WORK_LOG_SCHEMA_V7
+    if work_log_schema_v7.read_bytes() != source_work_log_schema_v7.read_bytes():
+        raise RuntimeError(f"実行時資産が現在のソースと一致しません: {work_log_schema_v7}")
 
     for path in directory.rglob("*"):
         if not path.is_file():

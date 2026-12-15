@@ -854,6 +854,8 @@ $workLogSchemaV5 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_m
 $sourceWorkLogSchemaV5 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v5.sql'
 $workLogSchemaV6 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v6.sql'
 $sourceWorkLogSchemaV6 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v6.sql'
+$workLogSchemaV7 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v7.sql'
+$sourceWorkLogSchemaV7 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v7.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -870,7 +872,7 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5, $workLogSchemaV6)) {
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5, $workLogSchemaV6, $workLogSchemaV7)) {
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
         throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
     }
@@ -905,6 +907,10 @@ if ((Get-FileHash -LiteralPath $workLogSchemaV6 -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $sourceWorkLogSchemaV6 -Algorithm SHA256).Hash) {
     throw "exe に同梱された業務日誌 DB v6 スキーマがソースと一致しません: $workLogSchemaV6"
 }
+if ((Get-FileHash -LiteralPath $workLogSchemaV7 -Algorithm SHA256).Hash -ne
+    (Get-FileHash -LiteralPath $sourceWorkLogSchemaV7 -Algorithm SHA256).Hash) {
+    throw "exe に同梱された業務日誌 DB v7 スキーマがソースと一致しません: $workLogSchemaV7"
+}
 Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
@@ -918,6 +924,7 @@ $threeDbDirectory = Join-Path $runDirectory 'three-db-data'
 $workLogV1Directory = Join-Path $runDirectory 'work-log-v1-data'
 $workLogV2Directory = Join-Path $runDirectory 'work-log-v2-data'
 $workLogV6Directory = Join-Path $runDirectory 'work-log-v6-data'
+$workLogV7Directory = Join-Path $runDirectory 'work-log-v7-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
 $phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
@@ -1088,6 +1095,7 @@ with sqlite3.connect(path, autocommit=True) as connection:
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -1634,7 +1642,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 9, "work-log": 7}
+versions = {"common": 2, "meter-reading": 9, "work-log": 8}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1904,8 +1912,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 7:
-        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v7 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v8 ではありません。")
     if connection.execute(
         "SELECT singleton, available_time FROM weather_settings"
     ).fetchone() != (1, "06:00"):
@@ -1933,7 +1941,7 @@ with ZipFile(archives[0]) as archive:
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v1 → v7'
+        'work-log: 置換', 'スキーマ: v1 → v8'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
     Invoke-ProjectPython @(
@@ -1967,8 +1975,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 7:
-        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v7 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v8 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (8,):
         raise RuntimeError("業務日誌 DB v2 の設定が保持されていません。")
     if connection.execute("SELECT singleton, available_time FROM weather_settings").fetchone() != (1, "06:00"):
@@ -2010,7 +2018,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $phase4Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v2 → v7'
+        'work-log: 置換', 'スキーマ: v2 → v8'
     )
     $workLogV2Id = Restore-Bundle $backup $phase4Bundle $workLogV2Directory $phase4Preview
     Invoke-ProjectPython @(
@@ -2029,7 +2037,7 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
 '@
     Invoke-ProjectPython @('-c', $checkPhase4Restore, $workLogV2Directory)
     Close-Host $workLogV2Id
-    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v7 移行・設定の復元を確認しました。'
+    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v8 移行・設定の復元を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV6Directory
     $workLogV6Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -2054,8 +2062,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 7:
-        raise RuntimeError("業務日誌 DB v6 の起動時移行後スキーマが v7 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("業務日誌 DB v6 の起動時移行後スキーマが v8 ではありません。")
     connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone()
 archives = sorted((root / "backups").glob("automatic-*.zip"))
 if len(archives) != 1:
@@ -2076,7 +2084,7 @@ with ZipFile(archives[0]) as archive:
     $phase6Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v6 → v7'
+        'work-log: 置換', 'スキーマ: v6 → v8'
     )
     $workLogV6RestoreId = Restore-Bundle $backup $phase6Bundle $workLogV6Directory $phase6Preview
     Invoke-ProjectPython @(
@@ -2084,6 +2092,89 @@ with ZipFile(archives[0]) as archive:
     )
     Close-Host $workLogV6RestoreId
     Write-Output '業務日誌 DB v6 の exe 起動時移行・移行前自動保全 ZIP・Phase 6 相当 ZIP 復元を確認しました。'
+
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV7Directory
+    $workLogV7Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV7Setup.Id
+    $workLogV7SetupId = Wait-LockProcess $workLogV7Directory
+    Register-Process $workLogV7SetupId
+    Open-MeterReading $workLogV7SetupId
+    Close-Host $workLogV7SetupId
+    $prepareWorkLogV7 = @'
+import sqlite3
+import sys
+from pathlib import Path
+from work_log_mini.db.migrations import _schema_sql, _statements
+
+database = Path(sys.argv[1]) / "work_log" / "work_log.db"
+database.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(database, autocommit=True) as connection:
+    for statement in _statements(_schema_sql(7)):
+        connection.execute(statement)
+    connection.execute(
+        "INSERT INTO work_log_settings (singleton, max_photo_count) VALUES (1, 12)"
+    )
+    connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+'@
+    Invoke-ProjectPython @('-c', $prepareWorkLogV7, $workLogV7Directory)
+    $workLogV7 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV7.Id
+    $workLogV7Id = Wait-LockProcess $workLogV7Directory
+    Register-Process $workLogV7Id
+    $selection = Wait-Window $workLogV7Id '建物管理 mini'
+    Select-ApplicationTile $selection '業務日誌'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $workLogV7Database = Join-Path $workLogV7Directory 'work_log\work_log.db'
+    while (
+        (-not (Test-Path -LiteralPath $workLogV7Database -PathType Leaf) -or
+         -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $workLogV7Database -PathType Leaf) -or
+        -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) {
+        throw '業務日誌 DB v7 の起動時移行と画面表示を確認できませんでした。'
+    }
+    $workLogV7MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("業務日誌 DB v7 の exe 起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (12,):
+        raise RuntimeError("業務日誌 DB v7 移行後に既存設定が保持されていません。")
+    if connection.execute("PRAGMA foreign_key_check").fetchall():
+        raise RuntimeError("業務日誌 DB v7 の移行後に外部キー不整合があります。")
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+matching = []
+for path in archives:
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        databases = {item["database_id"]: item for item in manifest["databases"]}
+        if databases.get("work-log", {}).get("schema_version") == 7:
+            matching.append(path)
+if len(matching) != 1:
+    raise RuntimeError(f"業務日誌 DB v7 移行前自動保全 ZIP 数が不正です: {len(matching)}")
+with ZipFile(matching[0]) as archive:
+    previous_path = root / "work-log-v7-backup-check.db"
+    previous_path.write_bytes(archive.read("work-log.db"))
+    with closing(sqlite3.connect(previous_path.as_uri() + "?mode=ro", uri=True)) as previous:
+        if previous.execute("PRAGMA user_version").fetchone()[0] != 7:
+            raise RuntimeError("業務日誌 DB v7 の自動保全 ZIP が v7 ではありません。")
+        if previous.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (12,):
+            raise RuntimeError("業務日誌 DB v7 の自動保全 ZIP に設定が保持されていません。")
+previous_path.unlink()
+'@
+    Invoke-ProjectPython @('-c', $workLogV7MigrationCheck, $workLogV7Directory)
+    Close-Host $workLogV7Id
+    Write-Output '業務日誌 DB v7 の exe 起動時 v8 移行と移行前自動保全 ZIP を確認しました。'
 
     $prepareWorkLogV4 = @'
 import sqlite3
@@ -2143,8 +2234,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 7:
-        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v7 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
+        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v8 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (13,):
         raise RuntimeError("業務日誌 DB v4 移行後に既存設定が保持されていません。")
     if connection.execute(
@@ -2175,7 +2266,7 @@ with ZipFile(matching[0]) as archive, TemporaryDirectory(dir=root) as directory:
 '@
     Invoke-ProjectPython @('-c', $workLogV4MigrationCheck, $workLogV1Directory)
     Close-Host $workLogV4Id
-    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v7 移行・新項目の初期値を確認しました。'
+    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v8 移行・新項目の初期値を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
     Write-Output '3 DB 検証用の新規保存先を初期化します。'
@@ -2230,7 +2321,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v7 → v7'
+        'work-log: 置換', 'スキーマ: v8 → v8'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')

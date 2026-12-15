@@ -132,6 +132,7 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 | `journal_shift_auto_import_opt_outs` | 日誌 ID (主キー、`ON DELETE CASCADE`)・記録日時。利用者が写しを外した日誌の自動取込を止める記録 (1.2 節)。                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `journal_revisions.reason`           | CHECK に `shift_imported` を加える。`journal_export_entries` と `mail_dispatches` が `journal_revisions` を参照し、さらに `journal_export_photos`・`mail_dispatch_recipients` へ外部キーが連鎖するため、これら 5 表を一時テーブル経由で再作成するか、トランザクション外で `PRAGMA foreign_keys = OFF` とする SQLite 標準の表再作成手順と移行後の `PRAGMA foreign_key_check` で既存の行・外部キーを保つ。                                                                                                                                                                               |
 
+- 公開読取 API の未確定理由 `month_missing` は、業務日誌 DB では `no_month` として保存する。
 - 正規化データ JSON は保存時・比較時・候補検査時に同じ関数で正規化する。Decimal は含まない。
 - 配布物: `schema_v7.sql` を [building_manager_mini.spec](../../packaging/building_manager_mini.spec)・[build_windows.py](../../scripts/build_windows.py)・[bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) に加える (業務日誌は配布対象のため)。
 - 共通基盤の起動時安全移行の登録 (`ApplicationDatabaseMigration`) に現行 v8・旧版 v1〜v7 を反映する。`has_business_date_dependencies`・`validate_database_version`・`validate_against_common(..., expected_version=...)` が各版に存在しない表・列を参照しないことをテストする。
@@ -157,14 +158,14 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 
 ## 4. PR 分割と状況
 
-| PR  | ブランチ (予定)                      | 内容                                                                                                          | 状況                           |
-| --- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| ①   | `feature/sh-phase5-shift-public-api` | 文書、シフトの公開読取 API・日別内容ハッシュ・層境界・型検査とカバレッジのゲート                              | ローカル検証済み・必須 CI 待ち |
-| ②   | `feature/sh-phase5-work-log-db-v8`   | 業務日誌 DB v8・移行・版別検査・候補検査 (構造)・配布物の更新と Windows 実ビルド                              | 未着手                         |
-| ③   | `feature/sh-phase5-shift-import`     | 業務日誌の読取契約・組立層・連携の有効判定・クライアント設定・自動 / 手動取込・保存・外す・内容ハッシュ・検索 | 未着手                         |
-| ④   | `feature/sh-phase5-shift-diff-notes` | 再比較・差分注記・最新値に更新・現状維持・復元後の差異                                                        | 未着手                         |
-| ⑤   | `feature/sh-phase5-shift-output`     | 日次 HTML・PDF、月次 PDF への記載、出力直前の再比較と警告                                                     | 未着手                         |
-| ⑥   | `feature/sh-phase5-completion`       | 通し確認、文書の統合、フェーズ完了                                                                            | 未着手                         |
+| PR  | ブランチ (予定)                      | 内容                                                                                                          | 状況                                                  |
+| --- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| ①   | `feature/sh-phase5-shift-public-api` | 文書、シフトの公開読取 API・日別内容ハッシュ・層境界・型検査とカバレッジのゲート                              | ローカル検証済み・必須 CI 待ち                        |
+| ②   | `feature/sh-phase5-work-log-db-v8`   | 業務日誌 DB v8・移行・版別検査・候補検査 (構造)・配布物の更新と Windows 実ビルド                              | ローカル検証済み・exe 移行確認、U6 連絡、必須 CI 待ち |
+| ③   | `feature/sh-phase5-shift-import`     | 業務日誌の読取契約・組立層・連携の有効判定・クライアント設定・自動 / 手動取込・保存・外す・内容ハッシュ・検索 | 未着手                                                |
+| ④   | `feature/sh-phase5-shift-diff-notes` | 再比較・差分注記・最新値に更新・現状維持・復元後の差異                                                        | 未着手                                                |
+| ⑤   | `feature/sh-phase5-shift-output`     | 日次 HTML・PDF、月次 PDF への記載、出力直前の再比較と警告                                                     | 未着手                                                |
+| ⑥   | `feature/sh-phase5-completion`       | 通し確認、文書の統合、フェーズ完了                                                                            | 未着手                                                |
 
 ① (シフト側) と ② (業務日誌 DB) は変更範囲が重ならないため並行できる。③ は ①・② の後、④・⑤ は ③ の後 (④ と ⑤ は並行可)、⑥ は全 PR の後とする。各タスクは実装と対象テストの成功を確認してからチェックする。画面を変更する PR では UI テストも追加・実行し、全体カバレッジ 90% 以上と各ゲートを維持する。
 
@@ -178,15 +179,17 @@ PR ② で v8 を一括で定義し、以降の PR は同じ v8 を使う。現�
 - [x] 層境界テスト: `shift_mini.public_api` は PySide6・`ortools`・`openpyxl`・`weasyprint` を import しない。契約の import でシフトの `core`・`db` が読み込まれない。シフト管理は業務日誌を import しない。外部通信をしない。
 - [x] [pyproject.toml](../../pyproject.toml) の Pyright strict と [ci.yml](../../.github/workflows/ci.yml) の行カバレッジ 90% のゲートに `shift_mini/public_api` を加え、新規ファイルを [source-files.txt](../../packaging/source-files.txt) に登録する (シフト管理は配布除外のため `bundle-files.txt`・[building_manager_mini.spec](../../packaging/building_manager_mini.spec) は変えない)。
 - [x] Ruff・Pyright・対象テストをローカルで確認する。
-- [ ] PR の必須 CI の成功を確認する。
+- [x] PR の必須 CI の成功を確認する。
 
 ### PR ② 業務日誌 DB v8
 
-- [ ] 3.4 節のとおり `schema_v7.sql` を凍結し、v8 を `schema.sql` に定義して移行を追加する。v1〜v7 の DB が v8 へ移行できること、`journal_export_entries`・`journal_export_photos`・`mail_dispatches`・`mail_dispatch_recipients` に実データが入った v7 DB でも `journal_revisions` の再作成で既存の行・外部キーがすべて保たれること (`PRAGMA foreign_key_check`)、各段階の失敗で全体が戻ること、版別検査が v7 と v8 の差異を検出することをテストする。
-- [ ] 共通基盤の起動時安全移行の登録を v8 に更新し、v7 の業務日誌 DB を持つ環境での起動時移行 (保全 → 自動保全 ZIP → 中断記録 → 移行 → 完了検査) をテストする。
-- [ ] 候補検査 (`integrity.py`) に v8 の表の構造検査 (CHECK で表せない組合せ・JSON の再正規化・ハッシュの形式と再計算) を加え、`validate_against_common` にクライアント別設定のクライアント UUID と確認記録の担当者 UUID を加える (`version >= 8` の分岐)。内容ハッシュの算出関数は PR ③ で変更し、PR ② では写しのない日誌のハッシュが v7 と同じことだけを確認する。
-- [ ] 配布物 ([building_manager_mini.spec](../../packaging/building_manager_mini.spec)・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・`verify_windows_exe.ps1`) を更新し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) を通す。開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行されることを確認する。BM-Phase 7 の担当にビルドの更新を伝える (U6)。
-- [ ] Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認し、必須 CI の成功を確認する。
+- [x] 3.4 節のとおり `schema_v7.sql` を凍結し、v8 を `schema.sql` に定義して移行を追加する。v1〜v7 の DB が v8 へ移行できること、`journal_export_entries`・`journal_export_photos`・`mail_dispatches`・`mail_dispatch_recipients` に実データが入った v7 DB でも `journal_revisions` の再作成で既存の行・外部キーがすべて保たれること (`PRAGMA foreign_key_check`)、各段階の失敗で全体が戻ること、版別検査が v7 と v8 の差異を検出することをテストする。
+- [x] 共通基盤の起動時安全移行の登録を v8 に更新し、v7 の業務日誌 DB を持つ環境での起動時移行 (保全 → 自動保全 ZIP → 中断記録 → 移行 → 完了検査) をテストする。
+- [x] 候補検査 (`integrity.py`) に v8 の表の構造検査 (CHECK で表せない組合せ・JSON の再正規化・ハッシュの形式と再計算) を加え、`validate_against_common` にクライアント別設定のクライアント UUID と確認記録の担当者 UUID を加える (`version >= 8` の分岐)。内容ハッシュの算出関数は PR ③ で変更し、PR ② では写しのない日誌のハッシュが v7 と同じことだけを確認する。
+- [x] 配布物 ([building_manager_mini.spec](../../packaging/building_manager_mini.spec)・`build_windows.py`・`bundle-files.txt`・`source-files.txt`・`verify_windows_exe.ps1`) を更新し、[test_distribution_build.py](../../tests/meter_reading_mini/test_distribution_build.py) と Windows 実ビルドを通す。
+- [ ] 開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行されることを確認し、BM-Phase 7 の担当にビルドの更新を伝える (U6)。
+- [x] Ruff・Pyright・`uv run pytest --cov --deselect=tests/shift_mini/test_masters.py::test_shift_dialog_initial_size_fits_available_screen` と全カバレッジゲートをローカルで確認する。除外した既存 UI テストは、複数モニター環境で対象画面が負の X 座標に配置されるため単独実行でも失敗する。
+- [ ] 必須 CI の成功を確認する。
 
 ### PR ③ 取込・保存・設定
 

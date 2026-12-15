@@ -95,6 +95,14 @@ def test_frozen_v6_schema_matches_version_specification() -> None:
         validate_schema_version(connection, 6)
 
 
+def test_frozen_v7_schema_matches_version_specification() -> None:
+    schema = files("work_log_mini.db").joinpath("schema_v7.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(":memory:", autocommit=True)) as connection:
+        for statement in migrations._statements(schema):
+            connection.execute(statement)
+        validate_schema_version(connection, 7)
+
+
 def test_validate_schema_file_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         validate_schema_file(tmp_path / "missing.db")
@@ -574,6 +582,46 @@ def _create_v6_database(path: Path) -> None:
         connection.execute("COMMIT")
 
 
+def _create_v7_database(path: Path) -> None:
+    _create_v6_database(path)
+    with closing(connect(path)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        migrations._migrate_v6_to_v7(connection)
+        connection.execute("PRAGMA user_version = 7")
+        export_id = "00000000-0000-4000-8000-000000000010"
+        content_hash = connection.execute(
+            "SELECT content_hash FROM journals WHERE journal_id = 'journal-v5'"
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO journal_export_photos VALUES (?, ?, 'incident', 'photo', 0, ?, ?)",
+            (export_id, "journal-v5", "a" * 64, "b" * 64),
+        )
+        recipient_id = "00000000-0000-4000-8000-000000000020"
+        dispatch_id = "00000000-0000-4000-8000-000000000021"
+        timestamp = "2026-04-02 00:00:00"
+        connection.execute(
+            "INSERT INTO client_mail_recipients VALUES (?, 'client', 'to', "
+            "'to@example.invalid', '宛先', 0, 'active', ?, ?)",
+            (recipient_id, timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO mail_dispatches (dispatch_id, client_id, journal_id, revision, "
+            "content_hash, export_id, export_type, pdf_sha256, pdf_byte_count, attachment_name, "
+            "dispatched_by_staff_id, dispatched_by_name, sender_address, subject, body, "
+            "subject_replaced, body_method, transport, created_at, state) "
+            "VALUES (?, 'client', 'journal-v5', 1, ?, ?, 'daily_pdf', ?, 123, '日誌.pdf', "
+            "'staff', '担当', 'sender@example.invalid', '日誌', '本文', 0, 'manual_copy', "
+            "'thunderbird', ?, 'composing')",
+            (dispatch_id, content_hash, export_id, "a" * 64, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO mail_dispatch_recipients VALUES "
+            "(?, ?, 'client', 'to', 'to@example.invalid', '宛先', 0)",
+            (dispatch_id, recipient_id),
+        )
+        connection.execute("COMMIT")
+
+
 def test_v6_migration_preserves_output_history_and_journal(tmp_path: Path) -> None:
     path = tmp_path / "legacy-v6.db"
     _create_v6_database(path)
@@ -590,7 +638,7 @@ def test_v6_migration_preserves_output_history_and_journal(tmp_path: Path) -> No
     migrate_database(path)
     validate_database(path)
     with closing(connect(path)) as connection:
-        validate_schema_version(connection, 7)
+        validate_schema_version(connection, SCHEMA_VERSION)
         for table, rows in before.items():
             assert connection.execute(f"SELECT * FROM {table}").fetchall() == rows
 
@@ -608,7 +656,104 @@ def test_v6_backup_candidate_migrates_without_changing_original(tmp_path: Path) 
     backup_database.migrate_candidate(candidate)
     backup_database.validate_candidate(candidate)
     validate_schema_file(source, 6)
-    validate_schema_file(candidate, 7)
+    validate_schema_file(candidate, SCHEMA_VERSION)
+
+
+def test_v7_migration_preserves_export_and_mail_foreign_key_chains(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-v7.db"
+    _create_v7_database(path)
+    tables = (
+        "journal_revisions",
+        "journal_export_entries",
+        "journal_export_photos",
+        "mail_dispatches",
+        "mail_dispatch_recipients",
+    )
+    with closing(connect(path)) as connection:
+        original_rows = {
+            table: connection.execute(f"SELECT * FROM {table}").fetchall() for table in tables
+        }
+        validate_schema_version(connection, 7)
+
+    migrate_database(path)
+    validate_database(path)
+
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        for table, rows in original_rows.items():
+            assert connection.execute(f"SELECT * FROM {table}").fetchall() == rows
+        connection.execute(
+            "UPDATE journal_revisions SET reason = 'shift_imported' "
+            "WHERE journal_id = 'journal-v5' AND revision = 1"
+        )
+
+
+def test_v7_backup_candidate_migrates_without_changing_original(tmp_path: Path) -> None:
+    source = tmp_path / "source-v7.db"
+    candidate = tmp_path / "candidate-v7.db"
+    _create_v7_database(source)
+    with (
+        closing(sqlite3.connect(source, autocommit=True)) as original,
+        closing(sqlite3.connect(candidate, autocommit=True)) as copy,
+    ):
+        original.backup(copy)
+
+    backup_database = work_log_backup_databases(tmp_path)["work-log"]
+    backup_database.migrate_candidate(candidate)
+    backup_database.validate_candidate(candidate)
+    validate_schema_file(source, 7)
+    validate_schema_file(candidate, SCHEMA_VERSION)
+
+
+@pytest.mark.parametrize("failure_point", ["migration", "validation"])
+def test_v7_migration_failure_rolls_back_all_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    path = tmp_path / "legacy-v7.db"
+    _create_v7_database(path)
+    tables = (
+        "journal_revisions",
+        "journal_export_entries",
+        "journal_export_photos",
+        "mail_dispatches",
+        "mail_dispatch_recipients",
+    )
+    with closing(connect(path)) as connection:
+        original_rows = {
+            table: connection.execute(f"SELECT * FROM {table}").fetchall() for table in tables
+        }
+    original_migration = migrations._migrate_v7_to_v8
+    original_validation = migrations.validate_schema_version
+
+    def fail_migration(connection: sqlite3.Connection) -> None:
+        original_migration(connection)
+        raise RuntimeError("v8 移行後検査失敗")
+
+    def fail_validation(connection: sqlite3.Connection, version: int) -> None:
+        if version == 8:
+            raise RuntimeError("v8 版別検査失敗")
+        original_validation(connection, version)
+
+    if failure_point == "migration":
+        monkeypatch.setattr(migrations, "_migrate_v7_to_v8", fail_migration)
+    else:
+        monkeypatch.setattr(migrations, "validate_schema_version", fail_validation)
+    with pytest.raises(RuntimeError):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 7)
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        for table, rows in original_rows.items():
+            assert connection.execute(f"SELECT * FROM {table}").fetchall() == rows
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'journal_shift_snapshots'"
+            ).fetchone()
+            is None
+        )
 
 
 @pytest.mark.parametrize("failure_point", ["migration", "validation"])
@@ -646,7 +791,7 @@ def test_v6_migration_failure_rolls_back(
         )
 
 
-@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("failure_point", ["migration", "validation"])
 def test_v1_multistage_failure_rolls_back_every_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_version: int, failure_point: str
@@ -682,7 +827,7 @@ def test_v1_multistage_failure_rolls_back_every_stage(
         assert connection.execute("SELECT * FROM journal_revisions").fetchall() == original_revision
 
 
-@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7, None])
+@pytest.mark.parametrize("target_version", [2, 3, 4, 5, 6, 7, 8, None])
 def test_version_update_or_commit_failure_rolls_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_version: int | None
 ) -> None:

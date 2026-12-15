@@ -31,6 +31,7 @@ from work_log_mini.db.integrity import (
     _validate_date,
     _validate_export_tables,
     _validate_field_value,
+    _validate_shift_tables,
     validate_against_common,
     validate_database,
 )
@@ -41,6 +42,9 @@ from work_log_mini.db.repositories import SQLiteJournalRepository
 JOURNAL_DATE = "2026-04-01"
 CLIENT_ID = "00000000-0000-4000-8000-000000000001"
 STAFF_ID = "00000000-0000-4000-8000-000000000002"
+SHIFT_TYPE_ID = "00000000-0000-4000-8000-000000000003"
+SHIFT_STAFF_ID = "00000000-0000-4000-8000-000000000004"
+SHIFT_MONTH_ID = "00000000-0000-4000-8000-000000000005"
 EMPTY_CONTENT = {"business_date": JOURNAL_DATE, "fields": [], "incidents": []}
 
 
@@ -130,6 +134,58 @@ def _create_journal(
                 "journal_saved",
             ),
         )
+
+
+def _insert_shift_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    status: str = "confirmed",
+    business_date: str = JOURNAL_DATE,
+    unconfirmed_reason: str = "no_month",
+) -> tuple[str, str]:
+    value = {
+        "format_version": 1,
+        "business_date": business_date,
+        "status": status,
+        "shift_types": (
+            [
+                {
+                    "shift_type_id": SHIFT_TYPE_ID,
+                    "name": "日勤",
+                    "display_order": 0,
+                    "staff": [{"staff_id": SHIFT_STAFF_ID, "name": "勤務者"}],
+                }
+            ]
+            if status == "confirmed"
+            else []
+        ),
+    }
+    value_json = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    content_hash = hashlib.sha256(value_json.encode("utf-8")).hexdigest()
+    connection.execute(
+        "INSERT INTO journal_shift_snapshots "
+        "(journal_id, source_application, source_schema_version, source_api_version, status, "
+        "target_month, shift_month_id, version, confirmed_at, unconfirmed_reason, value_json, "
+        "daily_content_hash, retrieved_at) VALUES (?, 'shift', 7, 1, ?, '2026-04', ?, ?, ?, "
+        "?, ?, ?, '2026-04-02 00:00:00')",
+        (
+            "journal-1",
+            status,
+            (SHIFT_MONTH_ID if status == "confirmed" or unconfirmed_reason != "no_month" else None),
+            1 if status == "confirmed" else None,
+            "2026-04-02T00:00:00Z" if status == "confirmed" else None,
+            None if status == "confirmed" else unconfirmed_reason,
+            value_json,
+            content_hash,
+        ),
+    )
+    return value_json, content_hash
 
 
 def _create_common(path: Path) -> None:
@@ -801,6 +857,150 @@ def test_valid_database_passes_single_and_cross_database_validation(tmp_path: Pa
 
     validate_database(work_log_path)
     validate_against_common(work_log_path, common_path)
+
+
+def test_shift_snapshot_is_valid_without_changing_journal_content_hash(tmp_path: Path) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+
+    with closing(connect(work_log_path)) as connection:
+        _, shift_hash = _insert_shift_snapshot(connection)
+        connection.execute(
+            "INSERT INTO client_shift_settings VALUES (?, 1, '2026-04-02 00:00:00')",
+            (CLIENT_ID,),
+        )
+        connection.execute(
+            "INSERT INTO journal_shift_reviews VALUES (?, 1, 'kept', 'match', ?, ?, ?, "
+            "'担当者', '2026-04-02 00:00:00')",
+            ("journal-1", shift_hash, shift_hash, STAFF_ID),
+        )
+        connection.execute(
+            "INSERT INTO journal_shift_auto_import_opt_outs VALUES "
+            "('journal-1', '2026-04-02 00:00:00')"
+        )
+        assert connection.execute(
+            "SELECT content_hash FROM journals WHERE journal_id = 'journal-1'"
+        ).fetchone() == (calculate_content_hash(EMPTY_CONTENT),)
+
+    validate_database(work_log_path)
+    validate_against_common(work_log_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("reason", "has_month_id"),
+    [("no_month", False), ("preparing", True), ("drafting", True)],
+)
+def test_unconfirmed_shift_snapshot_validates_reason_and_month_id(
+    tmp_path: Path, reason: str, has_month_id: bool
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_shift_snapshot(
+            connection,
+            status="unconfirmed",
+            unconfirmed_reason=reason,
+        )
+        assert (
+            connection.execute(
+                "SELECT shift_month_id FROM journal_shift_snapshots WHERE journal_id = 'journal-1'"
+            ).fetchone()[0]
+            is not None
+        ) is has_month_id
+        _validate_shift_tables(connection)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("unconfirmed_reason", "preparing"), ("shift_month_id", SHIFT_MONTH_ID), ("version", 1)],
+)
+def test_unconfirmed_shift_snapshot_rejects_inconsistent_metadata(
+    tmp_path: Path, column: str, value: str | int
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_shift_snapshot(connection, status="unconfirmed")
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(
+            f"UPDATE journal_shift_snapshots SET {column} = ? WHERE journal_id = 'journal-1'",
+            (value,),
+        )
+    with closing(connect(path)) as connection, pytest.raises(ValueError, match="属性が不正"):
+        _validate_shift_tables(connection)
+
+
+@pytest.mark.parametrize("unknown_reference", ["client", "reviewer"])
+def test_shift_settings_and_reviews_check_common_references(
+    tmp_path: Path, unknown_reference: str
+) -> None:
+    work_log_path = tmp_path / "work_log.db"
+    common_path = tmp_path / "common.db"
+    _create_journal(work_log_path)
+    _create_common(common_path)
+    with closing(connect(work_log_path)) as connection:
+        _, shift_hash = _insert_shift_snapshot(connection)
+        if unknown_reference == "client":
+            connection.execute(
+                "INSERT INTO client_shift_settings VALUES "
+                "('00000000-0000-4000-8000-000000000099', 1, '2026-04-02 00:00:00')"
+            )
+        else:
+            connection.execute(
+                "INSERT INTO journal_shift_reviews VALUES (?, 1, 'kept', 'match', ?, ?, ?, "
+                "'担当者', '2026-04-02 00:00:00')",
+                ("journal-1", shift_hash, shift_hash, "00000000-0000-4000-8000-000000000099"),
+            )
+    expected = "クライアント" if unknown_reference == "client" else "担当者"
+    with pytest.raises(ValueError, match=expected):
+        validate_against_common(work_log_path, common_path)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
+        ("noncanonical_json", "正規化形式"),
+        ("invalid_structure", "項目が不正"),
+        ("wrong_business_date", "内容と属性が一致"),
+        ("hash", "日別内容ハッシュ"),
+    ],
+)
+def test_shift_snapshot_candidate_rejects_invalid_data(
+    tmp_path: Path, corruption: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        value_json, content_hash = _insert_shift_snapshot(connection)
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        if corruption == "noncanonical_json":
+            value = json.loads(value_json)
+            malformed = json.dumps(value, ensure_ascii=False, indent=2)
+            connection.execute(
+                "UPDATE journal_shift_snapshots SET value_json = ?, daily_content_hash = ?",
+                (malformed, hashlib.sha256(malformed.encode("utf-8")).hexdigest()),
+            )
+        elif corruption == "invalid_structure":
+            malformed = "{}"
+            connection.execute(
+                "UPDATE journal_shift_snapshots SET value_json = ?, daily_content_hash = ?",
+                (malformed, hashlib.sha256(malformed.encode("utf-8")).hexdigest()),
+            )
+        elif corruption == "wrong_business_date":
+            value = json.loads(value_json)
+            value["business_date"] = "2026-04-02"
+            malformed = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            connection.execute(
+                "UPDATE journal_shift_snapshots SET value_json = ?, daily_content_hash = ?",
+                (malformed, hashlib.sha256(malformed.encode("utf-8")).hexdigest()),
+            )
+        else:
+            connection.execute("UPDATE journal_shift_snapshots SET daily_content_hash = 'invalid'")
+        assert content_hash
+    with closing(connect(path)) as connection, pytest.raises(ValueError, match=message):
+        _validate_shift_tables(connection)
 
 
 @pytest.mark.parametrize(

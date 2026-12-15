@@ -338,6 +338,7 @@ src/work_log_mini/db/schema_v3.sql
 src/work_log_mini/db/schema_v4.sql
 src/work_log_mini/db/schema_v5.sql
 src/work_log_mini/db/schema_v6.sql
+src/work_log_mini/db/schema_v7.sql
 src/work_log_mini/mail_compose/__init__.py
 src/work_log_mini/mail_compose/thunderbird.py
 src/work_log_mini/mail_compose/thunderbird_profile.py
