@@ -176,7 +176,7 @@ class ShiftExportService:
             output.page_count,
             output.exported_by_staff_id,
             output.exported_by_name,
-            output.exported_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            output.exported_at.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
         )
         temporary_path: Path | None = None
         backup_path: Path | None = None

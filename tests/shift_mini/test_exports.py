@@ -32,6 +32,7 @@ from shift_mini.core.service import ShiftService
 from shift_mini.db.boundary_repositories import SQLiteConfirmedAssignmentsReader
 from shift_mini.db.confirmation_repositories import SQLiteConfirmationRepository
 from shift_mini.db.export_repositories import SQLiteExportRepository
+from shift_mini.db.integrity import validate_database
 from shift_mini.db.migrations import open_database
 from shift_mini.db.month_repositories import SQLiteMonthRepository
 from shift_mini.db.repositories import SQLiteShiftMasterRepository
@@ -518,6 +519,21 @@ def test_export_rolls_back_when_history_insert_fails(export_environment):
     assert destination.read_bytes() == b"old"
     assert connection.execute("SELECT COUNT(*) FROM shift_exports").fetchone() == (0,)
     assert not list(tmp_path.glob(".shift-export-*"))
+
+
+def test_xlsx_export_history_timestamp_passes_database_validation(export_environment):
+    _connection, _service, exporter, month_id, staff_id, _common, tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    output = exporter.render(document, format="xlsx", exported_by_staff_id=staff_id)
+
+    exporter.save(output, tmp_path / "schedule.xlsx")
+
+    exported_at = _connection.execute(
+        "SELECT exported_at FROM shift_exports WHERE shift_month_id = ?",
+        (month_id,),
+    ).fetchone()[0]
+    assert exported_at == "2027-04-04T03:05:00Z"
+    validate_database(tmp_path / "shift.db")
 
 
 def test_export_warns_when_post_commit_operator_memory_fails(
