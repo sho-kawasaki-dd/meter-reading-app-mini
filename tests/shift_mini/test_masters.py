@@ -795,6 +795,7 @@ def _night_shift_type(
     shift_type_id: str | None = None,
     abbreviation: str = "深",
     breaks: tuple[ShiftTypeBreak, ...] = (),
+    paid_leave_half_units: int = 0,
 ) -> ShiftType:
     return ShiftType(
         shift_type_id=shift_type_id or str(uuid.uuid4()),
@@ -820,6 +821,7 @@ def _night_shift_type(
         display_order=20,
         is_active=True,
         breaks=breaks,
+        paid_leave_half_units=paid_leave_half_units,
     )
 
 
@@ -1057,6 +1059,11 @@ def test_initial_shift_types_match_the_phase_plan(master_database) -> None:
         )
         assert item.is_active
         assert item.breaks == ()
+    assert {
+        item.name: item.paid_leave_half_units
+        for item in shift_types
+        if item.name in {"有休", "半休・午前", "半休・午後", "特休"}
+    } == {"有休": 2, "半休・午前": 1, "半休・午後": 1, "特休": 0}
     assert service.is_shift_type_configured(
         next(item for item in shift_types if item.name == "明休")
     )
@@ -1087,7 +1094,7 @@ def test_shift_types_create_edit_default_switch_and_interval_calculation(master_
         counts_for_staffing=True,
         display_order=1,
     )
-    shift_type = _night_shift_type(breaks=(break_item, counted_nap))
+    shift_type = _night_shift_type(breaks=(break_item, counted_nap), paid_leave_half_units=1)
     service.save_shift_type(shift_type, is_new=True)
 
     persisted = next(
@@ -1133,6 +1140,8 @@ def test_shift_types_create_edit_default_switch_and_interval_calculation(master_
             "翌日分",
         ),
         ({"conversion_value": "0.25"}, "最小単位"),
+        ({"paid_leave_half_units": 3}, "有休取得日数"),
+        ({"paid_leave_half_units": True}, "有休取得日数"),
     ],
 )
 def test_shift_type_rejects_invalid_time_and_decimal_values(
@@ -1697,6 +1706,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
         dialog.credited_next_day.setText("2")
         dialog.counts_for_staffing.setChecked(True)
         dialog.auto_assignable.setChecked(False)
+        dialog.paid_leave_half_units.setCurrentIndex(dialog.paid_leave_half_units.findData(1))
         QTimer.singleShot(0, complete_break_dialog)
         dialog.add_break_button.click()
         next(
@@ -1709,6 +1719,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
     assert len(created.breaks) == 1
     assert created.breaks[0].start_time == "22:15"
     assert not created.auto_assignable
+    assert created.paid_leave_half_units == 1
 
     row = next(
         index
@@ -1722,6 +1733,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
         assert isinstance(dialog, _ShiftTypeDialog)
         dialog.name.setText("UI 深夜勤務・更新")
         dialog.auto_assignable.setChecked(True)
+        dialog.paid_leave_half_units.setCurrentIndex(dialog.paid_leave_half_units.findData(2))
         next(
             button for button in dialog.findChildren(QPushButton) if button.text() == "保存"
         ).click()
@@ -1730,6 +1742,7 @@ def test_shift_type_dialog_creates_edits_and_logically_deactivates(qtbot, master
     page.edit_button.click()
     updated = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新")
     assert updated.auto_assignable
+    assert updated.paid_leave_half_units == 2
     page.toggle_button.click()
     updated = next(item for item in service.list_shift_types() if item.name == "UI 深夜勤務・更新")
     assert not updated.is_active

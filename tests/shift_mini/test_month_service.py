@@ -419,6 +419,15 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
             "UPDATE shift_types SET start_time = '09:00', end_time = '17:00', "
             "credited_hours_start = '8' WHERE name = '日勤'"
         )
+        connection.execute("UPDATE shift_types SET credited_hours_start = '0' WHERE name = '有休'")
+        connection.execute(
+            "UPDATE shift_types SET start_time = '13:00', end_time = '17:00', "
+            "credited_hours_start = '4' WHERE name = '半休・午前'"
+        )
+        connection.execute(
+            "UPDATE shift_types SET start_time = '09:00', end_time = '13:00', "
+            "credited_hours_start = '4' WHERE name = '半休・午後'"
+        )
         holiday_type = next(item for item in service.list_shift_types() if item.name == "公休")
         day_type = next(item for item in service.list_shift_types() if item.name == "日勤")
         auto_assignable_type = replace(
@@ -434,9 +443,19 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
         month_service = ShiftMonthService(month_repository, masters, common)
         month_id = month_service.create_month("2027-04", (regular_target_id, part_target_id))
         created_month = month_repository.list_months()[0]
-        assert created_month.snapshot_format_version == 2
+        assert created_month.snapshot_format_version == 3
+        snapshot_shift_types = parse_month_snapshot(created_month.snapshot_json).shift_types
+        assert {item.name: item.paid_leave_half_units for item in snapshot_shift_types}["有休"] == 2
+        assert {item.name: item.paid_leave_half_units for item in snapshot_shift_types}[
+            "半休・午前"
+        ] == 1
+        current_snapshot = parse_month_snapshot(created_month.snapshot_json)
         legacy_snapshot = replace(
-            parse_month_snapshot(created_month.snapshot_json), format_version=1
+            current_snapshot,
+            format_version=1,
+            shift_types=tuple(
+                replace(item, paid_leave_half_units=0) for item in current_snapshot.shift_types
+            ),
         )
         legacy_json = snapshot_json(legacy_snapshot)
         with month_repository.transaction():
@@ -575,10 +594,10 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
 
         preview = month_service.preview_refresh(month_id)
         assert preview.current_snapshot.format_version == 1
-        assert preview.proposed_snapshot.format_version == 2
+        assert preview.proposed_snapshot.format_version == 3
         assert "勤務種類" in preview.changed_sections
         assert "自動生成で割り当てる設定" in preview.changed_sections
-        assert "写しの形式版 1 → 2" in preview.changed_sections
+        assert "写しの形式版 1 → 3" in preview.changed_sections
         assert next(
             item
             for item in preview.current_snapshot.shift_types
@@ -657,8 +676,8 @@ def test_refresh_previews_and_atomically_clears_affected_cells(
             )
         ) == ("2027-04-13",)
         refreshed_snapshot = parse_month_snapshot(refreshed_month.snapshot_json)
-        assert refreshed_month.snapshot_format_version == 2
-        assert refreshed_snapshot.format_version == 2
+        assert refreshed_month.snapshot_format_version == 3
+        assert refreshed_snapshot.format_version == 3
         assert refreshed_snapshot.targets[0].staff_name_snapshot == "パート更新"
 
         service.save_shift_target(
@@ -1015,7 +1034,15 @@ def test_prepare_month_prerequisites_and_monthly_values(
         serialized = snapshot_json(snapshot)
         assert parse_month_snapshot(serialized) == snapshot
         assert len(snapshot_sha256(serialized)) == 64
-        legacy_json = snapshot_json(replace(snapshot, format_version=1))
+        legacy_json = snapshot_json(
+            replace(
+                snapshot,
+                format_version=1,
+                shift_types=tuple(
+                    replace(item, paid_leave_half_units=0) for item in snapshot.shift_types
+                ),
+            )
+        )
         assert all("auto_assignable" not in item for item in json.loads(legacy_json)["shift_types"])
         legacy_snapshot = parse_month_snapshot(legacy_json)
         assert legacy_snapshot.format_version == 1
@@ -1037,7 +1064,7 @@ def test_prepare_month_prerequisites_and_monthly_values(
         with pytest.raises(ValueError, match="JSON 形式"):
             parse_month_snapshot(json.dumps(damaged))
         damaged = json.loads(serialized)
-        damaged["format_version"] = 3
+        damaged["format_version"] = 4
         with pytest.raises(ValueError, match="形式版"):
             parse_month_snapshot(json.dumps(damaged))
         damaged = json.loads(serialized)
@@ -1082,10 +1109,17 @@ def test_prepare_month_prerequisites_and_monthly_values(
 
         month_id = month_service.create_month("2027-04", (target_id,))
         month = month_repository.list_months()[0]
-        assert month.snapshot_format_version == 2
+        assert month.snapshot_format_version == 3
         assert month.snapshot_sha256 == snapshot_sha256(month.snapshot_json)
         assert parse_month_snapshot(month.snapshot_json).targets[0].shift_target_id == target_id
-        legacy_snapshot = replace(parse_month_snapshot(month.snapshot_json), format_version=1)
+        current_snapshot = parse_month_snapshot(month.snapshot_json)
+        legacy_snapshot = replace(
+            current_snapshot,
+            format_version=1,
+            shift_types=tuple(
+                replace(item, paid_leave_half_units=0) for item in current_snapshot.shift_types
+            ),
+        )
         legacy_json = snapshot_json(legacy_snapshot)
         month = replace(
             month,

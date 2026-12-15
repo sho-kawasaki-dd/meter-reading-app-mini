@@ -603,6 +603,104 @@ def test_v5_migration_failure_rolls_back_all_steps(
         )
 
 
+def test_v6_schema_migrates_paid_leave_units_and_preserves_months(tmp_path: Path) -> None:
+    path = tmp_path / "shift.db"
+    snapshot_json_value = "{}"
+    month_id = str(uuid.uuid4())
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(6)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute(
+            """
+            INSERT INTO shift_months (
+                shift_month_id, target_month, status, snapshot_json,
+                snapshot_format_version, snapshot_sha256, snapshot_at,
+                created_at, updated_at, drafting_started_at, revision_started_at
+            ) VALUES (?, '2027-04', 'preparing', ?, 1, ?, '2027-01-01T00:00:00Z',
+                      '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z', NULL, NULL)
+            """,
+            (
+                month_id,
+                snapshot_json_value,
+                hashlib.sha256(snapshot_json_value.encode()).hexdigest(),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_month_versions (
+                shift_month_id, version, confirmed_at, confirmed_by_staff_id,
+                confirmed_by_name_snapshot, change_reason, required_violation_reason,
+                unconfirmed_support_reason, snapshot_sha256, content_sha256,
+                evaluation_json, required_violation_count, warning_count,
+                shortage_interval_count, previous_month_id, previous_version,
+                next_month_id, next_version
+            ) VALUES (?, 1, '2027-01-01T00:00:00Z', 'staff-id', '確認者',
+                      NULL, NULL, NULL, ?, ?, '{}', 0, 0, 0, NULL, NULL, NULL, NULL)
+            """,
+            (month_id, "a" * 64, "b" * 64),
+        )
+        connection.execute(
+            """
+            INSERT INTO shift_exports (
+                export_id, shift_month_id, export_kind, version, format,
+                content_sha256, file_name, byte_count, file_sha256, page_count,
+                exported_by_staff_id, exported_by_name_snapshot, exported_at
+            ) VALUES ('export-id', ?, 'confirmed', 1, 'csv', ?, 'schedule.csv',
+                      0, ?, NULL, 'staff-id', '確認者', '2027-01-01T00:00:00Z')
+            """,
+            (month_id, "c" * 64, "d" * 64),
+        )
+        connection.execute("PRAGMA user_version = 6")
+
+    with closing(open_database(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        paid_leave_values = dict(
+            connection.execute("SELECT name, paid_leave_half_units FROM shift_types").fetchall()
+        )
+        assert paid_leave_values["有休"] == 2
+        assert paid_leave_values["半休・午前"] == 1
+        assert paid_leave_values["半休・午後"] == 1
+        assert paid_leave_values["特休"] == 0
+        assert connection.execute("SELECT target_month FROM shift_months").fetchone() == (
+            "2027-04",
+        )
+        assert connection.execute(
+            "SELECT shift_month_id, version FROM shift_month_versions"
+        ).fetchall() == [(month_id, 1)]
+        assert connection.execute("SELECT export_id FROM shift_exports").fetchall() == [
+            ("export-id",)
+        ]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        validate_schema(connection)
+
+
+def test_v6_migration_failure_rolls_back_all_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "shift.db"
+    with closing(connect(path)) as connection, transaction(connection):
+        for statement in migrations._statements(migrations._schema_sql(6)):
+            connection.execute(statement)
+        migrations.insert_initial_data(connection)
+        connection.execute("PRAGMA user_version = 6")
+    migrate = migrations._migrate_v6_to_v7
+
+    def fail(connection: sqlite3.Connection) -> None:
+        migrate(connection)
+        raise RuntimeError("v7 migration failure")
+
+    monkeypatch.setattr(migrations, "_migrate_v6_to_v7", fail)
+    with pytest.raises(RuntimeError, match="v7 migration failure"):
+        open_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 6)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM pragma_table_info('shift_types') "
+            "WHERE name = 'paid_leave_half_units'"
+        ).fetchone() == (0,)
+
+
 @pytest.mark.parametrize(
     "step",
     [
@@ -611,6 +709,7 @@ def test_v5_migration_failure_rolls_back_all_steps(
         "_migrate_v3_to_v4",
         "_migrate_v4_to_v5",
         "_migrate_v5_to_v6",
+        "_migrate_v6_to_v7",
     ],
 )
 def test_v1_migration_rolls_back_every_completed_step(

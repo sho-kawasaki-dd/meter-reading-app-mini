@@ -37,6 +37,7 @@ from shift_mini.core.master_contracts import (
 )
 from shift_mini.core.month_contracts import ShiftAssignment
 from shift_mini.core.month_service import ShiftMonthService
+from shift_mini.core.month_snapshot import parse_month_snapshot, snapshot_json, snapshot_sha256
 from shift_mini.core.objective import ObjectiveTerm, default_objective_weights
 from shift_mini.core.problem import ShiftProblem
 from shift_mini.core.service import ShiftService
@@ -189,7 +190,7 @@ def test_prepare_complete_and_adopt_preserves_start_boundary_and_records_history
     assert preparation.empty_before_start_count == 2
     assert preview.empty_before_start_count == 2
     assert not preview.previous_month_confirmed
-    assert preview.snapshot_format_version == 2
+    assert preview.snapshot_format_version == 3
     assert prepared.previous_month_confirmed is False
     assert prepared.parameters.worker_count == 2
     outcome = CpSatShiftSolver().solve(
@@ -691,6 +692,34 @@ def test_history_migration_preserves_targets_and_generation_runs(
     with closing(sqlite3.connect(database_path, autocommit=True)) as legacy:
         connection.backup(legacy)
         legacy.execute("PRAGMA foreign_keys = OFF")
+        legacy.execute("ALTER TABLE shift_types DROP COLUMN paid_leave_half_units")
+        month_target_rows = legacy.execute(
+            "SELECT shift_month_target_id, shift_month_id, shift_target_id, staff_id, "
+            "staff_name_snapshot, display_order, notes, added_at FROM shift_month_targets"
+        ).fetchall()
+        assert month_target_rows == original_targets
+        for shift_month_id, serialized in legacy.execute(
+            "SELECT shift_month_id, snapshot_json FROM shift_months"
+        ).fetchall():
+            legacy_snapshot_json = snapshot_json(
+                replace(parse_month_snapshot(serialized), format_version=2)
+            )
+            previous_sha256 = snapshot_sha256(serialized)
+            legacy_sha256 = snapshot_sha256(legacy_snapshot_json)
+            legacy.execute(
+                "UPDATE shift_months SET snapshot_json = ?, snapshot_format_version = 2, "
+                "snapshot_sha256 = ? WHERE shift_month_id = ?",
+                (legacy_snapshot_json, legacy_sha256, shift_month_id),
+            )
+            legacy.execute(
+                "UPDATE shift_generation_runs SET snapshot_sha256 = ?, snapshot_json = ? "
+                "WHERE shift_month_id = ? AND snapshot_sha256 = ?",
+                (legacy_sha256, legacy_snapshot_json, shift_month_id, previous_sha256),
+            )
+        original_rows = legacy.execute(
+            "SELECT generation_run_id, snapshot_sha256 FROM shift_generation_runs "
+            "ORDER BY generation_run_id"
+        ).fetchall()
         for table in (
             "shift_exports",
             "shift_version_support_changes",
@@ -729,6 +758,16 @@ def test_history_migration_preserves_targets_and_generation_runs(
         )
         legacy.execute("DROP TABLE shift_months")
         legacy.execute("ALTER TABLE shift_months_v4 RENAME TO shift_months")
+        existing_target_ids = {
+            row[0]
+            for row in legacy.execute("SELECT shift_month_target_id FROM shift_month_targets")
+        }
+        legacy.executemany(
+            "INSERT INTO shift_month_targets (shift_month_target_id, shift_month_id, "
+            "shift_target_id, staff_id, staff_name_snapshot, display_order, notes, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (row for row in month_target_rows if row[0] not in existing_target_ids),
+        )
         if version == 4:
             legacy.execute("ALTER TABLE shift_generation_runs DROP COLUMN snapshot_json")
         legacy.execute(f"PRAGMA user_version = {version}")

@@ -273,6 +273,12 @@ class _ShiftTypeDialog(ScrollableDialog):
         self.credited_start = QLineEdit(shift_type.credited_hours_start or "", self)
         self.credited_next_day = QLineEdit(shift_type.credited_hours_next_day, self)
         self.conversion_value = QLineEdit(shift_type.conversion_value, self)
+        self.paid_leave_half_units = QComboBox(self)
+        for value, label in ((0, "対象外"), (1, "0.5 日"), (2, "1 日")):
+            self.paid_leave_half_units.addItem(label, value)
+        self.paid_leave_half_units.setCurrentIndex(
+            self.paid_leave_half_units.findData(shift_type.paid_leave_half_units)
+        )
         self.counts_consecutive_days = QCheckBox("連勤に数える", self)
         self.counts_as_legal_holiday = QCheckBox("法定休日として数える", self)
         self.counts_as_day_off = QCheckBox("公休数に数える", self)
@@ -312,6 +318,7 @@ class _ShiftTypeDialog(ScrollableDialog):
             ("開始日分の計上時間", self.credited_start),
             ("翌日分の計上時間", self.credited_next_day),
             ("勤務日数換算値", self.conversion_value),
+            ("有休取得日数", self.paid_leave_half_units),
             ("", self.counts_consecutive_days),
             ("", self.counts_as_legal_holiday),
             ("", self.counts_as_day_off),
@@ -394,6 +401,7 @@ class _ShiftTypeDialog(ScrollableDialog):
             is_active=self.is_active.isChecked(),
             breaks=tuple(self._breaks),
             auto_assignable=self.auto_assignable.isChecked(),
+            paid_leave_half_units=int(self.paid_leave_half_units.currentData()),
         )
 
     def _update_time_controls(self) -> None:

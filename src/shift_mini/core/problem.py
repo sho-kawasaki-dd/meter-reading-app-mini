@@ -56,6 +56,7 @@ class ProblemShiftType:
     breaks: tuple[ProblemBreak, ...]
     is_default_holiday: bool = False
     auto_assignable: bool = True
+    paid_leave_half_units: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +199,7 @@ def build_problem(
         raise ValueError("対象月は YYYY-MM 形式で指定してください。")
     if month.status not in {"preparing", "drafting", "confirmed", "revising"}:
         raise ValueError("月の状態が不正です。")
-    if month.snapshot_format_version not in {1, 2}:
+    if month.snapshot_format_version not in {1, 2, 3}:
         raise ValueError("月の写しの形式版が不正です。")
     if snapshot_sha256(month.snapshot_json) != month.snapshot_sha256:
         raise ValueError("月の写しの SHA-256 が一致しません。")
@@ -348,6 +349,7 @@ def problem_shift_type(shift: ShiftType, conversion_unit: int) -> ProblemShiftTy
         breaks,
         shift.is_default_holiday,
         shift.auto_assignable,
+        shift.paid_leave_half_units,
     )
 
 

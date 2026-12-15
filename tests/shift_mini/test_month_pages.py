@@ -895,6 +895,7 @@ def test_confirmation_revision_and_version_history_ui(
     assert not confirmed_cell.flags() & Qt.ItemFlag.ItemIsEditable
     assert page._evaluation is not None
     assert page.individual_summary_table.rowCount() == 2
+    assert page.individual_summary_table.columnCount() == 7
     assert not page.request_grid.isEnabled()
     assert not page.edit_notes_button.isEnabled()
     assert page.start_revision_button.isEnabled()

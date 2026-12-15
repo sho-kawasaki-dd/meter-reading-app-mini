@@ -276,7 +276,14 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
             False,
             "2027-04-01T00:00:00Z",
         )
-        legacy_snapshot = replace(parse_month_snapshot(month.snapshot_json), format_version=1)
+        current_snapshot = parse_month_snapshot(month.snapshot_json)
+        legacy_snapshot = replace(
+            current_snapshot,
+            format_version=1,
+            shift_types=tuple(
+                replace(item, paid_leave_half_units=0) for item in current_snapshot.shift_types
+            ),
+        )
         legacy_json = snapshot_json(legacy_snapshot)
         legacy_month = replace(
             month,
@@ -334,7 +341,7 @@ def test_build_problem_converts_decimal_hours_and_checks_snapshot_digest(tmp_pat
         invalid_months = (
             (replace(month, target_month="2027/04"), month_targets, "YYYY-MM"),
             (replace(month, status="closed"), month_targets, "状態"),
-            (replace(month, snapshot_format_version=3), month_targets, "形式版"),
+            (replace(month, snapshot_format_version=4), month_targets, "形式版"),
             (replace(month, target_month="2027-05"), month_targets, "対象月"),
             (month, (), "対象者"),
             (month, month_targets + month_targets, "ID が重複"),
@@ -601,6 +608,26 @@ def test_split_accounting_includes_previous_month_carry_on_first_day() -> None:
         )
     )
     assert result.individuals[0].work_minutes == 360
+
+
+def test_individual_summary_counts_full_and_half_paid_leave() -> None:
+    target = replace(_target(), employment_end_date=None)
+    full_day = replace(_off_shift(), shift_type_id="paid-full", paid_leave_half_units=2)
+    half_day = replace(_off_shift(), shift_type_id="paid-half", paid_leave_half_units=1)
+    special_leave = replace(_off_shift(), shift_type_id="special")
+    result = evaluate(
+        _problem(
+            targets=(target,),
+            shifts=(full_day, half_day, special_leave),
+            assignments=(
+                ProblemAssignment("target-1", "2027-01-01", "paid-full"),
+                ProblemAssignment("target-1", "2027-01-02", "paid-half"),
+                ProblemAssignment("target-1", "2027-01-03", "special"),
+            ),
+        )
+    )
+
+    assert result.individuals[0].paid_leave_half_units == 3
 
 
 def test_start_day_and_split_accounting_handle_both_month_edges() -> None:

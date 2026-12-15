@@ -198,7 +198,7 @@ def _validate_master_values(connection: sqlite3.Connection, version: int = SCHEM
                 raise ValueError("パートの勤務方式が不正です。")
         else:
             raise ValueError("月間条件が存在しない雇用区分を参照しています。")
-    _validate_shift_type_values(connection)
+    _validate_shift_type_values(connection, version)
 
 
 def _validate_target_values(connection: sqlite3.Connection, version: int = SCHEMA_VERSION) -> None:
@@ -486,7 +486,9 @@ def _validate_candidate_regular_conditions(row: tuple[object, ...]) -> None:
         raise ValueError("正社員型の月間条件にパート型の項目があります。")
 
 
-def _validate_shift_type_values(connection: sqlite3.Connection) -> None:
+def _validate_shift_type_values(
+    connection: sqlite3.Connection, version: int = SCHEMA_VERSION
+) -> None:
     settings = connection.execute(
         "SELECT conversion_unit FROM shift_settings WHERE singleton = 1"
     ).fetchone()
@@ -509,6 +511,12 @@ def _validate_shift_type_values(connection: sqlite3.Connection) -> None:
             raise ValueError("勤務種類の表示色が不正です。")
         if type(display_order) is not int or display_order < 0:
             raise ValueError("勤務種類の表示順が不正です。")
+    if version >= 7:
+        for (paid_leave_half_units,) in connection.execute(
+            "SELECT paid_leave_half_units FROM shift_types"
+        ):
+            if type(paid_leave_half_units) is not int or paid_leave_half_units not in {0, 1, 2}:
+                raise ValueError("勤務種類の有休取得日数の設定が不正です。")
     shift_types = {
         str(row[0]): row
         for row in connection.execute(
@@ -1697,7 +1705,7 @@ def _validate_months(connection: sqlite3.Connection, version: int = SCHEMA_VERSI
         if (
             not isinstance(raw_snapshot, str)
             or type(format_version) is not int
-            or format_version not in {1, 2}
+            or format_version not in ({1, 2, 3} if version >= 7 else {1, 2})
             or not isinstance(expected_hash, str)
             or re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None
             or hashlib.sha256(raw_snapshot.encode("utf-8")).hexdigest() != expected_hash

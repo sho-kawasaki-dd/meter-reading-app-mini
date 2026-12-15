@@ -13,6 +13,7 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
         str(row[1]) for row in connection.execute("PRAGMA table_info(shift_types)")
     }
     has_auto_assignable = "auto_assignable" in shift_type_columns
+    has_paid_leave_half_units = "paid_leave_half_units" in shift_type_columns
     has_objective_weights = connection.execute(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master "
         "WHERE type = 'table' AND name = 'shift_objective_weights')"
@@ -57,19 +58,19 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
     )
 
     type_specs = [
-        ("日勤", "日", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1),
-        ("宿直", "宿", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1),
-        ("明休", "明", "after_night", 0, "0", "1", 0, 0, 0, 0, 0, 0, 0, 1),
-        ("明残", "残", "after_night", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1),
-        ("夜勤", "夜", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1),
-        ("公休", "休", "day_off", 0, "0", "0", 0, 1, 1, 0, 1, 0, 0, 0),
-        ("公出", "出", "work", 1, None, "1", 1, 0, 1, 1, 0, 0, 1, 1),
-        ("有休", "有", "leave", 0, None, "1", 0, 1, 0, 0, 0, 1, 0, 0),
-        ("半休・午前", "前", "leave", 1, None, "1", 1, 0, 0, 0, 0, 1, 1, 0),
-        ("半休・午後", "後", "leave", 1, None, "1", 1, 0, 0, 0, 0, 1, 1, 0),
-        ("特休", "特", "leave", 0, None, "1", 0, 1, 0, 0, 0, 1, 0, 0),
-        ("研修", "研", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 0, 1),
-        ("派遣応援", "派", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 0, 1),
+        ("日勤", "日", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1, 0),
+        ("宿直", "宿", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1, 0),
+        ("明休", "明", "after_night", 0, "0", "1", 0, 0, 0, 0, 0, 0, 0, 1, 0),
+        ("明残", "残", "after_night", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1, 0),
+        ("夜勤", "夜", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 1, 1, 0),
+        ("公休", "休", "day_off", 0, "0", "0", 0, 1, 1, 0, 1, 0, 0, 0, 0),
+        ("公出", "出", "work", 1, None, "1", 1, 0, 1, 1, 0, 0, 1, 1, 0),
+        ("有休", "有", "leave", 0, None, "1", 0, 1, 0, 0, 0, 1, 0, 0, 2),
+        ("半休・午前", "前", "leave", 1, None, "1", 1, 0, 0, 0, 0, 1, 1, 0, 1),
+        ("半休・午後", "後", "leave", 1, None, "1", 1, 0, 0, 0, 0, 1, 1, 0, 1),
+        ("特休", "特", "leave", 0, None, "1", 0, 1, 0, 0, 0, 1, 0, 0, 0),
+        ("研修", "研", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 0, 1, 0),
+        ("派遣応援", "派", "work", 1, None, "1", 1, 0, 0, 0, 0, 0, 0, 1, 0),
     ]
     shift_type_ids: dict[str, str] = {}
     shift_type_rows: list[tuple[object, ...]] = []
@@ -89,6 +90,7 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
             fixed_preference,
             staffing,
             daily_report,
+            paid_leave_half_units,
         ) = spec
         shift_type_id = _id()
         shift_type_ids[name] = shift_type_id
@@ -117,13 +119,18 @@ def insert_initial_data(connection: sqlite3.Connection) -> None:
                 order,
                 1,
                 int(not (fixed_preference or (category == "work" and not staffing))),
+                paid_leave_half_units,
             )
         )
+    seeded_shift_types = [
+        row if has_paid_leave_half_units else row[:-1] if has_auto_assignable else row[:-2]
+        for row in shift_type_rows
+    ]
     connection.executemany(
         "INSERT INTO shift_types VALUES ("
-        + ",".join("?" for _ in range(23 if has_auto_assignable else 22))
+        + ",".join("?" for _ in range(len(seeded_shift_types[0])))
         + ")",
-        [row if has_auto_assignable else row[:-1] for row in shift_type_rows],
+        seeded_shift_types,
     )
 
     rules = {

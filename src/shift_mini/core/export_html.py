@@ -8,7 +8,14 @@ PAGE_WIDTH_MM = 297
 _PAGE_MARGIN_MM = 8
 _NAME_COLUMN_MM = 20
 _SUMMARY_COLUMN_MM = 10
-_SUMMARY_HEADERS = ("就業時間", "就業日数", "公休数", "公出数", "希望充足率（％）")
+_SUMMARY_HEADERS = (
+    "就業時間",
+    "就業日数",
+    "公休数",
+    "公出数",
+    "有休数（日）",
+    "希望充足率（％）",
+)
 _SUPPORT_HEADERS = ("日付", "時間帯", "人数", "派遣元", "氏名", "属性", "状態", "備考")
 
 
