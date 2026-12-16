@@ -25,6 +25,8 @@ from work_log_mini.core.jma_station_url import (
 from work_log_mini.core.meter_values import METER_VALUE_KIND_LABELS, format_meter_value
 from work_log_mini.core.output_contracts import JournalExportPhoto
 from work_log_mini.core.output_photos import OutputPhoto, create_output_photo
+from work_log_mini.core.shift_contracts import JournalShiftSnapshotRecord
+from work_log_mini.core.shift_values import format_shift_snapshot
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherItemRecord,
@@ -114,6 +116,7 @@ class JournalDocument:
     weather_items: tuple[DocumentItem, ...]
     weather_legend: tuple[str, ...]
     weather_sources: tuple[WeatherSource, ...]
+    shift_roster: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +130,7 @@ class JournalDocumentSnapshot:
     hidden_weather: frozenset[WeatherField]
     summary_station: WeatherStationRecord | None
     measurement_station: WeatherStationRecord | None
+    shift_roster: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +157,8 @@ class DocumentRepository(Protocol):
     def get_client_weather_stations(self, client_id: str) -> ClientWeatherStationAssignment: ...
 
     def get_weather_station(self, station_id: str) -> WeatherStationRecord | None: ...
+
+    def get_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord | None: ...
 
 
 def read_document_snapshot(
@@ -203,6 +209,7 @@ def read_document_snapshots_in_transaction(
                 repository.list_journal_weather_hidden_items(journal_id),
                 summary,
                 measurement,
+                _shift_roster(repository.get_journal_shift_snapshot(journal_id)),
             )
         )
     return tuple(snapshots)
@@ -215,6 +222,10 @@ def _station(repository: DocumentRepository, station_id: str | None) -> WeatherS
     if station is None:
         raise WorkLogError("割り当てられた天気の観測地点が見つかりません。")
     return station
+
+
+def _shift_roster(snapshot: JournalShiftSnapshotRecord | None) -> str | None:
+    return None if snapshot is None else format_shift_snapshot(snapshot.value_json)
 
 
 def _local_time(value: str, timezone: ZoneInfo) -> datetime:
@@ -322,6 +333,7 @@ def _build_journal_document(
             weather,
             legend,
             sources,
+            snapshot.shift_roster,
         ),
         tuple(photo_history),
     )

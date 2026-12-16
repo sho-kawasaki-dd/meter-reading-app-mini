@@ -222,6 +222,11 @@ def _render_day(
     else:
         parts.append('<p class="empty-state">（該当なし）</p>')
     parts.append("</section>")
+    if document.shift_roster is not None:
+        parts.append(
+            '<section class="content-section shift-section"><h2>勤務者 (シフト)</h2>'
+            f"<p>{_escape(document.shift_roster)}</p></section>"
+        )
     if document.weather_legend or document.weather_sources:
         parts.append('<section class="content-section source-notes"><h2>出典・注記</h2>')
     for legend in document.weather_legend:

@@ -158,6 +158,33 @@ def test_fields_are_saved_snapshot_and_empty_values_are_omitted() -> None:
     assert "secret-hash" not in repr(result.document)
 
 
+@pytest.mark.parametrize(
+    ("shift_roster", "expected"),
+    [
+        ("日勤: A <script>", "日勤: A &lt;script&gt;"),
+        ("シフト未確定", "シフト未確定"),
+        ("（該当なし）", "（該当なし）"),
+    ],
+)
+def test_shift_roster_is_rendered_after_weather_and_escaped(
+    shift_roster: str, expected: str
+) -> None:
+    document = build_journal_document(replace(_snapshot(), shift_roster=shift_roster)).document
+    html = _html([document])
+
+    assert f"<h2>勤務者 (シフト)</h2><p>{expected}</p>" in html
+    assert html.index("<h2>天気</h2>") < html.index("<h2>勤務者 (シフト)</h2>")
+    assert {field.name for field in fields(JournalDocument)}.isdisjoint(
+        {"journal_id", "client_id", "content_hash", "daily_content_hash", "review"}
+    )
+
+
+def test_shift_section_is_omitted_without_a_saved_snapshot() -> None:
+    html = _html([build_journal_document(_snapshot()).document])
+
+    assert "勤務者 (シフト)" not in html
+
+
 def test_weather_quality_hidden_manual_sources_and_status() -> None:
     samples = [
         _weather(WeatherField.WEATHER_DAY, "晴", source="manual"),

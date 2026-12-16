@@ -42,6 +42,12 @@ from work_log_mini.core.output_contracts import (
 )
 from work_log_mini.core.output_html import render_journal_html
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.shift_contracts import (
+    JournalShiftComparisonState,
+    JournalShiftReviewRecord,
+    JournalShiftSnapshotRecord,
+    ShiftReadResponse,
+)
 from work_log_mini.core.weather_contracts import (
     JournalWeatherComparisonState,
     JournalWeatherFetchPlan,
@@ -54,6 +60,12 @@ _SUMMARY_FIELDS = frozenset({WeatherField.WEATHER_DAY, WeatherField.WEATHER_NIGH
 
 class OutputRepository(DocumentRepository, Protocol):
     def list_journals(self, client_id: str) -> list[JournalListRecord]: ...
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool: ...
+
+    def get_latest_journal_shift_review(
+        self, journal_id: str
+    ) -> JournalShiftReviewRecord | None: ...
 
     def get_latest_journal_weather_item_review(
         self, journal_id: str, item_id: WeatherField
@@ -72,6 +84,16 @@ class OutputWarning:
 
 
 @dataclass(frozen=True, slots=True)
+class JournalShiftOutputPlan:
+    journal_id: str
+    business_date: date
+    include_in_daily_report: bool
+    auto_import_opted_out: bool
+    snapshot: JournalShiftSnapshotRecord | None
+    review: JournalShiftReviewRecord | None
+
+
+@dataclass(frozen=True, slots=True)
 class OutputPlan:
     kind: JournalExportKind
     client_id: str
@@ -84,6 +106,8 @@ class OutputPlan:
     meter_plans: tuple[JournalMeterComparisonPlan, ...]
     weather_plans: tuple[JournalWeatherFetchPlan, ...]
     weather_reviews: tuple[tuple[JournalWeatherItemReviewRecord | None, ...], ...]
+    shift_integration_enabled: bool
+    shift_plans: tuple[JournalShiftOutputPlan, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +116,8 @@ class OutputWork:
     documents: tuple[DocumentBuildResult, ...]
     meter_results: tuple[tuple[JournalMeterItemComparison, ...], ...]
     weather_results: tuple[tuple[JournalWeatherFetchResult, ...] | None, ...]
+    shift_response: ShiftReadResponse | None = None
+    shift_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +233,17 @@ class JournalOutputService:
                 self._service.prepare_journal_weather_comparison(j.journal_id) for j in journals
             )
             reviews = tuple(self._weather_reviews(plan) for plan in weather_plans)
+            shift_plans = tuple(
+                JournalShiftOutputPlan(
+                    journal.journal_id,
+                    journal.business_date,
+                    self._service.get_client_shift_setting(client_id),
+                    self._repository.is_journal_shift_auto_import_opted_out(journal.journal_id),
+                    self._repository.get_journal_shift_snapshot(journal.journal_id),
+                    self._repository.get_latest_journal_shift_review(journal.journal_id),
+                )
+                for journal in journals
+            )
         present = {j.business_date for j in journals}
         missing = (
             tuple(
@@ -229,6 +266,8 @@ class JournalOutputService:
             meter_plans,
             weather_plans,
             reviews,
+            self._service.shift_integration_enabled,
+            shift_plans,
         )
 
     def _weather_reviews(
@@ -249,16 +288,33 @@ class JournalOutputService:
         weather = self._service.fetch_journal_weather_comparisons(
             plan.weather_plans, cancel_event=cancel_event
         )
+        shift_response: ShiftReadResponse | None = None
+        shift_error: str | None = None
+        if plan.shift_integration_enabled and any(
+            item.snapshot is not None for item in plan.shift_plans
+        ):
+            if cancel_event is not None and cancel_event.is_set():
+                raise WorkLogError("出力確認を取り消しました。")
+            try:
+                start = min(item.business_date for item in plan.shift_plans)
+                end = max(item.business_date for item in plan.shift_plans)
+                shift_response = self._service.read_shift_days(start, end)
+            except WorkLogError as error:
+                shift_error = error.message
+            if cancel_event is not None and cancel_event.is_set():
+                raise WorkLogError("出力確認を取り消しました。")
         documents = build_journal_documents(plan.snapshots)
         if cancel_event is not None and cancel_event.is_set():
             raise WorkLogError("出力確認を取り消しました。")
-        return OutputWork(plan, documents, tuple(meter), weather)
+        return OutputWork(plan, documents, tuple(meter), weather, shift_response, shift_error)
 
     def _validate_plan(self, plan: OutputPlan) -> tuple[OutputWarning, ...]:
         if self._staff(plan.staff.staff_id) != plan.staff:
             raise WorkLogError("出力担当者が変更されています。再確認してください。")
         if self._service.business_timezone_name() != plan.timezone.key:
             raise WorkLogError("業務タイムゾーンが変更されています。再確認してください。")
+        if self._service.shift_integration_enabled != plan.shift_integration_enabled:
+            raise WorkLogError("シフト連携の状態が変更されています。再確認してください。")
         client = next(
             (item for item in self._service.list_clients() if item.client_id == plan.client_id),
             None,
@@ -303,6 +359,20 @@ class JournalOutputService:
                 raise WorkLogError(
                     "天気の設定または確認内容が変更されています。再確認してください。"
                 )
+        for shift_plan in plan.shift_plans:
+            if (
+                self._service.get_client_shift_setting(plan.client_id)
+                != shift_plan.include_in_daily_report
+                or self._repository.is_journal_shift_auto_import_opted_out(shift_plan.journal_id)
+                != shift_plan.auto_import_opted_out
+                or self._repository.get_journal_shift_snapshot(shift_plan.journal_id)
+                != shift_plan.snapshot
+                or self._repository.get_latest_journal_shift_review(shift_plan.journal_id)
+                != shift_plan.review
+            ):
+                raise WorkLogError(
+                    "シフトの設定・写しまたは確認内容が変更されています。再確認してください。"
+                )
         return tuple(revoked)
 
     def complete(self, work: OutputWork) -> OutputConfirmation:
@@ -310,13 +380,22 @@ class JournalOutputService:
         warnings: list[OutputWarning] = []
         with self._repository.transaction():
             revoked = self._validate_plan(plan)
-            for snapshot, document, meter_plan, meter, weather_plan, weather in zip(
+            for (
+                snapshot,
+                document,
+                meter_plan,
+                meter,
+                weather_plan,
+                weather,
+                shift_plan,
+            ) in zip(
                 plan.snapshots,
                 work.documents,
                 plan.meter_plans,
                 work.meter_results,
                 plan.weather_plans,
                 work.weather_results,
+                plan.shift_plans,
                 strict=True,
             ):
                 current_meter = self._service.prepare_journal_meter_comparison(
@@ -388,6 +467,7 @@ class JournalOutputService:
                         warnings.append(
                             OutputWarning(snapshot.journal.business_date, labels[field], "未入力")
                         )
+                warnings.extend(self._shift_warnings(work, shift_plan))
         estimated = sum(
             sum(
                 len(photo.image_data)
@@ -398,6 +478,45 @@ class JournalOutputService:
             for result in work.documents
         )
         return OutputConfirmation(work, tuple(warnings), revoked, estimated)
+
+    @staticmethod
+    def _shift_warnings(
+        work: OutputWork, shift_plan: JournalShiftOutputPlan
+    ) -> list[OutputWarning]:
+        warnings: list[OutputWarning] = []
+        item = "勤務者 (シフト)"
+        snapshot = shift_plan.snapshot
+        if snapshot is None:
+            if (
+                work.plan.shift_integration_enabled
+                and shift_plan.include_in_daily_report
+                and not shift_plan.auto_import_opted_out
+            ):
+                warnings.append(OutputWarning(shift_plan.business_date, item, "シフト未取込"))
+            return warnings
+        if snapshot.status == "unconfirmed":
+            warnings.append(OutputWarning(shift_plan.business_date, item, "シフト未確定"))
+        if not work.plan.shift_integration_enabled:
+            warnings.append(OutputWarning(shift_plan.business_date, item, "再比較不能"))
+            return warnings
+        if work.shift_error is not None or work.shift_response is None:
+            warnings.append(OutputWarning(shift_plan.business_date, item, "取得失敗"))
+            return warnings
+        latest_by_date = {day.business_date: day for day in work.shift_response.days}
+        latest = latest_by_date.get(shift_plan.business_date)
+        if latest is None:
+            warnings.append(OutputWarning(shift_plan.business_date, item, "取得失敗"))
+            return warnings
+        try:
+            comparison = WorkLogService.compare_journal_shift_snapshot(
+                snapshot, latest, shift_plan.review
+            )
+        except WorkLogError:
+            warnings.append(OutputWarning(shift_plan.business_date, item, "取得失敗"))
+            return warnings
+        if comparison.state is JournalShiftComparisonState.CHANGED and not comparison.confirmed:
+            warnings.append(OutputWarning(shift_plan.business_date, item, "差分あり"))
+        return warnings
 
     def render(
         self,

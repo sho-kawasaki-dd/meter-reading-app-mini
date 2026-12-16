@@ -99,6 +99,7 @@ from work_log_mini.core.shift_contracts import (
     ShiftReadDay,
     ShiftReader,
     ShiftReadError,
+    ShiftReadResponse,
 )
 from work_log_mini.core.shift_values import (
     format_shift_snapshot,
@@ -606,6 +607,64 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             daily_content_hash=day.daily_content_hash,
             retrieved_at=day.retrieved_at,
         )
+
+    def read_shift_days(self, start: date, end: date) -> ShiftReadResponse:
+        if self._shift_reader is None:
+            raise WorkLogError("シフト連携は利用できません。")
+        if start > end or (end - start).days >= 31:
+            raise WorkLogError("シフト取得期間は両端を含めて 31 日以内にしてください。")
+        try:
+            response = self._shift_reader.read_days(start, end)
+        except ShiftReadError as error:
+            raise WorkLogError(f"シフトを取得できません: {error.message}") from error
+        expected_dates = tuple(
+            date.fromordinal(start.toordinal() + offset) for offset in range((end - start).days + 1)
+        )
+        if (
+            len(response.days) != len(expected_dates)
+            or tuple(day.business_date for day in response.days) != expected_dates
+        ):
+            raise WorkLogError("シフト公開 API の応答日または期間が不正です。")
+        for day in response.days:
+            self._validate_shift_read_day(day, day.business_date)
+        return response
+
+    @staticmethod
+    def compare_journal_shift_snapshot(
+        snapshot: JournalShiftSnapshotRecord,
+        latest_day: ShiftReadDay,
+        review: JournalShiftReviewRecord | None,
+    ) -> JournalShiftComparison:
+        WorkLogService._validate_shift_snapshot_record(snapshot, latest_day.business_date)
+        WorkLogService._validate_shift_read_day(latest_day, latest_day.business_date)
+        latest = JournalShiftSnapshotRecord(
+            snapshot.journal_id,
+            latest_day.source_schema_version,
+            latest_day.source_api_version,
+            latest_day.status,
+            latest_day.target_month,
+            latest_day.shift_month_id,
+            latest_day.version,
+            latest_day.confirmed_at,
+            latest_day.unconfirmed_reason,
+            latest_day.value_json,
+            latest_day.daily_content_hash,
+            latest_day.retrieved_at,
+        )
+        state = (
+            JournalShiftComparisonState.MATCH
+            if snapshot.daily_content_hash == latest.daily_content_hash
+            else JournalShiftComparisonState.CHANGED
+        )
+        confirmed = (
+            state is JournalShiftComparisonState.CHANGED
+            and review is not None
+            and review.selection == "kept"
+            and review.comparison_state == JournalShiftComparisonState.CHANGED.value
+            and review.reviewed_snapshot_hash == snapshot.daily_content_hash
+            and review.reviewed_latest_hash == latest.daily_content_hash
+        )
+        return JournalShiftComparison(snapshot, state, latest, None, confirmed)
 
     @staticmethod
     def _validate_shift_snapshot_record(

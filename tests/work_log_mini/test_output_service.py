@@ -44,6 +44,7 @@ from tests.work_log_mini.test_meter_settings import (
     _item,
     _Reader,
 )
+from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.contracts import (
     JournalFieldInput,
     MeterImportPreviewItem,
@@ -61,6 +62,14 @@ from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReferen
 from work_log_mini.core.output_contracts import PdfRenderResult
 from work_log_mini.core.output_service import JournalOutputService, OutputWarning
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.shift_contracts import (
+    JournalShiftSnapshotRecord,
+    ShiftApiDescription,
+    ShiftReadDay,
+    ShiftReadError,
+    ShiftReadErrorCode,
+    ShiftReadResponse,
+)
 from work_log_mini.core.weather_contracts import WeatherStationRecord
 from work_log_mini.db.connection import connect
 from work_log_mini.db.migrations import create_database
@@ -74,9 +83,13 @@ NOW = datetime(2026, 4, 5, 1, 2, 3, 555, tzinfo=UTC)
 
 
 class Renderer:
+    def __init__(self) -> None:
+        self.html: list[str] = []
+
     def render(self, html, *, document_kind):
         assert "業務日誌" in html
         assert document_kind in {"daily", "monthly"}
+        self.html.append(html)
         return PdfRenderResult(b"%PDF-1.7\nfake", 1)
 
 
@@ -93,7 +106,8 @@ def environment(tmp_path: Path):
         service.replace_template_fields(
             CLIENT_ID, [TemplateFieldRecord("field", "内容", "text", 0)]
         )
-        output = JournalOutputService(service, repository, Renderer(), clock=lambda: NOW)
+        renderer = Renderer()
+        output = JournalOutputService(service, repository, renderer, clock=lambda: NOW)
         yield connection, repository, common, service, output
 
 
@@ -104,6 +118,89 @@ def _create(service: WorkLogService, day: int):
 def _render(output, day=1, kind="daily_html"):
     plan = output.prepare(CLIENT_ID, date(2026, 4, day), kind, STAFF_ID)
     return output.render(output.complete(output.fetch(plan)))
+
+
+def _shift_day(day: date, *, name: str = "旧氏名", unconfirmed: bool = False) -> ShiftReadDay:
+    value = {
+        "format_version": 1,
+        "business_date": day.isoformat(),
+        "status": "unconfirmed" if unconfirmed else "confirmed",
+        "shift_types": []
+        if unconfirmed
+        else [
+            {
+                "shift_type_id": "00000000-0000-4000-8000-000000000011",
+                "name": "日勤",
+                "display_order": 0,
+                "staff": [{"staff_id": "00000000-0000-4000-8000-000000000012", "name": name}],
+            }
+        ],
+    }
+    value_json = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    return ShiftReadDay(
+        day,
+        7,
+        1,
+        value["status"],
+        day.strftime("%Y-%m"),
+        None if unconfirmed else "00000000-0000-4000-8000-000000000010",
+        None if unconfirmed else 1,
+        None if unconfirmed else f"{day.isoformat()}T00:00:00Z",
+        "no_month" if unconfirmed else None,
+        value_json,
+        calculate_content_hash(value),
+        f"{day.isoformat()} 00:00:00",
+    )
+
+
+def _store_shift_snapshot(repository, journal_id: str, day: ShiftReadDay) -> None:
+    with repository.transaction():
+        repository.save_journal_shift_snapshot(
+            JournalShiftSnapshotRecord(
+                journal_id,
+                day.source_schema_version,
+                day.source_api_version,
+                day.status,
+                day.target_month,
+                day.shift_month_id,
+                day.version,
+                day.confirmed_at,
+                day.unconfirmed_reason,
+                day.value_json,
+                day.daily_content_hash,
+                day.retrieved_at,
+            )
+        )
+
+
+class _ShiftReader:
+    def __init__(self, days: dict[date, ShiftReadDay], *, error: bool = False) -> None:
+        self.days = days
+        self.error = error
+        self.calls: list[tuple[date, date]] = []
+
+    def describe(self) -> ShiftApiDescription:
+        return ShiftApiDescription(7, 1)
+
+    def read_days(self, start: date, end: date) -> ShiftReadResponse:
+        self.calls.append((start, end))
+        if self.error:
+            raise ShiftReadError(ShiftReadErrorCode.DATABASE_UNREADABLE, "DB を読めません。")
+        requested = tuple(
+            date.fromordinal(start.toordinal() + offset) for offset in range((end - start).days + 1)
+        )
+        return ShiftReadResponse(
+            ShiftApiDescription(7, 1),
+            tuple(self.days.get(day, _shift_day(day)) for day in requested),
+        )
+
+
+def _enable_shift_for_client(service: WorkLogService) -> None:
+    settings = list(service.list_client_shift_settings())
+    settings[0] = replace(settings[0], include_in_daily_report=True)
+    service.save_client_shift_settings(settings)
 
 
 def test_prepare_rejects_invalid_format_staff_and_client(environment) -> None:
@@ -746,6 +843,153 @@ def test_warning_consent_is_recorded_and_required(environment, tmp_path: Path) -
     assert json.loads(row[0]) == [
         {"business_date": "2026-04-01", "item": item.label, "reason": "取得失敗"}
     ]
+
+
+def test_monthly_shift_output_reads_once_and_uses_saved_snapshot(environment) -> None:
+    _connection, repository, common, _, _ = environment
+    reader = _ShiftReader(
+        {
+            date(2026, 4, 1): _shift_day(date(2026, 4, 1), name="新氏名"),
+            date(2026, 4, 2): _shift_day(date(2026, 4, 2)),
+            date(2026, 4, 3): _shift_day(date(2026, 4, 3)),
+        }
+    )
+    service = WorkLogService(
+        common, repository, weather_repository=repository, shift_reader=reader, clock=lambda: NOW
+    )
+    first = _create(service, 1)
+    _create(service, 2)
+    opted_out = _create(service, 3)
+    _store_shift_snapshot(repository, first.journal_id, _shift_day(date(2026, 4, 1)))
+    _enable_shift_for_client(service)
+    with repository.transaction():
+        repository.set_journal_shift_auto_import_opt_out(
+            opted_out.journal_id, "2026-04-05 00:00:00"
+        )
+    renderer = Renderer()
+    output = JournalOutputService(service, repository, renderer, clock=lambda: NOW)
+
+    plan = output.prepare(CLIENT_ID, date(2026, 4, 1), "monthly_pdf", STAFF_ID)
+    confirmation = output.complete(output.fetch(plan))
+    rendered = output.render(confirmation, allow_warnings=True)
+
+    assert reader.calls == [(date(2026, 4, 1), date(2026, 4, 3))]
+    assert [(warning.business_date, warning.reason) for warning in confirmation.warnings] == [
+        (date(2026, 4, 1), "差分あり"),
+        (date(2026, 4, 2), "シフト未取込"),
+    ]
+    assert "旧氏名" in renderer.html[0]
+    assert "新氏名" not in renderer.html[0]
+    assert rendered.confirmation.work.documents[0].document.shift_roster == "日勤: 旧氏名"
+
+
+def test_unconfirmed_shift_warning_is_independent_of_kept_diff(environment) -> None:
+    _connection, repository, common, _, _ = environment
+    reader = _ShiftReader({date(2026, 4, 1): _shift_day(date(2026, 4, 1))})
+    service = WorkLogService(
+        common, repository, weather_repository=repository, shift_reader=reader, clock=lambda: NOW
+    )
+    journal = _create(service, 1)
+    unconfirmed = _shift_day(date(2026, 4, 1), unconfirmed=True)
+    _store_shift_snapshot(repository, journal.journal_id, unconfirmed)
+    with repository.transaction():
+        repository.create_journal_shift_review(
+            journal.journal_id,
+            selection="kept",
+            comparison_state="changed",
+            reviewed_snapshot_hash=unconfirmed.daily_content_hash,
+            reviewed_latest_hash=reader.days[date(2026, 4, 1)].daily_content_hash,
+            staff_id=STAFF_ID,
+            staff_name="担当",
+            reviewed_at="2026-04-05 00:00:00",
+        )
+    output = JournalOutputService(service, repository, Renderer(), clock=lambda: NOW)
+
+    confirmation = output.complete(
+        output.fetch(output.prepare(CLIENT_ID, date(2026, 4, 1), "daily_html", STAFF_ID))
+    )
+
+    assert [(warning.item, warning.reason) for warning in confirmation.warnings] == [
+        ("勤務者 (シフト)", "シフト未確定")
+    ]
+
+
+def test_shift_output_reports_read_failure_and_disabled_integration(environment) -> None:
+    _connection, repository, common, _, _ = environment
+    journal = _create(
+        WorkLogService(common, repository, weather_repository=repository, clock=lambda: NOW), 1
+    )
+    _store_shift_snapshot(repository, journal.journal_id, _shift_day(date(2026, 4, 1)))
+    failing_service = WorkLogService(
+        common,
+        repository,
+        weather_repository=repository,
+        shift_reader=_ShiftReader({}, error=True),
+        clock=lambda: NOW,
+    )
+    failing_output = JournalOutputService(
+        failing_service, repository, Renderer(), clock=lambda: NOW
+    )
+    failed = failing_output.complete(
+        failing_output.fetch(
+            failing_output.prepare(CLIENT_ID, date(2026, 4, 1), "daily_html", STAFF_ID)
+        )
+    )
+    assert [(warning.item, warning.reason) for warning in failed.warnings] == [
+        ("勤務者 (シフト)", "取得失敗")
+    ]
+
+    _create(WorkLogService(common, repository, weather_repository=repository, clock=lambda: NOW), 2)
+    disabled_service = WorkLogService(
+        common, repository, weather_repository=repository, clock=lambda: NOW
+    )
+    _enable_shift_for_client(disabled_service)
+    disabled_output = JournalOutputService(
+        disabled_service, repository, Renderer(), clock=lambda: NOW
+    )
+    disabled = disabled_output.complete(
+        disabled_output.fetch(
+            disabled_output.prepare(CLIENT_ID, date(2026, 4, 1), "monthly_pdf", STAFF_ID)
+        )
+    )
+    assert [(warning.item, warning.reason) for warning in disabled.warnings] == [
+        ("勤務者 (シフト)", "再比較不能")
+    ]
+
+
+@pytest.mark.parametrize("change", ["setting", "snapshot", "review"])
+def test_shift_state_change_invalidates_output_plan(environment, change: str) -> None:
+    _connection, repository, common, _, _ = environment
+    reader = _ShiftReader({date(2026, 4, 1): _shift_day(date(2026, 4, 1))})
+    service = WorkLogService(
+        common, repository, weather_repository=repository, shift_reader=reader, clock=lambda: NOW
+    )
+    journal = _create(service, 1)
+    _store_shift_snapshot(repository, journal.journal_id, _shift_day(date(2026, 4, 1)))
+    output = JournalOutputService(service, repository, Renderer(), clock=lambda: NOW)
+    plan = output.prepare(CLIENT_ID, date(2026, 4, 1), "daily_html", STAFF_ID)
+    work = output.fetch(plan)
+    if change == "setting":
+        _enable_shift_for_client(service)
+    elif change == "snapshot":
+        _store_shift_snapshot(
+            repository, journal.journal_id, _shift_day(date(2026, 4, 1), name="更新氏名")
+        )
+    else:
+        with repository.transaction():
+            repository.create_journal_shift_review(
+                journal.journal_id,
+                selection="kept",
+                comparison_state="changed",
+                reviewed_snapshot_hash="a" * 64,
+                reviewed_latest_hash="b" * 64,
+                staff_id=STAFF_ID,
+                staff_name="担当",
+                reviewed_at="2026-04-05 00:00:00",
+            )
+
+    with pytest.raises(WorkLogError, match="変更"):
+        output.complete(work)
 
 
 @pytest.mark.parametrize("revoke_before_prepare", [False, True])
