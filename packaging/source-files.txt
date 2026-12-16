@@ -322,6 +322,8 @@ src/work_log_mini/core/output_photos.py
 src/work_log_mini/core/output_service.py
 src/work_log_mini/core/photos.py
 src/work_log_mini/core/service.py
+src/work_log_mini/core/shift_contracts.py
+src/work_log_mini/core/shift_values.py
 src/work_log_mini/core/weather_contracts.py
 src/work_log_mini/core/weather_service.py
 src/work_log_mini/core/weather_values.py
@@ -339,6 +341,7 @@ src/work_log_mini/db/schema_v4.sql
 src/work_log_mini/db/schema_v5.sql
 src/work_log_mini/db/schema_v6.sql
 src/work_log_mini/db/schema_v7.sql
+src/work_log_mini/db/schema_v8.sql
 src/work_log_mini/mail_compose/__init__.py
 src/work_log_mini/mail_compose/thunderbird.py
 src/work_log_mini/mail_compose/thunderbird_profile.py
@@ -346,6 +349,7 @@ src/work_log_mini/pdf_render/__init__.py
 src/work_log_mini/pdf_render/diagnostic.py
 src/work_log_mini/pdf_render/weasy_renderer.py
 src/work_log_mini/runtime.py
+src/work_log_mini/shift_adapter.py
 src/work_log_mini/ui/__init__.py
 src/work_log_mini/ui/handover_dialog.py
 src/work_log_mini/ui/incident_dialog.py
@@ -357,6 +361,7 @@ src/work_log_mini/ui/thunderbird_settings_dialog.py
 src/work_log_mini/ui/output_dialog.py
 src/work_log_mini/ui/meter_settings_dialog.py
 src/work_log_mini/ui/settings_dialog.py
+src/work_log_mini/ui/shift_settings_dialog.py
 src/work_log_mini/ui/template_dialog.py
 src/work_log_mini/ui/work_log_page.py
 src/work_log_mini/ui/weather_settings_dialog.py
@@ -595,6 +600,7 @@ tests/work_log_mini/test_manual_photo_data.py
 tests/work_log_mini/test_output_document.py
 tests/work_log_mini/test_output_service.py
 tests/work_log_mini/test_mail_service.py
+tests/work_log_mini/test_shift_import.py
 tests/work_log_mini/test_thunderbird.py
 tests/work_log_mini/test_photos.py
 tests/work_log_mini/test_pdf_diagnostic.py

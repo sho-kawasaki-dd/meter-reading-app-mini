@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.machinery import PathFinder
+from importlib.util import find_spec
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -37,6 +39,7 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.shift_contracts import ShiftReader
 from work_log_mini.core.weather_contracts import WeatherPageFetcher
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.integrity import (
@@ -60,6 +63,7 @@ from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.mail_compose.thunderbird import ThunderbirdComposer
 from work_log_mini.pdf_render.diagnostic import handle_pdf_diagnostic
 from work_log_mini.pdf_render.weasy_renderer import WeasyPrintPdfRenderer
+from work_log_mini.shift_adapter import create_shift_reader
 from work_log_mini.ui.work_log_page import WorkLogPage
 from work_log_mini.weather_fetch.jma_client import JmaDailyClient
 
@@ -72,6 +76,17 @@ def _create_page(service: WorkLogService) -> QWidget:
         service,
         meter_settings_service=service,
         weather_settings_service=service,
+    )
+
+
+def _shift_public_api_available() -> bool:
+    package_spec = find_spec("shift_mini")
+    if package_spec is None or package_spec.submodule_search_locations is None:
+        return False
+    # dotted find_spec は親パッケージを import するため、PathFinder で未 import のまま調べる。
+    return (
+        PathFinder.find_spec("shift_mini.public_api", package_spec.submodule_search_locations)
+        is not None
     )
 
 
@@ -189,6 +204,7 @@ class WorkLogRuntimeDependencies:
         create_reader
     )
     weather_fetcher_factory: Callable[[], WeatherPageFetcher] = JmaDailyClient
+    shift_reader_factory: Callable[[Path], ShiftReader] = create_shift_reader
 
 
 class WorkLogRuntime(ApplicationRuntime):
@@ -248,6 +264,11 @@ class WorkLogRuntime(ApplicationRuntime):
                 )
 
             journal_repository = SQLiteJournalRepository(work_log)
+            shift_reader = (
+                self.dependencies.shift_reader_factory(self.paths.shift_db_path)
+                if _shift_public_api_available()
+                else None
+            )
             service = WorkLogService(
                 _CommonSettingsAdapter(common_repository),
                 journal_repository,
@@ -257,6 +278,7 @@ class WorkLogRuntime(ApplicationRuntime):
                 meter_settings_repository=journal_repository,
                 weather_repository=journal_repository,
                 weather_fetcher=self.dependencies.weather_fetcher_factory(),
+                shift_reader=shift_reader,
                 last_saved_staff_id=(saved_staff_id if isinstance(saved_staff_id, str) else None),
                 save_last_staff_id=lambda staff_id: save_staff_selection(
                     "last_saved_staff_id", staff_id
@@ -332,6 +354,7 @@ class WorkLogRuntime(ApplicationRuntime):
             resources.callback(page.close)
             if isinstance(page, WorkLogPage):
                 page.set_output_service(output_service)
+                page.set_shift_settings_service(service if shift_reader is not None else None)
                 if mail_service is not None and thunderbird_settings is not None:
                     page.set_mail_service(mail_service)
                     page.set_thunderbird_settings(*thunderbird_settings)

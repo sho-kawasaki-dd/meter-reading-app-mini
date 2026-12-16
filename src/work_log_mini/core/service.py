@@ -89,6 +89,18 @@ from work_log_mini.core.meter_values import (
     serialize_meter_value,
     validate_meter_value,
 )
+from work_log_mini.core.shift_contracts import (
+    ClientShiftSettingRecord,
+    JournalShiftSnapshotRecord,
+    ShiftReadDay,
+    ShiftReader,
+    ShiftReadError,
+)
+from work_log_mini.core.shift_values import (
+    format_shift_snapshot,
+    normalize_shift_value_json,
+    validate_shift_snapshot,
+)
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherFetchedItem,
@@ -171,6 +183,26 @@ class JournalRepository(WeatherJournalRepository, Protocol):
     def list_journal_search_weather_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, str, str]]: ...
+
+    def list_journal_search_shift_snapshots(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str]]: ...
+
+    def list_client_shift_settings(self) -> dict[str, bool]: ...
+
+    def save_client_shift_setting(self, client_id: str, enabled: bool, updated_at: str) -> None: ...
+
+    def get_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord | None: ...
+
+    def save_journal_shift_snapshot(self, snapshot: JournalShiftSnapshotRecord) -> None: ...
+
+    def delete_journal_shift_snapshot(self, journal_id: str) -> None: ...
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool: ...
+
+    def set_journal_shift_auto_import_opt_out(self, journal_id: str, recorded_at: str) -> None: ...
+
+    def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None: ...
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -369,6 +401,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         meter_settings_repository: MeterSettingsRepository | None = None,
         weather_repository: WeatherStationRepository | None = None,
         weather_fetcher: WeatherPageFetcher | None = None,
+        shift_reader: ShiftReader | None = None,
         clock: Callable[[], datetime] = utc_now,
         weather_monotonic_clock: Callable[[], float] = monotonic,
     ) -> None:
@@ -382,6 +415,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         self._meter_settings_repository = meter_settings_repository
         self._weather_repository = weather_repository
         self._weather_fetcher = weather_fetcher
+        self._shift_reader = shift_reader
         self._clock = clock
         self._weather_settings_generation = 0
         self._weather_monotonic_clock = weather_monotonic_clock
@@ -469,6 +503,114 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         repository = self._require_weather_repository()
         with repository.transaction():
             repository.save_client_weather_hidden_items(client_id, frozenset(hidden_items))
+
+    @property
+    def shift_integration_enabled(self) -> bool:
+        return self._shift_reader is not None
+
+    def list_client_shift_settings(self) -> tuple[ClientShiftSettingRecord, ...]:
+        configured = self._journals.list_client_shift_settings()
+        clients = sorted(
+            self._common_settings.list_clients(include_inactive=True),
+            key=lambda item: (item.display_order, item.display_name, item.client_id),
+        )
+        return tuple(
+            ClientShiftSettingRecord(
+                client_id=client.client_id,
+                client_name=client.display_name,
+                is_active=client.is_active,
+                include_in_daily_report=configured.get(client.client_id, False),
+            )
+            for client in clients
+        )
+
+    def get_client_shift_setting(self, client_id: str) -> bool:
+        self._require_existing_client(client_id)
+        return self._journals.list_client_shift_settings().get(client_id, False)
+
+    def save_client_shift_settings(self, settings: Sequence[ClientShiftSettingRecord]) -> None:
+        current = self._journals.list_client_shift_settings()
+        normalized: dict[str, bool] = {}
+        for setting in settings:
+            if (
+                type(setting) is not ClientShiftSettingRecord
+                or type(setting.include_in_daily_report) is not bool
+                or setting.client_id in normalized
+            ):
+                raise WorkLogError("クライアント別シフト設定が不正です。")
+            client = self._require_existing_client(setting.client_id)
+            if not client.is_active and setting.include_in_daily_report != current.get(
+                setting.client_id, False
+            ):
+                raise WorkLogError("無効化済みクライアントのシフト設定は変更できません。")
+            if client.is_active:
+                normalized[setting.client_id] = setting.include_in_daily_report
+        changed_at = self._clock().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            for client_id, enabled in normalized.items():
+                if current.get(client_id, False) != enabled:
+                    self._journals.save_client_shift_setting(client_id, enabled, changed_at)
+
+    def get_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord | None:
+        return self._journals.get_journal_shift_snapshot(journal_id)
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool:
+        return self._journals.is_journal_shift_auto_import_opted_out(journal_id)
+
+    def fetch_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord:
+        if self._shift_reader is None:
+            raise WorkLogError("シフト連携は利用できません。")
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        try:
+            response = self._shift_reader.read_days(journal.business_date, journal.business_date)
+        except ShiftReadError as error:
+            raise WorkLogError(f"シフトを取得できません: {error.message}") from error
+        if len(response.days) != 1 or response.days[0].business_date != journal.business_date:
+            raise WorkLogError("シフト公開 API の応答日が日誌と一致しません。")
+        day = response.days[0]
+        self._validate_shift_read_day(day, journal.business_date)
+        return JournalShiftSnapshotRecord(
+            journal_id=journal_id,
+            source_schema_version=day.source_schema_version,
+            source_api_version=day.source_api_version,
+            status=day.status,
+            target_month=day.target_month,
+            shift_month_id=day.shift_month_id,
+            version=day.version,
+            confirmed_at=day.confirmed_at,
+            unconfirmed_reason=day.unconfirmed_reason,
+            value_json=day.value_json,
+            daily_content_hash=day.daily_content_hash,
+            retrieved_at=day.retrieved_at,
+        )
+
+    @staticmethod
+    def _validate_shift_read_day(day: ShiftReadDay, business_date: date) -> None:
+        if (
+            type(day.source_schema_version) is not int
+            or day.source_schema_version < 1
+            or type(day.source_api_version) is not int
+            or day.source_api_version < 1
+        ):
+            raise WorkLogError("シフト公開 API の版情報が不正です。")
+        try:
+            value = validate_shift_snapshot(
+                business_date=business_date.isoformat(),
+                status=day.status,
+                target_month=day.target_month,
+                shift_month_id=day.shift_month_id,
+                version=day.version,
+                confirmed_at=day.confirmed_at,
+                unconfirmed_reason=day.unconfirmed_reason,
+                value_json=day.value_json,
+                daily_content_hash=day.daily_content_hash,
+            )
+        except WorkLogError as error:
+            raise WorkLogError(f"シフト公開 API の応答が不正です: {error.message}") from error
+        if calculate_content_hash(value) != day.daily_content_hash:
+            raise WorkLogError("シフト公開 API の日別内容ハッシュが一致しません。")
 
     def preview_weather_station(
         self, url: str, *, cancel_event: Event | None = None
@@ -1908,6 +2050,18 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                     JournalSearchSourceText(journal_id, "weather", label, text, (1, 1, order))
                 )
 
+        for journal_id, value_json in self._journals.list_journal_search_shift_snapshots(
+            query.client_id, query.start_date, query.end_date
+        ):
+            if journal_id in sources_by_journal:
+                try:
+                    text = format_shift_snapshot(value_json)
+                except WorkLogError as error:
+                    raise WorkLogError("日誌のシフト写しが不正です。") from error
+                sources_by_journal[journal_id].append(
+                    JournalSearchSourceText(journal_id, "shift", "勤務者 (シフト)", text, (1, 2, 0))
+                )
+
         incidents = self._journals.list_journal_search_incidents(
             query.client_id,
             None if start_utc is None else start_utc.strftime(_UTC_FORMAT),
@@ -2019,7 +2173,13 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
+        shift_snapshot: JournalShiftSnapshotRecord | None = None,
+        remove_shift_snapshot: bool = False,
     ) -> JournalRecord:
+        if type(remove_shift_snapshot) is not bool or (
+            shift_snapshot is not None and remove_shift_snapshot
+        ):
+            raise WorkLogError("シフトの保存内容が不正です。")
         staff = self._require_active_staff(staff_id)
         timezone = self._business_timezone()
         saved_at = utc_now().strftime(_UTC_FORMAT)
@@ -2028,6 +2188,49 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             if current is None:
                 raise WorkLogError("日誌が見つかりません。")
             self._require_active_client(current.client_id)
+            previous_shift_snapshot = self._journals.get_journal_shift_snapshot(journal_id)
+            if shift_snapshot is not None:
+                if shift_snapshot.journal_id != journal_id:
+                    raise WorkLogError("シフト写しの日誌 ID が一致しません。")
+                try:
+                    value = validate_shift_snapshot(
+                        business_date=current.business_date.isoformat(),
+                        status=shift_snapshot.status,
+                        target_month=shift_snapshot.target_month,
+                        shift_month_id=shift_snapshot.shift_month_id,
+                        version=shift_snapshot.version,
+                        confirmed_at=shift_snapshot.confirmed_at,
+                        unconfirmed_reason=shift_snapshot.unconfirmed_reason,
+                        value_json=shift_snapshot.value_json,
+                        daily_content_hash=shift_snapshot.daily_content_hash,
+                    )
+                except WorkLogError as error:
+                    raise WorkLogError(f"シフト写しを保存できません: {error.message}") from error
+                if (
+                    type(shift_snapshot.source_schema_version) is not int
+                    or shift_snapshot.source_schema_version < 1
+                    or type(shift_snapshot.source_api_version) is not int
+                    or shift_snapshot.source_api_version < 1
+                    or calculate_content_hash(value) != shift_snapshot.daily_content_hash
+                ):
+                    raise WorkLogError("シフト写しの取得元または内容ハッシュが不正です。")
+                self._journals.save_journal_shift_snapshot(shift_snapshot)
+                self._journals.clear_journal_shift_auto_import_opt_out(journal_id)
+            elif remove_shift_snapshot:
+                if not self.shift_integration_enabled:
+                    raise WorkLogError("シフト連携が無効なため、写しを変更できません。")
+                self._journals.delete_journal_shift_snapshot(journal_id)
+                self._journals.set_journal_shift_auto_import_opt_out(journal_id, saved_at)
+            current_shift_snapshot = self._journals.get_journal_shift_snapshot(journal_id)
+            shift_changed = (
+                None
+                if previous_shift_snapshot is None
+                else previous_shift_snapshot.daily_content_hash
+            ) != (
+                None
+                if current_shift_snapshot is None
+                else current_shift_snapshot.daily_content_hash
+            )
             current_fields = {field.field_id: field for field in current.fields}
             if len(fields) != len(current_fields) or {field.field_id for field in fields} != set(
                 current_fields
@@ -2125,7 +2328,9 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 content_hash=content_hash,
                 fields=normalized,
                 reason=(
-                    "meter_imported"
+                    "shift_imported"
+                    if shift_changed
+                    else "meter_imported"
                     if meter_changed
                     else "weather_updated"
                     if weather_changed
@@ -2604,6 +2809,11 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             start.strftime(_UTC_FORMAT),
             end.strftime(_UTC_FORMAT),
         )
+        shift_snapshot = (
+            self._journals.get_journal_shift_snapshot(journal_id)
+            if journal_id is not None
+            else None
+        )
         return calculate_content_hash(
             build_journal_content(
                 business_date.isoformat(),
@@ -2611,6 +2821,9 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 incidents,
                 self._journals.list_meter_content(journal_id) if journal_id is not None else (),
                 self._journals.list_weather_content(journal_id) if journal_id is not None else (),
+                normalize_shift_value_json(shift_snapshot.value_json)
+                if shift_snapshot is not None
+                else None,
             )
         )
 

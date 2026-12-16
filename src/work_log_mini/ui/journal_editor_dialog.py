@@ -39,6 +39,7 @@ from work_log_mini.core.contracts import (
     JournalMeterItemRecord,
     JournalMeterItemReviewInput,
     JournalRecord,
+    JournalShiftSnapshotRecord,
     MeterImportPreviewItem,
     StaffRecord,
     WorkLogPageService,
@@ -48,6 +49,7 @@ from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_contracts import JournalExportKind
 from work_log_mini.core.output_service import JournalOutputService
+from work_log_mini.core.shift_values import format_shift_snapshot
 from work_log_mini.core.weather_contracts import (
     JournalWeatherComparisonState,
     JournalWeatherContext,
@@ -205,6 +207,8 @@ class JournalEditorDialog(QDialog):
         output_service: JournalOutputService | None = None,
         output_directory: OutputDirectory | None = None,
         mail_service: MailService | None = None,
+        shift_integration_enabled: bool = False,
+        shift_auto_import_enabled: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -215,6 +219,13 @@ class JournalEditorDialog(QDialog):
         self._journal = journal
         self._header_client_name = client_name
         self._client_is_active = client_is_active
+        self._shift_integration_enabled = shift_integration_enabled
+        self._shift_auto_import_enabled = shift_auto_import_enabled
+        self._shift_snapshot: JournalShiftSnapshotRecord | None = None
+        self._shift_staged: JournalShiftSnapshotRecord | None = None
+        self._shift_remove_requested = False
+        self._shift_auto_import_attempted = False
+        self._shift_error: str | None = None
         self._meter_items: list[JournalMeterItemRecord] = []
         self._meter_baseline: list[JournalMeterItemRecord] = []
         self._meter_comparisons: dict[str, JournalMeterItemComparison] = {}
@@ -429,6 +440,26 @@ class JournalEditorDialog(QDialog):
         weather_scroll.setWidget(weather_widget)
         self._weather_tab_index = self.tabs.addTab(weather_scroll, "天気")
 
+        shift_widget = QWidget(self)
+        shift_layout = QVBoxLayout(shift_widget)
+        shift_actions = QHBoxLayout()
+        self.shift_import_button = QPushButton("シフトを取込", shift_widget)
+        self.shift_remove_button = QPushButton("シフトを日誌から外す", shift_widget)
+        shift_actions.addWidget(self.shift_import_button)
+        shift_actions.addWidget(self.shift_remove_button)
+        shift_actions.addStretch(1)
+        self.shift_status_label = QLabel(shift_widget)
+        self.shift_status_label.setWordWrap(True)
+        self.shift_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.shift_value_label = QLabel(shift_widget)
+        self.shift_value_label.setWordWrap(True)
+        self.shift_value_label.setTextFormat(Qt.TextFormat.PlainText)
+        shift_layout.addLayout(shift_actions)
+        shift_layout.addWidget(self.shift_status_label)
+        shift_layout.addWidget(self.shift_value_label)
+        shift_layout.addStretch(1)
+        self._shift_tab_index = self.tabs.addTab(shift_widget, "シフト")
+
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
         self.save_button = QPushButton("保存", self)
@@ -475,6 +506,8 @@ class JournalEditorDialog(QDialog):
             lambda: self._start_weather_comparison(force_refresh=True)
         )
         self.weather_cancel_button.clicked.connect(self._cancel_weather_fetch)
+        self.shift_import_button.clicked.connect(self._import_shift)
+        self.shift_remove_button.clicked.connect(self._remove_shift)
         self.close_button.clicked.connect(self.reject)
         self.add_incident_button.clicked.connect(self._add_incident)
         self.edit_incident_button.clicked.connect(self._edit_incident)
@@ -543,6 +576,8 @@ class JournalEditorDialog(QDialog):
             or bool(self._weather_inputs)
             or bool(self._weather_staged)
             or bool(self._pending_weather_reviews)
+            or self._shift_staged is not None
+            or self._shift_remove_requested
         )
 
     def save_changes(self) -> bool:
@@ -580,6 +615,8 @@ class JournalEditorDialog(QDialog):
                 self._weather_inputs,
                 tuple(self._weather_staged.values()),
                 tuple(self._pending_weather_reviews.values()),
+                self._shift_staged,
+                self._shift_remove_requested,
             )
         except WorkLogError as error:
             self._show_work_log_error("保存できません", error)
@@ -647,6 +684,21 @@ class JournalEditorDialog(QDialog):
         self._weather_comparisons.clear()
         self._pending_weather_reviews.clear()
         self._weather_errors.clear()
+        self._shift_snapshot = self._service.get_journal_shift_snapshot(journal.journal_id)
+        self._shift_staged = None
+        self._shift_remove_requested = False
+        self._shift_error = None
+        if (
+            not self._shift_auto_import_attempted
+            and self._shift_integration_enabled
+            and self._shift_auto_import_enabled
+            and self._client_is_active
+            and self._shift_snapshot is None
+            and not self._service.is_journal_shift_auto_import_opted_out(journal.journal_id)
+        ):
+            self._shift_auto_import_attempted = True
+            self._fetch_shift_snapshot()
+        self._render_shift_snapshot()
         try:
             self._weather_context = self._service.get_journal_weather_context(journal.journal_id)
         except WorkLogError as error:
@@ -661,6 +713,66 @@ class JournalEditorDialog(QDialog):
             compared = self._recompare_meter_items()
         self._refresh_state()
         return compared
+
+    def _fetch_shift_snapshot(self) -> None:
+        try:
+            self._shift_staged = self._service.fetch_journal_shift_snapshot(
+                self._journal.journal_id
+            )
+            self._shift_remove_requested = False
+            self._shift_error = None
+        except WorkLogError as error:
+            self._shift_error = error.message
+        except Exception:
+            logger.exception("シフトを取得できませんでした")
+            self._shift_error = "シフトの取得に失敗しました。"
+        self._render_shift_snapshot()
+        self._refresh_state()
+
+    def _import_shift(self) -> None:
+        if not self._shift_integration_enabled or not self._client_is_active:
+            return
+        self._fetch_shift_snapshot()
+
+    def _remove_shift(self) -> None:
+        if (
+            not self._shift_integration_enabled
+            or not self._client_is_active
+            or (self._shift_snapshot is None and self._shift_staged is None)
+        ):
+            return
+        self._shift_staged = None
+        self._shift_remove_requested = True
+        self._shift_error = None
+        self._render_shift_snapshot()
+        self._refresh_state()
+
+    def _render_shift_snapshot(self) -> None:
+        snapshot = self._shift_staged or self._shift_snapshot
+        if self._shift_remove_requested:
+            self.shift_value_label.setText("保存すると日誌からシフト写しを外します。")
+        elif snapshot is None:
+            self.shift_value_label.setText("日誌にシフト写しはありません。")
+        else:
+            self.shift_value_label.setText(format_shift_snapshot(snapshot.value_json))
+
+        messages: list[str] = []
+        if snapshot is not None:
+            messages.append(
+                "確定シフトの写し" if snapshot.status == "confirmed" else "シフト未確定の写し"
+            )
+        if self._service.is_journal_shift_auto_import_opted_out(self._journal.journal_id):
+            messages.append("自動取込を停止中")
+        if self._shift_error is not None:
+            messages.append(f"取得失敗: {self._shift_error} 「シフトを取込」で再取得できます。")
+        self.shift_status_label.setText(" / ".join(messages))
+        show_tab = self._shift_integration_enabled or snapshot is not None
+        self.tabs.setTabVisible(self._shift_tab_index, show_tab)
+        can_edit = self._client_is_active and self._shift_integration_enabled
+        self.shift_import_button.setEnabled(can_edit)
+        self.shift_remove_button.setEnabled(
+            can_edit and (snapshot is not None or self._shift_staged is not None)
+        )
 
     def _update_journal_header(self) -> None:
         journal = self._journal

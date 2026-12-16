@@ -716,8 +716,8 @@ CREATE TABLE journal_shift_reviews (
 
 CREATE TABLE journal_shift_auto_import_opt_outs (
     journal_id TEXT PRIMARY KEY
-        REFERENCES journal_shift_snapshots(journal_id) ON DELETE CASCADE,
+        REFERENCES journals(journal_id) ON DELETE CASCADE,
     recorded_at TEXT NOT NULL
 );
 
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;

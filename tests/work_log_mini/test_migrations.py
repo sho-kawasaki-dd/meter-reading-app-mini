@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from importlib.resources import files
@@ -15,6 +16,8 @@ from work_log_mini.db.migrations import (
     SCHEMA_SPECS,
     SCHEMA_VERSION,
     WorkLogSchemaError,
+    _schema_sql,
+    _statements,
     create_database,
     initialize_schema,
     migrate_database,
@@ -46,7 +49,7 @@ def test_schema_validation_rejects_unknown_versions_and_changed_schema(tmp_path:
     path = tmp_path / "work_log.db"
     create_database(path)
     with closing(connect(path)) as connection:
-        connection.execute("PRAGMA user_version = 9")
+        connection.execute("PRAGMA user_version = 10")
         with pytest.raises(WorkLogSchemaError, match="未対応"):
             validate_schema(connection)
     with closing(connect(path)) as connection:
@@ -111,7 +114,7 @@ def test_validate_schema_file_rejects_missing_file(tmp_path: Path) -> None:
 def test_open_database_does_not_initialize_an_existing_unsupported_file(tmp_path: Path) -> None:
     path = tmp_path / "existing.db"
     with closing(sqlite3.connect(path, autocommit=True)) as connection:
-        connection.execute("PRAGMA user_version = 9")
+        connection.execute("PRAGMA user_version = 10")
     with pytest.raises(WorkLogSchemaError, match="未対応"):
         open_database(path)
 
@@ -704,6 +707,114 @@ def test_v7_backup_candidate_migrates_without_changing_original(tmp_path: Path) 
     backup_database.validate_candidate(candidate)
     validate_schema_file(source, 7)
     validate_schema_file(candidate, SCHEMA_VERSION)
+
+
+def _create_v8_database(path: Path) -> None:
+    value = {
+        "format_version": 1,
+        "business_date": "2027-04-01",
+        "status": "unconfirmed",
+        "shift_types": [],
+    }
+    value_json = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for statement in _statements(_schema_sql(8)):
+            connection.execute(statement)
+        connection.execute("INSERT INTO work_log_settings (singleton) VALUES (1)")
+        connection.execute("INSERT INTO weather_settings (singleton) VALUES (1)")
+        connection.execute(
+            "INSERT INTO journals VALUES (?, ?, ?, 1, ?, 1, ?, ?, ?, ?)",
+            (
+                "journal-v8",
+                "client",
+                "2027-04-01",
+                "a" * 64,
+                "2027-04-01 00:00:00",
+                "2027-04-01 00:00:00",
+                "staff",
+                "担当",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO journal_shift_snapshots "
+            "(journal_id, source_application, source_schema_version, source_api_version, status, "
+            "target_month, shift_month_id, version, confirmed_at, unconfirmed_reason, value_json, "
+            "daily_content_hash, retrieved_at) "
+            "VALUES ('journal-v8', 'shift', 7, 1, 'unconfirmed', '2027-04', NULL, NULL, NULL, "
+            "'no_month', ?, ?, '2027-04-01 00:00:00')",
+            (value_json, calculate_content_hash(value)),
+        )
+        connection.execute(
+            "INSERT INTO journal_shift_auto_import_opt_outs VALUES "
+            "('journal-v8', '2027-04-01 00:00:00')"
+        )
+
+
+def test_v8_migration_rebinds_auto_import_opt_out_to_journal(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-v8.db"
+    _create_v8_database(path)
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 8)
+        before = connection.execute(
+            "SELECT journal_id, recorded_at FROM journal_shift_auto_import_opt_outs"
+        ).fetchall()
+
+    migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 9)
+        assert (
+            connection.execute(
+                "SELECT journal_id, recorded_at FROM journal_shift_auto_import_opt_outs"
+            ).fetchall()
+            == before
+        )
+        foreign_key = connection.execute(
+            "PRAGMA foreign_key_list(journal_shift_auto_import_opt_outs)"
+        ).fetchone()
+        assert foreign_key is not None
+        assert foreign_key[2] == "journals"
+        connection.execute("DELETE FROM journal_shift_snapshots WHERE journal_id = 'journal-v8'")
+        assert connection.execute(
+            "SELECT journal_id FROM journal_shift_auto_import_opt_outs"
+        ).fetchone() == ("journal-v8",)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("failure_point", ["migration", "validation"])
+def test_v8_migration_failure_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    path = tmp_path / "legacy-v8.db"
+    _create_v8_database(path)
+    original_migration = migrations._migrate_v8_to_v9
+    original_validation = migrations.validate_schema_version
+
+    def fail_migration(connection: sqlite3.Connection) -> None:
+        original_migration(connection)
+        raise RuntimeError("v9 移行後検査失敗")
+
+    def fail_validation(connection: sqlite3.Connection, version: int) -> None:
+        if version == 9:
+            raise RuntimeError("v9 版別検査失敗")
+        original_validation(connection, version)
+
+    if failure_point == "migration":
+        monkeypatch.setattr(migrations, "_migrate_v8_to_v9", fail_migration)
+    else:
+        monkeypatch.setattr(migrations, "validate_schema_version", fail_validation)
+    with pytest.raises(RuntimeError):
+        migrate_database(path)
+
+    with closing(connect(path)) as connection:
+        validate_schema_version(connection, 8)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT journal_id FROM journal_shift_auto_import_opt_outs"
+        ).fetchone() == ("journal-v8",)
 
 
 @pytest.mark.parametrize("failure_point", ["migration", "validation"])

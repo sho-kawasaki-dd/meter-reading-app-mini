@@ -96,6 +96,7 @@ _internal/work_log_mini/db/schema_v4.sql
 _internal/work_log_mini/db/schema_v5.sql
 _internal/work_log_mini/db/schema_v6.sql
 _internal/work_log_mini/db/schema_v7.sql
+_internal/work_log_mini/db/schema_v8.sql
 _internal/libcrypto-3-x64.dll
 _internal/libffi-8.dll
 _internal/libssl-3-x64.dll

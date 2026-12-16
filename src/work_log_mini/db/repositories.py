@@ -35,6 +35,7 @@ from work_log_mini.core.output_contracts import (
     JournalExportRecord,
     LatestPdfExport,
 )
+from work_log_mini.core.shift_contracts import JournalShiftSnapshotRecord
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherFetchAttempt,
@@ -684,6 +685,126 @@ class SQLiteJournalRepository:
                 (client_id, start, start, end, end),
             )
         ]
+
+    def list_journal_search_shift_snapshots(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str]]:
+        if (start_date is None) != (end_date is None):
+            raise WorkLogError("検索期間の開始日と終了日を両方指定してください。")
+        start = None if start_date is None else start_date.isoformat()
+        end = None if end_date is None else end_date.isoformat()
+        return [
+            (str(row[0]), str(row[1]))
+            for row in self._connection.execute(
+                "SELECT s.journal_id, s.value_json "
+                "FROM journal_shift_snapshots AS s "
+                "JOIN journals AS j ON j.journal_id = s.journal_id "
+                "WHERE j.client_id = ? AND (? IS NULL OR j.business_date >= ?) "
+                "AND (? IS NULL OR j.business_date <= ?) "
+                "ORDER BY j.business_date DESC",
+                (client_id, start, start, end, end),
+            )
+        ]
+
+    def list_client_shift_settings(self) -> dict[str, bool]:
+        return {
+            str(row[0]): self._integer(row[1]) == 1
+            for row in self._connection.execute(
+                "SELECT client_id, include_in_daily_report FROM client_shift_settings"
+            )
+        }
+
+    def save_client_shift_setting(self, client_id: str, enabled: bool, updated_at: str) -> None:
+        self._execute_write(
+            "INSERT INTO client_shift_settings "
+            "(client_id, include_in_daily_report, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(client_id) DO UPDATE SET "
+            "include_in_daily_report = excluded.include_in_daily_report, "
+            "updated_at = excluded.updated_at",
+            (client_id, int(enabled), updated_at),
+        )
+
+    def get_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord | None:
+        row = self._connection.execute(
+            "SELECT source_schema_version, source_api_version, status, target_month, "
+            "shift_month_id, version, confirmed_at, unconfirmed_reason, value_json, "
+            "daily_content_hash, retrieved_at FROM journal_shift_snapshots "
+            "WHERE journal_id = ?",
+            (journal_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return JournalShiftSnapshotRecord(
+            journal_id=journal_id,
+            source_schema_version=self._integer(row[0]),
+            source_api_version=self._integer(row[1]),
+            status=str(row[2]),
+            target_month=str(row[3]),
+            shift_month_id=None if row[4] is None else str(row[4]),
+            version=None if row[5] is None else self._integer(row[5]),
+            confirmed_at=None if row[6] is None else str(row[6]),
+            unconfirmed_reason=None if row[7] is None else str(row[7]),
+            value_json=str(row[8]),
+            daily_content_hash=str(row[9]),
+            retrieved_at=str(row[10]),
+        )
+
+    def save_journal_shift_snapshot(self, snapshot: JournalShiftSnapshotRecord) -> None:
+        self._execute_write(
+            "INSERT INTO journal_shift_snapshots "
+            "(journal_id, source_application, source_schema_version, source_api_version, "
+            "status, target_month, shift_month_id, version, confirmed_at, "
+            "unconfirmed_reason, value_json, daily_content_hash, retrieved_at) "
+            "VALUES (?, 'shift', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(journal_id) DO UPDATE SET "
+            "source_application = excluded.source_application, "
+            "source_schema_version = excluded.source_schema_version, "
+            "source_api_version = excluded.source_api_version, status = excluded.status, "
+            "target_month = excluded.target_month, shift_month_id = excluded.shift_month_id, "
+            "version = excluded.version, confirmed_at = excluded.confirmed_at, "
+            "unconfirmed_reason = excluded.unconfirmed_reason, value_json = excluded.value_json, "
+            "daily_content_hash = excluded.daily_content_hash, "
+            "retrieved_at = excluded.retrieved_at",
+            (
+                snapshot.journal_id,
+                snapshot.source_schema_version,
+                snapshot.source_api_version,
+                snapshot.status,
+                snapshot.target_month,
+                snapshot.shift_month_id,
+                snapshot.version,
+                snapshot.confirmed_at,
+                snapshot.unconfirmed_reason,
+                snapshot.value_json,
+                snapshot.daily_content_hash,
+                snapshot.retrieved_at,
+            ),
+        )
+
+    def delete_journal_shift_snapshot(self, journal_id: str) -> None:
+        self._execute_write(
+            "DELETE FROM journal_shift_snapshots WHERE journal_id = ?", (journal_id,)
+        )
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool:
+        row = self._connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM journal_shift_auto_import_opt_outs WHERE journal_id = ?)",
+            (journal_id,),
+        ).fetchone()
+        return row == (1,)
+
+    def set_journal_shift_auto_import_opt_out(self, journal_id: str, recorded_at: str) -> None:
+        self._execute_write(
+            "INSERT INTO journal_shift_auto_import_opt_outs (journal_id, recorded_at) "
+            "VALUES (?, ?) ON CONFLICT(journal_id) DO UPDATE SET "
+            "recorded_at = excluded.recorded_at",
+            (journal_id, recorded_at),
+        )
+
+    def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None:
+        self._execute_write(
+            "DELETE FROM journal_shift_auto_import_opt_outs WHERE journal_id = ?", (journal_id,)
+        )
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -13,6 +14,7 @@ from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTime, QTimer, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -24,8 +26,10 @@ from PySide6.QtWidgets import (
 )
 
 from building_manager_mini.ui.application_host import ApplicationHostWindow
+from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.contracts import (
     ClientRecord,
+    ClientShiftSettingRecord,
     HandoverHistoryRecord,
     HandoverNoteRecord,
     IncidentInput,
@@ -43,6 +47,7 @@ from work_log_mini.core.contracts import (
     JournalSearchHit,
     JournalSearchMatch,
     JournalSearchQuery,
+    JournalShiftSnapshotRecord,
     MeterImportPreviewItem,
     ProcessedPhoto,
     StaffRecord,
@@ -68,6 +73,7 @@ from work_log_mini.ui.handover_dialog import HandoverDialog
 from work_log_mini.ui.incident_dialog import IncidentEditorDialog
 from work_log_mini.ui.journal_editor_dialog import JournalEditorDialog
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
+from work_log_mini.ui.shift_settings_dialog import ShiftSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 from work_log_mini.ui.work_log_page import WorkLogPage, _search_hit_display_line
 
@@ -106,9 +112,53 @@ class Service:
         self.meter_items: list[JournalMeterItemRecord] = []
         self.weather_items: dict[WeatherField, JournalWeatherItemRecord] = {}
         self.hidden_weather_items: frozenset[WeatherField] = frozenset()
+        self.shift_snapshot: JournalShiftSnapshotRecord | None = None
+        self.shift_opted_out = False
+        self.shift_enabled = False
+        self.shift_fetch_calls = 0
+        self.shift_fetch_result: JournalShiftSnapshotRecord | None = None
+        self.shift_client_settings: dict[str, bool] = {}
 
     def business_timezone_name(self) -> str:
         return "Asia/Tokyo"
+
+    @property
+    def shift_integration_enabled(self) -> bool:
+        return self.shift_enabled
+
+    def get_client_shift_setting(self, client_id: str) -> bool:
+        return self.shift_client_settings.get(client_id, False)
+
+    def list_client_shift_settings(self) -> tuple[ClientShiftSettingRecord, ...]:
+        return tuple(
+            ClientShiftSettingRecord(
+                client.client_id,
+                client.display_name,
+                client.is_active,
+                self.shift_client_settings.get(client.client_id, False),
+            )
+            for client in self.clients
+        )
+
+    def save_client_shift_settings(self, settings: Sequence[ClientShiftSettingRecord]) -> None:
+        self.shift_client_settings = {
+            setting.client_id: setting.include_in_daily_report for setting in settings
+        }
+
+    def get_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord | None:
+        del journal_id
+        return self.shift_snapshot
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool:
+        del journal_id
+        return self.shift_opted_out
+
+    def fetch_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord:
+        del journal_id
+        self.shift_fetch_calls += 1
+        if self.shift_fetch_result is None:
+            raise WorkLogError("シフト取得は未対応です。")
+        return self.shift_fetch_result
 
     def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         del journal_id
@@ -512,12 +562,20 @@ class Service:
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
+        shift_snapshot=None,
+        remove_shift_snapshot: bool = False,
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
         assert not fetched_weather
         assert not weather_reviews
         del meter_reviews
+        if shift_snapshot is not None:
+            self.shift_snapshot = shift_snapshot
+            self.shift_opted_out = False
+        if remove_shift_snapshot:
+            self.shift_snapshot = None
+            self.shift_opted_out = True
         if meter_items is not None:
             self.meter_items = list(meter_items)
         if weather_inputs is not None:
@@ -685,6 +743,32 @@ def test_missing_operator_shows_warning_and_dialog_is_read_only(qtbot) -> None:
     assert not dialog.handover_update_button.isEnabled()
 
 
+def _shift_snapshot() -> JournalShiftSnapshotRecord:
+    value = {
+        "format_version": 1,
+        "business_date": "2026-04-01",
+        "status": "unconfirmed",
+        "shift_types": [],
+    }
+    value_json = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    return JournalShiftSnapshotRecord(
+        journal_id="journal",
+        source_schema_version=9,
+        source_api_version=1,
+        status="unconfirmed",
+        target_month="2026-04",
+        shift_month_id=None,
+        version=None,
+        confirmed_at=None,
+        unconfirmed_reason="no_month",
+        value_json=value_json,
+        daily_content_hash=calculate_content_hash(value),
+        retrieved_at="2026-04-01 00:00:00",
+    )
+
+
 def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:
     service = Service()
     open_note = service.create_handover_note("対応済みの設備異常", date(2026, 4, 2), "staff")
@@ -753,6 +837,91 @@ def test_journal_editor_dialog_saves_journal_field_and_clears_dirty_state(qtbot)
     assert "2026-04-01 01:00:00 UTC" in dialog.header_label.text()
     assert dialog.status_label.text() == "版 2 を保存しました。"
     assert "●" not in dialog.tabs.tabText(0)
+
+
+def test_shift_auto_import_is_unsaved_and_remove_persists_opt_out(qtbot) -> None:
+    service = Service()
+    service.shift_enabled = True
+    service.shift_fetch_result = _shift_snapshot()
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+        shift_auto_import_enabled=True,
+    )
+    qtbot.addWidget(dialog)
+
+    assert service.shift_fetch_calls == 1
+    assert dialog.has_unsaved_changes()
+    assert dialog.shift_value_label.text() == "シフト未確定"
+    assert dialog.save_button.isEnabled()
+    assert dialog.tabs.isTabVisible(dialog._shift_tab_index)
+
+    dialog._remove_shift()
+    assert dialog.has_unsaved_changes()
+    assert dialog.shift_value_label.text() == "保存すると日誌からシフト写しを外します。"
+    assert dialog.save_changes()
+    assert service.shift_snapshot is None
+    assert service.shift_opted_out
+    assert not dialog.has_unsaved_changes()
+
+
+@pytest.mark.parametrize(
+    ("client_is_active", "auto_enabled", "existing_snapshot", "opted_out"),
+    [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, True, False),
+        (True, True, False, True),
+    ],
+)
+def test_shift_auto_import_skips_when_any_condition_is_missing(
+    qtbot,
+    client_is_active: bool,
+    auto_enabled: bool,
+    existing_snapshot: bool,
+    opted_out: bool,
+) -> None:
+    service = Service()
+    service.shift_enabled = True
+    if existing_snapshot:
+        service.shift_snapshot = _shift_snapshot()
+    service.shift_opted_out = opted_out
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=client_is_active,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+        shift_auto_import_enabled=auto_enabled,
+    )
+    qtbot.addWidget(dialog)
+    assert service.shift_fetch_calls == 0
+
+
+def test_shift_settings_dialog_disables_inactive_clients(qtbot) -> None:
+    settings = (
+        ClientShiftSettingRecord("active", "有効", True, False),
+        ClientShiftSettingRecord("inactive", "無効", False, True),
+    )
+    dialog = ShiftSettingsDialog(settings)
+    qtbot.addWidget(dialog)
+    active = dialog.settings_table.cellWidget(0, 1)
+    inactive = dialog.settings_table.cellWidget(1, 1)
+    assert isinstance(active, QCheckBox)
+    assert isinstance(inactive, QCheckBox)
+    assert active.isEnabled()
+    assert active.isChecked() is False
+    assert not inactive.isEnabled()
+    assert inactive.isChecked()
+    active.setChecked(True)
+    assert [item.include_in_daily_report for item in dialog.settings()] == [True, True]
 
 
 def test_journal_editor_dialog_requires_staff_and_closes_with_save_discard_or_cancel(

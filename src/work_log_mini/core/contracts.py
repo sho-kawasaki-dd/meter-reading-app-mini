@@ -16,6 +16,13 @@ from meter_reading_mini.public_api.contracts import (
     MeterPublicValue,
 )
 from work_log_mini.core.jma_daily_parser import WeatherField
+from work_log_mini.core.shift_contracts import (
+    ClientShiftSettingRecord as ClientShiftSettingRecord,
+)
+from work_log_mini.core.shift_contracts import (
+    JournalShiftSnapshotRecord,
+    ShiftSettingsService,
+)
 from work_log_mini.core.weather_contracts import (
     JournalWeatherContext,
     JournalWeatherFetchedItem,
@@ -393,7 +400,7 @@ class MeterSettingsService(Protocol):
     def delete_client_meter_item(self, client_id: str, item_id: str) -> None: ...
 
 
-class WorkLogPageService(Protocol):
+class WorkLogPageService(ShiftSettingsService, Protocol):
     def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]: ...
 
     def get_journal_weather_hidden_items(self, journal_id: str) -> frozenset[WeatherField]: ...
@@ -553,6 +560,8 @@ class WorkLogPageService(Protocol):
         weather_inputs: Mapping[WeatherField, str | None] | None = None,
         fetched_weather: Sequence[JournalWeatherFetchedItem] = (),
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
+        shift_snapshot: JournalShiftSnapshotRecord | None = None,
+        remove_shift_snapshot: bool = False,
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

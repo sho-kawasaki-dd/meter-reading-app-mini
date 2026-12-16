@@ -73,6 +73,7 @@ strict = [
     "src/meter_reading_mini/public_api",
     "src/work_log_mini/core",
     "src/work_log_mini/db",
+    "src/work_log_mini/shift_adapter.py",
     "src/work_log_mini/weather_fetch",
     "src/shift_mini/core",
     "src/shift_mini/db",

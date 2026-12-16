@@ -856,6 +856,8 @@ $workLogSchemaV6 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_m
 $sourceWorkLogSchemaV6 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v6.sql'
 $workLogSchemaV7 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v7.sql'
 $sourceWorkLogSchemaV7 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v7.sql'
+$workLogSchemaV8 = Join-Path (Split-Path -Parent $exePath) '_internal\work_log_mini\db\schema_v8.sql'
+$sourceWorkLogSchemaV8 = Join-Path $projectRoot 'src\work_log_mini\db\schema_v8.sql'
 if (-not (Test-Path -LiteralPath $commonSchema -PathType Leaf)) {
     throw "共通 DB スキーマが exe に同梱されていません: $commonSchema"
 }
@@ -872,7 +874,7 @@ $sourceCommonSchemaV1Hash = (Get-FileHash -LiteralPath $sourceCommonSchemaV1 -Al
 if ($bundledCommonSchemaV1Hash -ne $sourceCommonSchemaV1Hash) {
     throw "exe に同梱された共通 DB v1 スキーマがソースと一致しません: $commonSchemaV1"
 }
-foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5, $workLogSchemaV6, $workLogSchemaV7)) {
+foreach ($schemaPath in @($workLogSchema, $workLogSchemaV1, $workLogSchemaV2, $workLogSchemaV3, $workLogSchemaV4, $workLogSchemaV5, $workLogSchemaV6, $workLogSchemaV7, $workLogSchemaV8)) {
     if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
         throw "業務日誌 DB スキーマが exe に同梱されていません: $schemaPath"
     }
@@ -910,6 +912,10 @@ if ((Get-FileHash -LiteralPath $workLogSchemaV6 -Algorithm SHA256).Hash -ne
 if ((Get-FileHash -LiteralPath $workLogSchemaV7 -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $sourceWorkLogSchemaV7 -Algorithm SHA256).Hash) {
     throw "exe に同梱された業務日誌 DB v7 スキーマがソースと一致しません: $workLogSchemaV7"
+}
+if ((Get-FileHash -LiteralPath $workLogSchemaV8 -Algorithm SHA256).Hash -ne
+    (Get-FileHash -LiteralPath $sourceWorkLogSchemaV8 -Algorithm SHA256).Hash) {
+    throw "exe に同梱された業務日誌 DB v8 スキーマがソースと一致しません: $workLogSchemaV8"
 }
 Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース一致を確認しました。'
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))

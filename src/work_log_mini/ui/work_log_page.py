@@ -40,6 +40,7 @@ from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.journal_search import parse_search_terms
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
+from work_log_mini.core.shift_contracts import ShiftSettingsService
 from work_log_mini.core.weather_contracts import WeatherStationSettingsService
 from work_log_mini.mail_compose.thunderbird import ThunderbirdComposer
 from work_log_mini.ui.handover_dialog import HandoverDialog
@@ -49,6 +50,7 @@ from work_log_mini.ui.mail_settings_dialog import MailSettingsDialog
 from work_log_mini.ui.meter_settings_dialog import MeterSettingsDialog
 from work_log_mini.ui.output_dialog import OutputDialog, OutputDirectory, mail_status_text
 from work_log_mini.ui.settings_dialog import WorkLogSettingsDialog
+from work_log_mini.ui.shift_settings_dialog import ShiftSettingsDialog
 from work_log_mini.ui.template_dialog import TemplateEditorDialog
 from work_log_mini.ui.thunderbird_settings_dialog import ThunderbirdSettingsDialog
 from work_log_mini.ui.weather_settings_dialog import WeatherStationSettingsDialog
@@ -256,6 +258,7 @@ class WorkLogPage(QWidget):
         self._service = service
         self._meter_settings_service = meter_settings_service
         self._weather_settings_service = weather_settings_service
+        self._shift_settings_service: ShiftSettingsService | None = None
         self._output_service: JournalOutputService | None = None
         self._mail_service: MailService | None = None
         self._thunderbird_composer: ThunderbirdComposer | None = None
@@ -310,6 +313,8 @@ class WorkLogPage(QWidget):
             "選択中のクライアントの記入欄を設定します。他のクライアントには影響しません。"
         )
         self.settings_button = QPushButton("業務日誌設定", self)
+        self.shift_settings_button = QPushButton("日報シフト設定", self)
+        self.shift_settings_button.setVisible(False)
         self.mail_history_button = QPushButton("メール送付履歴", self)
         self.mail_history_button.setEnabled(False)
         self.mail_history_button.setVisible(False)
@@ -329,6 +334,7 @@ class WorkLogPage(QWidget):
         self.monthly_output_button.clicked.connect(self._output_monthly)
         self.template_button.clicked.connect(self._edit_template)
         self.settings_button.clicked.connect(self._edit_settings)
+        self.shift_settings_button.clicked.connect(self._edit_shift_settings)
         self.mail_history_button.clicked.connect(self._open_mail_history)
         self.journal_list.itemActivated.connect(self._open_listed_journal)
         self.handover_viewer_combo.currentIndexChanged.connect(self._handover_viewer_changed)
@@ -356,6 +362,7 @@ class WorkLogPage(QWidget):
         saver_layout.addWidget(self.staff_combo)
         saver_layout.addStretch(1)
         saver_layout.addWidget(self.mail_history_button)
+        saver_layout.addWidget(self.shift_settings_button)
         saver_layout.addWidget(self.settings_button)
 
         handover_notice = QFrame(self)
@@ -400,6 +407,11 @@ class WorkLogPage(QWidget):
         self._output_service = service
         self.monthly_output_button.setEnabled(self.client_combo.currentIndex() >= 0)
         self._refresh_journal_list()
+
+    def set_shift_settings_service(self, service: ShiftSettingsService | None) -> None:
+        self._shift_settings_service = service
+        self.shift_settings_button.setVisible(service is not None)
+        self.shift_settings_button.setEnabled(service is not None)
 
     def set_mail_service(self, service: MailService | None) -> None:
         self._mail_service = service
@@ -641,6 +653,13 @@ class WorkLogPage(QWidget):
 
     def _show_journal_dialog(self, journal: JournalRecord) -> None:
         selected_staff_id = self.staff_combo.currentData()
+        shift_integration_enabled = bool(getattr(self._service, "shift_integration_enabled", False))
+        client_id = self.client_combo.currentData()
+        shift_auto_import_enabled = (
+            self._service.get_client_shift_setting(client_id)
+            if shift_integration_enabled and isinstance(client_id, str)
+            else False
+        )
         dialog = JournalEditorDialog(
             self._service,
             journal,
@@ -651,6 +670,8 @@ class WorkLogPage(QWidget):
             output_service=self._output_service,
             output_directory=self._output_directory,
             mail_service=self._mail_service,
+            shift_integration_enabled=shift_integration_enabled,
+            shift_auto_import_enabled=shift_auto_import_enabled,
             parent=self,
         )
         try:
@@ -835,6 +856,24 @@ class WorkLogPage(QWidget):
             logger.exception("検針項目の設定を開けませんでした")
             QMessageBox.critical(
                 self, "検針項目を開けません", "検針項目の設定を読み込めませんでした。"
+            )
+
+    def _edit_shift_settings(self) -> None:
+        service = self._shift_settings_service
+        if service is None:
+            return
+        try:
+            dialog = ShiftSettingsDialog(service.list_client_shift_settings(), self)
+            if dialog.exec() == ShiftSettingsDialog.DialogCode.Accepted:
+                service.save_client_shift_settings(dialog.settings())
+                self.status_label.setText("日報シフト設定を保存しました。")
+        except WorkLogError as error:
+            QMessageBox.warning(self, "日報シフト設定を保存できません", error.message)
+            self.status_label.setText(error.message)
+        except Exception:
+            logger.exception("日報シフト設定を保存できませんでした")
+            QMessageBox.critical(
+                self, "日報シフト設定を保存できません", "日報シフト設定の保存に失敗しました。"
             )
 
     def _refresh_client_view(self) -> None:
