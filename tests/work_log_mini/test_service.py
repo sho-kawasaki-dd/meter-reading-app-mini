@@ -27,6 +27,7 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.shift_contracts import JournalShiftReviewRecord
 from work_log_mini.core.weather_contracts import (
     JournalWeatherFetchAttempt,
     JournalWeatherFetchedItem,
@@ -90,6 +91,33 @@ class Journals:
 
     def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None:
         del journal_id
+
+    def get_latest_journal_shift_review(self, journal_id: str) -> JournalShiftReviewRecord | None:
+        del journal_id
+        return None
+
+    def create_journal_shift_review(
+        self,
+        journal_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_snapshot_hash: str,
+        reviewed_latest_hash: str,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        del (
+            journal_id,
+            selection,
+            comparison_state,
+            reviewed_snapshot_hash,
+            reviewed_latest_hash,
+            staff_id,
+            staff_name,
+            reviewed_at,
+        )
 
     def list_journal_search_weather_items(
         self, client_id: str, start_date: date | None, end_date: date | None

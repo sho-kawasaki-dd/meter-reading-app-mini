@@ -74,6 +74,7 @@ from work_log_mini.core.mail_contracts import MailLaunchPending
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_service import JournalOutputService
 from work_log_mini.core.service import WorkLogService
+from work_log_mini.core.shift_contracts import JournalShiftComparisonState
 from work_log_mini.core.weather_values import serialize_manual_weather_value
 from work_log_mini.db import migrations as work_log_migrations
 from work_log_mini.db.connection import connect as connect_work_log
@@ -85,6 +86,7 @@ from work_log_mini.db.migrations import create_database as create_work_log_datab
 from work_log_mini.db.repositories import SQLiteJournalRepository
 from work_log_mini.runtime import register_application as register_work_log_application
 from work_log_mini.runtime import work_log_backup_databases
+from work_log_mini.shift_adapter import create_shift_reader
 from work_log_mini.ui.work_log_page import WorkLogPage
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
@@ -1100,12 +1102,8 @@ def test_three_database_bundle_round_trips_and_automatic_backup_restores(
 
 def test_four_database_bundle_restores_shift_versions_and_history(tmp_path: Path) -> None:
     paths, databases = _environment(tmp_path, with_work_log=True, with_shift=True)
-    staff_id = str(uuid4())
-    with closing(open_database(paths.common_db_path)) as common:
-        common.execute(
-            "INSERT INTO staff (staff_id, display_name, is_active) VALUES (?, '担当者', 1)",
-            (staff_id,),
-        )
+    staff_id = STAFF_ID
+    _create_common(paths.common_db_path)
     with closing(open_shift_database(paths.shift_db_path)) as shift:
         month_id = _insert_valid_month(shift, staff_id)
         months = SQLiteMonthRepository(shift)
@@ -1127,6 +1125,19 @@ def test_four_database_bundle_restores_shift_versions_and_history(tmp_path: Path
             )
         )
         _confirm_valid_month(shift, month_id, staff_id)
+
+    with closing(connect_work_log(paths.work_log_db_path)) as work_log:
+        work_log_service = WorkLogService(
+            _RestoredWorkLogCommon(CLIENT_ID),
+            SQLiteJournalRepository(work_log),
+            shift_reader=create_shift_reader(paths.shift_db_path),
+            clock=lambda: NOW,
+        )
+        journal = work_log_service.create_journal(CLIENT_ID, date(2027, 4, 1), staff_id)
+        snapshot = work_log_service.fetch_journal_shift_snapshot(journal.journal_id)
+        work_log_service.save_journal(journal.journal_id, [], staff_id, shift_snapshot=snapshot)
+
+    with closing(open_shift_database(paths.shift_db_path)) as shift:
         _insert_second_version_with_assignment_change(shift, month_id)
         shift.execute(
             """
@@ -1181,6 +1192,15 @@ def test_four_database_bundle_restores_shift_versions_and_history(tmp_path: Path
         validate_set=validate_set,
     )
     assert {path: _dump_database(path) for path in database_paths} == original
+    with closing(connect_work_log(paths.work_log_db_path)) as work_log:
+        restored_service = WorkLogService(
+            _RestoredWorkLogCommon(CLIENT_ID),
+            SQLiteJournalRepository(work_log),
+            shift_reader=create_shift_reader(paths.shift_db_path),
+            clock=lambda: NOW,
+        )
+        comparison = restored_service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert comparison.state is JournalShiftComparisonState.CHANGED
     with closing(open_shift_database(paths.shift_db_path)) as shift:
         for table, count in (
             ("shift_month_versions", 2),

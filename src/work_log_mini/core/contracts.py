@@ -20,6 +20,7 @@ from work_log_mini.core.shift_contracts import (
     ClientShiftSettingRecord as ClientShiftSettingRecord,
 )
 from work_log_mini.core.shift_contracts import (
+    JournalShiftReviewInput,
     JournalShiftSnapshotRecord,
     ShiftSettingsService,
 )
@@ -562,6 +563,7 @@ class WorkLogPageService(ShiftSettingsService, Protocol):
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
         shift_snapshot: JournalShiftSnapshotRecord | None = None,
         remove_shift_snapshot: bool = False,
+        shift_reviews: Sequence[JournalShiftReviewInput] = (),
     ) -> JournalRecord: ...
 
     def get_last_saved_staff_id(self) -> str | None: ...

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import shift_mini.public_api as shift_public_api
+from shift_mini.db.migrations import open_database as open_shift_database
 from shift_mini.public_api.contracts import (
     ShiftPublicApiDescription,
     ShiftPublicApiError,
@@ -16,6 +17,10 @@ from shift_mini.public_api.contracts import (
     ShiftPublicReadResponse,
 )
 from shift_mini.public_api.reader import create_reader as create_public_reader
+from tests.shift_mini.test_database import (
+    _confirm_valid_month,
+    _insert_second_version_with_assignment_change,
+)
 from tests.shift_mini.test_public_api import _create_month
 from work_log_mini.core.content_hash import calculate_content_hash, is_content_hash
 from work_log_mini.core.contracts import (
@@ -26,6 +31,8 @@ from work_log_mini.core.contracts import (
 from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.core.shift_contracts import (
+    JournalShiftComparisonState,
+    JournalShiftReviewInput,
     ShiftApiDescription,
     ShiftReadDay,
     ShiftReadError,
@@ -280,3 +287,200 @@ def test_service_rejects_inconsistent_public_api_hash(tmp_path: Path) -> None:
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     with pytest.raises(WorkLogError, match="ハッシュ"):
         service.fetch_journal_shift_snapshot(journal.journal_id)
+
+
+def test_unconfirmed_shift_snapshot_differs_after_month_confirmation(tmp_path: Path) -> None:
+    shift_path = tmp_path / "shift.db"
+    month_id, shift_staff_id = _create_month(shift_path)
+    work_log_path = tmp_path / "work-log.db"
+    service = _service(work_log_path, create_shift_reader(shift_path))
+    journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
+    original_snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
+    assert original_snapshot.status == "unconfirmed"
+    service.save_journal(journal.journal_id, [], STAFF_ID, shift_snapshot=original_snapshot)
+
+    with closing(open_shift_database(shift_path)) as connection:
+        _confirm_valid_month(connection, month_id, shift_staff_id)
+
+    comparison = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert comparison.state is JournalShiftComparisonState.CHANGED
+    assert comparison.latest_snapshot is not None
+    assert comparison.latest_snapshot.status == "confirmed"
+    assert comparison.latest_snapshot.daily_content_hash != original_snapshot.daily_content_hash
+
+
+def test_shift_recomparison_is_read_only_and_update_review_is_saved_with_journal(
+    tmp_path: Path,
+) -> None:
+    shift_path = tmp_path / "shift.db"
+    month_id, _staff_id = _create_month(shift_path, status="confirmed")
+    work_log_path = tmp_path / "work-log.db"
+    service = _service(work_log_path, create_shift_reader(shift_path))
+    journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
+    other_day_journal = service.create_journal(CLIENT_ID, date(2027, 4, 2), STAFF_ID)
+    original_snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
+    other_day_snapshot = service.fetch_journal_shift_snapshot(other_day_journal.journal_id)
+    service.save_journal(journal.journal_id, [], STAFF_ID, shift_snapshot=original_snapshot)
+    service.save_journal(
+        other_day_journal.journal_id, [], STAFF_ID, shift_snapshot=other_day_snapshot
+    )
+
+    before = service.get_journal(CLIENT_ID, journal.business_date)
+    assert before is not None
+    with closing(connect(work_log_path)) as connection:
+        original_review_count = connection.execute(
+            "SELECT COUNT(*) FROM journal_shift_reviews WHERE journal_id = ?",
+            (journal.journal_id,),
+        ).fetchone()[0]
+
+    matching = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert matching.state is JournalShiftComparisonState.MATCH
+    with closing(connect(work_log_path)) as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM journal_shift_reviews WHERE journal_id = ?",
+                (journal.journal_id,),
+            ).fetchone()[0]
+            == original_review_count
+        )
+        assert connection.execute(
+            "SELECT revision, content_hash, updated_at FROM journals WHERE journal_id = ?",
+            (journal.journal_id,),
+        ).fetchone() == (before.revision, before.content_hash, before.updated_at)
+
+    with closing(open_shift_database(shift_path)) as connection:
+        _insert_second_version_with_assignment_change(connection, month_id)
+        connection.execute(
+            "UPDATE shift_months SET status = 'revising', "
+            "revision_started_at = '2027-04-02T00:00:00Z' WHERE shift_month_id = ?",
+            (month_id,),
+        )
+
+    other_day_comparison = service.recompare_journal_shift_snapshot(other_day_journal.journal_id)
+    assert other_day_comparison.state is JournalShiftComparisonState.MATCH
+    changed = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert changed.state is JournalShiftComparisonState.CHANGED
+    assert changed.latest_snapshot is not None
+    assert changed.latest_snapshot.daily_content_hash != original_snapshot.daily_content_hash
+    latest, review = service.stage_latest_shift_snapshot(journal.journal_id, changed)
+    assert review.selection == "updated"
+    assert service.get_journal_shift_snapshot(journal.journal_id) == original_snapshot
+
+    saved = service.save_journal(
+        journal.journal_id,
+        [],
+        STAFF_ID,
+        shift_snapshot=latest,
+        shift_reviews=(review,),
+    )
+    assert saved.revision == before.revision + 1
+    assert saved.content_hash != before.content_hash
+    with closing(connect(work_log_path)) as connection:
+        assert connection.execute(
+            "SELECT reason FROM journal_revisions WHERE journal_id = ? "
+            "ORDER BY revision DESC LIMIT 1",
+            (journal.journal_id,),
+        ).fetchone() == ("shift_imported",)
+        assert connection.execute(
+            "SELECT selection, comparison_state, reviewed_snapshot_hash, reviewed_latest_hash "
+            "FROM journal_shift_reviews WHERE journal_id = ?",
+            (journal.journal_id,),
+        ).fetchone() == (
+            "updated",
+            "changed",
+            original_snapshot.daily_content_hash,
+            latest.daily_content_hash,
+        )
+    assert service.recompare_journal_shift_snapshot(journal.journal_id).state is (
+        JournalShiftComparisonState.MATCH
+    )
+    validate_database(work_log_path)
+
+
+def test_shift_keep_review_does_not_change_journal_and_expires_when_latest_changes(
+    tmp_path: Path,
+) -> None:
+    shift_path = tmp_path / "shift.db"
+    month_id, _staff_id = _create_month(shift_path, status="confirmed")
+    work_log_path = tmp_path / "work-log.db"
+    service = _service(work_log_path, create_shift_reader(shift_path))
+    journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
+    snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
+    service.save_journal(journal.journal_id, [], STAFF_ID, shift_snapshot=snapshot)
+    before = service.get_journal(CLIENT_ID, journal.business_date)
+    assert before is not None
+
+    with closing(open_shift_database(shift_path)) as connection:
+        _insert_second_version_with_assignment_change(connection, month_id)
+        connection.execute(
+            "UPDATE shift_months SET status = 'revising', "
+            "revision_started_at = '2027-04-02T00:00:00Z' WHERE shift_month_id = ?",
+            (month_id,),
+        )
+    comparison = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert comparison.state is JournalShiftComparisonState.CHANGED
+    service.keep_journal_shift_snapshot(journal.journal_id, comparison, STAFF_ID)
+
+    kept = service.get_journal(CLIENT_ID, journal.business_date)
+    assert kept is not None
+    assert (kept.revision, kept.content_hash, kept.updated_at) == (
+        before.revision,
+        before.content_hash,
+        before.updated_at,
+    )
+    confirmed = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert confirmed.confirmed
+
+    latest_value = json.loads(snapshot.value_json)
+    assert isinstance(latest_value, dict)
+    shift_types = latest_value["shift_types"]
+    assert isinstance(shift_types, list) and shift_types
+    staff = shift_types[0]["staff"]
+    assert isinstance(staff, list) and staff
+    person = staff[0]
+    assert isinstance(person, dict) and isinstance(person.get("name"), str)
+    person["name"] += " (復元後の写し)"
+    changed_value_json = json.dumps(
+        latest_value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    changed_snapshot = replace(
+        snapshot,
+        value_json=changed_value_json,
+        daily_content_hash=calculate_content_hash(latest_value),
+    )
+    service.save_journal(
+        journal.journal_id,
+        [],
+        STAFF_ID,
+        shift_snapshot=changed_snapshot,
+        shift_reviews=(
+            JournalShiftReviewInput(
+                "updated",
+                "changed",
+                snapshot.daily_content_hash,
+                changed_snapshot.daily_content_hash,
+            ),
+        ),
+    )
+    with closing(connect(work_log_path)) as connection:
+        connection.execute(
+            "DELETE FROM journal_shift_reviews WHERE journal_id = ? AND selection = 'updated'",
+            (journal.journal_id,),
+        )
+    snapshot_changed = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert snapshot_changed.state is JournalShiftComparisonState.CHANGED
+    assert not snapshot_changed.confirmed
+
+    shift_path.unlink()
+    with closing(open_shift_database(shift_path)):
+        pass
+    changed_again = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert changed_again.state is JournalShiftComparisonState.CHANGED
+    assert not changed_again.confirmed
+    assert changed_again.latest_snapshot is not None
+    assert changed_again.latest_snapshot.status == "unconfirmed"
+
+    shift_path.unlink()
+    failed = service.recompare_journal_shift_snapshot(journal.journal_id)
+    assert failed.state is JournalShiftComparisonState.RETRIEVAL_FAILED
+    assert failed.latest_snapshot is None

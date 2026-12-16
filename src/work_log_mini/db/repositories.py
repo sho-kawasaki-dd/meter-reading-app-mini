@@ -35,7 +35,10 @@ from work_log_mini.core.output_contracts import (
     JournalExportRecord,
     LatestPdfExport,
 )
-from work_log_mini.core.shift_contracts import JournalShiftSnapshotRecord
+from work_log_mini.core.shift_contracts import (
+    JournalShiftReviewRecord,
+    JournalShiftSnapshotRecord,
+)
 from work_log_mini.core.weather_contracts import (
     ClientWeatherStationAssignment,
     JournalWeatherFetchAttempt,
@@ -804,6 +807,58 @@ class SQLiteJournalRepository:
     def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None:
         self._execute_write(
             "DELETE FROM journal_shift_auto_import_opt_outs WHERE journal_id = ?", (journal_id,)
+        )
+
+    def get_latest_journal_shift_review(self, journal_id: str) -> JournalShiftReviewRecord | None:
+        row = self._connection.execute(
+            "SELECT review_number, selection, comparison_state, reviewed_snapshot_hash, "
+            "reviewed_latest_hash, staff_id, staff_name, reviewed_at "
+            "FROM journal_shift_reviews WHERE journal_id = ? "
+            "ORDER BY review_number DESC LIMIT 1",
+            (journal_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return JournalShiftReviewRecord(
+            self._integer(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]),
+            str(row[4]),
+            str(row[5]),
+            str(row[6]),
+            str(row[7]),
+        )
+
+    def create_journal_shift_review(
+        self,
+        journal_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_snapshot_hash: str,
+        reviewed_latest_hash: str,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None:
+        self._execute_write(
+            "INSERT INTO journal_shift_reviews "
+            "(journal_id, review_number, selection, comparison_state, "
+            "reviewed_snapshot_hash, reviewed_latest_hash, staff_id, staff_name, reviewed_at) "
+            "SELECT ?, COALESCE(MAX(review_number), 0) + 1, ?, ?, ?, ?, ?, ?, ? "
+            "FROM journal_shift_reviews WHERE journal_id = ?",
+            (
+                journal_id,
+                selection,
+                comparison_state,
+                reviewed_snapshot_hash,
+                reviewed_latest_hash,
+                staff_id,
+                staff_name,
+                reviewed_at,
+                journal_id,
+            ),
         )
 
     def list_journal_search_incidents(

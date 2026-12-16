@@ -49,6 +49,11 @@ from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.mail_service import MailService
 from work_log_mini.core.output_contracts import JournalExportKind
 from work_log_mini.core.output_service import JournalOutputService
+from work_log_mini.core.shift_contracts import (
+    JournalShiftComparison,
+    JournalShiftComparisonState,
+    JournalShiftReviewInput,
+)
 from work_log_mini.core.shift_values import format_shift_snapshot
 from work_log_mini.core.weather_contracts import (
     JournalWeatherComparisonState,
@@ -226,6 +231,8 @@ class JournalEditorDialog(QDialog):
         self._shift_remove_requested = False
         self._shift_auto_import_attempted = False
         self._shift_error: str | None = None
+        self._shift_comparison: JournalShiftComparison | None = None
+        self._pending_shift_reviews: list[JournalShiftReviewInput] = []
         self._meter_items: list[JournalMeterItemRecord] = []
         self._meter_baseline: list[JournalMeterItemRecord] = []
         self._meter_comparisons: dict[str, JournalMeterItemComparison] = {}
@@ -298,6 +305,13 @@ class JournalEditorDialog(QDialog):
         weather_attention_layout = QHBoxLayout()
         weather_attention_layout.addWidget(self.weather_attention_label, 1)
         weather_attention_layout.addWidget(self.open_weather_tab_button)
+        self.shift_attention_label = QLabel(self)
+        self.shift_attention_label.setWordWrap(True)
+        self.shift_attention_label.setStyleSheet(_ATTENTION_STYLE)
+        self.open_shift_tab_button = QPushButton("シフトタブを開く", self)
+        shift_attention_layout = QHBoxLayout()
+        shift_attention_layout.addWidget(self.shift_attention_label, 1)
+        shift_attention_layout.addWidget(self.open_shift_tab_button)
 
         self.tabs = QTabWidget(self)
         self.field_container = QWidget(self)
@@ -444,19 +458,42 @@ class JournalEditorDialog(QDialog):
         shift_layout = QVBoxLayout(shift_widget)
         shift_actions = QHBoxLayout()
         self.shift_import_button = QPushButton("シフトを取込", shift_widget)
+        self.shift_recompare_button = QPushButton("再確認", shift_widget)
+        self.shift_update_button = QPushButton("最新値に更新", shift_widget)
+        self.shift_keep_button = QPushButton("現状維持 (確認済み)", shift_widget)
         self.shift_remove_button = QPushButton("シフトを日誌から外す", shift_widget)
-        shift_actions.addWidget(self.shift_import_button)
-        shift_actions.addWidget(self.shift_remove_button)
+        for button in (
+            self.shift_import_button,
+            self.shift_recompare_button,
+            self.shift_update_button,
+            self.shift_keep_button,
+            self.shift_remove_button,
+        ):
+            shift_actions.addWidget(button)
         shift_actions.addStretch(1)
         self.shift_status_label = QLabel(shift_widget)
         self.shift_status_label.setWordWrap(True)
         self.shift_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.shift_snapshot_title_label = QLabel("日誌の写し", shift_widget)
+        self.shift_latest_title_label = QLabel("シフトの最新値", shift_widget)
         self.shift_value_label = QLabel(shift_widget)
         self.shift_value_label.setWordWrap(True)
         self.shift_value_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.shift_latest_value_label = QLabel(shift_widget)
+        self.shift_latest_value_label.setWordWrap(True)
+        self.shift_latest_value_label.setTextFormat(Qt.TextFormat.PlainText)
+        shift_values_layout = QHBoxLayout()
+        snapshot_layout = QVBoxLayout()
+        snapshot_layout.addWidget(self.shift_snapshot_title_label)
+        snapshot_layout.addWidget(self.shift_value_label)
+        latest_layout = QVBoxLayout()
+        latest_layout.addWidget(self.shift_latest_title_label)
+        latest_layout.addWidget(self.shift_latest_value_label)
+        shift_values_layout.addLayout(snapshot_layout)
+        shift_values_layout.addLayout(latest_layout)
         shift_layout.addLayout(shift_actions)
         shift_layout.addWidget(self.shift_status_label)
-        shift_layout.addWidget(self.shift_value_label)
+        shift_layout.addLayout(shift_values_layout)
         shift_layout.addStretch(1)
         self._shift_tab_index = self.tabs.addTab(shift_widget, "シフト")
 
@@ -487,6 +524,7 @@ class JournalEditorDialog(QDialog):
         layout.addWidget(self.read_only_label)
         layout.addLayout(attention_layout)
         layout.addLayout(weather_attention_layout)
+        layout.addLayout(shift_attention_layout)
         layout.addWidget(self.tabs, 1)
         layout.addLayout(footer)
 
@@ -496,6 +534,9 @@ class JournalEditorDialog(QDialog):
         )
         self.open_weather_tab_button.clicked.connect(
             lambda: self.tabs.setCurrentIndex(self._weather_tab_index)
+        )
+        self.open_shift_tab_button.clicked.connect(
+            lambda: self.tabs.setCurrentIndex(self._shift_tab_index)
         )
         self.save_button.clicked.connect(self.save_changes)
         self.html_output_button.clicked.connect(lambda: self._output("daily_html"))
@@ -507,6 +548,9 @@ class JournalEditorDialog(QDialog):
         )
         self.weather_cancel_button.clicked.connect(self._cancel_weather_fetch)
         self.shift_import_button.clicked.connect(self._import_shift)
+        self.shift_recompare_button.clicked.connect(self._recompare_shift_snapshot)
+        self.shift_update_button.clicked.connect(self._update_shift_snapshot)
+        self.shift_keep_button.clicked.connect(self._keep_shift_snapshot)
         self.shift_remove_button.clicked.connect(self._remove_shift)
         self.close_button.clicked.connect(self.reject)
         self.add_incident_button.clicked.connect(self._add_incident)
@@ -548,6 +592,12 @@ class JournalEditorDialog(QDialog):
                 )
             elif self._weather_context is not None and self._weather_context.available:
                 self._start_weather_comparison(force_refresh=False)
+            if (
+                self._shift_integration_enabled
+                and self._shift_snapshot is not None
+                and self._shift_staged is None
+            ):
+                self._recompare_shift_snapshot()
 
     def reject(self) -> None:
         if self._confirm_close():
@@ -578,6 +628,7 @@ class JournalEditorDialog(QDialog):
             or bool(self._pending_weather_reviews)
             or self._shift_staged is not None
             or self._shift_remove_requested
+            or bool(self._pending_shift_reviews)
         )
 
     def save_changes(self) -> bool:
@@ -617,6 +668,7 @@ class JournalEditorDialog(QDialog):
                 tuple(self._pending_weather_reviews.values()),
                 self._shift_staged,
                 self._shift_remove_requested,
+                tuple(self._pending_shift_reviews),
             )
         except WorkLogError as error:
             self._show_work_log_error("保存できません", error)
@@ -688,6 +740,8 @@ class JournalEditorDialog(QDialog):
         self._shift_staged = None
         self._shift_remove_requested = False
         self._shift_error = None
+        self._shift_comparison = None
+        self._pending_shift_reviews.clear()
         if (
             not self._shift_auto_import_attempted
             and self._shift_integration_enabled
@@ -711,21 +765,39 @@ class JournalEditorDialog(QDialog):
         compared = True
         if compare:
             compared = self._recompare_meter_items()
+            if (
+                self._shift_integration_enabled
+                and self._shift_snapshot is not None
+                and not self._recompare_shift_snapshot()
+            ):
+                compared = False
         self._refresh_state()
         return compared
 
     def _fetch_shift_snapshot(self) -> None:
+        self._shift_comparison = None
+        self._shift_error = None
         try:
             self._shift_staged = self._service.fetch_journal_shift_snapshot(
                 self._journal.journal_id
             )
             self._shift_remove_requested = False
             self._shift_error = None
+            self._shift_comparison = None
+            self._pending_shift_reviews.clear()
         except WorkLogError as error:
             self._shift_error = error.message
         except Exception:
             logger.exception("シフトを取得できませんでした")
             self._shift_error = "シフトの取得に失敗しました。"
+        if self._shift_snapshot is not None and self._shift_error is not None:
+            self._shift_comparison = JournalShiftComparison(
+                self._shift_snapshot,
+                JournalShiftComparisonState.RETRIEVAL_FAILED,
+                None,
+                self._shift_error,
+                False,
+            )
         self._render_shift_snapshot()
         self._refresh_state()
 
@@ -744,8 +816,82 @@ class JournalEditorDialog(QDialog):
         self._shift_staged = None
         self._shift_remove_requested = True
         self._shift_error = None
+        self._shift_comparison = None
+        self._pending_shift_reviews.clear()
         self._render_shift_snapshot()
         self._refresh_state()
+
+    def _recompare_shift_snapshot(self) -> bool:
+        if (
+            not self._shift_integration_enabled
+            or self._shift_snapshot is None
+            or self._shift_staged is not None
+            or self._shift_remove_requested
+        ):
+            return False
+        try:
+            self._shift_comparison = self._service.recompare_journal_shift_snapshot(
+                self._journal.journal_id
+            )
+            self._shift_error = None
+        except WorkLogError as error:
+            self._shift_comparison = JournalShiftComparison(
+                self._shift_snapshot,
+                JournalShiftComparisonState.RETRIEVAL_FAILED,
+                None,
+                error.message,
+                False,
+            )
+        except Exception:
+            logger.exception("シフトの差分を再確認できませんでした")
+            self._shift_comparison = JournalShiftComparison(
+                self._shift_snapshot,
+                JournalShiftComparisonState.RETRIEVAL_FAILED,
+                None,
+                "シフトの再確認に失敗しました。",
+                False,
+            )
+        self._render_shift_snapshot()
+        self._refresh_state()
+        return self._shift_comparison.state is not JournalShiftComparisonState.RETRIEVAL_FAILED
+
+    def _update_shift_snapshot(self) -> None:
+        comparison = self._shift_comparison
+        if not self._client_is_active or comparison is None:
+            return
+        try:
+            snapshot, review = self._service.stage_latest_shift_snapshot(
+                self._journal.journal_id, comparison
+            )
+            self._shift_staged = snapshot
+            self._shift_remove_requested = False
+            self._pending_shift_reviews = [review]
+            self._shift_comparison = None
+            self._render_shift_snapshot()
+            self._refresh_state()
+            self.status_label.setText("最新値を編集画面に反映しました。日誌を保存してください。")
+        except WorkLogError as error:
+            self._show_work_log_error("更新できません", error)
+        except Exception:
+            logger.exception("シフトを最新値に更新できませんでした")
+            QMessageBox.critical(self, "更新できません", "シフトの最新値への更新に失敗しました。")
+
+    def _keep_shift_snapshot(self) -> None:
+        comparison = self._shift_comparison
+        staff_id = self.selected_staff_id()
+        if not self._client_is_active or comparison is None or staff_id is None:
+            return
+        try:
+            self._service.keep_journal_shift_snapshot(
+                self._journal.journal_id, comparison, staff_id
+            )
+            if self._recompare_shift_snapshot():
+                self.status_label.setText("現状維持を確認済みとして記録しました。")
+        except WorkLogError as error:
+            self._show_work_log_error("確認できません", error)
+        except Exception:
+            logger.exception("シフトの確認を記録できませんでした")
+            QMessageBox.critical(self, "確認できません", "シフトの確認記録を保存できませんでした。")
 
     def _render_shift_snapshot(self) -> None:
         snapshot = self._shift_staged or self._shift_snapshot
@@ -755,12 +901,44 @@ class JournalEditorDialog(QDialog):
             self.shift_value_label.setText("日誌にシフト写しはありません。")
         else:
             self.shift_value_label.setText(format_shift_snapshot(snapshot.value_json))
+        self.shift_snapshot_title_label.setText(
+            "日誌の写し (未保存)" if self._shift_staged is not None else "日誌の写し"
+        )
 
         messages: list[str] = []
         if snapshot is not None:
             messages.append(
                 "確定シフトの写し" if snapshot.status == "confirmed" else "シフト未確定の写し"
             )
+        comparison = self._shift_comparison
+        if comparison is not None:
+            if comparison.state is JournalShiftComparisonState.RETRIEVAL_FAILED:
+                messages.append(f"取得失敗: {comparison.error or '比較できませんでした。'}")
+                self.shift_latest_value_label.setText(
+                    f"取得できません: {comparison.error or 'シフトの最新値を取得できません。'}"
+                )
+            elif comparison.latest_snapshot is not None:
+                messages.append(
+                    "差分あり (確認済み)"
+                    if comparison.state is JournalShiftComparisonState.CHANGED
+                    and comparison.confirmed
+                    else "差分あり (要確認)"
+                    if comparison.state is JournalShiftComparisonState.CHANGED
+                    else "一致"
+                )
+                self.shift_latest_value_label.setText(
+                    format_shift_snapshot(comparison.latest_snapshot.value_json)
+                )
+        elif not self._shift_integration_enabled:
+            self.shift_latest_value_label.setText("シフト連携が無効なため再比較できません。")
+        elif self._shift_staged is not None:
+            self.shift_latest_value_label.setText(
+                format_shift_snapshot(self._shift_staged.value_json)
+            )
+        elif snapshot is not None:
+            self.shift_latest_value_label.setText("再確認して最新値を取得してください。")
+        else:
+            self.shift_latest_value_label.setText("最新値はありません。")
         if self._service.is_journal_shift_auto_import_opted_out(self._journal.journal_id):
             messages.append("自動取込を停止中")
         if self._shift_error is not None:
@@ -773,6 +951,27 @@ class JournalEditorDialog(QDialog):
         self.shift_remove_button.setEnabled(
             can_edit and (snapshot is not None or self._shift_staged is not None)
         )
+        self._refresh_shift_actions()
+
+    def _refresh_shift_actions(self) -> None:
+        comparison = self._shift_comparison
+        can_review = bool(
+            self._client_is_active
+            and comparison is not None
+            and comparison.state is JournalShiftComparisonState.CHANGED
+            and not comparison.confirmed
+            and comparison.latest_snapshot is not None
+            and self._shift_staged is None
+            and not self._shift_remove_requested
+        )
+        self.shift_recompare_button.setEnabled(
+            self._shift_integration_enabled
+            and self._shift_snapshot is not None
+            and self._shift_staged is None
+            and not self._shift_remove_requested
+        )
+        self.shift_update_button.setEnabled(can_review)
+        self.shift_keep_button.setEnabled(can_review and self.selected_staff_id() is not None)
 
     def _update_journal_header(self) -> None:
         journal = self._journal
@@ -1669,6 +1868,7 @@ class JournalEditorDialog(QDialog):
         self._refresh_meter_actions()
         self._refresh_incident_actions()
         self._refresh_weather_actions()
+        self._refresh_shift_actions()
         self._close_confirmed = False
         has_unsaved_changes = self.has_unsaved_changes()
         if has_unsaved_changes:
@@ -1709,6 +1909,24 @@ class JournalEditorDialog(QDialog):
             self._weather_tab_index,
             f"天気{weather_marker}",
         )
+        comparison = self._shift_comparison
+        shift_attention = self._shift_error is not None or (
+            comparison is not None
+            and (
+                comparison.state is JournalShiftComparisonState.RETRIEVAL_FAILED
+                or (
+                    comparison.state is JournalShiftComparisonState.CHANGED
+                    and not comparison.confirmed
+                )
+            )
+        )
+        shift_dirty = (
+            self._shift_staged is not None
+            or self._shift_remove_requested
+            or bool(self._pending_shift_reviews)
+        )
+        shift_marker = (" !" if shift_attention else "") + (" ●" if shift_dirty else "")
+        self.tabs.setTabText(self._shift_tab_index, f"シフト{shift_marker}")
         self.meter_attention_label.setText(
             f"検針データに要確認の項目が {attention_count} 件あります。内容を確認してください。"
         )
@@ -1719,6 +1937,11 @@ class JournalEditorDialog(QDialog):
         )
         self.weather_attention_label.setVisible(weather_attention_count > 0)
         self.open_weather_tab_button.setVisible(weather_attention_count > 0)
+        self.shift_attention_label.setText(
+            "シフトに要確認の内容があります。内容を確認してください。"
+        )
+        self.shift_attention_label.setVisible(shift_attention)
+        self.open_shift_tab_button.setVisible(shift_attention)
 
     def _requires_attention(self, item: JournalMeterItemRecord) -> bool:
         comparison = self._meter_comparisons.get(item.journal_meter_item_id)
