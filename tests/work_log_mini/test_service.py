@@ -59,6 +59,38 @@ class CommonSettings:
 
 
 class Journals:
+    def list_journal_search_shift_snapshots(
+        self, client_id: str, start_date: date | None, end_date: date | None
+    ) -> list[tuple[str, str]]:
+        del client_id, start_date, end_date
+        return []
+
+    def list_client_shift_settings(self) -> dict[str, bool]:
+        return {}
+
+    def save_client_shift_setting(self, client_id: str, enabled: bool, updated_at: str) -> None:
+        del client_id, enabled, updated_at
+
+    def get_journal_shift_snapshot(self, journal_id: str):
+        del journal_id
+        return None
+
+    def save_journal_shift_snapshot(self, snapshot) -> None:
+        del snapshot
+
+    def delete_journal_shift_snapshot(self, journal_id: str) -> None:
+        del journal_id
+
+    def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool:
+        del journal_id
+        return False
+
+    def set_journal_shift_auto_import_opt_out(self, journal_id: str, recorded_at: str) -> None:
+        del journal_id, recorded_at
+
+    def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None:
+        del journal_id
+
     def list_journal_search_weather_items(
         self, client_id: str, start_date: date | None, end_date: date | None
     ) -> list[tuple[str, str, str]]:

@@ -63,6 +63,7 @@ def build_journal_content(
     incidents: Sequence[Mapping[str, object]],
     meter_items: Sequence[Mapping[str, object]] = (),
     weather_items: Sequence[Mapping[str, object]] = (),
+    shift_roster: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     content: dict[str, object] = {
         "business_date": business_date,
@@ -73,6 +74,8 @@ def build_journal_content(
         content["meter_items"] = [dict(item) for item in meter_items]
     if weather_items:
         content["weather_items"] = [dict(item) for item in weather_items]
+    if shift_roster is not None:
+        content["shift_roster"] = dict(shift_roster)
     return content
 
 

@@ -82,6 +82,10 @@ datas = [
         str(work_log_package / "db" / "schema_v7.sql"),
         str(Path("work_log_mini") / "db"),
     ),
+    (
+        str(work_log_package / "db" / "schema_v8.sql"),
+        str(Path("work_log_mini") / "db"),
+    ),
     *[
         (str(package / "db" / name), str(Path("meter_reading_mini") / "db"))
         for name in (

@@ -219,11 +219,23 @@ def test_importing_public_api_contracts_does_not_load_shift_core_or_db() -> None
 
 
 def test_common_and_other_apps_do_not_import_shift() -> None:
-    for package in ("building_manager_mini", "meter_reading_mini", "work_log_mini"):
+    for package in ("building_manager_mini", "meter_reading_mini"):
         for path in _python_files(SOURCE / package):
             assert not any(
                 _is_module_or_child(module, "shift_mini") for module in _imports(path)
             ), path
+    work_log = SOURCE / "work_log_mini"
+    adapter = work_log / "shift_adapter.py"
+    for path in _python_files(work_log):
+        imports = {module for module in _imports(path) if _is_module_or_child(module, "shift_mini")}
+        if path == adapter:
+            assert imports
+            assert all(
+                module == "shift_mini.public_api" or module.startswith("shift_mini.public_api.")
+                for module in imports
+            )
+        else:
+            assert not imports, path
 
 
 def test_shift_has_no_wall_clock_or_external_communication_imports() -> None:

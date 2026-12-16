@@ -101,6 +101,10 @@ def _populate_distribution(directory: Path) -> None:
     (directory / work_log_schema_v7).write_bytes(
         (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v7.sql").read_bytes()
     )
+    work_log_schema_v8 = build_windows.INTERNAL / "work_log_mini" / build_windows.WORK_LOG_SCHEMA_V8
+    (directory / work_log_schema_v8).write_bytes(
+        (build_windows.ROOT / "src" / "work_log_mini" / "db" / "schema_v8.sql").read_bytes()
+    )
     bundled_font = (
         directory / build_windows.INTERNAL / "building_manager_mini" / build_windows.COMMON_PDF_FONT
     )

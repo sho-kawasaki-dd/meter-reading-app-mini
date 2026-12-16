@@ -228,6 +228,31 @@ def test_runtime_injects_read_only_meter_reader_for_configured_database(
     runtime.shutdown()
 
 
+def test_runtime_hides_shift_settings_when_public_api_is_unavailable(
+    tmp_path: Path, qapp: QApplication, monkeypatch
+) -> None:
+    paths = AppPaths.from_root(tmp_path)
+    _create_common(paths)
+    monkeypatch.setattr(runtime_module, "find_spec", lambda _name: None)
+
+    def unexpected_shift_reader(_path: Path):
+        raise AssertionError("連携無効時は読取器を作成しません。")
+
+    runtime = WorkLogRuntime(
+        paths,
+        dependencies=WorkLogRuntimeDependencies(shift_reader_factory=unexpected_shift_reader),
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+
+    page = runtime.open_screen()
+
+    assert isinstance(page, WorkLogPage)
+    assert not page._service.shift_integration_enabled
+    assert page.shift_settings_button.isHidden()
+    runtime.shutdown()
+
+
 def _connection_error() -> sqlite3.Connection:
     raise AssertionError("登録時に DB を開いてはいけません。")
 

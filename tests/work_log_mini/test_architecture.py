@@ -14,6 +14,9 @@ METER_PUBLIC_API = METER_READING / "public_api"
 METER_PUBLIC_API_MODULE = "meter_reading_mini.public_api"
 METER_PUBLIC_API_CONTRACTS_MODULE = f"{METER_PUBLIC_API_MODULE}.contracts"
 METER_PUBLIC_API_FACTORY_NAMES = {"create_reader"}
+SHIFT = ROOT / "src" / "shift_mini"
+SHIFT_PUBLIC_API_MODULE = "shift_mini.public_api"
+SHIFT_ADAPTER = WORK_LOG / "shift_adapter.py"
 COMMUNICATION_MODULES = {
     "urllib.request",
     "urllib.error",
@@ -75,6 +78,14 @@ def _meter_reading_imports(path: Path) -> list[tuple[str, ast.AST]]:
             )
         ):
             imports.append((node.module, node))
+    return imports
+
+
+def _shift_imports(path: Path) -> set[str]:
+    imports: set[str] = set()
+    for module in _imports(path):
+        if module == "shift_mini" or module.startswith("shift_mini."):
+            imports.add(module)
     return imports
 
 
@@ -249,6 +260,45 @@ def test_meter_reading_does_not_import_work_log() -> None:
     for path in _python_files(METER_READING):
         for module in _imports(path):
             assert module != "work_log_mini" and not module.startswith("work_log_mini."), path
+
+
+def test_shift_imports_are_confined_to_the_work_log_adapter() -> None:
+    for path in _python_files(WORK_LOG):
+        imports = _shift_imports(path)
+        if path == SHIFT_ADAPTER:
+            assert imports
+            assert all(
+                module == SHIFT_PUBLIC_API_MODULE
+                or module.startswith(f"{SHIFT_PUBLIC_API_MODULE}.")
+                for module in imports
+            )
+        else:
+            assert not imports, path
+    for path in _python_files(SHIFT):
+        assert not any(
+            module == "work_log_mini" or module.startswith("work_log_mini.")
+            for module in _imports(path)
+        ), path
+
+
+def test_shift_api_discovery_does_not_import_shift_package() -> None:
+    script = (
+        "import sys; "
+        "from work_log_mini.runtime import _shift_public_api_available; "
+        "_shift_public_api_available(); "
+        "assert not any(name == 'shift_mini' or name.startswith('shift_mini.') "
+        "for name in sys.modules)"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_work_log_wall_clock_access_is_confined_to_time_helpers() -> None:

@@ -8,8 +8,8 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 8
-SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7})
+SCHEMA_VERSION = 9
+SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 
 
 class WorkLogSchemaError(ValueError):
@@ -44,6 +44,8 @@ def _schema_sql(version: int = SCHEMA_VERSION) -> str:
         filename = "schema_v6.sql"
     elif version == 7:
         filename = "schema_v7.sql"
+    elif version == 8:
+        filename = "schema_v8.sql"
     elif version == SCHEMA_VERSION:
         filename = "schema.sql"
     else:
@@ -325,6 +327,24 @@ def _migrate_v7_to_v8(connection: sqlite3.Connection) -> None:
     _create_missing_objects(connection, 8)
 
 
+def _migrate_v8_to_v9(connection: sqlite3.Connection) -> None:
+    temporary_name = "journal_shift_auto_import_opt_outs_v9"
+    statement = _create_table_statement("journal_shift_auto_import_opt_outs", 9)
+    prefix = "CREATE TABLE journal_shift_auto_import_opt_outs ("
+    if not statement.startswith(prefix):
+        raise WorkLogSchemaError("自動取込除外記録の表定義が不正です。")
+    connection.execute(statement.replace(prefix, f"CREATE TABLE {temporary_name} (", 1))
+    connection.execute(
+        f"INSERT INTO {temporary_name} SELECT * FROM journal_shift_auto_import_opt_outs"
+    )
+    connection.execute("DROP TABLE journal_shift_auto_import_opt_outs")
+    connection.execute(_create_table_statement("journal_shift_auto_import_opt_outs", 9))
+    connection.execute(
+        f"INSERT INTO journal_shift_auto_import_opt_outs SELECT * FROM {temporary_name}"
+    )
+    connection.execute(f"DROP TABLE {temporary_name}")
+
+
 def migrate_database(path: Path) -> None:
     from work_log_mini.db.connection import connect
 
@@ -376,6 +396,11 @@ def migrate_database(path: Path) -> None:
                 version = 7
             if version == 7:
                 _migrate_v7_to_v8(connection)
+                connection.execute("PRAGMA user_version = 8")
+                validate_schema_version(connection, 8)
+                version = 8
+            if version == 8:
+                _migrate_v8_to_v9(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             validate_schema(connection)
             connection.execute("COMMIT")

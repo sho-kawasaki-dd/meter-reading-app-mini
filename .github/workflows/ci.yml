@@ -108,6 +108,9 @@ jobs:
       - name: Check work-log db coverage threshold
         run: uv run coverage report --include="*/work_log_mini/db/*" --fail-under=90
 
+      - name: Check work-log shift adapter coverage threshold
+        run: uv run coverage report --include="*/work_log_mini/shift_adapter.py" --fail-under=90
+
       - name: Check work-log weather fetch coverage threshold
         run: uv run coverage report --include="*/work_log_mini/weather_fetch/*" --fail-under=90
 

@@ -26,6 +26,7 @@ from work_log_mini.core.content_hash import (
     calculate_weather_comparison_hash,
     is_content_hash,
 )
+from work_log_mini.core.errors import WorkLogError
 from work_log_mini.core.jma_daily_parser import (
     JmaWeatherValue,
     WeatherField,
@@ -40,6 +41,7 @@ from work_log_mini.core.mail_validation import (
     validate_message,
 )
 from work_log_mini.core.meter_values import validate_meter_value
+from work_log_mini.core.shift_values import normalize_shift_value_json
 from work_log_mini.db.connection import connect_readonly
 from work_log_mini.db.migrations import SCHEMA_SPECS, validate_schema_version
 from work_log_mini.db.repositories import list_meter_content, list_weather_content
@@ -335,17 +337,9 @@ def _parse_canonical_shift_value(value_json: object, journal_id: str) -> dict[st
                 raise ValueError(f"シフト写しの勤務者 ID が不正です: {journal_id}") from error
 
     try:
-        normalized = json.dumps(
-            value,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    except (TypeError, ValueError) as error:
+        normalize_shift_value_json(value_json)
+    except WorkLogError as error:
         raise ValueError(f"シフト写し JSON を正規化できません: {journal_id}") from error
-    if normalized != value_json:
-        raise ValueError(f"シフト写し JSON が正規化形式ではありません: {journal_id}")
     return value
 
 
@@ -1251,6 +1245,7 @@ def _used_ids(connection: sqlite3.Connection, query: str) -> set[str]:
 def _journal_content(
     connection: sqlite3.Connection, journal_id: str, business_date: date, timezone: ZoneInfo
 ) -> dict[str, object]:
+    schema_version = _read_schema_version(connection)
     start, end = local_date_utc_range(business_date, timezone)
     start_text, end_text = start.strftime(_UTC_FORMAT), end.strftime(_UTC_FORMAT)
     fields = [
@@ -1305,16 +1300,23 @@ def _journal_content(
         incidents.append(
             build_incident_content(str(row[1]), str(row[2]), str(row[3]), staff, submitted_photos)
         )
-    meter_items = (
-        list_meter_content(connection, journal_id) if _read_schema_version(connection) >= 2 else ()
-    )
-    weather_items = (
-        list_weather_content(connection, journal_id)
-        if _read_schema_version(connection) >= 3
-        else ()
-    )
+    meter_items = list_meter_content(connection, journal_id) if schema_version >= 2 else ()
+    weather_items = list_weather_content(connection, journal_id) if schema_version >= 3 else ()
+    shift_roster: dict[str, _JsonValue] | None = None
+    if schema_version >= 9:
+        shift_row = connection.execute(
+            "SELECT value_json FROM journal_shift_snapshots WHERE journal_id = ?",
+            (journal_id,),
+        ).fetchone()
+        if shift_row is not None:
+            shift_roster = _parse_canonical_shift_value(shift_row[0], journal_id)
     return build_journal_content(
-        business_date.isoformat(), fields, incidents, meter_items, weather_items
+        business_date.isoformat(),
+        fields,
+        incidents,
+        meter_items,
+        weather_items,
+        shift_roster,
     )
 
 
