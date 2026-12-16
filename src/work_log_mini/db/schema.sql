@@ -123,7 +123,9 @@ CREATE TABLE journal_revisions (
     ),
     content_hash_version INTEGER NOT NULL CHECK (content_hash_version = 1),
     reason TEXT NOT NULL CHECK (
-        reason IN ('journal_saved', 'incident_changed', 'meter_imported', 'weather_updated')
+        reason IN (
+            'journal_saved', 'incident_changed', 'meter_imported', 'shift_imported', 'weather_updated'
+        )
     ),
     PRIMARY KEY (journal_id, revision)
 );
@@ -651,4 +653,71 @@ CREATE TABLE mail_dispatch_recipients (
         REFERENCES client_mail_recipients(recipient_id, client_id)
 );
 
-PRAGMA user_version = 7;
+CREATE TABLE client_shift_settings (
+    client_id TEXT PRIMARY KEY,
+    include_in_daily_report INTEGER NOT NULL CHECK (include_in_daily_report IN (0, 1)),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE journal_shift_snapshots (
+    journal_id TEXT PRIMARY KEY REFERENCES journals(journal_id) ON DELETE CASCADE,
+    source_application TEXT NOT NULL CHECK (source_application = 'shift'),
+    source_schema_version INTEGER NOT NULL CHECK (source_schema_version >= 1),
+    source_api_version INTEGER NOT NULL CHECK (source_api_version >= 1),
+    status TEXT NOT NULL CHECK (status IN ('confirmed', 'unconfirmed')),
+    target_month TEXT NOT NULL CHECK (
+        length(target_month) = 7
+        AND target_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
+        AND substr(target_month, 6, 2) BETWEEN '01' AND '12'
+    ),
+    shift_month_id TEXT,
+    version INTEGER CHECK (version IS NULL OR version >= 1),
+    confirmed_at TEXT,
+    unconfirmed_reason TEXT CHECK (
+        unconfirmed_reason IS NULL OR unconfirmed_reason IN ('no_month', 'preparing', 'drafting')
+    ),
+    value_json TEXT NOT NULL,
+    daily_content_hash TEXT NOT NULL CHECK (
+        length(daily_content_hash) = 64 AND daily_content_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    retrieved_at TEXT NOT NULL,
+    CHECK (
+        (status = 'confirmed' AND shift_month_id IS NOT NULL AND version IS NOT NULL
+            AND confirmed_at IS NOT NULL AND unconfirmed_reason IS NULL)
+        OR
+        (status = 'unconfirmed' AND version IS NULL AND confirmed_at IS NULL
+            AND unconfirmed_reason IS NOT NULL)
+    ),
+    CHECK (
+        (unconfirmed_reason = 'no_month' AND shift_month_id IS NULL)
+        OR (unconfirmed_reason IN ('preparing', 'drafting') AND shift_month_id IS NOT NULL)
+        OR (status = 'confirmed' AND shift_month_id IS NOT NULL)
+    )
+);
+
+CREATE TABLE journal_shift_reviews (
+    journal_id TEXT NOT NULL REFERENCES journal_shift_snapshots(journal_id) ON DELETE CASCADE,
+    review_number INTEGER NOT NULL CHECK (review_number >= 1),
+    selection TEXT NOT NULL CHECK (selection IN ('kept', 'updated')),
+    comparison_state TEXT NOT NULL CHECK (comparison_state IN ('match', 'changed')),
+    reviewed_snapshot_hash TEXT NOT NULL CHECK (
+        length(reviewed_snapshot_hash) = 64
+        AND reviewed_snapshot_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    reviewed_latest_hash TEXT NOT NULL CHECK (
+        length(reviewed_latest_hash) = 64
+        AND reviewed_latest_hash NOT GLOB '*[^0-9a-f]*'
+    ),
+    staff_id TEXT NOT NULL,
+    staff_name TEXT NOT NULL CHECK (length(trim(staff_name)) > 0),
+    reviewed_at TEXT NOT NULL,
+    PRIMARY KEY (journal_id, review_number)
+);
+
+CREATE TABLE journal_shift_auto_import_opt_outs (
+    journal_id TEXT PRIMARY KEY
+        REFERENCES journal_shift_snapshots(journal_id) ON DELETE CASCADE,
+    recorded_at TEXT NOT NULL
+);
+
+PRAGMA user_version = 8;

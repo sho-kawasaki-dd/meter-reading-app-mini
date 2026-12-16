@@ -49,8 +49,8 @@ from work_log_mini.core.content_hash import calculate_content_hash
 from work_log_mini.core.service import WorkLogService
 from work_log_mini.db.connection import connect
 from work_log_mini.db.connection import transaction as work_log_transaction
+from work_log_mini.db.migrations import SCHEMA_VERSION, create_database
 from work_log_mini.db.migrations import _statements as _work_log_statements
-from work_log_mini.db.migrations import create_database
 from work_log_mini.mail_compose import thunderbird
 from work_log_mini.runtime import (
     WorkLogRuntime,
@@ -533,7 +533,7 @@ def test_work_log_records_block_timezone_changes(tmp_path: Path) -> None:
         service.save_timezone("America/New_York")
 
 
-@pytest.mark.parametrize("legacy_version", [2, 3, 6])
+@pytest.mark.parametrize("legacy_version", [2, 3, 6, 7])
 def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     tmp_path: Path, legacy_version: int
 ) -> None:
@@ -579,7 +579,7 @@ def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     validate_set()
 
     with closing(connect(paths.work_log_db_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         assert connection.execute(
             "SELECT singleton, available_time FROM weather_settings"
         ).fetchone() == (1, "06:00")
@@ -592,7 +592,7 @@ def test_registered_legacy_migration_uses_startup_backup_and_validation_flow(
     }
 
 
-@pytest.mark.parametrize("legacy_version", [2, 6])
+@pytest.mark.parametrize("legacy_version", [2, 6, 7])
 def test_interrupted_registered_migration_restores_original_database(
     tmp_path: Path,
     legacy_version: int,

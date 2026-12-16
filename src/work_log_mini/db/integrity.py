@@ -272,6 +272,94 @@ def _parse_canonical_weather_value(
     return value
 
 
+def _parse_canonical_shift_value(value_json: object, journal_id: str) -> dict[str, _JsonValue]:
+    if not isinstance(value_json, str):
+        raise ValueError(f"シフト写し JSON が文字列ではありません: {journal_id}")
+    try:
+        value: _JsonValue = json.loads(value_json, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"シフト写し JSON の形式が不正です: {journal_id}") from error
+    if (
+        not _is_json_object(value)
+        or set(value) != {"format_version", "business_date", "status", "shift_types"}
+        or type(value["format_version"]) is not int
+        or value["format_version"] != 1
+        or not isinstance(value["business_date"], str)
+        or not isinstance(value["status"], str)
+        or value["status"] not in {"confirmed", "unconfirmed"}
+        or not _is_json_array(value["shift_types"])
+    ):
+        raise ValueError(f"シフト写し JSON の項目が不正です: {journal_id}")
+    _validate_date(value["business_date"], "シフト写しの業務日")
+    previous_order: tuple[int, str] | None = None
+    shift_type_ids: set[str] = set()
+    for shift_type in value["shift_types"]:
+        if (
+            not _is_json_object(shift_type)
+            or set(shift_type) != {"shift_type_id", "name", "display_order", "staff"}
+            or not isinstance(shift_type["shift_type_id"], str)
+            or not isinstance(shift_type["name"], str)
+            or not shift_type["name"].strip()
+            or type(shift_type["display_order"]) is not int
+            or shift_type["display_order"] < 0
+            or not _is_json_array(shift_type["staff"])
+            or not shift_type["staff"]
+        ):
+            raise ValueError(f"シフト写しの勤務種類が不正です: {journal_id}")
+        shift_type_id = shift_type["shift_type_id"]
+        try:
+            if str(uuid.UUID(shift_type_id)) != shift_type_id:
+                raise ValueError
+        except ValueError as error:
+            raise ValueError(f"シフト写しの勤務種類 ID が不正です: {journal_id}") from error
+        if shift_type_id in shift_type_ids:
+            raise ValueError(f"シフト写しの勤務種類が重複しています: {journal_id}")
+        shift_type_ids.add(shift_type_id)
+        order = (shift_type["display_order"], shift_type_id)
+        if previous_order is not None and order < previous_order:
+            raise ValueError(f"シフト写しの勤務種類順が不正です: {journal_id}")
+        previous_order = order
+        for staff in shift_type["staff"]:
+            if (
+                not _is_json_object(staff)
+                or set(staff) != {"staff_id", "name"}
+                or not isinstance(staff["staff_id"], str)
+                or not isinstance(staff["name"], str)
+                or not staff["name"].strip()
+            ):
+                raise ValueError(f"シフト写しの勤務者が不正です: {journal_id}")
+            try:
+                if str(uuid.UUID(staff["staff_id"])) != staff["staff_id"]:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError(f"シフト写しの勤務者 ID が不正です: {journal_id}") from error
+
+    try:
+        normalized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"シフト写し JSON を正規化できません: {journal_id}") from error
+    if normalized != value_json:
+        raise ValueError(f"シフト写し JSON が正規化形式ではありません: {journal_id}")
+    return value
+
+
+def _validate_shift_confirmed_at(value: object, journal_id: str) -> None:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError(f"シフトの確定日時が UTC 形式ではありません: {journal_id}")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as error:
+        raise ValueError(f"シフトの確定日時が UTC 形式ではありません: {journal_id}") from error
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"シフトの確定日時が UTC 形式ではありません: {journal_id}")
+
+
 def _validate_meter_tables(connection: sqlite3.Connection) -> None:
     valid_value_kinds = {
         "period_total",
@@ -693,6 +781,8 @@ def _validate_rows(connection: sqlite3.Connection, version: int) -> None:
         _validate_export_tables(connection)
     if version >= 7:
         _validate_mail_tables(connection)
+    if version >= 8:
+        _validate_shift_tables(connection)
 
 
 def _validate_mail_tables(connection: sqlite3.Connection) -> None:
@@ -790,6 +880,159 @@ def _validate_mail_tables(connection: sqlite3.Connection) -> None:
                 raise ValueError("宛先アドレスが一致しません。")
         except (TypeError, ValueError) as error:
             raise ValueError(f"送付記録の宛先が不正です: {dispatch_id}") from error
+
+
+def _validate_shift_tables(connection: sqlite3.Connection) -> None:
+    for client_id, updated_at in connection.execute(
+        "SELECT client_id, updated_at FROM client_shift_settings"
+    ):
+        try:
+            uuid_value = str(uuid.UUID(client_id))
+            _parse_utc(updated_at, "シフト設定の更新日時")
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError(f"シフト設定が不正です: {client_id}") from error
+        if uuid_value != client_id:
+            raise ValueError(f"シフト設定のクライアント ID が不正です: {client_id}")
+
+    journal_dates = {
+        str(journal_id): str(business_date)
+        for journal_id, business_date in connection.execute(
+            "SELECT journal_id, business_date FROM journals"
+        )
+    }
+    for row in connection.execute(
+        "SELECT journal_id, source_application, source_schema_version, source_api_version, "
+        "status, target_month, shift_month_id, version, confirmed_at, unconfirmed_reason, "
+        "value_json, daily_content_hash, retrieved_at FROM journal_shift_snapshots"
+    ):
+        (
+            journal_id,
+            source_application,
+            source_schema_version,
+            source_api_version,
+            status,
+            target_month,
+            shift_month_id,
+            version,
+            confirmed_at,
+            unconfirmed_reason,
+            value_json,
+            daily_content_hash,
+            retrieved_at,
+        ) = row
+        journal_id = str(journal_id)
+        if (
+            source_application != "shift"
+            or type(source_schema_version) is not int
+            or source_schema_version < 1
+            or type(source_api_version) is not int
+            or source_api_version < 1
+            or status not in {"confirmed", "unconfirmed"}
+        ):
+            raise ValueError(f"シフト写しの取得元情報が不正です: {journal_id}")
+        try:
+            target_month_date = date.fromisoformat(f"{target_month}-01")
+            journal_date = _validate_date(journal_dates.get(journal_id), "シフト写しの業務日")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"シフト写しの対象月が不正です: {journal_id}") from error
+        if target_month_date.strftime(
+            "%Y-%m"
+        ) != target_month or target_month != journal_date.strftime("%Y-%m"):
+            raise ValueError(f"シフト写しの対象月が日誌と一致しません: {journal_id}")
+
+        value = _parse_canonical_shift_value(value_json, journal_id)
+        if value["business_date"] != journal_date.isoformat() or value["status"] != status:
+            raise ValueError(f"シフト写しの内容と属性が一致しません: {journal_id}")
+        if status == "unconfirmed" and value["shift_types"]:
+            raise ValueError(f"未確定のシフト写しに勤務者が含まれています: {journal_id}")
+        if (
+            not isinstance(daily_content_hash, str)
+            or _PHOTO_SHA256.fullmatch(daily_content_hash) is None
+            or hashlib.sha256(value_json.encode("utf-8")).hexdigest() != daily_content_hash
+        ):
+            raise ValueError(f"シフト写しの日別内容ハッシュが不正です: {journal_id}")
+        _parse_utc(retrieved_at, "シフト写しの取得日時")
+
+        if status == "confirmed":
+            if (
+                not isinstance(shift_month_id, str)
+                or type(version) is not int
+                or version < 1
+                or unconfirmed_reason is not None
+            ):
+                raise ValueError(f"確定シフト写しの属性が不正です: {journal_id}")
+            try:
+                if str(uuid.UUID(shift_month_id)) != shift_month_id:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError(f"確定シフト写しの月 ID が不正です: {journal_id}") from error
+            _validate_shift_confirmed_at(confirmed_at, journal_id)
+        elif (
+            version is not None
+            or confirmed_at is not None
+            or unconfirmed_reason not in {"no_month", "preparing", "drafting"}
+            or (unconfirmed_reason == "no_month" and shift_month_id is not None)
+            or (unconfirmed_reason in {"preparing", "drafting"} and shift_month_id is None)
+        ):
+            raise ValueError(f"未確定シフト写しの属性が不正です: {journal_id}")
+        elif shift_month_id is not None:
+            try:
+                if str(uuid.UUID(shift_month_id)) != shift_month_id:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError(f"未確定シフト写しの月 ID が不正です: {journal_id}") from error
+
+    review_numbers: dict[str, list[int]] = {}
+    for row in connection.execute(
+        "SELECT journal_id, review_number, selection, comparison_state, "
+        "reviewed_snapshot_hash, reviewed_latest_hash, staff_id, staff_name, reviewed_at "
+        "FROM journal_shift_reviews"
+    ):
+        (
+            journal_id,
+            review_number,
+            selection,
+            comparison_state,
+            snapshot_hash,
+            latest_hash,
+            staff_id,
+            staff_name,
+            reviewed_at,
+        ) = row
+        journal_id = str(journal_id)
+        if (
+            type(review_number) is not int
+            or review_number < 1
+            or selection not in {"kept", "updated"}
+            or comparison_state not in {"match", "changed"}
+            or not isinstance(snapshot_hash, str)
+            or _PHOTO_SHA256.fullmatch(snapshot_hash) is None
+            or not isinstance(latest_hash, str)
+            or _PHOTO_SHA256.fullmatch(latest_hash) is None
+            or (comparison_state == "match") != (snapshot_hash == latest_hash)
+            or not isinstance(staff_name, str)
+            or not staff_name.strip()
+        ):
+            raise ValueError(f"シフト確認記録が不正です: {journal_id}")
+        try:
+            if str(uuid.UUID(staff_id)) != staff_id:
+                raise ValueError
+            _parse_utc(reviewed_at, "シフト確認日時")
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError(f"シフト確認記録が不正です: {journal_id}") from error
+        review_numbers.setdefault(journal_id, []).append(review_number)
+
+    for journal_id, numbers in review_numbers.items():
+        if sorted(numbers) != list(range(1, len(numbers) + 1)):
+            raise ValueError(f"シフト確認記録番号が連続していません: {journal_id}")
+
+    for journal_id, recorded_at in connection.execute(
+        "SELECT journal_id, recorded_at FROM journal_shift_auto_import_opt_outs"
+    ):
+        try:
+            _parse_utc(recorded_at, "シフト自動取込停止日時")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"シフト自動取込停止記録が不正です: {journal_id}") from error
 
 
 def _validate_export_tables(connection: sqlite3.Connection) -> None:
@@ -1107,6 +1350,8 @@ def validate_against_common(
                 "SELECT client_id FROM client_mail_templates",
                 "SELECT client_id FROM mail_dispatches",
             )
+        if work_log_version >= 8:
+            client_queries += ("SELECT client_id FROM client_shift_settings",)
         referenced_clients: set[str] = set()
         for query in client_queries:
             referenced_clients.update(_used_ids(connection, query))
@@ -1138,6 +1383,8 @@ def validate_against_common(
                 "SELECT dispatched_by_staff_id FROM mail_dispatches",
                 "SELECT confirmed_by_staff_id FROM mail_dispatches",
             )
+        if work_log_version >= 8:
+            staff_queries += ("SELECT staff_id FROM journal_shift_reviews",)
         referenced_staff: set[str] = set()
         for query in staff_queries:
             referenced_staff.update(_used_ids(connection, query))

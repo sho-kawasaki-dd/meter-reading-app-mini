@@ -43,6 +43,7 @@
 - 配布の許可リスト・構成一覧は [bundle-files.txt](../../packaging/bundle-files.txt)・[source-files.txt](../../packaging/source-files.txt)・[dependency-sources/manifest.json](../../packaging/dependency-sources/manifest.json) (`audit_status: pending`)。ソース・テストの全モジュールの掲載が検査される。
 - 旧検針インストーラーは「検証用」のみで、README 上は Sandbox での実インストール実績がない (利用者は自分の PC などに導入済みと回答)。旧版の DB は初回の検針選択時に新保存先へ複写する経路 ([要件定義 3.2](業務日誌アプリ要件定義.md)) が実装済みで、本フェーズは実際のインストーラー経由でそれを確認する。
 - BM-Phase 8 (メール送付) は DB v7・送付 Service・Thunderbird 連携・画面が `main` に実装済みで、自動検証と必須 CI も成功している (PR #134〜#137)。未完了は、製品 exe とインストール版 Thunderbird での Sandbox 実機検証、別プロファイル起動中の拒否の実機確認、正本への統合である。これらが未了のため、本フェーズの自己利用版ではメール送付の画面を無効にする (3.5)。
+- 2026-12-16 ([SH-Phase5 U6](../shift/SH-Phase5_日報連携作業計画.md)): SH-Phase5 PR② の変更を含む Windows 開発 exe を一時保存先で検証した。[verify_windows_exe.ps1](../../scripts/verify_windows_exe.ps1) の全シナリオが成功し、業務日誌 DB v7 の起動時 v8 移行と移行前 v7 自動保全 ZIP を確認した。これは開発 PC 上の exe 自動検証であり、本書 PR ⑥の Sandbox / VM 手動検証を代替しない。Sandbox 検証用ビルドには SH-Phase5 PR② の DB v8・配布資産の変更を反映する。PR②の必須 CI は未確認。
 
 ### 2.2 延期事項と受け皿
 

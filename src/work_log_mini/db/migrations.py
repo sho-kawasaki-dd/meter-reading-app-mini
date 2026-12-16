@@ -8,8 +8,8 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 7
-SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4, 5, 6})
+SCHEMA_VERSION = 8
+SUPPORTED_LEGACY_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7})
 
 
 class WorkLogSchemaError(ValueError):
@@ -42,6 +42,8 @@ def _schema_sql(version: int = SCHEMA_VERSION) -> str:
         filename = "schema_v5.sql"
     elif version == 6:
         filename = "schema_v6.sql"
+    elif version == 7:
+        filename = "schema_v7.sql"
     elif version == SCHEMA_VERSION:
         filename = "schema.sql"
     else:
@@ -112,7 +114,7 @@ def _create_table_statement(table_name: str, version: int = SCHEMA_VERSION) -> s
 
 
 def _create_missing_objects(connection: sqlite3.Connection, version: int) -> None:
-    existing_objects = {item[1] for item in SCHEMA_SPECS[version - 1]}
+    existing_objects = {item[1] for item in _schema_objects(connection)}
     for statement in _statements(_schema_sql(version)):
         match = re.match(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX) ([a-z_]+)", statement)
         if match is not None and match.group(1) not in existing_objects:
@@ -246,6 +248,83 @@ def _migrate_v6_to_v7(connection: sqlite3.Connection) -> None:
     _create_missing_objects(connection, 7)
 
 
+def _create_v8_table_statement(
+    table_name: str,
+    temporary_name: str,
+    reference_replacements: tuple[tuple[str, str], ...] = (),
+) -> str:
+    statement = _create_table_statement(table_name, 8)
+    prefix = f"CREATE TABLE {table_name} ("
+    if not statement.startswith(prefix):
+        raise WorkLogSchemaError(f"業務日誌 DB の表定義が不正です: {table_name}")
+    statement = statement.replace(prefix, f"CREATE TABLE {temporary_name} (", 1)
+    for old_reference, new_reference in reference_replacements:
+        if old_reference not in statement:
+            raise WorkLogSchemaError(f"業務日誌 DB の外部キー定義が不正です: {table_name}")
+        statement = statement.replace(old_reference, new_reference)
+    return statement
+
+
+def _migrate_v7_to_v8(connection: sqlite3.Connection) -> None:
+    temporary_tables = {
+        "journal_revisions": "journal_revisions_v8",
+        "journal_export_entries": "journal_export_entries_v8",
+        "journal_export_photos": "journal_export_photos_v8",
+        "mail_dispatches": "mail_dispatches_v8",
+        "mail_dispatch_recipients": "mail_dispatch_recipients_v8",
+    }
+    replacements = {
+        "journal_export_entries": (
+            ("REFERENCES journal_revisions(", "REFERENCES journal_revisions_v8("),
+        ),
+        "journal_export_photos": (
+            ("REFERENCES journal_export_entries(", "REFERENCES journal_export_entries_v8("),
+        ),
+        "mail_dispatches": (
+            ("REFERENCES journal_revisions(", "REFERENCES journal_revisions_v8("),
+            ("REFERENCES journal_export_entries(", "REFERENCES journal_export_entries_v8("),
+        ),
+        "mail_dispatch_recipients": (
+            ("REFERENCES mail_dispatches(", "REFERENCES mail_dispatches_v8("),
+        ),
+    }
+    for table_name, temporary_name in temporary_tables.items():
+        connection.execute(
+            _create_v8_table_statement(
+                table_name,
+                temporary_name,
+                replacements.get(table_name, ()),
+            )
+        )
+        connection.execute(f"INSERT INTO {temporary_name} SELECT * FROM {table_name}")
+
+    for table_name in (
+        "mail_dispatch_recipients",
+        "mail_dispatches",
+        "journal_export_photos",
+        "journal_export_entries",
+        "journal_revisions",
+    ):
+        connection.execute(f"DROP TABLE {table_name}")
+
+    for table_name in (
+        "journal_revisions",
+        "journal_export_entries",
+        "journal_export_photos",
+        "mail_dispatches",
+        "mail_dispatch_recipients",
+    ):
+        connection.execute(_create_table_statement(table_name, 8))
+
+    for table_name, temporary_name in temporary_tables.items():
+        connection.execute(f"INSERT INTO {table_name} SELECT * FROM {temporary_name}")
+
+    for temporary_name in reversed(tuple(temporary_tables.values())):
+        connection.execute(f"DROP TABLE {temporary_name}")
+
+    _create_missing_objects(connection, 8)
+
+
 def migrate_database(path: Path) -> None:
     from work_log_mini.db.connection import connect
 
@@ -292,6 +371,11 @@ def migrate_database(path: Path) -> None:
                 version = 6
             if version == 6:
                 _migrate_v6_to_v7(connection)
+                connection.execute("PRAGMA user_version = 7")
+                validate_schema_version(connection, 7)
+                version = 7
+            if version == 7:
+                _migrate_v7_to_v8(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             validate_schema(connection)
             connection.execute("COMMIT")
