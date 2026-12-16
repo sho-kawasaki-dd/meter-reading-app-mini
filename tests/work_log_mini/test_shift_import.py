@@ -78,9 +78,10 @@ class _FailingPublicReader:
         raise self._error
 
 
-def _service(path: Path, reader=None) -> WorkLogService:
+def _service(path: Path, reader, request: pytest.FixtureRequest) -> WorkLogService:
     create_database(path)
     connection = connect(path)
+    request.addfinalizer(connection.close)
     return WorkLogService(
         _CommonSettings(),
         SQLiteJournalRepository(connection),
@@ -89,11 +90,13 @@ def _service(path: Path, reader=None) -> WorkLogService:
     )
 
 
-def test_shift_import_persists_snapshot_removal_opt_out_and_search(tmp_path: Path) -> None:
+def test_shift_import_persists_snapshot_removal_opt_out_and_search(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     shift_path = tmp_path / "shift.db"
     _create_month(shift_path, status="confirmed")
     work_log_path = tmp_path / "work-log.db"
-    service = _service(work_log_path, create_shift_reader(shift_path))
+    service = _service(work_log_path, create_shift_reader(shift_path), request)
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     original_hash = journal.content_hash
 
@@ -281,19 +284,23 @@ class _InvalidReader:
         )
 
 
-def test_service_rejects_inconsistent_public_api_hash(tmp_path: Path) -> None:
+def test_service_rejects_inconsistent_public_api_hash(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     work_log_path = tmp_path / "work-log.db"
-    service = _service(work_log_path, _InvalidReader())
+    service = _service(work_log_path, _InvalidReader(), request)
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     with pytest.raises(WorkLogError, match="ハッシュ"):
         service.fetch_journal_shift_snapshot(journal.journal_id)
 
 
-def test_unconfirmed_shift_snapshot_differs_after_month_confirmation(tmp_path: Path) -> None:
+def test_unconfirmed_shift_snapshot_differs_after_month_confirmation(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     shift_path = tmp_path / "shift.db"
     month_id, shift_staff_id = _create_month(shift_path)
     work_log_path = tmp_path / "work-log.db"
-    service = _service(work_log_path, create_shift_reader(shift_path))
+    service = _service(work_log_path, create_shift_reader(shift_path), request)
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     original_snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
     assert original_snapshot.status == "unconfirmed"
@@ -310,12 +317,12 @@ def test_unconfirmed_shift_snapshot_differs_after_month_confirmation(tmp_path: P
 
 
 def test_shift_recomparison_is_read_only_and_update_review_is_saved_with_journal(
-    tmp_path: Path,
+    tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
     shift_path = tmp_path / "shift.db"
     month_id, _staff_id = _create_month(shift_path, status="confirmed")
     work_log_path = tmp_path / "work-log.db"
-    service = _service(work_log_path, create_shift_reader(shift_path))
+    service = _service(work_log_path, create_shift_reader(shift_path), request)
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     other_day_journal = service.create_journal(CLIENT_ID, date(2027, 4, 2), STAFF_ID)
     original_snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
@@ -398,12 +405,12 @@ def test_shift_recomparison_is_read_only_and_update_review_is_saved_with_journal
 
 
 def test_shift_keep_review_does_not_change_journal_and_expires_when_latest_changes(
-    tmp_path: Path,
+    tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
     shift_path = tmp_path / "shift.db"
     month_id, _staff_id = _create_month(shift_path, status="confirmed")
     work_log_path = tmp_path / "work-log.db"
-    service = _service(work_log_path, create_shift_reader(shift_path))
+    service = _service(work_log_path, create_shift_reader(shift_path), request)
     journal = service.create_journal(CLIENT_ID, date(2027, 4, 1), STAFF_ID)
     snapshot = service.fetch_journal_shift_snapshot(journal.journal_id)
     service.save_journal(journal.journal_id, [], STAFF_ID, shift_snapshot=snapshot)
