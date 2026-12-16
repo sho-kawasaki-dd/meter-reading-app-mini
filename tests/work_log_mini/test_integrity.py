@@ -1006,6 +1006,72 @@ def test_shift_snapshot_candidate_rejects_invalid_data(
 @pytest.mark.parametrize(
     ("corruption", "message"),
     [
+        ("invalid_shift_type", "勤務種類が不正"),
+        ("invalid_shift_type_id", "勤務種類 ID が不正"),
+        ("duplicate_shift_type", "勤務種類が重複"),
+        ("shift_type_order", "勤務種類順が不正"),
+        ("invalid_staff", "勤務者が不正"),
+        ("invalid_staff_id", "勤務者 ID が不正"),
+    ],
+)
+def test_shift_snapshot_rejects_invalid_shift_types_and_staff(
+    tmp_path: Path, corruption: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        value_json, _ = _insert_shift_snapshot(connection)
+        value = json.loads(value_json)
+        shift_type = value["shift_types"][0]
+        if corruption == "invalid_shift_type":
+            shift_type["staff"] = []
+        elif corruption == "invalid_shift_type_id":
+            shift_type["shift_type_id"] = "invalid"
+        elif corruption == "duplicate_shift_type":
+            value["shift_types"].append(shift_type.copy())
+        elif corruption == "shift_type_order":
+            value["shift_types"].append(
+                {**shift_type, "shift_type_id": SHIFT_MONTH_ID, "display_order": 0}
+            )
+            shift_type["display_order"] = 1
+        elif corruption == "invalid_staff":
+            shift_type["staff"][0]["name"] = " "
+        else:
+            shift_type["staff"][0]["staff_id"] = "invalid"
+        malformed = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        connection.execute(
+            "UPDATE journal_shift_snapshots SET value_json = ?, daily_content_hash = ?",
+            (malformed, hashlib.sha256(malformed.encode("utf-8")).hexdigest()),
+        )
+        with pytest.raises(ValueError, match=message):
+            _validate_shift_tables(connection)
+
+
+@pytest.mark.parametrize(
+    ("status", "column", "value", "message"),
+    [
+        ("confirmed", "shift_month_id", "invalid", "確定シフト写しの月 ID"),
+        ("confirmed", "confirmed_at", "2026-04-02", "確定日時"),
+        ("confirmed", "confirmed_at", "invalidZ", "確定日時"),
+        ("unconfirmed", "shift_month_id", "invalid", "未確定シフト写しの月 ID"),
+    ],
+)
+def test_shift_snapshot_rejects_invalid_month_id_and_confirmation_time(
+    tmp_path: Path, status: str, column: str, value: str, message: str
+) -> None:
+    path = tmp_path / "work_log.db"
+    _create_journal(path)
+    with closing(connect(path)) as connection:
+        _insert_shift_snapshot(connection, status=status, unconfirmed_reason="preparing")
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute(f"UPDATE journal_shift_snapshots SET {column} = ?", (value,))
+        with pytest.raises(ValueError, match=message):
+            _validate_shift_tables(connection)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
         ("kind", None),
         ("period", None),
         ("pages", None),
