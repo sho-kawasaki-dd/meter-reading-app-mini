@@ -26,6 +26,7 @@ docs/shift/implemented/SH-Phase1_アプリ骨格・マスタ作業計画.md
 docs/shift/implemented/SH-Phase2_対象月・希望・手作成・制約評価器作業計画.md
 docs/shift/シフト管理アプリ要件定義.md
 docs/shift/SH-Phase5_日報連携作業計画.md
+docs/shift/SH-Phase6_配布作業計画.md
 docs/shift/implemented/SH-Phase3_CP-SAT自動生成作業計画.md
 docs/shift/implemented/SH-Phase4_確定・版数・変更履歴・出力作業計画.md
 docs/shift/implemented/月別対象者月間条件編集作業計画.md
