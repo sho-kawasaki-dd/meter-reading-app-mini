@@ -53,6 +53,7 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     CalculatedUsageUpdate,
     DailySchedule,
     EveryTwoMonthsSchedule,
+    ExistingMeterAssignmentRecord,
     HistoricalMeasuredReadingRecord,
     MeasurementDefinitionCreateRequest,
     MeasurementDefinitionLinkRecord,
@@ -112,6 +113,11 @@ from meter_reading_mini.core.reading_comparison import (
     normalize_stored_structured_payload,
     reading_content_matches,
     serialize_structured_payload,
+)
+from meter_reading_mini.core.reading_cycle import (
+    reading_cycle_conflicts,
+    replacement_assignment_period_overlaps,
+    resolve_reading_cycle_group,
 )
 from meter_reading_mini.core.timeutil import parse_utc, utc_now, utc_now_str
 
@@ -3076,13 +3082,31 @@ class SQLiteRepository:
         ).fetchall()
         return [self._assignment_record(row) for row in rows]
 
-    def has_meter_assignment_on_or_after(self, meter_id: str, at: datetime) -> bool:
-        row = self._conn.execute(
-            "SELECT EXISTS(SELECT 1 FROM meter_assignments "
-            "WHERE meter_id = ? AND (effective_to IS NULL OR effective_to > ?))",
+    def list_existing_meter_assignments_on_or_after(
+        self, meter_id: str, at: datetime
+    ) -> list[ExistingMeterAssignmentRecord]:
+        rows = self._conn.execute(
+            "SELECT ma.measurement_definition_id, d.display_name, d.reading_cycle, "
+            "ma.meter_id, ma.effective_from, ma.effective_to "
+            "FROM meter_assignments AS ma "
+            "JOIN measurement_definitions AS d "
+            "ON d.measurement_definition_id = ma.measurement_definition_id "
+            "WHERE ma.meter_id = ? "
+            "AND (ma.effective_to IS NULL OR ma.effective_to > ?) "
+            "ORDER BY ma.measurement_definition_id, ma.effective_from",
             (meter_id, utc_now_str(at)),
-        ).fetchone()
-        return bool(row and row[0])
+        ).fetchall()
+        return [
+            ExistingMeterAssignmentRecord(
+                measurement_definition_id=str(row[0]),
+                display_name=str(row[1]),
+                reading_cycle=ReadingCycle(str(row[2])),
+                meter_id=str(row[3]),
+                effective_from=parse_utc(str(row[4])),
+                effective_to=parse_utc(str(row[5])) if row[5] is not None else None,
+            )
+            for row in rows
+        ]
 
     def has_later_assignment_or_replacement(
         self, measurement_definition_id: str, replaced_at: datetime
@@ -3470,6 +3494,46 @@ class SQLiteRepository:
             (request.location_id, request.old_meter_id, replaced_at, replaced_at),
         ).fetchall()
         definition_ids = {str(definition[0]) for definition in definitions}
+        target_cycle_map = {
+            str(definition[0]): ReadingCycle(str(definition[2])) for definition in definitions
+        }
+        existing_assignments = self.list_existing_meter_assignments_on_or_after(
+            request.new_meter_id,
+            request.replaced_at,
+        )
+        for existing in existing_assignments:
+            if existing.measurement_definition_id in definition_ids:
+                continue
+            if not replacement_assignment_period_overlaps(
+                request.replaced_at,
+                existing.effective_to,
+            ):
+                continue
+            if reading_cycle_conflicts(
+                tuple(target_cycle_map.values()),
+                existing.reading_cycle,
+            ):
+                existing_group = resolve_reading_cycle_group(existing.reading_cycle)
+                target_ids = [
+                    definition_id
+                    for definition_id, target_cycle in target_cycle_map.items()
+                    if resolve_reading_cycle_group(target_cycle) is existing_group
+                ]
+                effective_to = (
+                    utc_now_str(existing.effective_to)
+                    if existing.effective_to is not None
+                    else "無期限"
+                )
+                raise ValidationError(
+                    "交換できません: "
+                    f"交換日時 {utc_now_str(request.replaced_at)}、"
+                    f"交換先メーター {request.new_meter_id} に"
+                    f"同じ周期グループ ({existing_group.value}) の割当 "
+                    f"{existing.measurement_definition_id} ({existing.display_name}) "
+                    f"があります。期間: "
+                    f"{utc_now_str(existing.effective_from)} - {effective_to}、"
+                    f"交換対象側の同周期測定定義: {', '.join(sorted(target_ids))}"
+                )
         definition_readings = _replacement_reading_map(request, definition_ids)
         if terms is not None and set(terms) != {str(definition[0]) for definition in definitions}:
             raise ValidationError("交換対象と新しい計算条件が一致しません。")

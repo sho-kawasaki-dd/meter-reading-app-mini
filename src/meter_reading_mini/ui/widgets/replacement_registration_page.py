@@ -27,6 +27,7 @@ from meter_reading_mini.core.meter_replacement_service import (
     ReplacementPreview,
     ReplacementTarget,
 )
+from meter_reading_mini.core.reading_cycle import resolve_reading_cycle_group
 from meter_reading_mini.ui.definition_link_helpers import link_group_source_map
 from meter_reading_mini.ui.error_handling import run_guarded
 from meter_reading_mini.ui.widgets.form_helpers import selected_value
@@ -308,6 +309,23 @@ class ReplacementRegistrationPage(QWidget):
             f"未完了枠の差し替え: {preview.incomplete_count} 件",
             f"非実測結果を残して差し替え: {preview.nonmeasured_count} 件",
         ]
+        if preview.coexisting_definitions:
+            lines.append("交換先メーターで維持する測定定義:")
+            timezone = self._services.timezone_provider()
+            for existing in preview.coexisting_definitions:
+                effective_from = existing.effective_from.astimezone(timezone).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                effective_to = (
+                    existing.effective_to.astimezone(timezone).strftime("%Y-%m-%d %H:%M")
+                    if existing.effective_to is not None
+                    else "無期限"
+                )
+                cycle_group = resolve_reading_cycle_group(existing.reading_cycle).value
+                lines.append(
+                    f"  - {existing.display_name} [{existing.measurement_definition_id}] "
+                    f"({cycle_group}, {effective_from} ～ {effective_to})"
+                )
         for item in preview.definitions:
             editor = self.definition_editors[item.measurement_definition_id]
             old = item.old_assignment

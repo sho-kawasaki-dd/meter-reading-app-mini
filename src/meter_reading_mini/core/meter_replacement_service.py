@@ -13,7 +13,12 @@ from meter_reading_mini.core.assignment_calculation import (
     calculate_boundary_usage,
     validate_assignment_reading,
 )
-from meter_reading_mini.core.contract_models import CalculationMethod, ResultStatus, ValueSchema
+from meter_reading_mini.core.contract_models import (
+    CalculationMethod,
+    ReadingCycle,
+    ResultStatus,
+    ValueSchema,
+)
 from meter_reading_mini.core.errors import InactiveMasterError, ValidationError
 from meter_reading_mini.core.measurement_definition_link_service import (
     MeasurementDefinitionLinkService,
@@ -22,6 +27,7 @@ from meter_reading_mini.core.meter_master_service import MeterMasterService
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     AssignmentCalculationLookupRepository,
     AssignmentCalculationTerms,
+    ExistingMeterAssignmentRecord,
     HistoricalMeasuredReadingLookupRepository,
     MeasurementDefinitionLookupRepository,
     MeasurementDefinitionRecord,
@@ -41,6 +47,11 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     UpsertDisposition,
 )
 from meter_reading_mini.core.mobile_reading import validate_note
+from meter_reading_mini.core.reading_cycle import (
+    reading_cycle_conflicts,
+    replacement_assignment_period_overlaps,
+    resolve_reading_cycle_group,
+)
 from meter_reading_mini.core.reading_write_orchestration import ReadingWriteOrchestrationService
 from meter_reading_mini.core.timeutil import parse_utc, utc_now, utc_now_str
 from meter_reading_mini.core.timezone_settings import DEFAULT_APP_TIMEZONE, normalize_to_utc
@@ -89,6 +100,7 @@ class ReplacementPreview:
     nonmeasured_count: int
     definitions: tuple[ReplacementDefinitionPreview, ...]
     errors: tuple[str, ...]
+    coexisting_definitions: tuple[ExistingMeterAssignmentRecord, ...] = ()
 
     @property
     def can_register(self) -> bool:
@@ -225,8 +237,6 @@ class MeterReplacementService:
                 raise ValidationError("交換元と交換先に同じメーターは指定できません。")
             if new_meter.location_id != old_meter.location_id:
                 raise ValidationError("交換元と交換先の場所が一致しません。")
-            if self._repository.has_meter_assignment_on_or_after(new_meter.meter_id, at):
-                raise ValidationError("交換先メーターは既に割当済みです。")
             new_meter_id = new_meter.meter_id
         else:
             assert request.new_meter is not None
@@ -237,6 +247,56 @@ class MeterReplacementService:
             if new_meter_id == old_meter.meter_id:
                 new_meter_id += "_"
         targets = self.list_replacement_targets(old_meter.meter_id, at)
+        target_ids = {target.assignment.measurement_definition_id for target in targets}
+        target_cycle_map: dict[str, ReadingCycle] = {}
+        for target in targets:
+            target_cycle = target.definition.reading_cycle
+            if target_cycle is None:
+                raise ValidationError(
+                    f"交換対象の検針周期が不正です: {target.assignment.measurement_definition_id}"
+                )
+            target_cycle_map[target.assignment.measurement_definition_id] = target_cycle
+        coexisting_definitions: list[ExistingMeterAssignmentRecord] = []
+        if request.new_meter_id is not None:
+            existing_assignments = self._repository.list_existing_meter_assignments_on_or_after(
+                new_meter_id,
+                at,
+            )
+            for existing in existing_assignments:
+                if existing.measurement_definition_id in target_ids:
+                    continue
+                if not replacement_assignment_period_overlaps(
+                    at,
+                    existing.effective_to,
+                ):
+                    continue
+                if reading_cycle_conflicts(
+                    tuple(target_cycle_map.values()),
+                    existing.reading_cycle,
+                ):
+                    existing_group = resolve_reading_cycle_group(existing.reading_cycle)
+                    target_ids_for_group = [
+                        definition_id
+                        for definition_id, target_cycle in target_cycle_map.items()
+                        if resolve_reading_cycle_group(target_cycle) is existing_group
+                    ]
+                    effective_to = (
+                        utc_now_str(existing.effective_to)
+                        if existing.effective_to is not None
+                        else "無期限"
+                    )
+                    raise ValidationError(
+                        "交換できません: "
+                        f"交換日時 {utc_now_str(at)}、"
+                        f"交換先メーター {new_meter_id} に"
+                        f"同じ周期グループ ({existing_group.value}) の割当 "
+                        f"{existing.measurement_definition_id} ({existing.display_name}) "
+                        f"があります。期間: "
+                        f"{utc_now_str(existing.effective_from)} - {effective_to}、"
+                        f"交換対象側の同周期測定定義: "
+                        f"{', '.join(sorted(target_ids_for_group))}"
+                    )
+                coexisting_definitions.append(existing)
         assignments = [target.assignment for target in targets]
         definition_ids = {assignment.measurement_definition_id for assignment in assignments}
         if set(request.new_terms) - definition_ids:
@@ -363,6 +423,7 @@ class MeterReplacementService:
             nonmeasured_count,
             tuple(definitions),
             tuple(errors),
+            tuple(coexisting_definitions),
         )
 
     def register_replacement(

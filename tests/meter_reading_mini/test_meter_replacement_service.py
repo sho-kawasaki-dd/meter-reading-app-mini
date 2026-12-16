@@ -46,6 +46,7 @@ from meter_reading_mini.core.meter_replacement_service import (
     MeterReplacementService,
 )
 from meter_reading_mini.core.reading_write_orchestration import ReadingWriteOrchestrationService
+from meter_reading_mini.core.timeutil import utc_now_str
 from meter_reading_mini.db.bootstrap_seeds import bootstrap_default_settings
 from meter_reading_mini.db.connection import transaction
 from meter_reading_mini.db.integrity import check_business_integrity
@@ -227,7 +228,15 @@ def test_replacement_retains_nonmeasured_audit_and_correction_updates_both_sides
     before = _database_state(conn)
     changes = conn.total_changes
 
-    preview = service.preview_replacement(_request())
+    request = replace(
+        _request(),
+        old_final_reading=None,
+        new_initial_reading=None,
+        definition_readings=(
+            ReplacementDefinitionReading(DEFINITION_ID, Decimal("120"), Decimal("5")),
+        ),
+    )
+    preview = service.preview_replacement(request)
 
     assert preview.can_register
     assert (preview.incomplete_count, preview.nonmeasured_count) == (1, 1)
@@ -797,6 +806,226 @@ def test_unusable_replacement_meter_is_rejected_without_writes(
     with pytest.raises(error_type):
         service.register_replacement(request)
     assert _database_state(conn) == before
+
+
+def test_existing_monthly_assignment_on_replacement_meter_is_preserved(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="monthly-existing",
+            location_id=LOCATION_ID,
+            display_name="既存月次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.MONTHLY,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+
+    preview = service.preview_replacement(_request())
+
+    assert preview.can_register
+    assert tuple(item.measurement_definition_id for item in preview.coexisting_definitions) == (
+        "monthly-existing",
+    )
+    service.register_replacement(_request(), expected_preview=preview)
+    rows = conn.execute(
+        "SELECT measurement_definition_id, meter_id FROM meter_assignments "
+        "ORDER BY measurement_definition_id"
+    ).fetchall()
+    assert ("monthly-existing", "new-meter") in rows
+    assert (DEFINITION_ID, "new-meter") in rows
+
+
+def test_preview_rejects_assignment_added_after_preview(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    preview = service.preview_replacement(_request())
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="monthly-added-later",
+            location_id=LOCATION_ID,
+            display_name="後から追加した月次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.MONTHLY,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+    before = _database_state(conn)
+
+    with pytest.raises(ValidationError, match="再度プレビュー"):
+        service.register_replacement(_request(), expected_preview=preview)
+
+    assert _database_state(conn) == before
+
+
+def test_repository_reflection_rejects_same_cycle_atomically(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, _ = _setup(conn, repository)
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="daily-added",
+            location_id=LOCATION_ID,
+            display_name="防御用日次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.DAILY_1X,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+    before = _database_state(conn)
+    request = ReplacementUpsertRequest(
+        replacement_event_id="defensive-replacement",
+        location_id=LOCATION_ID,
+        old_meter_id=METER_ID,
+        new_meter_id="new-meter",
+        replaced_at=_at(5),
+        client_updated_at=_at(5),
+        old_final_reading=None,
+        new_initial_reading=None,
+        updated_by="テスト担当",
+        note="防御",
+        definition_readings=(
+            ReplacementDefinitionReading(DEFINITION_ID, Decimal("120"), Decimal("5")),
+        ),
+    )
+
+    with pytest.raises(ValidationError, match="同じ周期グループ"), transaction(conn):
+        outcome = repository.upsert_replacement(request)
+        assert outcome.accepted
+        repository.reflect_verified_replacement(
+            request,
+            {DEFINITION_ID: AssignmentCalculationTerms(Decimal("20"), Decimal("50"))},
+        )
+
+    assert _database_state(conn) == before
+
+
+@pytest.mark.parametrize(
+    ("effective_from", "effective_to", "can_register"),
+    [(_at(6), None, False), (_at(4), _at(5), True)],
+)
+def test_existing_daily_assignment_future_or_exact_end_controls_conflict(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    effective_from: datetime,
+    effective_to: datetime | None,
+    can_register: bool,
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="daily-existing",
+            location_id=LOCATION_ID,
+            display_name="既存日次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.DAILY_2X,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+    conn.execute(
+        "UPDATE meter_assignments SET effective_from = ?, effective_to = ? "
+        "WHERE measurement_definition_id = 'daily-existing'",
+        (
+            utc_now_str(effective_from),
+            utc_now_str(effective_to) if effective_to is not None else None,
+        ),
+    )
+    before = _database_state(conn)
+
+    if can_register:
+        preview = service.preview_replacement(_request())
+        assert preview.can_register
+        assert preview.coexisting_definitions == ()
+    else:
+        with pytest.raises(ValidationError, match="同じ周期グループ"):
+            service.preview_replacement(_request())
+        assert _database_state(conn) == before
+
+
+def test_multiple_daily_targets_do_not_self_conflict(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="daily-second",
+            location_id=LOCATION_ID,
+            display_name="交換対象日次2",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.DAILY_3X,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id=METER_ID,
+        )
+    )
+
+    request = replace(
+        _request(),
+        old_final_reading=None,
+        new_initial_reading=None,
+        definition_readings=(
+            ReplacementDefinitionReading(DEFINITION_ID, Decimal("120"), Decimal("5")),
+            ReplacementDefinitionReading("daily-second", Decimal("120"), Decimal("5")),
+        ),
+    )
+    preview = service.preview_replacement(request)
+
+    assert preview.can_register
 
 
 def test_duplicate_generated_replacement_event_id_is_rejected_atomically(

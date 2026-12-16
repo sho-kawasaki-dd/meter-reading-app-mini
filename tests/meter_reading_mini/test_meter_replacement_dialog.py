@@ -154,6 +154,75 @@ def _select_history(dialog: MeterReplacementDialog, event_id: str) -> None:
     raise AssertionError(f"交換履歴が見つかりません: {event_id}")
 
 
+def test_replacement_preview_shows_cycle_compatible_existing_definition(
+    replacement_data: ReplacementData,
+) -> None:
+    data = replacement_data
+    data.repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="monthly-ui-existing",
+            location_id=LOCATION_ID,
+            display_name="画面月次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.MONTHLY,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+    page = data.dialog.registration_page
+
+    page.preview_button.click()
+
+    assert page.apply_button.isEnabled()
+    text = page.preview_text.toPlainText()
+    assert "交換先メーターで維持する測定定義:" in text
+    assert "画面月次 [monthly-ui-existing] (monthly," in text
+
+
+def test_replacement_preview_rejects_cycle_conflict_existing_definition(
+    replacement_data: ReplacementData,
+    messages: list[str],
+) -> None:
+    data = replacement_data
+    data.repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id="daily-ui-existing",
+            location_id=LOCATION_ID,
+            display_name="画面日次",
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=ReadingCycle.DAILY_2X,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+    page = data.dialog.registration_page
+
+    page.preview_button.click()
+
+    assert not page.apply_button.isEnabled()
+    assert messages
+    assert "同じ周期グループ (daily)" in messages[-1]
+    assert "daily-ui-existing" in messages[-1]
+
+
 def test_nonmeasured_correction_replacement_and_history_correction_are_integrated(
     replacement_data: ReplacementData, qtbot: QtBot, messages: list[str]
 ) -> None:
