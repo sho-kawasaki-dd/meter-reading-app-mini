@@ -201,7 +201,7 @@ PR ② で v8 を一括で定義した。PR ③ では「日誌から写しを�
 - [x] 保存: 写し・「自動取込しない」記録を既存の保存トランザクションに含め、`shift_roster` を内容ハッシュに加えて版上げの理由 (`shift_imported` と優先順) を実装する。`integrity.py` の `_journal_content` は `_read_schema_version(connection) >= 9` で分岐して v1〜v8 の `validate_against_common(..., expected_version=...)` を保つ。写しのない日誌のハッシュが変わらないこと、個別対応事項の変更による版上げ・候補検査の再計算でも `shift_roster` が含まれること、保存中の例外で全体が戻ることをテストする。
 - [x] 記載事項の検索に写しの表示文字列を加え、検索でシフト DB を読まないことをテストする。
 - [x] 新規のソース・テストファイルと `schema_v8.sql` を [source-files.txt](../../packaging/source-files.txt)・配布用 allowlist に登録する。Ruff・Pyright・`uv run pytest --cov` と全カバレッジゲートをローカルで確認する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ④ 差分注記
 
