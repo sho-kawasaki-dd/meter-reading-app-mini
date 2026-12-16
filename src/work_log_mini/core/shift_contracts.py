@@ -67,6 +67,41 @@ class JournalShiftSnapshotRecord:
     retrieved_at: str
 
 
+class JournalShiftComparisonState(StrEnum):
+    MATCH = "match"
+    CHANGED = "changed"
+    RETRIEVAL_FAILED = "retrieval_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class JournalShiftReviewInput:
+    selection: str
+    comparison_state: str
+    reviewed_snapshot_hash: str
+    reviewed_latest_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalShiftReviewRecord:
+    review_number: int
+    selection: str
+    comparison_state: str
+    reviewed_snapshot_hash: str
+    reviewed_latest_hash: str
+    staff_id: str
+    staff_name: str
+    reviewed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JournalShiftComparison:
+    snapshot: JournalShiftSnapshotRecord
+    state: JournalShiftComparisonState
+    latest_snapshot: JournalShiftSnapshotRecord | None
+    error: str | None
+    confirmed: bool
+
+
 @dataclass(frozen=True, slots=True)
 class ClientShiftSettingRecord:
     client_id: str
@@ -96,3 +131,13 @@ class ShiftSettingsService(Protocol):
     def is_journal_shift_auto_import_opted_out(self, journal_id: str) -> bool: ...
 
     def fetch_journal_shift_snapshot(self, journal_id: str) -> JournalShiftSnapshotRecord: ...
+
+    def recompare_journal_shift_snapshot(self, journal_id: str) -> JournalShiftComparison: ...
+
+    def stage_latest_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison
+    ) -> tuple[JournalShiftSnapshotRecord, JournalShiftReviewInput]: ...
+
+    def keep_journal_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison, staff_id: str
+    ) -> None: ...

@@ -57,6 +57,11 @@ from work_log_mini.core.errors import IncidentConfirmationRequired, WorkLogError
 from work_log_mini.core.jma_daily_parser import WeatherField
 from work_log_mini.core.jma_station_url import JmaStationKind, JmaStationReference
 from work_log_mini.core.photos import process_photo
+from work_log_mini.core.shift_contracts import (
+    JournalShiftComparison,
+    JournalShiftComparisonState,
+    JournalShiftReviewInput,
+)
 from work_log_mini.core.weather_contracts import (
     JournalWeatherContext,
     JournalWeatherFetchedItem,
@@ -117,6 +122,10 @@ class Service:
         self.shift_enabled = False
         self.shift_fetch_calls = 0
         self.shift_fetch_result: JournalShiftSnapshotRecord | None = None
+        self.shift_comparison_result: JournalShiftComparison | None = None
+        self.shift_review: JournalShiftReviewInput | None = None
+        self.shift_keep_calls = 0
+        self.shift_recompare_calls = 0
         self.shift_client_settings: dict[str, bool] = {}
 
     def business_timezone_name(self) -> str:
@@ -159,6 +168,29 @@ class Service:
         if self.shift_fetch_result is None:
             raise WorkLogError("シフト取得は未対応です。")
         return self.shift_fetch_result
+
+    def recompare_journal_shift_snapshot(self, journal_id: str) -> JournalShiftComparison:
+        del journal_id
+        self.shift_recompare_calls += 1
+        if self.shift_comparison_result is None:
+            raise WorkLogError("シフト比較は未対応です。")
+        if self.shift_keep_calls:
+            return replace(self.shift_comparison_result, confirmed=True)
+        return self.shift_comparison_result
+
+    def stage_latest_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison
+    ) -> tuple[JournalShiftSnapshotRecord, JournalShiftReviewInput]:
+        del journal_id, comparison
+        if self.shift_fetch_result is None or self.shift_review is None:
+            raise WorkLogError("シフト更新は未対応です。")
+        return self.shift_fetch_result, self.shift_review
+
+    def keep_journal_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison, staff_id: str
+    ) -> None:
+        del journal_id, comparison, staff_id
+        self.shift_keep_calls += 1
 
     def get_journal_weather_items(self, journal_id: str) -> list[JournalWeatherItemRecord]:
         del journal_id
@@ -564,15 +596,24 @@ class Service:
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
         shift_snapshot=None,
         remove_shift_snapshot: bool = False,
+        shift_reviews: Sequence[JournalShiftReviewInput] = (),
     ) -> JournalRecord:
         assert journal_id == "journal"
         assert staff_id == "staff"
         assert not fetched_weather
         assert not weather_reviews
+        self.shift_review = shift_reviews[0] if shift_reviews else None
         del meter_reviews
         if shift_snapshot is not None:
             self.shift_snapshot = shift_snapshot
             self.shift_opted_out = False
+            self.shift_comparison_result = JournalShiftComparison(
+                shift_snapshot,
+                JournalShiftComparisonState.MATCH,
+                shift_snapshot,
+                None,
+                False,
+            )
         if remove_shift_snapshot:
             self.shift_snapshot = None
             self.shift_opted_out = True
@@ -767,6 +808,166 @@ def _shift_snapshot() -> JournalShiftSnapshotRecord:
         daily_content_hash=calculate_content_hash(value),
         retrieved_at="2026-04-01 00:00:00",
     )
+
+
+def _confirmed_shift_snapshot(staff_name: str) -> JournalShiftSnapshotRecord:
+    value = {
+        "format_version": 1,
+        "business_date": "2026-04-01",
+        "status": "confirmed",
+        "shift_types": [
+            {
+                "shift_type_id": "00000000-0000-4000-8000-000000000003",
+                "name": "日勤",
+                "display_order": 0,
+                "staff": [
+                    {
+                        "staff_id": "00000000-0000-4000-8000-000000000004",
+                        "name": staff_name,
+                    }
+                ],
+            }
+        ],
+    }
+    value_json = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    return replace(
+        _shift_snapshot(),
+        status="confirmed",
+        shift_month_id="00000000-0000-4000-8000-000000000005",
+        version=1,
+        confirmed_at="2026-04-01T00:00:00Z",
+        unconfirmed_reason=None,
+        value_json=value_json,
+        daily_content_hash=calculate_content_hash(value),
+    )
+
+
+def test_shift_recomparison_shows_both_values_and_stages_latest_for_save(
+    qtbot, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Discard
+    )
+    service = Service()
+    service.shift_enabled = True
+    snapshot = _confirmed_shift_snapshot("旧担当")
+    latest = _confirmed_shift_snapshot("新担当")
+    service.shift_snapshot = snapshot
+    service.shift_fetch_result = latest
+    service.shift_comparison_result = JournalShiftComparison(
+        snapshot, JournalShiftComparisonState.CHANGED, latest, None, False
+    )
+    service.shift_review = JournalShiftReviewInput(
+        "updated",
+        JournalShiftComparisonState.CHANGED.value,
+        snapshot.daily_content_hash,
+        latest.daily_content_hash,
+    )
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    assert service.shift_recompare_calls == 1
+    assert "差分あり (要確認)" in dialog.shift_status_label.text()
+    assert "旧担当" in dialog.shift_value_label.text()
+    assert "新担当" in dialog.shift_latest_value_label.text()
+    assert "!" in dialog.tabs.tabText(dialog._shift_tab_index)
+    assert dialog.shift_update_button.isEnabled()
+    assert dialog.shift_keep_button.isEnabled()
+
+    dialog.shift_update_button.click()
+    assert dialog.has_unsaved_changes()
+    assert dialog.shift_snapshot_title_label.text() == "日誌の写し (未保存)"
+    assert dialog.shift_value_label.text() == dialog.shift_latest_value_label.text()
+    assert dialog.save_changes()
+    assert service.shift_review is not None
+    assert service.shift_review.selection == "updated"
+    assert not dialog.has_unsaved_changes()
+    assert "一致" in dialog.shift_status_label.text()
+
+
+def test_shift_keep_is_immediate_and_failed_or_read_only_reviews_are_disabled(
+    qtbot, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Discard
+    )
+    service = Service()
+    service.shift_enabled = True
+    snapshot = _confirmed_shift_snapshot("旧担当")
+    latest = _confirmed_shift_snapshot("新担当")
+    service.shift_snapshot = snapshot
+    service.shift_comparison_result = JournalShiftComparison(
+        snapshot, JournalShiftComparisonState.CHANGED, latest, None, False
+    )
+    dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    original_revision = service.journal.revision
+    dialog.shift_keep_button.click()
+    assert service.shift_keep_calls == 1
+    assert service.journal.revision == original_revision
+    assert "差分あり (確認済み)" in dialog.shift_status_label.text()
+    assert "!" not in dialog.tabs.tabText(dialog._shift_tab_index)
+
+    failed_service = Service()
+    failed_service.shift_enabled = True
+    failed_service.shift_snapshot = snapshot
+    failed_service.shift_comparison_result = JournalShiftComparison(
+        snapshot,
+        JournalShiftComparisonState.RETRIEVAL_FAILED,
+        None,
+        "DB を読めません。",
+        False,
+    )
+    failed_dialog = JournalEditorDialog(
+        failed_service,
+        failed_service.journal,
+        client_name="建物",
+        client_is_active=True,
+        staff=failed_service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+    )
+    qtbot.addWidget(failed_dialog)
+    failed_dialog.show()
+    assert not failed_dialog.shift_update_button.isEnabled()
+    assert not failed_dialog.shift_keep_button.isEnabled()
+    assert "取得失敗" in failed_dialog.shift_status_label.text()
+
+    service.shift_keep_calls = 0
+    read_only_dialog = JournalEditorDialog(
+        service,
+        service.journal,
+        client_name="旧建物",
+        client_is_active=False,
+        staff=service.list_staff(),
+        selected_staff_id="staff",
+        shift_integration_enabled=True,
+    )
+    qtbot.addWidget(read_only_dialog)
+    read_only_dialog.show()
+    assert not read_only_dialog.shift_update_button.isEnabled()
+    assert not read_only_dialog.shift_keep_button.isEnabled()
 
 
 def test_completed_handovers_can_be_searched_and_viewed(qtbot) -> None:

@@ -91,6 +91,10 @@ from work_log_mini.core.meter_values import (
 )
 from work_log_mini.core.shift_contracts import (
     ClientShiftSettingRecord,
+    JournalShiftComparison,
+    JournalShiftComparisonState,
+    JournalShiftReviewInput,
+    JournalShiftReviewRecord,
     JournalShiftSnapshotRecord,
     ShiftReadDay,
     ShiftReader,
@@ -203,6 +207,23 @@ class JournalRepository(WeatherJournalRepository, Protocol):
     def set_journal_shift_auto_import_opt_out(self, journal_id: str, recorded_at: str) -> None: ...
 
     def clear_journal_shift_auto_import_opt_out(self, journal_id: str) -> None: ...
+
+    def get_latest_journal_shift_review(
+        self, journal_id: str
+    ) -> JournalShiftReviewRecord | None: ...
+
+    def create_journal_shift_review(
+        self,
+        journal_id: str,
+        *,
+        selection: str,
+        comparison_state: str,
+        reviewed_snapshot_hash: str,
+        reviewed_latest_hash: str,
+        staff_id: str,
+        staff_name: str,
+        reviewed_at: str,
+    ) -> None: ...
 
     def list_journal_search_incidents(
         self, client_id: str, start_utc: str | None, end_utc: str | None
@@ -585,6 +606,128 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
             daily_content_hash=day.daily_content_hash,
             retrieved_at=day.retrieved_at,
         )
+
+    @staticmethod
+    def _validate_shift_snapshot_record(
+        snapshot: JournalShiftSnapshotRecord, business_date: date
+    ) -> None:
+        WorkLogService._validate_shift_read_day(
+            ShiftReadDay(
+                business_date,
+                snapshot.source_schema_version,
+                snapshot.source_api_version,
+                snapshot.status,
+                snapshot.target_month,
+                snapshot.shift_month_id,
+                snapshot.version,
+                snapshot.confirmed_at,
+                snapshot.unconfirmed_reason,
+                snapshot.value_json,
+                snapshot.daily_content_hash,
+                snapshot.retrieved_at,
+            ),
+            business_date,
+        )
+
+    def recompare_journal_shift_snapshot(self, journal_id: str) -> JournalShiftComparison:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_existing_client(journal.client_id)
+        snapshot = self._journals.get_journal_shift_snapshot(journal_id)
+        if snapshot is None:
+            raise WorkLogError("比較するシフト写しがありません。")
+        try:
+            latest_snapshot = self.fetch_journal_shift_snapshot(journal_id)
+        except WorkLogError as error:
+            return JournalShiftComparison(
+                snapshot,
+                JournalShiftComparisonState.RETRIEVAL_FAILED,
+                None,
+                error.message,
+                False,
+            )
+        state = (
+            JournalShiftComparisonState.MATCH
+            if snapshot.daily_content_hash == latest_snapshot.daily_content_hash
+            else JournalShiftComparisonState.CHANGED
+        )
+        review = self._journals.get_latest_journal_shift_review(journal_id)
+        confirmed = (
+            state is JournalShiftComparisonState.CHANGED
+            and review is not None
+            and review.selection == "kept"
+            and review.comparison_state == JournalShiftComparisonState.CHANGED.value
+            and review.reviewed_snapshot_hash == snapshot.daily_content_hash
+            and review.reviewed_latest_hash == latest_snapshot.daily_content_hash
+        )
+        return JournalShiftComparison(snapshot, state, latest_snapshot, None, confirmed)
+
+    def stage_latest_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison
+    ) -> tuple[JournalShiftSnapshotRecord, JournalShiftReviewInput]:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        current = self._journals.get_journal_shift_snapshot(journal_id)
+        if (
+            type(comparison) is not JournalShiftComparison
+            or comparison.state is not JournalShiftComparisonState.CHANGED
+            or comparison.confirmed
+            or comparison.latest_snapshot is None
+            or comparison.error is not None
+            or comparison.snapshot.journal_id != journal_id
+            or comparison.latest_snapshot.journal_id != journal_id
+            or comparison.snapshot.daily_content_hash
+            == comparison.latest_snapshot.daily_content_hash
+            or current != comparison.snapshot
+        ):
+            raise WorkLogError("最新値へ更新できるシフト差分ではありません。再確認してください。")
+        latest = comparison.latest_snapshot
+        self._validate_shift_snapshot_record(latest, journal.business_date)
+        return latest, JournalShiftReviewInput(
+            "updated",
+            JournalShiftComparisonState.CHANGED.value,
+            comparison.snapshot.daily_content_hash,
+            latest.daily_content_hash,
+        )
+
+    def keep_journal_shift_snapshot(
+        self, journal_id: str, comparison: JournalShiftComparison, staff_id: str
+    ) -> None:
+        journal = self._journals.get_journal_by_id(journal_id)
+        if journal is None:
+            raise WorkLogError("日誌が見つかりません。")
+        self._require_active_client(journal.client_id)
+        staff = self._require_active_staff(staff_id)
+        if (
+            type(comparison) is not JournalShiftComparison
+            or comparison.state is not JournalShiftComparisonState.CHANGED
+            or comparison.confirmed
+            or comparison.latest_snapshot is None
+            or comparison.error is not None
+            or comparison.snapshot.journal_id != journal_id
+            or comparison.latest_snapshot.journal_id != journal_id
+            or comparison.snapshot.daily_content_hash
+            == comparison.latest_snapshot.daily_content_hash
+        ):
+            raise WorkLogError("確認できるシフト差分がありません。再確認してください。")
+        self._validate_shift_snapshot_record(comparison.latest_snapshot, journal.business_date)
+        reviewed_at = utc_now().strftime(_UTC_FORMAT)
+        with self._journals.transaction():
+            if self._journals.get_journal_shift_snapshot(journal_id) != comparison.snapshot:
+                raise WorkLogError("シフト写しが変更されています。再確認してください。")
+            self._journals.create_journal_shift_review(
+                journal_id,
+                selection="kept",
+                comparison_state=JournalShiftComparisonState.CHANGED.value,
+                reviewed_snapshot_hash=comparison.snapshot.daily_content_hash,
+                reviewed_latest_hash=comparison.latest_snapshot.daily_content_hash,
+                staff_id=staff.staff_id,
+                staff_name=staff.display_name,
+                reviewed_at=reviewed_at,
+            )
 
     @staticmethod
     def _validate_shift_read_day(day: ShiftReadDay, business_date: date) -> None:
@@ -2175,6 +2318,7 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         weather_reviews: Sequence[JournalWeatherItemReviewInput] = (),
         shift_snapshot: JournalShiftSnapshotRecord | None = None,
         remove_shift_snapshot: bool = False,
+        shift_reviews: Sequence[JournalShiftReviewInput] = (),
     ) -> JournalRecord:
         if type(remove_shift_snapshot) is not bool or (
             shift_snapshot is not None and remove_shift_snapshot
@@ -2222,6 +2366,13 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
                 self._journals.delete_journal_shift_snapshot(journal_id)
                 self._journals.set_journal_shift_auto_import_opt_out(journal_id, saved_at)
             current_shift_snapshot = self._journals.get_journal_shift_snapshot(journal_id)
+            self._save_updated_shift_reviews(
+                journal_id,
+                previous_shift_snapshot,
+                current_shift_snapshot,
+                shift_reviews,
+                staff,
+            )
             shift_changed = (
                 None
                 if previous_shift_snapshot is None
@@ -2341,6 +2492,41 @@ class WorkLogService(WeatherJournalServiceMixin[JournalRepository]):
         if updated is None:
             raise WorkLogError("保存した日誌を読み込めません。")
         return updated
+
+    def _save_updated_shift_reviews(
+        self,
+        journal_id: str,
+        previous_snapshot: JournalShiftSnapshotRecord | None,
+        current_snapshot: JournalShiftSnapshotRecord | None,
+        reviews: Sequence[JournalShiftReviewInput],
+        staff: StaffRecord,
+    ) -> None:
+        if not reviews:
+            return
+        if len(reviews) != 1 or previous_snapshot is None or current_snapshot is None:
+            raise WorkLogError("シフトの最新値更新確認が不正です。")
+        review = reviews[0]
+        if (
+            type(review) is not JournalShiftReviewInput
+            or review.selection != "updated"
+            or review.comparison_state != JournalShiftComparisonState.CHANGED.value
+            or previous_snapshot.daily_content_hash != review.reviewed_snapshot_hash
+            or current_snapshot.daily_content_hash != review.reviewed_latest_hash
+            or review.reviewed_snapshot_hash == review.reviewed_latest_hash
+            or re.fullmatch(r"[0-9a-f]{64}", review.reviewed_snapshot_hash) is None
+            or re.fullmatch(r"[0-9a-f]{64}", review.reviewed_latest_hash) is None
+        ):
+            raise WorkLogError("シフトの最新値更新確認が不正です。")
+        self._journals.create_journal_shift_review(
+            journal_id,
+            selection=review.selection,
+            comparison_state=review.comparison_state,
+            reviewed_snapshot_hash=review.reviewed_snapshot_hash,
+            reviewed_latest_hash=review.reviewed_latest_hash,
+            staff_id=staff.staff_id,
+            staff_name=staff.display_name,
+            reviewed_at=utc_now().strftime(_UTC_FORMAT),
+        )
 
     def _save_updated_weather_reviews(
         self,
