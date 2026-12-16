@@ -1,0 +1,172 @@
+# SH-Phase 6 配布 作業計画
+
+- 作成日: 2026-12-16 ／ 状態: 計画作成済み (未着手)
+- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
+- 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
+- 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
+- ブランチ: 4 章の PR ごとに `feature/sh-phase6-<内容>` を作る。本書は PR ① の最初のコミットに含める。
+
+## 1. 目的
+
+シフト管理を Windows の `building-manager-mini` 0.5.0 の自己利用版へ同梱し、固定したソースから生成した CP-SAT 対応 OR-Tools を、公開 wheel を使わずに収録する。生成・入力・確定・出力・日報連携・バックアップ / 復元をインストール版で確認し、シフトに新たに追加した依存だけについて第三者通知、対応ソース、実バイナリの由来を追跡できるようにする。
+
+シフト関連依存の監査が完了しても、BM-Phase 7 で延期した既存共通依存 (libffi、pydantic-core / Rust、Qt / PySide6、Pango 系、Microsoft 製コンポーネント等) の監査は完了扱いにしない。したがって、本フェーズ単独では通常の第三者配布 (`release`) を許可せず、既存の `audit_status: pending` と配布ブロックを維持する。
+
+### 1.1 利用者確認 (2026-12-16)
+
+| # | 論点 | 決定 |
+| --- | --- | --- |
+| U1 | 監査範囲 | SH-Phase 6 ではシフト関連依存 (OR-Tools、`numpy`、`pandas`、`protobuf`、`absl-py`、`immutabledict`、`jpholiday`、`openpyxl`、`et-xmlfile`、シフト追加分のネイティブ runtime) を対象とする。BM-Phase 7 で延期した既存共通依存の全件監査は別フェーズへ残す |
+| U2 | 製品版数 | シフト管理を含める版を `0.5.0` とする。タグと Release の作成・公開は配布承認と別の操作とし、利用者の確認後に限る |
+| U3 | OR-Tools の成果物管理 | `USE_COINOR=OFF` の監査済み固定ソースから配布ビルドのたびに再ビルドする。Python wheel は Git に含めず、一時の検証成果物としてだけ扱う |
+
+### 1.2 本フェーズで行うこと・行わないこと
+
+| 行うこと | 行わないこと |
+| --- | --- |
+| OR-Tools 9.15 系の固定コミット・依存・パッチ・Windows ビルド条件の固定と再現ビルド | 公開 OR-Tools wheel を配布へ採用すること |
+| Coin-OR / COIN 系部品の除外、PE / DLL 依存・シンボル・バイナリ一覧の自動検査 | EPL-1.0 の Coin-OR 部品を GPLv3 配布へ含めること |
+| シフト管理、シフト DB v7、シフト用アイコン、出力資産、日報連携を配布へ追加 | シフト管理の業務要件・画面仕様を変更すること |
+| シフト関連依存の第三者通知、ライセンス、対応ソース、再ビルド手順の追加 | 既存共通依存の全件監査を完了扱いにすること |
+| `0.5.0` の自己利用版 / 検証用ビルド、オフライン Sandbox での操作確認 | `audit_status: pending` のまま Release へ添付可能にすること |
+| 0.4.0 から 0.5.0 へのデータ保持・業務日誌 DB v8→v9 / 検針 DB v9 / シフト DB v7 の確認 | 実データのある利用者 PCでインストール・初回起動を行うこと |
+
+## 2. 設計値
+
+### 2.1 OR-Tools の自前ビルド
+
+- 基準版は `ortools==9.15.6755` の製品依存とする。上流の版文字列から推定したコミットを固定せず、Python パッケージ版と同じソースタグに対応する完全なコミット ID、サブモジュールを含む全依存コミット、パッチの SHA-256 を明示する。
+- Windows x64・CPython 3.13 向けの wheel を固定コミットから作成する。Windows / Visual Studio / MSVC / Windows SDK / CMake / Ninja / Python / uv の版および MSVC ランタイムのリンク方式 (`/MD` vs `/MT` と追加ランタイム DLL の要否) をビルド記録へ残し、ビルドスクリプトで前提版を検査する。
+- OR-Tools の CMake オプションは `USE_COINOR=OFF` を必須とし、CP-SAT に不要な機能・ライブラリを削減できるか PR ① で調査する。削減した機能を単に「使用しない」のではなく、実バイナリへの不在を確認する。
+- 自前ビルド用のスクリプト、固定 manifest、必要なパッチだけを Git へ入れる。生成した wheel、DLL、展開物、ビルドキャッシュは Git / ソース ZIP の通常ソースへ混入させない。
+- 配布ビルドは固定 manifest から OR-Tools wheel を一時フォルダーへ再生成し、開発用 `.venv` (`uv sync --locked`) を書き換えずに配布ビルド専用の隔離 venv へ自前 wheel を注入して組み立てる。その wheel の SHA-256、生成時刻、ツールチェーン、依存コミットを成果物 manifest へ記録する。同一入力からの再ビルドで wheel そのものの完全同一性を要求しない場合も、収録ファイル・PE 依存・シンボル・機能試験・メタデータが一致することを必須とする。
+
+### 2.2 実バイナリの監査
+
+- `ortools.dll`、`cp_model_helper.pyd`、必要なネイティブ DLL の全件について相対パス、ファイル版、サイズ、SHA-256、PE 依存、署名状態、由来コミットを記録する。
+- Coin-OR / SCIP / SoPlex / Cbc / Clp / Cgl / Osi / HiGHS の文字列・symbol・PE 依存を検査し、`USE_COINOR=OFF` 後に不要な機能が残る場合は採用可否を再判断する。文字列だけで不在を断定せず、PE 依存・リンク map・ビルド設定も照合する。
+- `zlib1.dll` など製品の既存 DLL と同名のファイルは読込順を逆にした 2 経路で検証する。シフトの CP-SAT を先に読んだ場合と、既存 PDF / Pillow を先に読んだ場合の両方で生成・PDF 出力・祝日・xlsx 出力を確認する。
+- 公開 wheel 由来の NumPy / pandas / protobuf のネイティブバイナリはファイル単位で実際の wheel に結び付け、版・SHA-256・取得元・上流タグ・ライセンス・対応ソース候補・ビルド条件の証拠を記録する。対応関係を立証できない依存があれば、その依存は配布へ進めない。
+
+### 2.3 PyInstaller への組込み
+
+- `shift_mini`、`jpholiday`、`ortools`、`openpyxl`、各推移依存、シフト DB スキーマ全版、`shift.png` を同梱対象へ切り替える。
+- アプリ選択用 `entry_points.txt` は検針・業務日誌・シフトの 3 登録を含める。開発版だけでなく実配布 exe でも `shift` タイルが表示されることを検査する。
+- `shift_mini/solver/` は OR-Tools の遅延読込境界を維持する。アプリ選択画面・共通設定・シフト画面の起動だけでは `ortools` を読み込まず、自動生成を実行した時点で読込まれることを自動検査する。
+- `openpyxl` は xlsx 出力時だけ読込む。PDF は既存の共通 `pdf_render/` と同梱フォントを使い、シフト固有の外部通信・外部 URL 読込を追加しない。
+- 配布ソース / バンドル許可リストを、シフト資産を「除外する」現在の検査から「必須とする」検査へ置き換える。除外対象が残った場合はビルドを失敗させる。
+
+### 2.4 版数とバックアップ
+
+- `pyproject.toml`、インストーラー、成果物名、検証スクリプトを `0.5.0` にする。
+- 配布 exe では一括バックアップにシフト DB (`shift`) が加わることを確認する。シフト DB を含むバックアップの復元、シフト DB を含まない旧 0.4.0 版バックアップの復元で現行シフト DB を置換しないことを、自動・Sandbox の双方で確認する。
+- 0.4.0 から 0.5.0 へ同版再インストール・異版更新したとき、共通設定・検針・業務日誌・シフト作成済み DB (0.5.0 同版再インストール時) を保持する。シフトを持たない 0.4.0 からは `shift/shift.db` が初回選択時だけ作成されることを確認する。
+
+## 3. 監査資料
+
+シフト関連の依存について、次の情報を `packaging/dependency-sources/manifest.json` または既存形式に互換な専用 manifest へ登録する。専用 manifest を追加する場合は、`build_distribution.py` が同じ検証規則で扱うこと。
+
+| 区分 | 記録する情報 |
+| --- | --- |
+| OR-Tools | 上流 commit、submodule commit、Python 版、CMake option、パッチ、生成 wheel の SHA-256、toolchain |
+| Python 依存 | wheel / sdist の URL、版、SHA-256、上流 commit、ライセンス原文、著作権表示 |
+| ネイティブ依存 | 配布パス、版、SHA-256、PE / DLL 依存、対応ソース、パッチ、除外機能 |
+| Microsoft runtime (シフト追加分) | 実ファイル、wheel 由来、REDIST 一覧、ライセンス条項、既存配布物との差分 |
+| 再現ビルド | 取得コマンド、オフライン化に必要な入力、ビルドコマンド、検証コマンド、結果 |
+| 未解決事項 | 根拠不足、上流照会先、配布阻止の有無、完了条件 |
+
+`audit_status` は共通依存の監査が終わるまで `pending` とする。シフト関連監査の結果は別フィールドまたは監査記録で「完了」と記録し、全体監査を完了させたような表現をしない。
+
+## 4. 実装 PR
+
+依存: ① → ② → ③ → ④ → ⑤ → ⑥。自動テストで確認できる内容も、実バイナリ・対応ソース監査が通るまでは「配布可能」と扱わない。
+
+### PR ① OR-Tools 自前ビルド基盤
+
+- [ ] 着手前: SH-Phase 5 の完了 (全 PR の `main` マージ) と BM-Phase 7 の `0.4.0` 自己利用版・Sandbox 検証完了を確認し、公開 OR-Tools wheel を使う配布経路が現在も拒否されることをテストする。
+- [ ] OR-Tools 9.15.6755 に対応する完全なコミット、submodule / 第三者依存の commit、必要なパッチを固定する manifest と取得スクリプトを追加する。URL・版・浮動する `main` / `latest` だけの指定を許可しない。
+- [ ] Windows x64 / Python 3.13 の `USE_COINOR=OFF` ビルドスクリプトを追加する。MSVC、SDK、CMake、Ninja、Python、uv の版検査、MSVC ランタイムリンク方式 (`/MD` / `/MT`) の確定、ネットワークで取得する入力の事前ハッシュ検証を行う。
+- [ ] CP-SAT と `cp_model_helper` だけに必要な最小機能へ削減できる構成を検証し、採用するオプションと除外対象を記録する。削減できない場合は互換性を優先する構成を採用し、理由を残す。
+- [ ] 固定した空の出力先へ wheel を生成し、隔離 venv へインストールして固定 seed・単一ワーカーの小規模 CP-SAT 求解と独立評価器の一致を確認する。
+- [ ] ビルド出力を棚卸しし、Coin 系 symbol / PE 依存・文字列・ライセンス・版・SHA-256 を自動検査する。検査に失敗した wheel は PyInstaller へ渡さない。
+- [ ] 自前 wheel と `uv.lock` の公開 wheel を誤って混在させない仕組み (開発用 `.venv` へ直接上書きせず配布ビルド専用の隔離 venv で公開 wheel を禁止して自前 wheel を注入し、インストール済み版・配布先・hash を照合する) を設ける。
+- [ ] 検査: Ruff・format・Pyright、対象テスト、Windows runner での wheel ビルド。生成 wheel は成果物保管だけとし Git に追加しない。
+
+### PR ② シフト管理の配布統合
+
+- [ ] PyInstaller spec と `build_windows.py` のシフト・OR-Tools・NumPy・pandas・protobuf・jpholiday・openpyxl の除外設定、および `without_shift_application_entry_point` と `entry_points.txt` のフィルタ処理を撤去し、必須同梱設定へ置き換える。
+- [ ] 配布用 `entry_points.txt` に `shift` を残し、アプリ選択画面用 `shift.png`、シフト DB の全版スキーマ (`schema_v1.sql`〜`schema_v6.sql`・`schema.sql`)、マイグレーション・移行資産・必要なデータファイルを `REQUIRED_FILES` と許可リストへ加える (業務日誌 DB v9 等の既存スキーマとの整合も確認する)。
+- [ ] PyInstaller が PR ① の自前 OR-Tools wheel を収録したことを、版・wheel SHA-256・`ortools.dll` / `cp_model_helper.pyd` の SHA-256 で検査し、`build_distribution.py` の `verify_environment` がローカル自前ビルド wheel の検証に対応するようにする。公開 wheel のファイルが入り込んだ場合は失敗させる。
+- [ ] `shift_mini/solver/` の遅延読込、起動時の OR-Tools 非読込、xlsx / PDF の遅延読込を配布テストへ追加する。
+- [ ] 同名 DLL の読込順を変える診断コマンドを追加し、CP-SAT、祝日生成、xlsx 出力、PDF 出力を 1 プロセス内で両順確認する。
+- [ ] 現在「shift を含まないこと」を検査しているテスト (`tests/meter_reading_mini/test_windows_packaging.py` の `test_distribution_rejects_shift_modules_and_assets`、`tests/meter_reading_mini/test_distribution_build.py` の `test_distribution_entry_points_exclude_shift`・`test_distribution_excludes_solver_and_transitive_dependencies`・`test_distribution_excludes_optional_xlsx_libraries`) を、3 アプリ・シフト資産・solver 依存を必須とするテストへ更新する。
+- [ ] `0.5.0` の検証用 exe を一時保存先で起動し、シフト DB の作成・3 アプリ選択・自動生成・確定・CSV / xlsx / PDF・日報連携を自動 / スクリプト検証する。
+
+### PR ③ シフト関連依存の第三者通知・対応ソース
+
+- [ ] 実配布バイナリの棚卸しから、PR ① の OR-Tools と配布に実際に入った推移 wheel を確定し、SH-Phase 0 の試作一覧を今回の実ファイルへ置き換える。
+- [ ] NumPy / OpenBLAS、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で照合する。
+- [ ] 自前ビルドした OR-Tools のビルドに実際に含まれる部品だけ通知へ載せる。除外した Coin-OR / SCIP / SoPlex / HiGHS 等は「除外した」記録として残し、含まれないことの検査へ結び付ける。
+- [ ] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実配布物の一覧と照合する。あわせて `build_distribution.py` の `AUDITED_MODULES` を、未監査の共通依存とシフト関連の監査済み依存が区別できる構成へ整理する。
+- [ ] 対応ソース ZIP を新しい隔離フォルダーへ展開し、記載した固定入力とスクリプトから OR-Tools wheel を再生成する。生成結果は 2.1・2.2 の互換検査を通すこと。
+- [ ] シフト関連監査は専用の結果として完了記録へ残す。共通基盤の `audit_status` は `pending` のままとし、通常の `release` ビルドが拒否されることを回帰試験する。
+
+### PR ④ CI・配布品質ゲート
+
+- [ ] OR-Tools 自前ビルドを Windows CI の専用ジョブまたは配布専用ジョブへ追加する。通常のユニットテストジョブが毎回フルネイティブビルドする不要な構成は避け、ジョブのタイムアウト・ディスク容量・キャッシュ条件 (commit・toolchain・入力 hash 一致時のみ再利用) と必須チェックとの関係を明記する。
+- [ ] 自前ビルド済み成果物を使う場合でも、公開 wheel からの誤取得を防ぐため、配布ジョブの入力・wheel hash・PE 依存・Coin 不在を再検査する。
+- [ ] 配布資産の自動テストに、3 アプリの entry point、シフト資産、全シフト schema、shift DB バックアップ登録、自前 OR-Tools、jpholiday、openpyxl、solver / xlsx / UI / public API の収録を追加する。
+- [ ] Windows / Ubuntu で通常の品質ゲート (Ruff・format・Pyright・`pytest --cov`) を維持する。`shift_mini/core`、`db`、`solver`、`xlsx_export`、`public_api` の既存 90% 以上を個別に確認する。
+- [ ] 配布固有の再現検査を追加する: ソース snapshot の変更検出、対応ソース許可リスト、バンドル許可リスト、個人情報 / 実データの混入、業務記録・生成 HTML / JSON / ログの混入。
+- [ ] 必須 CI のジョブ名を変更しない。専用配布ジョブを必須にする場合は、Branch Protection の変更を利用者に確認してから別 PR で行う。
+
+### PR ⑤ 0.5.0 の自己利用版・exe・Sandbox 検証
+
+- [ ] `pyproject.toml` と配布 manifest を 0.5.0 に更新し、`uv lock` の版だけの差分・依存差分を確認する。
+- [ ] 新しい出力先で `--verification-only` と `--personal-use` をビルドし、公開 wheel 禁止・自前 wheel の由来・構成一覧・SHA-256・source ZIP・業務データなしを確認する。
+- [ ] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
+- [ ] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
+- [ ] 0.4.0 からの更新で、共通設定・検針・業務日誌データとバックアップが保持され、初回のシフト選択まではシフト DB を作らないことを確認する。
+- [ ] 自前 OR-Tools の初回読込、通常求解、中断、`UNKNOWN` 表示、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。
+- [ ] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
+- [ ] 旧 0.4.0 のシフトを含まないバックアップを 0.5.0 へ復元し、現行シフト DB を置換しないこと、候補共通 DB との担当者 UUID / タイムゾーン整合を検査することを確認する。
+- [ ] シフトを含む 0.5.0 バックアップを復元し、シフトのマスタ・月・版・日報写し・出力履歴・操作者参照の整合が維持されることを確認する。
+
+### PR ⑥ 文書・完了記録・延期事項の固定
+
+- [ ] 要件定義 3.1・3.2・9・11 章、README、配布手順、第三者通知、対応ソース資料を 0.5.0 とシフト同梱の内容へ更新する。
+- [ ] BM-Phase 7 から延期した共通依存の監査項目、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release の未実施を未完了として明示する。
+- [ ] 自前ビルドの実行環境、完全な commit、再現結果、実バイナリ一覧、PE / DLL 依存、Coin 系不在、Sandbox の全確認結果、失敗と再試行、サイズ・時間を本書へ記録する。
+- [ ] `0.5.0` のタグ・Release は作らない。利用者が通常配布承認を行う場合も、共通依存監査を完了する別フェーズと Release 自動化の承認を先に満たす。
+- [ ] 全チェックを確認した後、本書を `docs/shift/implemented/` へ `git mv` し、相対リンクと要件定義 11 章を修正する。PR の必須 CI 成功後に凍結する。
+
+## 5. テスト・検証
+
+- [ ] Windows: `uv run ruff check`、`uv run ruff format --check`、`uv run pyright`、`uv run pytest --cov`。
+- [ ] Ubuntu: `QT_QPA_PLATFORM=offscreen` で必須 CI。Windows では `offscreen` を指定しない。
+- [ ] OR-Tools の再現ビルド確認: 固定 manifest から新しい 2 つの作業ディレクトリで再ビルドし、両成果物の収録一覧、PE 依存、symbol、ライセンス、機能結果が一致する。
+- [ ] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
+- [ ] 機能: シフトの通常生成・時間切れ / 中断・`INFEASIBLE`・固定セル再生成、祝日、CSV / xlsx / PDF、確定版、版上げ、日報の取込 / 差分、バックアップ / 復元を、開発環境と Windows exe で確認する。
+- [ ] 配布: entry point、必須資産、許可リスト、構成一覧、業務データなし、外部通信なし、同名 DLL の読込順、`0.4.0 → 0.5.0` 更新、同版再インストール、アンインストール後のデータ保持を確認する。
+- [ ] Sandbox の検証はネットワーク無効・実データなし・合成データだけで行う。実インストールは Sandbox / VM に限り、利用者 PCで行わない。
+- [ ] すべての検査について実施日・環境・コミット・成果物 SHA-256・成功 / 失敗・未実施理由を記録し、失敗や延期を完了扱いにしない。
+
+## 6. 完了条件
+
+- `USE_COINOR=OFF` の固定 OR-Tools ソースから Windows / Python 3.13 wheel を再現ビルドでき、公開 wheel のネイティブ成果物が混入しない。
+- Coin 系 PE / DLL 依存と symbol の不在を実バイナリで確認でき、必要な依存コミット・ビルド条件・パッチ・再ビルド手順が対応ソース資料にある。
+- `building-manager-mini` 0.5.0 の検証用・自己利用版にシフト管理、シフト DB、OR-Tools、jpholiday、openpyxl と必要な推移依存が収録され、3 アプリが選択できる。
+- 一時保存先とオフライン Sandbox で、シフトの生成・確定・出力・日報連携・バックアップ / 復元・0.4.0 からの更新・同版再インストール・データ保持が成功している。
+- シフト関連依存の第三者通知、ライセンス、対応ソース、再ビルド手順、実バイナリ一覧が一致している。
+- Windows / Ubuntu の必須 CI と配布検査が成功している。
+- 共通依存の全件監査が未完了であること、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release 未作成を正確に記録している。
+- 本書が検証記録付きで `implemented/` へ凍結移動されている。
+
+## 7. リスク・留意点
+
+- 公開 OR-Tools wheel に Coin-OR が静的リンクされるため、自前ビルドの成否がフェーズ全体の停止条件になる。`USE_COINOR=OFF` で CP-SAT の必要機能が満たせない、または Coin 系リンクを排除できない場合は配布へ進めず、利用者へ No-Go 判断を求める。
+- NumPy / pandas / protobuf などの公開 wheel は、版が同じだけではバイナリと対応ソースが確認できたことにならない。上流ビルド証拠を追えない場合は対象依存を自前ビルドするか、配布を止める。
+- 配布ビルドごとのネイティブ再ビルドは時間・容量が大きい。通常 CI と配布専用 CI を分け、成果物の再利用は commit・toolchain・入力 hash が一致する場合だけ検討する。
+- 同名 DLL の Windows ロード順により、単独試験では見つからない競合が起こりうる。CP-SAT / PDF / xlsx の読込順を逆にする検証を残す。
+- `shift_mini` を配布に加えると、シフト関連の DB・公開 API・日報連携・出力・バックアップの全表面が配布検証対象になる。モジュールが exe に存在するだけで完了としない。
+- 共通依存の監査が未了のため、本フェーズの完了は「シフト追加分を含む自己利用版の技術検証完了」であり、「第三者へ安全に配布できる状態」ではない。
