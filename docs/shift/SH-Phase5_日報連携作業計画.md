@@ -190,7 +190,7 @@ PR ② で v8 を一括で定義した。PR ③ では「日誌から写しを�
 - [x] 開発 PC の Windows 実ビルドで、一時保存先 (`BUILDING_MANAGER_MINI_DATA_DIR`) の v7 DB が v8 へ移行され、移行前の自動保全 ZIP が保持されることを確認する。
 - [x] [BM-Phase 7 配布作業計画書](../building_manager/BM-Phase7_配布作業計画.md) に v7→v8 の exe 検証結果と Sandbox 用ビルドへの引継ぎを記録する (U6)。
 - [x] Ruff・Pyright・`uv run pytest --cov --deselect=tests/shift_mini/test_masters.py::test_shift_dialog_initial_size_fits_available_screen` と全カバレッジゲートをローカルで確認する。除外した既存 UI テストは、複数モニター環境で対象画面が負の X 座標に配置されるため単独実行でも失敗する。
-- [ ] 必須 CI の成功を確認する。
+- [x] 必須 CI の成功を確認する。
 
 ### PR ③ 取込・保存・設定
 
