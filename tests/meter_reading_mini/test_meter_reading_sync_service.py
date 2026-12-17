@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from meter_reading_mini.app_context import create_app_context
 from meter_reading_mini.core.contract_models import (
     CalculationMethod,
     Category,
@@ -27,10 +28,12 @@ from meter_reading_mini.core.meter_reading_sync_repositories import (
     ReplacementBoundaryCalculationUpdate,
     ResultSource,
 )
+from meter_reading_mini.core.meter_replacement_service import MeterReplacementInput
 from meter_reading_mini.core.reading_signature import verify_meter_reading_signature
 from meter_reading_mini.core.timeutil import parse_utc
 from meter_reading_mini.db.connection import transaction
 
+from .conftest import build_test_staff_repository
 from .reading_service_helpers import (
     DEFINITION_ID,
     LOCATION_ID,
@@ -662,7 +665,7 @@ def test_mobile_replacement_cycle_conflict_rolls_back_only_its_savepoint(
 ) -> None:
     conn, repository = file_database_repository
     _, service = build_services(conn, repository)
-    new_meter_id = "replacement-with-daily-conflict"
+    new_meter_id = "new-meter"
     with transaction(conn):
         repository.create_meter_master(
             MeterMasterCreateRequest(
@@ -682,6 +685,24 @@ def test_mobile_replacement_cycle_conflict_rolls_back_only_its_savepoint(
         )
     create_plan(repository, "independent-reading", _scheduled(4))
     create_plan(repository, "target-old-slot", _scheduled(6))
+    planned_ids_before = conn.execute(
+        "SELECT planned_reading_id FROM planned_readings ORDER BY planned_reading_id"
+    ).fetchall()
+    pc_services = create_app_context(
+        conn,
+        clock=lambda: datetime(2026, 2, 5, tzinfo=UTC),
+        staff_repository=build_test_staff_repository(),
+    )
+    pc_request = MeterReplacementInput(
+        old_meter_id=METER_ID,
+        new_meter_id=new_meter_id,
+        replaced_at=datetime(2026, 2, 4, 5, 30, tzinfo=UTC),
+        old_final_reading=Decimal("5"),
+        new_initial_reading=Decimal("95"),
+        staff_id=STAFF_ID,
+    )
+    with pytest.raises(ValidationError, match="同じ周期グループ") as pc_rejection:
+        pc_services.meter_replacement.preview_replacement(pc_request)
 
     response = service.sync(
         MeterReadingSyncRequest(
@@ -692,10 +713,11 @@ def test_mobile_replacement_cycle_conflict_rolls_back_only_its_savepoint(
     )
 
     assert response.accepted_reading_items == 1
+    assert response.accepted_replacement_items == 0
     assert len(response.rejected_replacement_items) == 1
     rejected = response.rejected_replacement_items[0]
     assert rejected.code is SyncItemRejectCode.INVALID_REPLACEMENT_SUBMISSION
-    assert "同じ周期グループ (daily)" in rejected.detail
+    assert rejected.detail == str(pc_rejection.value)
     assert conn.execute(
         "SELECT COUNT(*) FROM replacement_events "
         "WHERE replacement_event_id = 'mobile-daily-conflict'"
@@ -709,6 +731,12 @@ def test_mobile_replacement_cycle_conflict_rolls_back_only_its_savepoint(
         "WHERE measurement_definition_id = ? AND meter_id = ?",
         (DEFINITION_ID, new_meter_id),
     ).fetchone() == (0,)
+    assert (
+        conn.execute(
+            "SELECT planned_reading_id FROM planned_readings ORDER BY planned_reading_id"
+        ).fetchall()
+        == planned_ids_before
+    )
     old_slot = repository.get_planned_reading("target-old-slot")
     assert old_slot is not None and old_slot.task_state.value == "open"
     assert conn.execute(
