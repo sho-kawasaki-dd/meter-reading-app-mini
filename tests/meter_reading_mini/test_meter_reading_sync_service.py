@@ -1,22 +1,27 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 
 from meter_reading_mini.core.contract_models import (
+    CalculationMethod,
     Category,
     MeterReadingSubmission,
     MeterReadingSyncRequest,
     MeterReplacementSubmission,
+    Purpose,
+    ReadingCycle,
     ResultStatus,
     SyncItemIgnoreCode,
     SyncItemRejectCode,
+    ValueSchema,
 )
 from meter_reading_mini.core.errors import DomainError, ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
+    MeasurementDefinitionCreateRequest,
     MeterMasterCreateRequest,
     ReadingUpsertRequest,
     ReplacementBoundaryCalculationUpdate,
@@ -62,6 +67,55 @@ def _seed_delayed_reading(repository, planned_id: str, hour: int, raw: str) -> N
             device_id="pc-direct",
             result_source=ResultSource.MANUAL,
         )
+    )
+
+
+def _create_assigned_definition(
+    repository,
+    *,
+    measurement_definition_id: str,
+    display_name: str,
+    meter_id: str,
+    reading_cycle: ReadingCycle,
+) -> None:
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id=measurement_definition_id,
+            location_id=LOCATION_ID,
+            display_name=display_name,
+            category=Category.WATER,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=CalculationMethod.DELTA,
+            reading_cycle=reading_cycle,
+            purpose=Purpose.OPERATIONAL,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id=meter_id,
+        )
+    )
+
+
+def _replacement_submission(
+    replacement_event_id: str,
+    new_meter_id: str,
+) -> MeterReplacementSubmission:
+    return MeterReplacementSubmission.model_validate(
+        {
+            "replacement_event_id": replacement_event_id,
+            "location_id": LOCATION_ID,
+            "old_meter_id": METER_ID,
+            "new_meter_id": new_meter_id,
+            "replaced_at": "2026-02-04T05:30:00+00:00",
+            "client_updated_at": "2026-02-04T05:31:00+00:00",
+            "old_final_reading": "5",
+            "new_initial_reading": "95",
+            "updated_by": "入力側の担当者",
+        }
     )
 
 
@@ -503,6 +557,261 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
         "WHERE planned_reading_id = 'plan-new-following'"
     ).fetchone() == ("manual", "pc-direct", "試験担当")
     assert repository.get_meter_master(METER_ID).is_active is True
+
+
+def test_mobile_replacement_preserves_nonconflicting_assignment_and_readings(
+    file_database_repository: tuple,
+) -> None:
+    conn, repository = file_database_repository
+    _, service = build_services(conn, repository, rollover_value=Decimal("100"))
+    new_meter_id = "replacement-with-monthly-assignment"
+    with transaction(conn):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id=new_meter_id,
+                location_id=LOCATION_ID,
+                location_name="試験場所",
+                meter_name="月次併存メーター",
+                category=Category.WATER,
+            )
+        )
+        _create_assigned_definition(
+            repository,
+            measurement_definition_id="monthly-existing",
+            display_name="既存月次",
+            meter_id=new_meter_id,
+            reading_cycle=ReadingCycle.MONTHLY,
+        )
+    create_plan(
+        repository,
+        "monthly-existing-before",
+        _scheduled(3),
+        meter_id=new_meter_id,
+        measurement_definition_id="monthly-existing",
+    )
+    create_plan(
+        repository,
+        "monthly-existing-after",
+        _scheduled(8),
+        meter_id=new_meter_id,
+        measurement_definition_id="monthly-existing",
+    )
+    create_plan(repository, "target-old-slot", _scheduled(6))
+    create_plan(repository, "target-new-first", _scheduled(7), meter_id=new_meter_id)
+    create_plan(repository, "target-new-following", _scheduled(9), meter_id=new_meter_id)
+    assert (
+        service.sync(
+            sync_request(mobile_submission("monthly-existing-before", "900")),
+            confirmation_context(),
+        ).accepted_reading_items
+        == 1
+    )
+    with transaction(conn):
+        _seed_delayed_reading(repository, "target-new-first", 7, "7")
+        _seed_delayed_reading(repository, "target-new-following", 9, "9")
+
+    before_existing_definition = conn.execute(
+        "SELECT d.meter_id, a.meter_id, a.effective_from, a.effective_to, "
+        "p.planned_reading_id, p.task_state, r.raw_reading, r.last_reading, r.usage_delta "
+        "FROM measurement_definitions AS d "
+        "JOIN meter_assignments AS a USING (measurement_definition_id) "
+        "JOIN planned_readings AS p USING (measurement_definition_id) "
+        "LEFT JOIN reading_transactions AS r USING (planned_reading_id) "
+        "WHERE d.measurement_definition_id = 'monthly-existing' "
+        "ORDER BY p.planned_reading_id"
+    ).fetchall()
+    replacement = _replacement_submission("mobile-monthly-coexistence", new_meter_id)
+
+    response = service.sync(
+        MeterReadingSyncRequest(reading_items=[], replacement_items=[replacement]),
+        confirmation_context(),
+    )
+
+    assert response.accepted_replacement_items == 1
+    assert not response.rejected_replacement_items
+    assert (
+        conn.execute(
+            "SELECT d.meter_id, a.meter_id, a.effective_from, a.effective_to, "
+            "p.planned_reading_id, p.task_state, r.raw_reading, r.last_reading, r.usage_delta "
+            "FROM measurement_definitions AS d "
+            "JOIN meter_assignments AS a USING (measurement_definition_id) "
+            "JOIN planned_readings AS p USING (measurement_definition_id) "
+            "LEFT JOIN reading_transactions AS r USING (planned_reading_id) "
+            "WHERE d.measurement_definition_id = 'monthly-existing' "
+            "ORDER BY p.planned_reading_id"
+        ).fetchall()
+        == before_existing_definition
+    )
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'target-new-first'"
+    ).fetchone() == ("95", "12")
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'target-new-following'"
+    ).fetchone() == ("7", "2")
+    assert conn.execute(
+        "SELECT COUNT(*) FROM replacement_boundaries "
+        "WHERE replacement_event_id = 'mobile-monthly-coexistence' "
+        "AND measurement_definition_id = 'monthly-existing'"
+    ).fetchone() == (0,)
+
+
+def test_mobile_replacement_cycle_conflict_rolls_back_only_its_savepoint(
+    file_database_repository: tuple,
+) -> None:
+    conn, repository = file_database_repository
+    _, service = build_services(conn, repository)
+    new_meter_id = "replacement-with-daily-conflict"
+    with transaction(conn):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id=new_meter_id,
+                location_id=LOCATION_ID,
+                location_name="試験場所",
+                meter_name="日次競合メーター",
+                category=Category.WATER,
+            )
+        )
+        _create_assigned_definition(
+            repository,
+            measurement_definition_id="daily-existing",
+            display_name="既存日次",
+            meter_id=new_meter_id,
+            reading_cycle=ReadingCycle.DAILY_2X,
+        )
+    create_plan(repository, "independent-reading", _scheduled(4))
+    create_plan(repository, "target-old-slot", _scheduled(6))
+
+    response = service.sync(
+        MeterReadingSyncRequest(
+            reading_items=[mobile_submission("independent-reading", "100")],
+            replacement_items=[_replacement_submission("mobile-daily-conflict", new_meter_id)],
+        ),
+        confirmation_context(),
+    )
+
+    assert response.accepted_reading_items == 1
+    assert len(response.rejected_replacement_items) == 1
+    rejected = response.rejected_replacement_items[0]
+    assert rejected.code is SyncItemRejectCode.INVALID_REPLACEMENT_SUBMISSION
+    assert "同じ周期グループ (daily)" in rejected.detail
+    assert conn.execute(
+        "SELECT COUNT(*) FROM replacement_events "
+        "WHERE replacement_event_id = 'mobile-daily-conflict'"
+    ).fetchone() == (0,)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM replacement_boundaries "
+        "WHERE replacement_event_id = 'mobile-daily-conflict'"
+    ).fetchone() == (0,)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM meter_assignments "
+        "WHERE measurement_definition_id = ? AND meter_id = ?",
+        (DEFINITION_ID, new_meter_id),
+    ).fetchone() == (0,)
+    old_slot = repository.get_planned_reading("target-old-slot")
+    assert old_slot is not None and old_slot.task_state.value == "open"
+    assert conn.execute(
+        "SELECT raw_reading FROM reading_transactions "
+        "WHERE planned_reading_id = 'independent-reading'"
+    ).fetchone() == ("100",)
+
+
+@pytest.mark.parametrize("input_channel", ["pc", "mobile"])
+def test_past_auto_closed_reading_recalculates_replacement_for_both_channels(
+    file_database_repository: tuple,
+    input_channel: str,
+) -> None:
+    conn, repository = file_database_repository
+    writer, service = build_services(
+        conn,
+        repository,
+        multiplier=Decimal("2"),
+        rollover_value=Decimal("100"),
+    )
+    new_meter_id = "replacement-past-reading-meter"
+    with transaction(conn):
+        repository.create_meter_master(
+            MeterMasterCreateRequest(
+                meter_id=new_meter_id,
+                location_id=LOCATION_ID,
+                location_name="試験場所",
+                meter_name="交換後メーター",
+                category=Category.WATER,
+            )
+        )
+    create_plan(repository, "past-reading-before", _scheduled(4))
+    create_plan(repository, "past-auto-closed", _scheduled(5))
+    create_plan(repository, "past-reading-new-first", _scheduled(7), meter_id=new_meter_id)
+    create_plan(repository, "past-reading-new-following", _scheduled(8), meter_id=new_meter_id)
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "past-reading-before",
+            ResultStatus.MEASURED,
+            _scheduled(4),
+            Decimal("90"),
+            None,
+        ),
+        staff_id=STAFF_ID,
+    )
+    conn.execute(
+        "UPDATE planned_readings SET task_state = 'auto_closed', "
+        "closed_at = '2026-02-04 07:00:00', close_reason = 'cutoff_elapsed' "
+        "WHERE planned_reading_id = 'past-auto-closed'"
+    )
+    with transaction(conn):
+        _seed_delayed_reading(repository, "past-reading-new-first", 7, "7")
+        _seed_delayed_reading(repository, "past-reading-new-following", 8, "9")
+    replacement = _replacement_submission(f"past-reading-{input_channel}", new_meter_id)
+    assert (
+        service.sync(
+            MeterReadingSyncRequest(reading_items=[], replacement_items=[replacement]),
+            confirmation_context(),
+        ).accepted_replacement_items
+        == 1
+    )
+    assert repository.get_planned_reading("past-auto-closed").task_state.value == "auto_closed"
+
+    if input_channel == "pc":
+        writer.save_manual_reading(
+            ManualReadingInput(
+                "past-auto-closed",
+                ResultStatus.MEASURED,
+                _scheduled(5),
+                Decimal("95"),
+                None,
+            ),
+            staff_id=STAFF_ID,
+        )
+    else:
+        mobile = mobile_submission(
+            "past-auto-closed",
+            "95",
+            recorded_at="2026-02-04T05:00:00+00:00",
+            client_updated_at="2026-02-04T05:05:00+00:00",
+        )
+        assert (
+            service.sync(sync_request(mobile), confirmation_context()).accepted_reading_items == 1
+        )
+
+    assert conn.execute(
+        "SELECT p.task_state, r.last_reading, r.usage_delta "
+        "FROM planned_readings AS p JOIN reading_transactions AS r USING (planned_reading_id) "
+        "WHERE p.planned_reading_id = 'past-auto-closed'"
+    ).fetchone() == ("completed", "90", "10")
+    assert conn.execute(
+        "SELECT previous_measured_reading, old_meter_usage_delta "
+        "FROM replacement_boundaries WHERE replacement_event_id = ?",
+        (f"past-reading-{input_channel}",),
+    ).fetchone() == ("95", "20")
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'past-reading-new-first'"
+    ).fetchone() == ("95", "24")
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'past-reading-new-following'"
+    ).fetchone() == ("7", "4")
 
 
 def test_replacement_resend_updates_boundary_readings_without_reapplying_exchange(

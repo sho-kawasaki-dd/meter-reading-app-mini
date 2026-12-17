@@ -128,6 +128,37 @@ def _request() -> MeterReplacementInput:
     )
 
 
+def _create_assigned_definition(
+    repository: SQLiteRepository,
+    *,
+    measurement_definition_id: str,
+    reading_cycle: ReadingCycle,
+    purpose: Purpose = Purpose.OPERATIONAL,
+    category: Category = Category.WATER,
+    calculation_method: CalculationMethod = CalculationMethod.DELTA,
+) -> None:
+    repository.create_measurement_definition(
+        MeasurementDefinitionCreateRequest(
+            measurement_definition_id=measurement_definition_id,
+            location_id=LOCATION_ID,
+            display_name=measurement_definition_id,
+            category=category,
+            unit="m3",
+            value_schema=ValueSchema.DECIMAL_STRING,
+            multiplier=Decimal("1"),
+            decimal_places=2,
+            warning_threshold=None,
+            rollover_value=None,
+            calculation_method=calculation_method,
+            reading_cycle=reading_cycle,
+            purpose=purpose,
+            generation_start_date=date(2026, 2, 1),
+            initial_schedule_json=None,
+            initial_meter_id="new-meter",
+        )
+    )
+
+
 def _setup(conn: sqlite3.Connection, repository: SQLiteRepository):
     writer, sync = build_services(
         conn, repository, multiplier=Decimal("10"), rollover_value=Decimal("1000")
@@ -849,6 +880,64 @@ def test_existing_monthly_assignment_on_replacement_meter_is_preserved(
     assert (DEFINITION_ID, "new-meter") in rows
 
 
+@pytest.mark.parametrize(
+    ("target_cycle", "existing_cycle", "conflicts"),
+    [
+        (ReadingCycle.DAILY_1X, ReadingCycle.MONTHLY, False),
+        (ReadingCycle.MONTHLY, ReadingCycle.DAILY_3X, False),
+        (ReadingCycle.DAILY_1X, ReadingCycle.WEEKLY, False),
+        (ReadingCycle.DAILY_1X, ReadingCycle.DAILY_1X, True),
+        (ReadingCycle.DAILY_1X, ReadingCycle.DAILY_2X, True),
+        (ReadingCycle.DAILY_1X, ReadingCycle.DAILY_3X, True),
+    ],
+)
+def test_replacement_conflicts_only_with_matching_cycle_group(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    target_cycle: ReadingCycle,
+    existing_cycle: ReadingCycle,
+    conflicts: bool,
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    conn.execute(
+        "UPDATE measurement_definitions SET reading_cycle = ? WHERE measurement_definition_id = ?",
+        (target_cycle.value, DEFINITION_ID),
+    )
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="existing-cycle",
+        reading_cycle=existing_cycle,
+    )
+
+    if conflicts:
+        with pytest.raises(ValidationError, match="同じ周期グループ"):
+            service.preview_replacement(_request())
+    else:
+        preview = service.preview_replacement(_request())
+        assert preview.can_register
+        assert tuple(item.measurement_definition_id for item in preview.coexisting_definitions) == (
+            "existing-cycle",
+        )
+
+
+def test_same_cycle_conflicts_regardless_of_other_definition_attributes(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="billing-electricity-raw",
+        reading_cycle=ReadingCycle.DAILY_3X,
+        purpose=Purpose.BILLING,
+        category=Category.ELECTRICITY,
+        calculation_method=CalculationMethod.RAW_ONLY,
+    )
+
+    with pytest.raises(ValidationError, match="同じ周期グループ"):
+        service.preview_replacement(_request())
+
+
 def test_preview_rejects_assignment_added_after_preview(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
 ) -> None:
@@ -986,6 +1075,30 @@ def test_existing_daily_assignment_future_or_exact_end_controls_conflict(
         with pytest.raises(ValidationError, match="同じ周期グループ"):
             service.preview_replacement(_request())
         assert _database_state(conn) == before
+
+
+def test_future_assignment_with_a_different_cycle_group_is_allowed(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="future-monthly",
+        reading_cycle=ReadingCycle.MONTHLY,
+    )
+    conn.execute(
+        "UPDATE meter_assignments SET effective_from = ? "
+        "WHERE measurement_definition_id = 'future-monthly'",
+        (utc_now_str(_at(6)),),
+    )
+
+    preview = service.preview_replacement(_request())
+
+    assert preview.can_register
+    assert tuple(item.measurement_definition_id for item in preview.coexisting_definitions) == (
+        "future-monthly",
+    )
 
 
 def test_multiple_daily_targets_do_not_self_conflict(
