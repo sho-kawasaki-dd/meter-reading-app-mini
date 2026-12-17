@@ -28,6 +28,13 @@ try:
 finally:
     sys.path[:] = original_path
 
+ortools_spec = importlib.util.spec_from_file_location(
+    "build_ortools_wheel", SCRIPTS / "build_ortools_wheel.py"
+)
+assert ortools_spec is not None and ortools_spec.loader is not None
+ortools_builder = importlib.util.module_from_spec(ortools_spec)
+ortools_spec.loader.exec_module(ortools_builder)
+
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
@@ -132,6 +139,7 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/building_manager_mini/db/schema_v1.sql" in builder.read_allowlist(
         builder.BUNDLE_ALLOWLIST
     )
+
     assert "src/work_log_mini/db/schema.sql" in snapshot
     assert "src/work_log_mini/db/schema_v1.sql" in snapshot
     assert "src/work_log_mini/db/schema_v2.sql" in snapshot
@@ -241,6 +249,69 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
             path.as_posix().endswith(f"PIL/{extension}{extension_suffix}")
             for path in builder.build_windows.REQUIRED_FILES
         )
+
+
+def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None:
+    manifest = ortools_builder._read_manifest()
+
+    assert manifest["source"]["commit"] == "551ad10d94835c99e5e1e684500d3db398c0e345"
+    assert manifest["source"]["submodules"] == []
+    assert all(
+        re.fullmatch(r"[0-9a-f]{40}", dependency["commit"])
+        for dependency in manifest["dependencies"]
+    )
+    assert all(
+        dependency["repository"].startswith("https://") for dependency in manifest["dependencies"]
+    )
+    assert manifest["cmake_options"]["USE_COINOR"] == "OFF"
+    assert manifest["toolchain"]["msvc_runtime"] == "/MD"
+
+
+def test_ortools_build_patches_reject_unexpected_source_and_pin_downloads(
+    tmp_path: Path,
+) -> None:
+    manifest = ortools_builder._read_manifest()
+    patch_set = {"patches": manifest["patches"]}
+    for patch in manifest["patches"]:
+        path = tmp_path / patch["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n\n".join(rule["old"] for rule in patch["replacements"]),
+            encoding="utf-8",
+        )
+
+    records = ortools_builder._apply_patches(tmp_path, patch_set)
+
+    assert len(records) == len(manifest["patches"])
+    patched_cmake = (tmp_path / "cmake/dependencies/CMakeLists.txt").read_text(encoding="utf-8")
+    for dependency in manifest["dependencies"]:
+        if dependency["name"] != "pybind11_protobuf":
+            assert dependency["commit"] in patched_cmake
+    swig_input = next(item for item in manifest["network_inputs"] if item["name"] == "swigwin")
+    patched_swig = (tmp_path / "cmake/dependencies/SWIG.CMakeLists.txt.in").read_text(
+        encoding="utf-8"
+    )
+    assert f"URL_HASH SHA256={swig_input['sha256']}" in patched_swig
+
+    (tmp_path / "cmake/dependencies/CMakeLists.txt").write_text(
+        "unexpected upstream source\n", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="patch の前提が一致"):
+        ortools_builder._apply_patches(tmp_path, patch_set)
+
+
+def test_ortools_build_manifest_rejects_floating_dependency_references() -> None:
+    manifest = json.loads((ROOT / "packaging" / "ortools-build.json").read_text(encoding="utf-8"))
+    manifest["dependencies"][0]["repository"] = "http://example.invalid/dependency.git"
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        ortools_builder._validate_manifest(manifest)
+
+    manifest = json.loads((ROOT / "packaging" / "ortools-build.json").read_text(encoding="utf-8"))
+    manifest["dependencies"][0]["commit"] = "main"
+
+    with pytest.raises(ValueError, match="完全な commit"):
+        ortools_builder._validate_manifest(manifest)
 
 
 def test_distribution_entry_points_exclude_shift() -> None:
