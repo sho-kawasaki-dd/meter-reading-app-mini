@@ -31,6 +31,7 @@ CONTRACT_FILES = (
     "meter_reading_sync_repositories.py",
     "reading_comparison.py",
     "reading_history_contracts.py",
+    "reading_cycle.py",
     "reading_values.py",
     "schedule_containment.py",
 )
@@ -41,6 +42,7 @@ CONTRACT_MODULES = {
     "meter_reading_mini.core.errors",
     "meter_reading_mini.core.meter_reading_sync_repositories",
     "meter_reading_mini.core.reading_comparison",
+    "meter_reading_mini.core.reading_cycle",
     "meter_reading_mini.core.reading_history_contracts",
     "meter_reading_mini.core.reading_values",
     "meter_reading_mini.core.schedule_containment",

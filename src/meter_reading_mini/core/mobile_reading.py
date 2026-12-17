@@ -22,6 +22,7 @@ from meter_reading_mini.core.contract_models import (
 )
 from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.meter_reading_sync_repositories import ReadingConfirmationContext
+from meter_reading_mini.core.reading_cycle import resolve_reading_cycle_group
 from meter_reading_mini.core.timeutil import DB_DATETIME_FORMAT, parse_utc, to_local
 
 RESULT_CODE_PREFIX = "MR1:"
@@ -62,8 +63,6 @@ _ENTRY_REQUIRED_KEYS = frozenset(
 _ACCEPTED_RESULT_STATUSES = frozenset(
     status.value for status in ResultStatus if status is not ResultStatus.REPLACED
 )
-_DAILY_CYCLES = frozenset({ReadingCycle.DAILY_1X, ReadingCycle.DAILY_2X, ReadingCycle.DAILY_3X})
-
 _SCRIPT_JSON_ESCAPE_TABLE = str.maketrans(
     {
         "<": r"\u003c",
@@ -121,7 +120,7 @@ def format_sheet_timestamps(utc_str: str, tz: tzinfo) -> tuple[str, str]:
 def cycle_group_for(reading_cycle: ReadingCycle) -> str:
     """予定枠の周期を、シートの絞り込みで使う 4 区分へ丸める。"""
 
-    return "daily" if reading_cycle in _DAILY_CYCLES else reading_cycle.value
+    return resolve_reading_cycle_group(reading_cycle).value
 
 
 @dataclass(frozen=True, slots=True)

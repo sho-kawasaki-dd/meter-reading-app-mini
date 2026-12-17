@@ -15,7 +15,11 @@ from meter_reading_mini.core.contract_models import (
     ReadingCycle,
     ValueSchema,
 )
-from meter_reading_mini.core.errors import FormulaValidationError
+from meter_reading_mini.core.errors import FormulaValidationError, ValidationError
+from meter_reading_mini.core.reading_cycle import (
+    ReadingCycleGroup,
+    resolve_reading_cycle_group,
+)
 
 
 class AggregationCycleGroup(StrEnum):
@@ -236,14 +240,14 @@ def resolve_aggregation_cycle_group(
     reading_cycle: ReadingCycle | str | None,
 ) -> AggregationCycleGroup:
     try:
-        cycle = ReadingCycle(reading_cycle)
-    except (TypeError, ValueError) as exc:
+        group = resolve_reading_cycle_group(reading_cycle)
+    except ValidationError as exc:
         raise FormulaValidationError("測定定義の検針周期が不正です。") from exc
-    if cycle in {ReadingCycle.DAILY_1X, ReadingCycle.DAILY_2X, ReadingCycle.DAILY_3X}:
+    if group is ReadingCycleGroup.DAILY:
         return AggregationCycleGroup.DAILY
-    if cycle == ReadingCycle.WEEKLY:
+    if group is ReadingCycleGroup.WEEKLY:
         return AggregationCycleGroup.WEEKLY
-    if cycle == ReadingCycle.MONTHLY:
+    if group is ReadingCycleGroup.MONTHLY:
         return AggregationCycleGroup.MONTHLY
     return AggregationCycleGroup.EVERY_TWO_MONTHS
 

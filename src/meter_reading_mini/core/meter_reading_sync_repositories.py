@@ -292,6 +292,16 @@ class MeterAssignmentRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ExistingMeterAssignmentRecord:
+    measurement_definition_id: str
+    display_name: str
+    reading_cycle: ReadingCycle
+    meter_id: str
+    effective_from: datetime
+    effective_to: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class AssignmentReviewFlagRecord:
     measurement_definition_id: str
     meter_id: str
@@ -1569,7 +1579,9 @@ class MeterReplacementRepository(ReplacementEventUpsertRepository, Protocol):
         self, meter_id: str, replaced_at: datetime
     ) -> list[MeterAssignmentRecord]: ...
 
-    def has_meter_assignment_on_or_after(self, meter_id: str, at: datetime) -> bool: ...
+    def list_existing_meter_assignments_on_or_after(
+        self, meter_id: str, at: datetime
+    ) -> list[ExistingMeterAssignmentRecord]: ...
 
     def has_later_assignment_or_replacement(
         self, measurement_definition_id: str, replaced_at: datetime
@@ -1619,6 +1631,7 @@ __all__ = [
     "MeasurementDefinitionWithoutActiveAssignmentRecord",
     "MeasurementDefinitionWriteRepository",
     "MeterAssignmentRecord",
+    "ExistingMeterAssignmentRecord",
     "MeterAssignmentRepository",
     "MeterLocationRecord",
     "MeterMasterCreateInput",
