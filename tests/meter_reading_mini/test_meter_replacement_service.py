@@ -1082,6 +1082,7 @@ def test_pc_exchange_preserves_coexisting_assignment_slots_and_readings(
     assert conn.execute(
         "SELECT DISTINCT measurement_definition_id FROM replacement_boundaries"
     ).fetchall() == [(DEFINITION_ID,)]
+    assert check_business_integrity(conn) == []
 
 
 @pytest.mark.parametrize(
