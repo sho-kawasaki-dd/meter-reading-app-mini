@@ -690,6 +690,130 @@ def test_correction_recalculates_a_later_replacement_without_intermediate_readin
     ).fetchone() == ("60",)
 
 
+def test_late_old_meter_reading_recalculates_later_replacement_chain(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    writer, _, first_service = _setup(conn, repository)
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="monthly-existing",
+        reading_cycle=ReadingCycle.MONTHLY,
+    )
+    conn.execute(
+        "UPDATE meter_assignments SET effective_to = ? "
+        "WHERE measurement_definition_id = 'monthly-existing'",
+        (utc_now_str(_at(7)),),
+    )
+    old_open_at = _at(4) + timedelta(minutes=30)
+    create_plan(repository, "old-meter-open", old_open_at)
+    create_plan(
+        repository,
+        "monthly-existing-reading",
+        _at(6),
+        meter_id="new-meter",
+        measurement_definition_id="monthly-existing",
+    )
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "monthly-existing-reading",
+            ResultStatus.MEASURED,
+            _at(6),
+            Decimal("500"),
+            None,
+        ),
+        staff_id=STAFF_ID,
+    )
+
+    first = first_service.register_replacement(_request())
+    old_open = repository.get_planned_reading("old-meter-open")
+    first_source = repository.get_planned_reading("nonmeasured")
+    assert old_open is not None and old_open.task_state is PlannedReadingTaskState.OPEN
+    assert first_source is not None and first_source.superseded_by_planned_reading_id is not None
+    first_meter_reading = first_source.superseded_by_planned_reading_id
+    writer.save_manual_reading(
+        ManualReadingInput(first_meter_reading, ResultStatus.MEASURED, _at(6), Decimal("7"), None),
+        staff_id=STAFF_ID,
+    )
+    _meter(repository, "third-meter")
+    second_service = _service(conn, repository, writer, event_id="replacement-2")
+    second = second_service.register_replacement(
+        MeterReplacementInput(
+            old_meter_id="new-meter",
+            new_meter_id="third-meter",
+            replaced_at=_at(8),
+            old_final_reading=Decimal("9"),
+            new_initial_reading=Decimal("1"),
+            staff_id=STAFF_ID,
+        )
+    )
+    create_plan(repository, "third-meter-following", _at(9), meter_id="third-meter")
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "third-meter-following", ResultStatus.MEASURED, _at(9), Decimal("3"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+    monthly_state_before = (
+        conn.execute(
+            "SELECT * FROM meter_assignments WHERE measurement_definition_id = 'monthly-existing'"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM planned_readings "
+            "WHERE measurement_definition_id = 'monthly-existing' ORDER BY planned_reading_id"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM reading_transactions WHERE planned_reading_id = "
+            "'monthly-existing-reading'"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM replacement_boundaries "
+            "WHERE measurement_definition_id = 'monthly-existing'"
+        ).fetchall(),
+    )
+
+    writer.save_manual_reading(
+        ManualReadingInput(
+            "old-meter-open", ResultStatus.MEASURED, old_open_at, Decimal("110"), None
+        ),
+        staff_id=STAFF_ID,
+    )
+
+    old_open = repository.get_planned_reading("old-meter-open")
+    assert old_open is not None and old_open.task_state is PlannedReadingTaskState.COMPLETED
+    assert conn.execute(
+        "SELECT previous_measured_reading, previous_measured_planned_reading_id, "
+        "old_meter_usage_delta FROM replacement_boundaries WHERE replacement_event_id = ?",
+        (first.replacement_event_id,),
+    ).fetchone() == ("110", "old-meter-open", "100")
+    assert conn.execute(
+        "SELECT previous_measured_reading, previous_measured_planned_reading_id, "
+        "old_meter_usage_delta FROM replacement_boundaries WHERE replacement_event_id = ?",
+        (second.replacement_event_id,),
+    ).fetchone() == ("7", first_meter_reading, "40")
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'third-meter-following'"
+    ).fetchone() == ("1", "40")
+    assert monthly_state_before == (
+        conn.execute(
+            "SELECT * FROM meter_assignments WHERE measurement_definition_id = 'monthly-existing'"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM planned_readings "
+            "WHERE measurement_definition_id = 'monthly-existing' ORDER BY planned_reading_id"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM reading_transactions WHERE planned_reading_id = "
+            "'monthly-existing-reading'"
+        ).fetchall(),
+        conn.execute(
+            "SELECT * FROM replacement_boundaries "
+            "WHERE measurement_definition_id = 'monthly-existing'"
+        ).fetchall(),
+    )
+
+
 def test_correction_rolls_back_when_a_later_boundary_becomes_invalid(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
 ) -> None:

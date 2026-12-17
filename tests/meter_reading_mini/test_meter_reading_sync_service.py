@@ -460,6 +460,7 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
             )
         )
     create_plan(repository, "plan-old-before", _scheduled(4))
+    create_plan(repository, "plan-old-open", _scheduled(5))
     create_plan(repository, "plan-old-slot", _scheduled(6))
     create_plan(repository, "plan-new-late", _scheduled(7), meter_id=new_meter_id)
     create_plan(repository, "plan-new-following", _scheduled(8), meter_id=new_meter_id)
@@ -500,6 +501,8 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
     assert old_slot is not None
     assert old_slot.task_state.value == "superseded"
     assert old_slot.close_reason.value == "meter_replaced"
+    old_open_slot = repository.get_planned_reading("plan-old-open")
+    assert old_open_slot is not None and old_open_slot.task_state.value == "open"
     successor_id = old_slot.superseded_by_planned_reading_id
     assert successor_id is not None
     new_slot = repository.get_planned_reading(successor_id)
@@ -516,23 +519,27 @@ def test_replacement_is_atomic_and_recalculates_delayed_new_meter_results(
         ).fetchone()
     )
     assert conn.execute(
-        "SELECT previous_measured_reading, old_meter_usage_delta "
+        "SELECT previous_measured_reading, previous_measured_planned_reading_id, "
+        "old_meter_usage_delta "
         "FROM replacement_boundaries WHERE replacement_event_id = 'replace-event'"
-    ).fetchone() == ("90", "30")
+    ).fetchone() == ("90", "plan-old-before", "30")
     writer.save_manual_reading(
         ManualReadingInput(
-            "plan-old-before",
+            "plan-old-open",
             ResultStatus.MEASURED,
-            _scheduled(4),
+            _scheduled(5),
             Decimal("95"),
             None,
         ),
         staff_id=STAFF_ID,
     )
+    old_open_slot = repository.get_planned_reading("plan-old-open")
+    assert old_open_slot is not None and old_open_slot.task_state.value == "completed"
     assert conn.execute(
-        "SELECT previous_measured_reading, old_meter_usage_delta "
+        "SELECT previous_measured_reading, previous_measured_planned_reading_id, "
+        "old_meter_usage_delta "
         "FROM replacement_boundaries WHERE replacement_event_id = 'replace-event'"
-    ).fetchone() == ("95", "20")
+    ).fetchone() == ("95", "plan-old-open", "20")
     assert conn.execute(
         "SELECT last_reading, usage_delta FROM reading_transactions "
         "WHERE planned_reading_id = 'plan-new-late'"
@@ -828,10 +835,11 @@ def test_past_auto_closed_reading_recalculates_replacement_for_both_channels(
         "WHERE p.planned_reading_id = 'past-auto-closed'"
     ).fetchone() == ("completed", "90", "10")
     assert conn.execute(
-        "SELECT previous_measured_reading, old_meter_usage_delta "
+        "SELECT previous_measured_reading, previous_measured_planned_reading_id, "
+        "old_meter_usage_delta "
         "FROM replacement_boundaries WHERE replacement_event_id = ?",
         (f"past-reading-{input_channel}",),
-    ).fetchone() == ("95", "20")
+    ).fetchone() == ("95", "past-auto-closed", "20")
     assert conn.execute(
         "SELECT last_reading, usage_delta FROM reading_transactions "
         "WHERE planned_reading_id = 'past-reading-new-first'"
