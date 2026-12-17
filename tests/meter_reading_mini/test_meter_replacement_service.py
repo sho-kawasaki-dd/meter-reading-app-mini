@@ -880,6 +880,86 @@ def test_existing_monthly_assignment_on_replacement_meter_is_preserved(
     assert (DEFINITION_ID, "new-meter") in rows
 
 
+def test_pc_exchange_preserves_coexisting_assignment_slots_and_readings(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    writer, _, service = _setup(conn, repository)
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="monthly-existing",
+        reading_cycle=ReadingCycle.MONTHLY,
+    )
+    for planned_id, hour in (
+        ("monthly-prior", 3),
+        ("monthly-before", 4),
+        ("monthly-after", 6),
+    ):
+        create_plan(
+            repository,
+            planned_id,
+            _at(hour),
+            meter_id="new-meter",
+            measurement_definition_id="monthly-existing",
+        )
+    writer.save_manual_reading(
+        ManualReadingInput("monthly-prior", ResultStatus.MEASURED, _at(3), Decimal("40"), None),
+        staff_id=STAFF_ID,
+    )
+    writer.save_manual_reading(
+        ManualReadingInput("monthly-before", ResultStatus.MEASURED, _at(4), Decimal("50"), None),
+        staff_id=STAFF_ID,
+    )
+    assignment_before = conn.execute(
+        "SELECT * FROM meter_assignments WHERE measurement_definition_id = 'monthly-existing'"
+    ).fetchall()
+    plans_before = conn.execute(
+        "SELECT * FROM planned_readings "
+        "WHERE measurement_definition_id = 'monthly-existing' ORDER BY scheduled_at"
+    ).fetchall()
+    results_before = conn.execute(
+        "SELECT * FROM reading_transactions WHERE planned_reading_id IN "
+        "('monthly-prior', 'monthly-before') ORDER BY planned_reading_id"
+    ).fetchall()
+    preview = service.preview_replacement(_request())
+
+    service.register_replacement(_request(), expected_preview=preview)
+
+    assert (
+        conn.execute(
+            "SELECT * FROM meter_assignments WHERE measurement_definition_id = 'monthly-existing'"
+        ).fetchall()
+        == assignment_before
+    )
+    assert (
+        conn.execute(
+            "SELECT * FROM planned_readings "
+            "WHERE measurement_definition_id = 'monthly-existing' ORDER BY scheduled_at"
+        ).fetchall()
+        == plans_before
+    )
+    assert (
+        conn.execute(
+            "SELECT * FROM reading_transactions WHERE planned_reading_id IN "
+            "('monthly-prior', 'monthly-before') ORDER BY planned_reading_id"
+        ).fetchall()
+        == results_before
+    )
+    assert conn.execute(
+        "SELECT last_reading, usage_delta FROM reading_transactions "
+        "WHERE planned_reading_id = 'monthly-before'"
+    ).fetchone() == ("40", "10")
+    nonmeasured = repository.get_planned_reading("nonmeasured")
+    open_target = repository.get_planned_reading("open")
+    monthly_after = repository.get_planned_reading("monthly-after")
+    assert nonmeasured is not None and nonmeasured.task_state is PlannedReadingTaskState.SUPERSEDED
+    assert open_target is not None and open_target.task_state is PlannedReadingTaskState.SUPERSEDED
+    assert monthly_after is not None and monthly_after.task_state is PlannedReadingTaskState.OPEN
+    assert conn.execute(
+        "SELECT DISTINCT measurement_definition_id FROM replacement_boundaries"
+    ).fetchall() == [(DEFINITION_ID,)]
+
+
 @pytest.mark.parametrize(
     ("target_cycle", "existing_cycle", "conflicts"),
     [
@@ -910,8 +990,12 @@ def test_replacement_conflicts_only_with_matching_cycle_group(
     )
 
     if conflicts:
+        before = _database_state(conn)
         with pytest.raises(ValidationError, match="同じ周期グループ"):
             service.preview_replacement(_request())
+        with pytest.raises(ValidationError, match="同じ周期グループ"):
+            service.register_replacement(_request())
+        assert _database_state(conn) == before
     else:
         preview = service.preview_replacement(_request())
         assert preview.can_register
@@ -963,6 +1047,25 @@ def test_preview_rejects_assignment_added_after_preview(
             initial_schedule_json=None,
             initial_meter_id="new-meter",
         )
+    )
+    before = _database_state(conn)
+
+    with pytest.raises(ValidationError, match="再度プレビュー"):
+        service.register_replacement(_request(), expected_preview=preview)
+
+    assert _database_state(conn) == before
+
+
+def test_register_after_same_cycle_assignment_is_added_requires_new_preview(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _, _, service = _setup(conn, repository)
+    preview = service.preview_replacement(_request())
+    _create_assigned_definition(
+        repository,
+        measurement_definition_id="daily-added-after-preview",
+        reading_cycle=ReadingCycle.DAILY_2X,
     )
     before = _database_state(conn)
 

@@ -433,7 +433,14 @@ class MeterReplacementService:
         expected_preview: ReplacementPreview | None = None,
     ) -> ReplacementEventRecord:
         with self._transaction_factory():
-            preview = self.preview_replacement(request)
+            try:
+                preview = self.preview_replacement(request)
+            except ValidationError as exc:
+                if expected_preview is None:
+                    raise
+                raise ValidationError(
+                    "交換の状況が変わりました。再度プレビューしてください。"
+                ) from exc
             if expected_preview is not None and preview != expected_preview:
                 raise ValidationError("交換の状況が変わりました。再度プレビューしてください。")
             if preview.errors:

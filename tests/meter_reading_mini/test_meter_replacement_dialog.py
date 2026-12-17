@@ -186,6 +186,7 @@ def test_replacement_preview_shows_cycle_compatible_existing_definition(
     text = page.preview_text.toPlainText()
     assert "交換先メーターで維持する測定定義:" in text
     assert "画面月次 [monthly-ui-existing] (monthly," in text
+    assert "2026-02-01 00:00 ～ 無期限" in text
 
 
 def test_replacement_preview_rejects_cycle_conflict_existing_definition(
@@ -214,13 +215,20 @@ def test_replacement_preview_rejects_cycle_conflict_existing_definition(
         )
     )
     page = data.dialog.registration_page
+    before = data.connection.total_changes
 
     page.preview_button.click()
 
     assert not page.apply_button.isEnabled()
+    assert data.connection.total_changes == before
+    assert data.connection.execute("SELECT COUNT(*) FROM replacement_events").fetchone() == (0,)
     assert messages
     assert "同じ周期グループ (daily)" in messages[-1]
     assert "daily-ui-existing" in messages[-1]
+    assert "画面日次" in messages[-1]
+    assert "期間:" in messages[-1]
+    assert "2026-01-31 15:00:00" in messages[-1]
+    assert "無期限" in messages[-1]
 
 
 def test_nonmeasured_correction_replacement_and_history_correction_are_integrated(
