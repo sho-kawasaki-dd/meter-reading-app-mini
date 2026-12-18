@@ -9,7 +9,8 @@ import re
 import subprocess
 import sys
 import tarfile
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,85 @@ ortools_spec.loader.exec_module(ortools_builder)
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _mock_python_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "BUILD").write_text("20261215\n", encoding="ascii")
+    modules = {
+        "sys": SimpleNamespace(version_info=(3, 13, 18), base_prefix=str(tmp_path)),
+        "platform": SimpleNamespace(python_version=lambda: "3.13.18"),
+        "sqlite3": SimpleNamespace(sqlite_version="3.55.0"),
+        "ssl": SimpleNamespace(OPENSSL_VERSION="OpenSSL 3.5.10 1 Dec 2026"),
+        "pyexpat": SimpleNamespace(EXPAT_VERSION="expat_2.9.0"),
+        "zlib": SimpleNamespace(ZLIB_RUNTIME_VERSION="1.4"),
+        "decimal": SimpleNamespace(__libmpdec_version__="4.0.0"),
+    }
+    for name, module in modules.items():
+        monkeypatch.setattr(builder, name, module)
+
+
+def test_python_runtime_verification_records_exact_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_python_runtime(tmp_path, monkeypatch)
+
+    assert builder._verify_python_runtime() == {
+        "python": "3.13.18",
+        "python-build-standalone": "20261215",
+        "python_runtime_archive": (
+            "cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+        ),
+        "python_runtime_archive_url": (
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/"
+            "cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+        ),
+        "python_runtime_archive_sha256": (
+            "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932"
+        ),
+        "sqlite": "3.55.0",
+        "openssl": "OpenSSL 3.5.10 1 Dec 2026",
+        "expat": "2.9.0",
+        "zlib": "1.4",
+        "mpdecimal": "4.0.0",
+    }
+
+
+def test_python_runtime_verification_rejects_wrong_python_or_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_python_runtime(tmp_path, monkeypatch)
+    builder.sys.version_info = (3, 13, 17)
+    with pytest.raises(ValueError, match="Python 3.13.18"):
+        builder._verify_python_runtime()
+
+    builder.sys.version_info = (3, 13, 18)
+    (tmp_path / "BUILD").write_text("20261026\n", encoding="ascii")
+    with pytest.raises(ValueError, match="python-build-standalone 20261215"):
+        builder._verify_python_runtime()
+
+
+@pytest.mark.parametrize(
+    ("module", "attribute", "value"),
+    [
+        ("sqlite3", "sqlite_version", "3.54.0"),
+        ("ssl", "OPENSSL_VERSION", "OpenSSL 3.5.9 1 Dec 2026"),
+        ("pyexpat", "EXPAT_VERSION", "expat_2.8.0"),
+        ("zlib", "ZLIB_RUNTIME_VERSION", "1.3.2"),
+        ("decimal", "__libmpdec_version__", "3.0.0"),
+    ],
+)
+def test_python_runtime_verification_rejects_wrong_native_dependency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    attribute: str,
+    value: str,
+) -> None:
+    _mock_python_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr(getattr(builder, module), attribute, value)
+
+    with pytest.raises(ValueError, match="Python 標準ライブラリ依存"):
+        builder._verify_python_runtime()
 
 
 def test_windows_exe_verification_embedded_python_syntax() -> None:
@@ -110,12 +190,12 @@ def test_source_snapshot_rejects_unlisted_and_business_files(tmp_path: Path) -> 
 
 def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
-    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
+    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST, allow_tree_patterns=True)
     assert "src/building_manager_mini/assets/building-manager-mini.ico" in snapshot
     assert "src/building_manager_mini/assets/shift.png" in snapshot
     assert "packaging/windows_launcher.cs" in snapshot
     assert "_internal/building_manager_mini/assets/building-manager-mini.ico" in bundle_files
-    assert "_internal/building_manager_mini/assets/shift.png" not in bundle_files
+    assert "_internal/building_manager_mini/assets/shift.png" in bundle_files
     assert "building-manager-mini.exe" in bundle_files
     assert not any("meter-reading-mini.exe" in name for name in bundle_files)
     assert {
@@ -133,12 +213,8 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
         "src/building_manager_mini/pdf_render/fonts/OFL.txt",
         "src/building_manager_mini/pdf_render/fonts/README.md",
     } <= set(snapshot)
-    assert "_internal/building_manager_mini/db/schema.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/building_manager_mini/db/schema_v1.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
+    assert "_internal/building_manager_mini/db/schema.sql" in bundle_files
+    assert "_internal/building_manager_mini/db/schema_v1.sql" in bundle_files
 
     assert "src/work_log_mini/db/schema.sql" in snapshot
     assert "src/work_log_mini/db/schema_v1.sql" in snapshot
@@ -154,33 +230,40 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "packaging/PANGO_SOURCES.md" in snapshot
     assert "packaging/licenses/OFL-1.1.txt" in snapshot
     assert "packaging/licenses/weasyprint-LICENSE.txt" in snapshot
-    assert "_internal/work_log_mini/db/schema.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v1.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v2.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v3.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v4.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v5.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v6.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v7.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/work_log_mini/db/schema_v8.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
+    assert "_internal/work_log_mini/db/schema.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v1.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v2.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v3.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v4.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v5.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v6.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v7.sql" in bundle_files
+    assert "_internal/work_log_mini/db/schema_v8.sql" in bundle_files
+    assert "scripts/diagnose_shift_dll_coexistence.py" in snapshot
+    assert {
+        "src/shift_mini/db/schema.sql",
+        *(f"src/shift_mini/db/schema_v{version}.sql" for version in range(1, 7)),
+    } <= set(snapshot)
+    assert {
+        "_internal/shift_mini/db/schema.sql",
+        *(f"_internal/shift_mini/db/schema_v{version}.sql" for version in range(1, 7)),
+    } <= set(bundle_files)
+    assert {
+        "_internal/shift_mini/**",
+        "_internal/ortools/**",
+        "_internal/numpy/**",
+        "_internal/numpy.libs/**",
+        "_internal/pandas/**",
+        "_internal/pandas.libs/**",
+        "_internal/google/_upb/**",
+        "_internal/google/protobuf/**",
+        "_internal/absl/**",
+        "_internal/immutabledict/**",
+        "_internal/dateutil/**",
+        "_internal/jpholiday/**",
+        "_internal/openpyxl/**",
+        "_internal/et_xmlfile/**",
+    } <= set(bundle_files)
     assert {f"_internal/{name}" for name in builder.build_windows.PANGO_DLL_NAMES} <= set(
         bundle_files
     )
@@ -220,22 +303,12 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "src/meter_reading_mini/db/schema_v6.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v7.sql" in snapshot
     assert "src/meter_reading_mini/db/schema_v8.sql" in snapshot
-    assert "_internal/meter_reading_mini/db/schema_v4.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/meter_reading_mini/db/schema_v5.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/meter_reading_mini/db/schema_v6.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/meter_reading_mini/db/schema_v7.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/meter_reading_mini/db/schema_v8.sql" in builder.read_allowlist(
-        builder.BUNDLE_ALLOWLIST
-    )
-    assert "_internal/building_manager_mini-0.4.0.dist-info/entry_points.txt" in bundle_files
+    assert "_internal/meter_reading_mini/db/schema_v4.sql" in bundle_files
+    assert "_internal/meter_reading_mini/db/schema_v5.sql" in bundle_files
+    assert "_internal/meter_reading_mini/db/schema_v6.sql" in bundle_files
+    assert "_internal/meter_reading_mini/db/schema_v7.sql" in bundle_files
+    assert "_internal/meter_reading_mini/db/schema_v8.sql" in bundle_files
+    assert "_internal/building_manager_mini-0.5.0.dist-info/entry_points.txt" in bundle_files
     assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
     assert {
         "packaging/licenses/beautifulsoup4-LICENSE.txt",
@@ -270,6 +343,11 @@ def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None
     assert manifest["cmake_options"]["BUILD_VENV"] == "OFF"
     assert manifest["cmake_options"]["GENERATE_PYTHON_STUB"] == "OFF"
     assert manifest["cmake_options"]["USE_GUROBI"] == "OFF"
+    assert manifest["target"] == {
+        "python": "3.13.18",
+        "python_abi": "cp313",
+        "platform": "win_amd64",
+    }
     assert manifest["toolchain"]["visual_studio"] == "18.13.12514.329"
     assert manifest["toolchain"]["msvc_compiler"] == "19.44.35230"
     assert manifest["toolchain"]["msvc_runtime"] == "/MD"
@@ -539,68 +617,139 @@ def test_ortools_build_manifest_rejects_floating_dependency_references() -> None
         ortools_builder._validate_manifest(manifest)
 
 
-def test_distribution_entry_points_exclude_shift() -> None:
-    entry_points = (
-        "[building_manager_mini.application]\n"
-        "meter-reading = meter_reading_mini.app:register_application\n"
-        "work-log = work_log_mini.app:register_application\n"
-        "shift = shift_mini.app:register_application\n"
-    )
-
-    filtered = builder.build_windows.without_shift_application_entry_point(entry_points)
-
-    assert "shift =" not in filtered
-    assert "meter-reading = meter_reading_mini.app:register_application" in filtered
-    assert "work-log = work_log_mini.app:register_application" in filtered
-
-
-def test_distribution_excludes_solver_and_transitive_dependencies() -> None:
-    expected_modules = {
-        "ortools",
+def test_distribution_requires_shift_solver_dependencies() -> None:
+    required = {
+        "shift_mini.app",
+        "shift_mini.runtime",
+        "shift_mini.solver._cp_sat",
+        "shift_mini.xlsx_export.writer",
+        "jpholiday",
+        "ortools.sat.python.cp_model",
         "numpy",
         "pandas",
         "google.protobuf",
         "absl",
         "immutabledict",
-        "dateutil",
+        "openpyxl",
+        "et_xmlfile",
     }
-    assert expected_modules <= builder.build_windows.EXCLUDED_SOLVER_MODULE_ROOTS
-    assert {
-        "ortools",
-        "numpy",
-        "numpy.libs",
-        "pandas",
-        "pandas.libs",
-        "protobuf",
-        "absl",
-        "immutabledict",
-        "dateutil",
-    } <= builder.build_windows.EXCLUDED_SOLVER_PATH_PARTS
-
+    assert required <= builder.build_windows.REQUIRED_RUNTIME_MODULES
     spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")
-    assert all(f'"{name}"' in spec_text for name in expected_modules)
-    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
-    assert not any(
-        part.casefold() in builder.build_windows.EXCLUDED_SOLVER_PATH_PARTS
-        for path in bundle_files
-        for part in Path(path).parts
+    assert 'collect_submodules("shift_mini")' in spec_text
+    assert 'collect_dynamic_libs("ortools")' in spec_text
+    assert 'collect_submodules("ortools.sat")' in spec_text
+    assert "collect_all(dependency)" in spec_text
+    assert '"openpyxl",' in spec_text
+    assert "without_shift_application_entry_point" not in spec_text
+    development_modules = (
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "py",
+        "pygments",
+        "colorama",
+    )
+    for development_module in development_modules:
+        assert f'"{development_module}"' in spec_text
+    assert "excludes=[" in spec_text
+
+
+def _create_ortools_build_artifacts(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, dict[str, str]]:
+    wheel = tmp_path / "ortools-9.15.6755-cp313-cp313-win_amd64.whl"
+    native = {
+        "ortools/.libs/ortools.dll": b"local dll",
+        "ortools/sat/python/cp_model_helper.cp313-win_amd64.pyd": b"local extension",
+    }
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "ortools-9.15.6755.dist-info/METADATA",
+            "Name: ortools\nVersion: 9.15.6755\nLicense: Apache-2.0\n",
+        )
+        for name, content in native.items():
+            archive.writestr(name, content)
+
+    configuration = json.loads((ROOT / "packaging" / "ortools-build.json").read_text())
+    installed_root = tmp_path / "installed"
+    records = []
+    digests = {}
+    for name, content in native.items():
+        path = installed_root.joinpath(*PurePosixPath(name).parts)
+        _file(path, content)
+        digest = _digest(content)
+        digests[name] = digest
+        records.append(
+            {
+                "path": name,
+                "sha256": digest,
+                "pe_machine": "x64",
+                "pe_dependencies": [],
+                "coin_solver_strings": [],
+                "coin_solver_exports": [],
+            }
+        )
+    build_manifest = {
+        "schema_version": 1,
+        "status": "verified_local_build_not_distribution_approval",
+        "ortools_version": "9.15.6755",
+        "source": {"commit": configuration["source"]["commit"]},
+        "source_manifest_sha256": builder.sha256_file(ROOT / "packaging" / "ortools-build.json"),
+        "cmake_options": {"USE_COINOR": "OFF"},
+        "wheel": {
+            "filename": wheel.name,
+            "sha256": _digest(wheel.read_bytes()),
+            "license": "Apache-2.0",
+            "native_binaries": records,
+        },
+    }
+    manifest_path = tmp_path / "ortools-build-manifest.json"
+    manifest_path.write_text(json.dumps(build_manifest), encoding="utf-8")
+    return wheel, manifest_path, installed_root, digests
+
+
+def test_distribution_accepts_only_matching_local_ortools_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wheel, manifest, installed_root, digests = _create_ortools_build_artifacts(tmp_path)
+    installed_files = tuple(PurePosixPath(name) for name in digests)
+    monkeypatch.setattr(
+        builder.importlib.metadata,
+        "distribution",
+        lambda name: SimpleNamespace(
+            version="9.15.6755",
+            files=installed_files,
+            locate_file=lambda relative: installed_root.joinpath(*relative.parts),
+        ),
     )
 
+    assert builder.verify_ortools_build(wheel, manifest) == digests
 
-def test_distribution_excludes_optional_xlsx_libraries() -> None:
-    excluded = {"openpyxl", "et_xmlfile"}
-    assert excluded <= builder.build_windows.EXCLUDED_OPTIONAL_MODULE_ROOTS
-    assert excluded <= builder.build_windows.EXCLUDED_OPTIONAL_PATH_PARTS
-    spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")
-    assert all(f'"{name}"' in spec_text for name in excluded)
-    assert excluded <= builder.build_windows.EXCLUDED_MODULE_ROOTS
-    assert excluded <= builder.build_windows.EXCLUDED_MODULE_PATH_PARTS
-    bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST)
-    assert not any(
-        part.casefold() in builder.build_windows.EXCLUDED_OPTIONAL_PATH_PARTS
-        for path in bundle_files
-        for part in Path(path).parts
+    changed = installed_root / "ortools" / ".libs" / "ortools.dll"
+    changed.write_bytes(b"public wheel binary")
+    with pytest.raises(ValueError, match="導入済み OR-Tools のネイティブ資産"):
+        builder.verify_ortools_build(wheel, manifest)
+
+
+def test_distribution_rejects_changed_ortools_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wheel, manifest, installed_root, digests = _create_ortools_build_artifacts(tmp_path)
+    monkeypatch.setattr(
+        builder.importlib.metadata,
+        "distribution",
+        lambda name: SimpleNamespace(
+            version="9.15.6755",
+            files=tuple(PurePosixPath(name) for name in digests),
+            locate_file=lambda relative: installed_root.joinpath(*relative.parts),
+        ),
     )
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("ortools/unexpected.dll", b"unexpected")
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        builder.verify_ortools_build(wheel, manifest)
 
 
 def test_current_history_plan_is_included_in_source_snapshot() -> None:
@@ -670,7 +819,7 @@ def test_only_completed_current_distribution_is_accepted(tmp_path: Path) -> None
         builder._require_current_distribution(distribution, tmp_path / "other-work")
 
 
-def _fresh_distribution(working: Path) -> Path:
+def _fresh_distribution(working: Path, **_kwargs: object) -> Path:
     distribution = working / f"{builder.APP_NAME}-{'a' * 32}" / builder.APP_NAME
     distribution.mkdir(parents=True)
     return distribution
@@ -681,9 +830,13 @@ def _fake_bundle(
 ) -> tuple[Path, dict[str, str], Path]:
     stage = tmp_path / "stage"
     allowlist = tmp_path / "bundle-files.txt"
-    allowlist.write_text("building-manager-mini.exe\n_internal/python313.dll\n", encoding="utf-8")
+    allowlist.write_text(
+        "building-manager-mini.exe\n_internal/python313.dll\n_internal/shift_mini/**\n",
+        encoding="utf-8",
+    )
     _file(stage / "app" / "building-manager-mini.exe")
     _file(stage / "app" / "_internal" / "python313.dll")
+    _file(stage / "app" / "_internal" / "shift_mini" / "data.bin")
     _file(stage / "building-manager-mini.exe")
     _file(stage / "licenses" / "Qt-third-party-notices.txt")
     _file(stage / "licenses" / "Rust-third-party-notices.txt")
@@ -698,7 +851,9 @@ def _fake_bundle(
         snapshot[key] = _digest(content)
     _file(stage / "licenses" / "original.txt", b"license")
     snapshot["packaging/licenses/original.txt"] = _digest(b"license")
-    monkeypatch.setattr(builder.build_windows, "_validate_distribution", lambda path: None)
+    monkeypatch.setattr(
+        builder.build_windows, "_validate_distribution", lambda path, **_kwargs: None
+    )
     monkeypatch.setattr(builder.build_windows, "_validate_executable", lambda path: None)
     monkeypatch.setattr(builder, "_verify_pyz", lambda path: None)
     monkeypatch.setattr(
@@ -952,7 +1107,7 @@ def test_verification_build_rejects_wrong_inno_version(
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
-    monkeypatch.setattr(builder, "verify_environment", lambda sources: {})
+    monkeypatch.setattr(builder, "verify_environment", lambda *args, **kwargs: {})
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.2")
     with pytest.raises(ValueError, match="Inno Setup 6.7.3"):
         builder.build(tmp_path / "output", tmp_path, verification_only=True, inno_compiler=inno)
@@ -987,10 +1142,10 @@ def test_personal_build_rejects_previous_distribution(
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
-    monkeypatch.setattr(builder, "verify_environment", lambda sources: {})
+    monkeypatch.setattr(builder, "verify_environment", lambda *args, **kwargs: {})
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
-    monkeypatch.setattr(builder.build_windows, "build", lambda working: old_distribution)
+    monkeypatch.setattr(builder.build_windows, "build", lambda working, **_kwargs: old_distribution)
     with pytest.raises(ValueError, match="今回完了した"):
         builder.build(
             tmp_path / "output",
@@ -1014,12 +1169,12 @@ def test_failed_build_removes_only_new_output(
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
-    monkeypatch.setattr(builder, "verify_environment", lambda sources: {})
+    monkeypatch.setattr(builder, "verify_environment", lambda *args, **kwargs: {})
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
-    monkeypatch.setattr(builder, "verify_bundle", lambda *args: {})
+    monkeypatch.setattr(builder, "verify_bundle", lambda *args, **kwargs: {})
 
     def fail(*args: object, **kwargs: object) -> None:
         raise subprocess.CalledProcessError(1, ["ISCC"])
@@ -1049,12 +1204,16 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
-    monkeypatch.setattr(builder, "verify_environment", lambda sources: {"python": "3.13.12"})
+    monkeypatch.setattr(
+        builder, "verify_environment", lambda *args, **kwargs: {"python": "3.13.18"}
+    )
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
-    monkeypatch.setattr(builder, "verify_bundle", lambda *args: {"app/file": _digest(b"app")})
+    monkeypatch.setattr(
+        builder, "verify_bundle", lambda *args, **kwargs: {"app/file": _digest(b"app")}
+    )
     monkeypatch.setattr(
         builder, "write_source_archive", lambda path, *args: path.write_bytes(b"source")
     )

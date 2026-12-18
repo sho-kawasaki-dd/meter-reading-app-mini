@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import struct
 import subprocess
@@ -39,13 +40,22 @@ def _populate_distribution(directory: Path) -> None:
             target.write_text(
                 f"[building_manager_mini.application]\n"
                 f"{build_windows.METER_READING_ENTRY_POINT}\n"
-                f"{build_windows.WORK_LOG_ENTRY_POINT}\n",
+                f"{build_windows.WORK_LOG_ENTRY_POINT}\n"
+                f"{build_windows.SHIFT_ENTRY_POINT}\n",
                 encoding="utf-8",
             )
         elif relative == build_windows.APP_METADATA:
             target.write_bytes(f"Version: {build_windows.APP_VERSION}\n".encode())
         else:
             target.write_bytes(b"test")
+    extension_suffix = build_windows.importlib.machinery.EXTENSION_SUFFIXES[0]
+    for relative in (
+        Path("ortools") / ".libs" / "ortools.dll",
+        Path("ortools") / "sat" / "python" / f"cp_model_helper{extension_suffix}",
+    ):
+        target = directory / build_windows.INTERNAL / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"test")
     header = bytearray(0x86)
     header[:2] = b"MZ"
     struct.pack_into("<I", header, 60, 0x80)
@@ -55,6 +65,10 @@ def _populate_distribution(directory: Path) -> None:
     for relative in build_windows.APP_RESOURCES:
         target = directory / build_windows.INTERNAL / "meter_reading_mini" / relative
         target.write_bytes((build_windows.PACKAGE / relative).read_bytes())
+    for relative in build_windows.SHIFT_RESOURCES:
+        target = directory / build_windows.INTERNAL / "shift_mini" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((build_windows.ROOT / "src" / "shift_mini" / relative).read_bytes())
     for relative in build_windows.COMMON_RESOURCES:
         target = directory / build_windows.INTERNAL / "building_manager_mini" / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -510,30 +524,118 @@ def test_distribution_requires_the_meter_reading_entry_point_metadata(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    ("location", "forbidden_name", "message"),
+    "module",
     [
-        ("archive", "shift_mini.app", "PYZ.pyz"),
-        ("archive", "jpholiday", "PYZ.pyz"),
-        ("internal", "shift_mini", "_internal"),
-        ("internal", "jpholiday", "_internal"),
+        "shift_mini.app",
+        "shift_mini.solver._cp_sat",
+        "ortools.sat.python.cp_model",
+        "numpy",
+        "pandas",
+        "jpholiday",
+        "openpyxl",
     ],
 )
-def test_distribution_rejects_shift_modules_and_assets(
-    tmp_path: Path,
-    archive_modules: set[str],
-    location: str,
-    forbidden_name: str,
-    message: str,
+def test_distribution_requires_shift_and_solver_modules(
+    tmp_path: Path, archive_modules: set[str], module: str
 ) -> None:
     _populate_distribution(tmp_path)
-    if location == "archive":
-        archive_modules.add(forbidden_name)
-    else:
-        asset = tmp_path / build_windows.INTERNAL / forbidden_name / "unexpected.pyc"
-        asset.parent.mkdir(parents=True)
-        asset.write_bytes(b"unexpected")
+    archive_modules.remove(module)
 
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(RuntimeError, match="実行時モジュールが不足"):
+        build_windows._validate_distribution(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        Path("_internal/building_manager_mini/assets/shift.png"),
+        Path("_internal/shift_mini/db/schema.sql"),
+        *(Path(f"_internal/shift_mini/db/schema_v{version}.sql") for version in range(1, 7)),
+    ],
+)
+def test_distribution_requires_shift_icon_and_all_schemas(tmp_path: Path, relative: Path) -> None:
+    _populate_distribution(tmp_path)
+    (tmp_path / relative).unlink()
+    with pytest.raises(RuntimeError, match="実行時資産が不足"):
+        build_windows._validate_distribution(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name", ["schema.sql", *(f"schema_v{version}.sql" for version in range(1, 7))]
+)
+def test_distribution_rejects_changed_shift_schemas(tmp_path: Path, name: str) -> None:
+    _populate_distribution(tmp_path)
+    schema = tmp_path / build_windows.INTERNAL / "shift_mini" / "db" / name
+    schema.write_text("stale", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="実行時資産が現在のソースと一致しません"):
+        build_windows._validate_distribution(tmp_path)
+
+
+def test_distribution_rejects_public_or_modified_ortools_binary(
+    tmp_path: Path,
+) -> None:
+    _populate_distribution(tmp_path)
+    relative = "ortools/.libs/ortools.dll"
+    bundled = tmp_path / build_windows.INTERNAL / relative
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_bytes(b"public wheel binary")
+    native_binaries = {
+        relative: hashlib.sha256(b"local wheel").hexdigest(),
+        **{name: "0" * 64 for name in build_windows.REQUIRED_ORTOOLS_NATIVE_FILES},
+    }
+    extension_suffix = build_windows.importlib.machinery.EXTENSION_SUFFIXES[0]
+    native_binaries.update(
+        {
+            f"ortools/sat/python/cp_model_helper{extension_suffix}": "0" * 64,
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="自前 OR-Tools のネイティブ資産が一致しません"):
+        build_windows._validate_distribution(
+            tmp_path,
+            ortools_native_binaries=native_binaries,
+        )
+
+
+def test_distribution_rejects_native_files_absent_from_the_wheel(
+    tmp_path: Path,
+) -> None:
+    _populate_distribution(tmp_path)
+    internal = tmp_path / build_windows.INTERNAL
+    expected_binaries: dict[str, str] = {}
+    extension_suffix = build_windows.importlib.machinery.EXTENSION_SUFFIXES[0]
+    for name in build_windows.REQUIRED_ORTOOLS_NATIVE_FILES:
+        target = internal.joinpath(*Path(name).parts)
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"required extension")
+        expected_binaries[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+    runtime_extension = f"ortools/sat/python/cp_model_helper{extension_suffix}"
+    runtime_path = internal.joinpath(*Path(runtime_extension).parts)
+    expected_binaries[runtime_extension] = hashlib.sha256(runtime_path.read_bytes()).hexdigest()
+    unrelated = internal / "pybind11_abseil" / "status.cp313-win_amd64.pyd"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(b"extension from another wheel")
+
+    with pytest.raises(RuntimeError, match="自前 OR-Tools wheel にないネイティブ資産"):
+        build_windows._validate_distribution(tmp_path, ortools_native_binaries=expected_binaries)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        Path("ortools") / ".libs" / "ortools.dll",
+        Path("ortools")
+        / "sat"
+        / "python"
+        / f"cp_model_helper{build_windows.importlib.machinery.EXTENSION_SUFFIXES[0]}",
+    ],
+)
+def test_distribution_rejects_missing_ortools_native_file(tmp_path: Path, relative: Path) -> None:
+    _populate_distribution(tmp_path)
+    (tmp_path / build_windows.INTERNAL / relative).unlink()
+
+    with pytest.raises(RuntimeError, match="OR-Tools の実行時ネイティブ資産がありません"):
         build_windows._validate_distribution(tmp_path)
 
 

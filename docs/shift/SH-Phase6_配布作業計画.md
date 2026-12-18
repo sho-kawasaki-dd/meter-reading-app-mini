@@ -1,6 +1,6 @@
 # SH-Phase 6 配布 作業計画
 
-- 作成日: 2026-12-16 ／ 状態: 実施中 (PR ①先行)
+- 作成日: 2026-12-16 ／ 状態: 実施中 (PR ②)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
 - 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
 - 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
@@ -10,6 +10,10 @@
 - 進行記録 (2026-12-18): PR ①の固定 manifest でローカル Windows x64 wheel を生成・監査した。CPython 3.13.17、VS Community 2026 18.13.12514.329 / MSVC 14.44.35207 (compiler 19.44.35230)、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32、`/MD` を記録。wheel は `D:\ortools-pr1-wheel-retry21\ortools-9.15.6755-cp313-cp313-win_amd64.whl`、SHA-256 `a2c23241090d10c01f497184913b2f26770f1a6a0963d4a3aafaa0bcbb5b62ca`。隔離環境でインストール済みバイナリと wheel の一致、CP-SAT 求解、独立評価器を確認し、20 個のネイティブバイナリを棚卸しした。Coin 系文字列・export・PE 依存はいずれも 0、wheel ライセンスは Apache 2.0。任意 solver / MathOpt を無効にしても upstream の wheel は `cp_model_helper` 以外の Python 拡張も含むため、互換性を優先して一式を維持する。対象 48 テスト、Ruff、format、Pyright は成功。生成物と build manifest はリポジトリ外にあり、配布には使用しない。Windows CI runner と Sandbox 検証、BM-Phase 7 は未完了。
 - 進行記録 (2026-12-18): [専用 CI](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50189483822) をコミット `af165c832252d1ea63bf5d87e28140be81631eea` の `windows-2025-vs2026` で実行した。Python・uv・固定ビルドツールの準備は成功したが、Visual Studio の検出値 `18.13.12503.80` が manifest の `18.13.12514.329` と異なり、環境検査で停止した。wheel は生成されておらず、runner でのビルド確認は未完了。
 - 進行記録 (2026-12-18): 専用 CI に固定版 Visual Studio Build Tools の署名・SHA-256 検証とインストールを追加した。[再実行](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50191714644) では Visual Studio・MSVC・SDK の環境検査を通過したが、Ninja の Python wheel に含まれる実行ファイルが `1.13.2.git.kitware.jobserver-pipe-1` であったため版検査で停止した。公式 Ninja 1.13.2 アーカイブの SHA-256 を固定する修正後、コミット `c424053bbe3aaba67acbabc4139fd39f8d12182d` の[再実行](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50194525333) はビルド・検証ステップ実行中。成功・wheel 生成は未確認。
+- 進行記録 (2026-12-18): PR ②の配布統合を実装した。3 アプリの起動登録、シフト資産・全スキーマ、solver と推移依存の収録、固定 wheel manifest によるネイティブ資産照合、配布 allowlist、DLL 読込順診断を追加し、対象 131 テスト・Ruff・Pyright を確認した。CPython 3.13 の隔離環境では PR ①の自前 wheel の 20 ネイティブ資産を照合し CP-SAT の求解を確認、PyInstaller の一時ビルドも同 wheel のファイル hash と必須資産を照合して成功した。両 DLL 読込順の診断も成功した。一方、配布パイプラインの全体検証は固定ソース一覧にある `libXau-1.0.9.tar.bz2` が存在せず、ソース完全性検査で停止した。現行アプリ版は 0.4.0 のため、計画対象の 0.5.0 exe 起動・シフト DB 作成・業務フロー確認は未実施であり、PR ②の最終項目は未完了とする。
+- 進行記録 (2026-12-18): 利用者確認により配布用 Python を 3.13.18 / python-build-standalone 20261215 に更新する。`uv` 0.14.0 が導入した Windows x64 runtime archive は公式 SHA-256 `8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932` と一致し、OpenSSL 3.5.10、SQLite 3.55.0、Expat 2.9.0、zlib 1.4、mpdecimal 4.0.0 を実機で確認した。依存ソース一覧・環境検査・通知・対応ソース説明を更新し、Python 3.13.18 上で対象 138 テスト、Ruff、Pyright を確認。PR ①の既存 CPython 3.13.17 wheel も 20 ネイティブ資産照合と CP-SAT `OPTIMAL` を通過した。
+- 進行記録 (2026-12-18): OR-Tools の固定 target も CPython 3.13.18 に更新し、固定 toolchain で wheel を再生成した。成果物 `ortools-9.15.6755-cp313-cp313-win_amd64.whl` の SHA-256 は `ba5911c7c07a13b1a1dade38a989352f9b74e76a979e864b5798f050ee44becf`。20 ネイティブ資産と自前 build manifest の照合、CP-SAT `OPTIMAL` を確認。製品版数を 0.5.0 に更新し、`uv.lock` は版数以外変更なし。依存ソース取得と 0.5.0 検証用 exe の業務確認は未完了。
+- 進行記録 (2026-12-18): PR ②の 0.5.0 検証用ビルドを CPython 3.13.18 / 自前 OR-Tools wheel で完了し、バンドル許可リスト、PyInstaller の開発用 metadata / モジュール除外、pandas.libs・protobuf `_upb` を照合した。配布関連 55 テスト、シフト全体 593 テスト (1 件は LibreOffice 不在で skip)、Ruff・format、変更した配布ビルダー / テストを対象にした Pyright は成功。全体 Pyright はシフト solver と関連テストの型診断 415 件で失敗し、品質ゲートは未完了。`verify_windows_exe.ps1` は一時保存先で全項目成功し、3 アプリ表示、選択後のみシフト DB v7 作成、業務日誌 DB v8→v9 移行を確認した。DLL 読込順診断も両順で CP-SAT・祝日・xlsx・PDF が成功。一方、同 exe 内でのシフト自動生成・確定・CSV/xlsx/PDF・日報連携の一連の操作は未確認のため、PR ②の最終チェックは未完了のままにする。検証ビルドであり、Sandbox・法的監査および Release の承認とは扱わない。
 
 ## 1. 目的
 
@@ -100,12 +104,12 @@
 
 ### PR ② シフト管理の配布統合
 
-- [ ] PyInstaller spec と `build_windows.py` のシフト・OR-Tools・NumPy・pandas・protobuf・jpholiday・openpyxl の除外設定、および `without_shift_application_entry_point` と `entry_points.txt` のフィルタ処理を撤去し、必須同梱設定へ置き換える。
-- [ ] 配布用 `entry_points.txt` に `shift` を残し、アプリ選択画面用 `shift.png`、シフト DB の全版スキーマ (`schema_v1.sql`〜`schema_v6.sql`・`schema.sql`)、マイグレーション・移行資産・必要なデータファイルを `REQUIRED_FILES` と許可リストへ加える (業務日誌 DB v9 等の既存スキーマとの整合も確認する)。
-- [ ] PyInstaller が PR ① の自前 OR-Tools wheel を収録したことを、版・wheel SHA-256・`ortools.dll` / `cp_model_helper.pyd` の SHA-256 で検査し、`build_distribution.py` の `verify_environment` がローカル自前ビルド wheel の検証に対応するようにする。公開 wheel のファイルが入り込んだ場合は失敗させる。
-- [ ] `shift_mini/solver/` の遅延読込、起動時の OR-Tools 非読込、xlsx / PDF の遅延読込を配布テストへ追加する。
-- [ ] 同名 DLL の読込順を変える診断コマンドを追加し、CP-SAT、祝日生成、xlsx 出力、PDF 出力を 1 プロセス内で両順確認する。
-- [ ] 現在「shift を含まないこと」を検査しているテスト (`tests/meter_reading_mini/test_windows_packaging.py` の `test_distribution_rejects_shift_modules_and_assets`、`tests/meter_reading_mini/test_distribution_build.py` の `test_distribution_entry_points_exclude_shift`・`test_distribution_excludes_solver_and_transitive_dependencies`・`test_distribution_excludes_optional_xlsx_libraries`) を、3 アプリ・シフト資産・solver 依存を必須とするテストへ更新する。
+- [x] PyInstaller spec と `build_windows.py` のシフト・OR-Tools・NumPy・pandas・protobuf・jpholiday・openpyxl の除外設定、および `without_shift_application_entry_point` と `entry_points.txt` のフィルタ処理を撤去し、必須同梱設定へ置き換える。
+- [x] 配布用 `entry_points.txt` に `shift` を残し、アプリ選択画面用 `shift.png`、シフト DB の全版スキーマ (`schema_v1.sql`〜`schema_v6.sql`・`schema.sql`)、マイグレーション・移行資産・必要なデータファイルを `REQUIRED_FILES` と許可リストへ加える (業務日誌 DB v9 等の既存スキーマとの整合も確認する)。
+- [x] PyInstaller が PR ① の自前 OR-Tools wheel を収録したことを、版・wheel SHA-256・`ortools.dll` / `cp_model_helper.pyd` の SHA-256 で検査し、`build_distribution.py` の `verify_environment` がローカル自前ビルド wheel の検証に対応するようにする。公開 wheel のファイルが入り込んだ場合は失敗させる。
+- [x] `shift_mini/solver/` の遅延読込、起動時の OR-Tools 非読込、xlsx / PDF の遅延読込を配布テストへ追加する。
+- [x] 同名 DLL の読込順を変える診断コマンドを追加し、CP-SAT、祝日生成、xlsx 出力、PDF 出力を 1 プロセス内で両順確認する。
+- [x] 現在「shift を含まないこと」を検査しているテスト (`tests/meter_reading_mini/test_windows_packaging.py` の `test_distribution_rejects_shift_modules_and_assets`、`tests/meter_reading_mini/test_distribution_build.py` の `test_distribution_entry_points_exclude_shift`・`test_distribution_excludes_solver_and_transitive_dependencies`・`test_distribution_excludes_optional_xlsx_libraries`) を、3 アプリ・シフト資産・solver 依存を必須とするテストへ更新する。
 - [ ] `0.5.0` の検証用 exe を一時保存先で起動し、シフト DB の作成・3 アプリ選択・自動生成・確定・CSV / xlsx / PDF・日報連携を自動 / スクリプト検証する。
 
 ### PR ③ シフト関連依存の第三者通知・対応ソース

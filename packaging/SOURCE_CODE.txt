@@ -12,7 +12,8 @@ pydantic-core の Rust 依存・標準ライブラリ、Qt と Microsoft 製コ�
 取得元・版・SHA256 を記した依存ソース一覧を含めます。pydantic-core の
 Cargo.lock に記載された crate は SHA256 を照合して候補として収録しますが、
 実バイナリとの一致は未監査です。ユーザーデータは含めません。
-Windows x64、Python 3.13.12、uv、Inno Setup 6.7.3 と Windows 標準の
+Windows x64、Python 3.13.18 (python-build-standalone 20261215)、uv 0.11.32、
+Inno Setup 6.7.3 と Windows 標準の
 .NET Framework C# コンパイラーを用意し、展開先で次を実行します。
 
   uv sync --locked

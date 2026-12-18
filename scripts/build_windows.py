@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import hashlib
 import importlib.machinery
 import os
 import platform
@@ -33,12 +34,14 @@ APP_ENTRY_POINTS = INTERNAL / f"building_manager_mini-{APP_VERSION}.dist-info" /
 APP_METADATA = APP_ENTRY_POINTS.with_name("METADATA")
 METER_READING_ENTRY_POINT = "meter-reading = meter_reading_mini.app:register_application"
 WORK_LOG_ENTRY_POINT = "work-log = work_log_mini.app:register_application"
+SHIFT_ENTRY_POINT = "shift = shift_mini.app:register_application"
 APPLICATION_ENTRY_POINT_GROUP = "building_manager_mini.application"
 EXPECTED_APPLICATION_ENTRY_POINTS = {
     name.strip(): target.strip()
     for name, target in (
         METER_READING_ENTRY_POINT.split("=", maxsplit=1),
         WORK_LOG_ENTRY_POINT.split("=", maxsplit=1),
+        SHIFT_ENTRY_POINT.split("=", maxsplit=1),
     )
 }
 WORK_LOG_SCHEMA = Path("db") / "schema.sql"
@@ -50,38 +53,11 @@ WORK_LOG_SCHEMA_V7 = Path("db") / "schema_v7.sql"
 WORK_LOG_SCHEMA_V8 = Path("db") / "schema_v8.sql"
 COMMON_PDF_FONT = Path("pdf_render") / "fonts" / "NotoSansJP[wght].ttf"
 PIL_EXTENSION_SUFFIX = importlib.machinery.EXTENSION_SUFFIXES[0]
-EXCLUDED_SOLVER_MODULE_ROOTS = frozenset(
-    {
-        "ortools",
-        "numpy",
-        "pandas",
-        "google.protobuf",
-        "absl",
-        "immutabledict",
-        "dateutil",
-    }
-)
-EXCLUDED_SOLVER_PATH_PARTS = frozenset(
-    {
-        "ortools",
-        "numpy",
-        "numpy.libs",
-        "pandas",
-        "pandas.libs",
-        "protobuf",
-        "absl",
-        "immutabledict",
-        "dateutil",
-    }
-)
-EXCLUDED_OPTIONAL_MODULE_ROOTS = frozenset({"openpyxl", "et_xmlfile"})
-EXCLUDED_OPTIONAL_PATH_PARTS = frozenset({"openpyxl", "et_xmlfile"})
-EXCLUDED_MODULE_ROOTS = EXCLUDED_SOLVER_MODULE_ROOTS | EXCLUDED_OPTIONAL_MODULE_ROOTS
-EXCLUDED_MODULE_PATH_PARTS = EXCLUDED_SOLVER_PATH_PARTS | EXCLUDED_OPTIONAL_PATH_PARTS
 COMMON_RESOURCES = (
     Path("assets") / "building-manager-mini.ico",
     Path("assets") / "meter-reading.png",
     Path("assets") / "work-log.png",
+    Path("assets") / "shift.png",
 )
 APP_RESOURCES = (
     *(
@@ -101,6 +77,16 @@ APP_RESOURCES = (
         Path("core") / "mobile_reading_assets" / name
         for name in ("sheet.html", "sheet.css", "sheet.js")
     ),
+)
+SHIFT_RESOURCES = (
+    Path("db") / "schema.sql",
+    *(Path("db") / f"schema_v{version}.sql" for version in range(1, 7)),
+)
+REQUIRED_ORTOOLS_NATIVE_FILES = frozenset(
+    {
+        "ortools/.libs/ortools.dll",
+        "ortools/sat/python/cp_model_helper.cp313-win_amd64.pyd",
+    }
 )
 PANGO_DLL_NAMES = tuple(
     line.strip()
@@ -124,11 +110,14 @@ REQUIRED_FILES = (
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V6,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V7,
     INTERNAL / "work_log_mini" / WORK_LOG_SCHEMA_V8,
+    INTERNAL / "shift_mini" / "db" / "schema.sql",
+    *(INTERNAL / "shift_mini" / "db" / f"schema_v{version}.sql" for version in range(1, 7)),
     INTERNAL / "building_manager_mini" / COMMON_PDF_FONT,
     INTERNAL / "weasyprint" / "css" / "html5_ua.css",
     INTERNAL / "weasyprint" / "pdf" / "sRGB2014.icc",
     *PANGO_REQUIRED_FILES,
     *(INTERNAL / "meter_reading_mini" / name for name in APP_RESOURCES),
+    *(INTERNAL / "shift_mini" / name for name in SHIFT_RESOURCES),
     INTERNAL / "tzdata" / "zoneinfo" / "Asia" / "Tokyo",
     INTERNAL / "tzdata" / "zoneinfo" / "America" / "New_York",
     INTERNAL / "PySide6" / "Qt6Charts.dll",
@@ -151,7 +140,24 @@ REQUIRED_BACKUP_MODULES = frozenset(
         "building_manager_mini.ui.backup_restore_dialog",
     }
 )
-REQUIRED_RUNTIME_MODULES = frozenset({"typing_extensions"})
+REQUIRED_RUNTIME_MODULES = frozenset(
+    {
+        "typing_extensions",
+        "shift_mini.app",
+        "shift_mini.runtime",
+        "shift_mini.solver._cp_sat",
+        "shift_mini.xlsx_export.writer",
+        "jpholiday",
+        "ortools.sat.python.cp_model",
+        "numpy",
+        "pandas",
+        "google.protobuf",
+        "absl",
+        "immutabledict",
+        "openpyxl",
+        "et_xmlfile",
+    }
+)
 REQUIRED_PDF_MODULES = frozenset(
     {
         "building_manager_mini.pdf_render.weasy_renderer",
@@ -191,26 +197,9 @@ def _validate_executable(path: Path) -> None:
         raise RuntimeError(f"実行可能ファイルが Windows x64 用ではありません: {path}")
 
 
-def without_shift_application_entry_point(entry_points: str) -> str:
-    lines: list[str] = []
-    current_group = ""
-    removed = 0
-    for line in entry_points.splitlines(keepends=True):
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current_group = stripped[1:-1].strip()
-        if current_group == APPLICATION_ENTRY_POINT_GROUP and "=" in line:
-            name = line.partition("=")[0].strip().casefold()
-            if name == "shift":
-                removed += 1
-                continue
-        lines.append(line)
-    if removed != 1:
-        raise RuntimeError("開発用の shift アプリ登録を metadata から一意に特定できません。")
-    return "".join(lines)
-
-
-def _validate_distribution(directory: Path) -> None:
+def _validate_distribution(
+    directory: Path, *, ortools_native_binaries: dict[str, str] | None = None
+) -> None:
     missing = [name for name in REQUIRED_FILES if not (directory / name).is_file()]
     if missing:
         raise RuntimeError(f"実行時資産が不足しています: {', '.join(map(str, missing))}")
@@ -224,7 +213,7 @@ def _validate_distribution(directory: Path) -> None:
     )
     if application_entry_points != EXPECTED_APPLICATION_ENTRY_POINTS:
         raise RuntimeError(
-            "配布用アプリ起動登録が不正です。shift を含めず、検針・業務日誌だけを登録してください。"
+            "配布用アプリ起動登録が不正です。検針・業務日誌・シフトの 3 アプリが必要です。"
         )
 
     metadata_directory = directory / APP_METADATA.parent
@@ -238,29 +227,7 @@ def _validate_distribution(directory: Path) -> None:
     executable = directory / f"{APP_NAME}.exe"
     _validate_executable(executable)
     modules = set(CArchiveReader(str(executable)).open_embedded_archive("PYZ.pyz").toc)
-    excluded_modules = sorted(
-        module
-        for module in modules
-        if module == "shift_mini"
-        or module.startswith("shift_mini.")
-        or module == "jpholiday"
-        or module.startswith("jpholiday.")
-        or any(module == root or module.startswith(f"{root}.") for root in EXCLUDED_MODULE_ROOTS)
-    )
-    if excluded_modules:
-        raise RuntimeError(f"除外対象のモジュールが PYZ.pyz に含まれています: {excluded_modules}")
     internal = directory / INTERNAL
-    excluded_paths = sorted(
-        path
-        for path in internal.rglob("*")
-        if path.is_file()
-        and any(
-            part.casefold() in {"shift_mini", "jpholiday"} | EXCLUDED_MODULE_PATH_PARTS
-            for part in path.relative_to(internal).parts
-        )
-    )
-    if excluded_paths:
-        raise RuntimeError(f"除外対象の資産が _internal に含まれています: {excluded_paths}")
     missing_modules = sorted(REQUIRED_BACKUP_MODULES - modules)
     removed_modules = sorted(REMOVED_BACKUP_MODULES & modules)
     if missing_modules or removed_modules:
@@ -277,6 +244,53 @@ def _validate_distribution(directory: Path) -> None:
     missing_mail_modules = sorted(REQUIRED_MAIL_MODULES - modules)
     if missing_mail_modules:
         raise RuntimeError(f"メール送付 DB モジュールが不足しています: {missing_mail_modules}")
+    required_runtime_native_files = (
+        internal / "ortools" / ".libs" / "ortools.dll",
+        internal
+        / "ortools"
+        / "sat"
+        / "python"
+        / f"cp_model_helper{importlib.machinery.EXTENSION_SUFFIXES[0]}",
+    )
+    missing_runtime_native_files = [
+        path.relative_to(internal).as_posix()
+        for path in required_runtime_native_files
+        if not path.is_file()
+    ]
+    if missing_runtime_native_files:
+        raise RuntimeError(
+            f"OR-Tools の実行時ネイティブ資産がありません: {missing_runtime_native_files}"
+        )
+    if ortools_native_binaries is not None:
+        expected_native_paths = set(ortools_native_binaries)
+        packaged_native_paths = {
+            path.relative_to(internal).as_posix()
+            for package in ("ortools", "pybind11_abseil")
+            for path in (internal / package).rglob("*")
+            if path.is_file() and path.suffix.casefold() in {".dll", ".pyd"}
+        }
+        unexpected_native_paths = sorted(packaged_native_paths - expected_native_paths)
+        if unexpected_native_paths:
+            raise RuntimeError(
+                f"自前 OR-Tools wheel にないネイティブ資産を検出しました: {unexpected_native_paths}"
+            )
+        required_native_paths = REQUIRED_ORTOOLS_NATIVE_FILES
+        for name in sorted(required_native_paths):
+            if name not in expected_native_paths:
+                raise RuntimeError(f"自前 OR-Tools の必須ネイティブ記録がありません: {name}")
+        for name, expected_digest in ortools_native_binaries.items():
+            path = internal.joinpath(*Path(name).parts)
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() != expected_digest:
+                raise RuntimeError(f"自前 OR-Tools のネイティブ資産が一致しません: {name}")
+        missing_required = sorted(
+            name
+            for name in required_native_paths
+            if not (internal.joinpath(*Path(name).parts)).is_file()
+        )
+        if missing_required:
+            raise RuntimeError(
+                f"自前 OR-Tools の必須ネイティブ資産がありません: {missing_required}"
+            )
 
     for name in COMMON_RESOURCES:
         bundled = directory / INTERNAL / "building_manager_mini" / name
@@ -286,6 +300,12 @@ def _validate_distribution(directory: Path) -> None:
     for name in APP_RESOURCES:
         bundled = directory / INTERNAL / "meter_reading_mini" / name
         if bundled.read_bytes() != (PACKAGE / name).read_bytes():
+            raise RuntimeError(f"実行時資産が現在のソースと一致しません: {bundled}")
+
+    shift_package = ROOT / "src" / "shift_mini"
+    for name in SHIFT_RESOURCES:
+        bundled = directory / INTERNAL / "shift_mini" / name
+        if bundled.read_bytes() != (shift_package / name).read_bytes():
             raise RuntimeError(f"実行時資産が現在のソースと一致しません: {bundled}")
 
     bundled_font = directory / INTERNAL / "building_manager_mini" / COMMON_PDF_FONT
@@ -385,7 +405,7 @@ def _find_pango_dll_directory() -> Path:
     )
 
 
-def build(output_root: Path) -> Path:
+def build(output_root: Path, *, ortools_native_binaries: dict[str, str] | None = None) -> Path:
     _require_windows_x64()
     pango_directory = _find_pango_dll_directory()
     output_root = output_root.expanduser().resolve()
@@ -421,7 +441,7 @@ def build(output_root: Path) -> Path:
                 else:
                     os.environ["WEASYPRINT_DLL_DIRECTORIES"] = previous_pango_directories
             distribution = run_directory / APP_NAME
-            _validate_distribution(distribution)
+            _validate_distribution(distribution, ortools_native_binaries=ortools_native_binaries)
         marker.unlink()
         cleanup.pop_all()
     return distribution

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import decimal
 import hashlib
 import importlib.metadata
 import json
 import os
 import platform
+import pyexpat
 import re
 import shutil
 import sqlite3
@@ -18,7 +20,9 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
 from contextlib import ExitStack
+from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from typing import IO, TextIO
 from uuid import uuid4
@@ -43,6 +47,15 @@ BUNDLE_ALLOWLIST = ROOT / "packaging" / "bundle-files.txt"
 INSTALLER = ROOT / "packaging" / "building_manager_mini.iss"
 LAUNCHER = ROOT / "packaging" / "windows_launcher.cs"
 APP_NAME = "building-manager-mini"
+PYTHON_BUILD = "20261215"
+PYTHON_RUNTIME_ARCHIVE = (
+    "cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+)
+PYTHON_RUNTIME_ARCHIVE_URL = (
+    "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/"
+    "cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+)
+PYTHON_RUNTIME_ARCHIVE_SHA256 = "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932"
 REQUIRED_ROOT_FILES = (
     "LICENSE",
     "DISTRIBUTION_LICENSE.txt",
@@ -54,6 +67,17 @@ AUDITED_MODULES = frozenset(
         "building_manager_mini",
         "meter_reading_mini",
         "work_log_mini",
+        "shift_mini",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "jpholiday",
+        "openpyxl",
+        "et_xmlfile",
         "PySide6",
         "shiboken6",
         "bs4",
@@ -93,7 +117,7 @@ def _sha256_stream(stream: IO[bytes]) -> str:
     return digest.hexdigest()
 
 
-def read_allowlist(path: Path) -> list[str]:
+def read_allowlist(path: Path, *, allow_tree_patterns: bool = False) -> list[str]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as error:
@@ -103,13 +127,16 @@ def read_allowlist(path: Path) -> list[str]:
     for line in lines:
         if not line or line.startswith("#"):
             continue
-        parts = PurePosixPath(line)
+        is_tree_pattern = line.endswith("/**") and line.count("*") == 2
+        path_text = line.removesuffix("/**") if is_tree_pattern else line
+        parts = PurePosixPath(path_text)
         if (
             line != line.strip()
             or "\\" in line
             or ":" in line
+            or ("*" in line and (not allow_tree_patterns or not is_tree_pattern))
             or parts.is_absolute()
-            or parts.as_posix() != line
+            or parts.as_posix() != path_text
             or any(part in {"", ".", ".."} for part in parts.parts)
             or line.casefold() in seen
         ):
@@ -181,24 +208,145 @@ def _project_version() -> str:
     return version
 
 
-def verify_environment(sources: list[Source]) -> dict[str, str]:
+def verify_ortools_build(wheel_path: Path, build_manifest_path: Path) -> dict[str, str]:
+    try:
+        build_manifest = json.loads(build_manifest_path.read_text(encoding="utf-8"))
+        build_configuration = json.loads(
+            (ROOT / "packaging" / "ortools-build.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"OR-Tools 自前ビルド記録を読み込めません: {error}") from error
+
+    if not isinstance(build_manifest, dict):
+        raise ValueError("OR-Tools ビルド記録の形式が不正です。")
+    source_record = build_manifest.get("source")
+    cmake_options = build_manifest.get("cmake_options")
+    target_record = build_manifest.get("target", {})
+    wheel_record = build_manifest.get("wheel")
+    expected_filename = "ortools-9.15.6755-cp313-cp313-win_amd64.whl"
+    if (
+        build_manifest.get("schema_version") != 1
+        or build_manifest.get("status") != "verified_local_build_not_distribution_approval"
+        or build_manifest.get("ortools_version") != "9.15.6755"
+        or not isinstance(source_record, dict)
+        or source_record.get("commit") != build_configuration["source"]["commit"]
+        or build_manifest.get("source_manifest_sha256")
+        != sha256_file(ROOT / "packaging" / "ortools-build.json")
+        or not isinstance(cmake_options, dict)
+        or cmake_options.get("USE_COINOR") != "OFF"
+        or not isinstance(wheel_record, dict)
+        or not isinstance(target_record, dict)
+        or wheel_path.name != expected_filename
+        or wheel_record.get("filename") != expected_filename
+        or target_record.get("python_abi", "cp313") != "cp313"
+        or target_record.get("platform", "win_amd64") != "win_amd64"
+        or "apache" not in str(wheel_record.get("license", "")).casefold()
+    ):
+        raise ValueError("OR-Tools ビルド記録が固定 manifest または対象 wheel と一致しません。")
+
+    wheel_digest = sha256_file(wheel_path)
+    if wheel_record.get("sha256") != wheel_digest:
+        raise ValueError("OR-Tools wheel の SHA-256 がビルド記録と一致しません。")
+
+    native_records = wheel_record.get("native_binaries")
+    if not isinstance(native_records, list) or not native_records:
+        raise ValueError("OR-Tools ビルド記録にネイティブ資産一覧がありません。")
+    native_binaries: dict[str, str] = {}
+    for record in native_records:
+        if not isinstance(record, dict):
+            raise ValueError("OR-Tools ネイティブ資産の記録が不正です。")
+        name = record.get("path")
+        digest = record.get("sha256")
+        if (
+            not isinstance(name, str)
+            or not name.startswith("ortools/")
+            or "\\" in name
+            or PurePosixPath(name).is_absolute()
+            or ".." in PurePosixPath(name).parts
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or name in native_binaries
+            or record.get("pe_machine") != "x64"
+            or not isinstance(record.get("pe_dependencies"), list)
+            or not isinstance(record.get("coin_solver_strings"), list)
+            or not isinstance(record.get("coin_solver_exports"), list)
+            or record.get("coin_solver_strings")
+            or record.get("coin_solver_exports")
+            or any("coin" in str(item).casefold() for item in record.get("pe_dependencies", []))
+        ):
+            raise ValueError(f"OR-Tools ネイティブ資産の記録が不正です: {name}")
+        native_binaries[name] = digest
+
+    required_native = build_windows.REQUIRED_ORTOOLS_NATIVE_FILES
+    if not required_native <= native_binaries.keys():
+        raise ValueError("OR-Tools wheel に必須 DLL / CP-SAT 拡張の記録がありません。")
+
+    try:
+        with zipfile.ZipFile(wheel_path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("OR-Tools wheel の内部に破損ファイルがあります。")
+            metadata_names = [
+                name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+            ]
+            if len(metadata_names) != 1:
+                raise ValueError("OR-Tools wheel の metadata を一意に特定できません。")
+            metadata = BytesParser().parsebytes(archive.read(metadata_names[0]))
+            license_text = metadata.get("License-Expression") or metadata.get("License") or ""
+            if (
+                metadata.get("Name", "").casefold() != "ortools"
+                or metadata.get("Version") != "9.15.6755"
+                or "apache" not in license_text.casefold()
+            ):
+                raise ValueError("OR-Tools wheel の名前・版・ライセンスが一致しません。")
+            wheel_native = {
+                name
+                for name in archive.namelist()
+                if name.startswith("ortools/") and name.casefold().endswith((".dll", ".pyd"))
+            }
+            if wheel_native != native_binaries.keys():
+                raise ValueError("OR-Tools wheel のネイティブ資産一覧が監査記録と一致しません。")
+            for name, digest in native_binaries.items():
+                if hashlib.sha256(archive.read(name)).hexdigest() != digest:
+                    raise ValueError(f"OR-Tools wheel 内のネイティブ資産が不一致です: {name}")
+    except (OSError, zipfile.BadZipFile, KeyError) as error:
+        raise ValueError(f"OR-Tools wheel を検査できません: {error}") from error
+
+    try:
+        distribution = importlib.metadata.distribution("ortools")
+    except importlib.metadata.PackageNotFoundError as error:
+        raise ValueError("自前 OR-Tools wheel が現在の Python 環境にありません。") from error
+    installed_native = {
+        item.as_posix()
+        for item in distribution.files or ()
+        if item.as_posix().startswith("ortools/") and item.suffix.casefold() in {".dll", ".pyd"}
+    }
+    if distribution.version != "9.15.6755" or installed_native != native_binaries.keys():
+        raise ValueError("導入済み OR-Tools が検証済み自前 wheel と一致しません。")
+    for name, digest in native_binaries.items():
+        installed_path = Path(str(distribution.locate_file(PurePosixPath(name))))
+        if not installed_path.is_file() or sha256_file(installed_path) != digest:
+            raise ValueError(f"導入済み OR-Tools のネイティブ資産が不一致です: {name}")
+
+    return native_binaries
+
+
+def verify_environment(
+    sources: list[Source],
+    *,
+    ortools_wheel: Path | None = None,
+    ortools_build_manifest: Path | None = None,
+) -> dict[str, str]:
     build_windows._require_windows_x64()
-    if sys.version_info[:3] != (3, 13, 12):
-        raise ValueError("監査対象の Python 3.13.12 が必要です。")
-    build_file = Path(sys.base_prefix) / "BUILD"
-    if not build_file.is_file() or build_file.read_text(encoding="ascii").strip() != "20260211":
-        raise ValueError("監査対象の python-build-standalone 20260211 が必要です。")
+    if ortools_wheel is None or ortools_build_manifest is None:
+        raise ValueError("検証済み OR-Tools wheel とビルド記録を指定してください。")
+    dependencies = _verify_python_runtime()
     if qVersion() != "6.12.0":
         raise ValueError(f"監査対象外の Qt です: {qVersion()}")
-    if sqlite3.sqlite_version != "3.50.4" or not ssl.OPENSSL_VERSION.startswith("OpenSSL 3.5.5 "):
-        raise ValueError("監査対象外の SQLite または OpenSSL が含まれています。")
-    dependencies: dict[str, str] = {
-        "python": platform.python_version(),
-        "python-build-standalone": "20260211",
-        "qt": qVersion(),
-        "sqlite": sqlite3.sqlite_version,
-        "openssl": ssl.OPENSSL_VERSION,
-    }
+    dependencies["qt"] = qVersion()
+    native_binaries = verify_ortools_build(ortools_wheel, ortools_build_manifest)
+    dependencies["ortools_local_wheel_sha256"] = sha256_file(ortools_wheel)
+    dependencies["ortools_build_manifest_sha256"] = sha256_file(ortools_build_manifest)
+    dependencies["ortools_native_binary_count"] = str(len(native_binaries))
     for source in sources:
         if source.url.startswith("https://files.pythonhosted.org/"):
             try:
@@ -217,6 +365,34 @@ def verify_environment(sources: list[Source]) -> dict[str, str]:
             raise ValueError(f"監査対象外の {name} です: {installed}")
         dependencies[name] = installed
     return dependencies
+
+
+def _verify_python_runtime() -> dict[str, str]:
+    if sys.version_info[:3] != (3, 13, 18):
+        raise ValueError("監査対象の Python 3.13.18 が必要です。")
+    build_file = Path(sys.base_prefix) / "BUILD"
+    if not build_file.is_file() or build_file.read_text(encoding="ascii").strip() != PYTHON_BUILD:
+        raise ValueError(f"監査対象の python-build-standalone {PYTHON_BUILD} が必要です。")
+    if (
+        sqlite3.sqlite_version != "3.55.0"
+        or not ssl.OPENSSL_VERSION.startswith("OpenSSL 3.5.10 ")
+        or pyexpat.EXPAT_VERSION != "expat_2.9.0"
+        or zlib.ZLIB_RUNTIME_VERSION != "1.4"
+        or decimal.__libmpdec_version__ != "4.0.0"
+    ):
+        raise ValueError("監査対象外の SQLite または Python 標準ライブラリ依存が含まれています。")
+    return {
+        "python": platform.python_version(),
+        "python-build-standalone": PYTHON_BUILD,
+        "python_runtime_archive": PYTHON_RUNTIME_ARCHIVE,
+        "python_runtime_archive_url": PYTHON_RUNTIME_ARCHIVE_URL,
+        "python_runtime_archive_sha256": PYTHON_RUNTIME_ARCHIVE_SHA256,
+        "sqlite": sqlite3.sqlite_version,
+        "openssl": ssl.OPENSSL_VERSION,
+        "expat": "2.9.0",
+        "zlib": zlib.ZLIB_RUNTIME_VERSION,
+        "mpdecimal": decimal.__libmpdec_version__,
+    }
 
 
 def tzdata_files() -> dict[str, Path]:
@@ -245,16 +421,29 @@ def verify_bundle(
     snapshot: dict[str, str],
     *,
     allowlist: Path = BUNDLE_ALLOWLIST,
+    ortools_native_binaries: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    build_windows._validate_distribution(directory / "app")
+    build_windows._validate_distribution(
+        directory / "app", ortools_native_binaries=ortools_native_binaries
+    )
     build_windows._validate_executable(directory / f"{APP_NAME}.exe")
-    app_files = read_allowlist(allowlist)
+    app_files = read_allowlist(allowlist, allow_tree_patterns=True)
     tzdata = tzdata_files()
     expected: set[str] = set(REQUIRED_ROOT_FILES)
     expected.add(f"{APP_NAME}.exe")
     expected.add("licenses/Qt-third-party-notices.txt")
     expected.add("licenses/Rust-third-party-notices.txt")
-    expected.update(f"app/{name}" for name in app_files)
+    for name in app_files:
+        if name.endswith("/**"):
+            allowed_directory = directory / "app" / PurePosixPath(name.removesuffix("/**"))
+            expanded = {
+                path.relative_to(directory / "app").as_posix()
+                for path in allowed_directory.rglob("*")
+                if path.is_file()
+            }
+            expected.update(f"app/{relative}" for relative in expanded)
+        else:
+            expected.add(f"app/{name}")
     expected.update(f"app/{name}" for name in tzdata)
     expected.update(
         name.removeprefix("packaging/")
@@ -639,6 +828,8 @@ def build(
     verification_only: bool,
     personal_use: bool = False,
     inno_compiler: Path | None = None,
+    ortools_wheel: Path | None = None,
+    ortools_build_manifest: Path | None = None,
 ) -> Path:
     if verification_only and personal_use:
         raise ValueError("検証用と自己利用版は同時に指定できません。")
@@ -653,7 +844,16 @@ def build(
     verify_sources(sources, source_dir)
     sources.extend(read_cargo_sources(sources, source_dir))
     verify_sources(sources, source_dir)
-    dependencies = verify_environment(sources)
+    dependencies = verify_environment(
+        sources,
+        ortools_wheel=ortools_wheel,
+        ortools_build_manifest=ortools_build_manifest,
+    )
+    ortools_native_binaries = (
+        verify_ortools_build(ortools_wheel, ortools_build_manifest)
+        if ortools_wheel is not None and ortools_build_manifest is not None
+        else None
+    )
     inno = (inno_compiler or _find_inno()).resolve()
     if not inno.is_file() or _inno_version(inno) != "6.7.3":
         raise ValueError("Inno Setup 6.7.3 が必要です。")
@@ -672,11 +872,17 @@ def build(
         manifest_path = run_directory / f"{prefix}-manifest.json"
         with tempfile.TemporaryDirectory(prefix=".work-", dir=run_directory) as work:
             working = Path(work)
-            distribution = build_windows.build(working)
+            distribution = build_windows.build(
+                working, ortools_native_binaries=ortools_native_binaries
+            )
             _require_current_distribution(distribution, working)
             stage = working / "bundle"
             _assemble_bundle(distribution, stage, snapshot, sources, source_dir)
-            bundled = verify_bundle(stage, snapshot)
+            bundled = verify_bundle(
+                stage,
+                snapshot,
+                ortools_native_binaries=ortools_native_binaries,
+            )
             subprocess.run(
                 [
                     str(inno),
@@ -740,6 +946,8 @@ def main() -> int:
     parser.add_argument("--source-dir", type=Path, default=SOURCE_DIRECTORY)
     parser.add_argument("--output-root", type=Path, default=ROOT / "dist" / "distribution")
     parser.add_argument("--inno-compiler", type=Path)
+    parser.add_argument("--ortools-wheel", type=Path, required=True)
+    parser.add_argument("--ortools-build-manifest", type=Path, required=True)
     args = parser.parse_args()
     try:
         destination = build(
@@ -748,6 +956,8 @@ def main() -> int:
             verification_only=args.verification_only,
             personal_use=args.personal_use,
             inno_compiler=args.inno_compiler,
+            ortools_wheel=args.ortools_wheel,
+            ortools_build_manifest=args.ortools_build_manifest,
         )
     except (
         OSError,

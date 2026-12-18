@@ -554,17 +554,32 @@ pwsh -NoProfile -File scripts\verify_windows_exe.ps1 -Executable $exe
 通常の配布用ビルドは監査状態または Sandbox / VM 検証状態が `pending` の間、明示的に拒否します。
 自己利用版は本人の利用に限り、Sandbox / VM での検証が完了するまで実環境に導入しません。
 
-Windows x64 の Python 3.13.12 (python-build-standalone `20260211`)、ロック済み依存、
+Windows x64 の Python 3.13.18 (python-build-standalone `20261215`)、ロック済み依存、
 Inno Setup 6.7.3 と Windows 標準の .NET Framework C# コンパイラーが必要です。
-ビルド時は Qt 6.12.0、SQLite 3.50.4、OpenSSL 3.5.5 と依存の版も検査します。
+OR-Tools wheel の再ビルドには固定 toolchain の Visual Studio 18.13.12514.329 /
+MSVC 14.44.35207、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32
+も必要です。版は `packaging/ortools-build.json` と照合されます。
+ビルド時は Qt 6.12.0、SQLite 3.55.0、OpenSSL 3.5.10、Expat 2.9.0、zlib 1.4、
+mpdecimal 4.0.0 と依存の版も検査します。
 依存ソースの初回取得にはネットワークが必要です。
 
 ```powershell
 uv sync --locked
 uv run --locked python scripts\fetch_dependency_sources.py
-uv run --locked python scripts\build_distribution.py --verification-only
+uv run --locked python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel
+
+# 自前 OR-Tools wheel を開発用 .venv に上書きせず、配布専用環境で検証する
+$wheel = "C:\ortools-wheel\ortools-9.15.6755-cp313-cp313-win_amd64.whl"
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD "dist\sh-phase6-distribution-venv"
+uv sync --locked
+uv pip install --no-deps --python "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe" $wheel
+uv run --locked --no-sync python scripts\build_distribution.py --verification-only `
+  --ortools-wheel $wheel `
+  --ortools-build-manifest C:\ortools-wheel\ortools-build-manifest.json
 # または、本人の利用に限る自己利用版
-uv run --locked python scripts\build_distribution.py --personal-use
+uv run --locked --no-sync python scripts\build_distribution.py --personal-use `
+  --ortools-wheel $wheel `
+  --ortools-build-manifest C:\ortools-wheel\ortools-build-manifest.json
 ```
 
 取得時に固定一覧・`uv.lock` と pydantic-core の `Cargo.lock` に基づき、
@@ -578,6 +593,8 @@ uv run --locked python scripts\build_distribution.py --personal-use
 SHA256 は破損・変更検出であり、発行者の認証ではありません。
 版数は `pyproject.toml` から取得し、検証用インストーラーのファイル名と画面に
 「検証用」を表示します。PyInstaller も今回のビルド内で新規に実行し、
+導入済み OR-Tools のネイティブファイルと wheel・ビルド記録・配布 exe の SHA-256 を照合します。
+DLL 読込順の診断は `uv run --locked --no-sync python scripts\diagnose_shift_dll_coexistence.py` で実行します。
 過去の出力や未完了マーカーの残る出力はインストーラーに使用しません。
 既定の場所に Inno Setup がない場合は `--inno-compiler 'C:\...\ISCC.exe'` で指定します。
 指定先のインストール登録版が 6.7.3 でなければビルドを中止します。
