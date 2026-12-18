@@ -5,7 +5,9 @@
 - 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
 - 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
 - ブランチ: 4 章の PR ごとに `feature/sh-phase6-<内容>` を作る。本書は PR ① の最初のコミットに含める。
-- 進行記録 (2026-12-17): SH-Phase 5 は完了済み。BM-Phase 7 は Sandbox 検証未完了で着手条件を満たしていないが、利用者の確認により PR ①を先行する。BM-Phase 7 は完了扱いにせず、PR ①の実ビルド・Sandbox 検証も未実施のままとする。
+- 進行記録 (2026-12-17): SH-Phase 5 は完了済み。BM-Phase 7 は Sandbox 検証未完了で着手条件を満たしていないが、利用者の確認により PR ①を先行する。BM-Phase 7 は完了扱いにせず、PR ①の実ビルド・Sandbox 検証も未実施のままとする。固定 manifest・ビルドスクリプトを追加し、対象 42 テスト、Ruff、Pyright は成功。ビルドスクリプトの環境ガードも現環境の CPython 3.14.4 を検出して停止することを確認した。`py -3.13` で CPython 3.13.17 を確認し、CMake 4.1.2 / Ninja 1.13.2 / uv 0.11.32 は公式配布物の SHA-256 検証後に隔離ディレクトリへ展開した。Visual Studio 17.14.37906.3 の bootstrapper は署名・SHA-256 を確認したが、Computer Use のデスクトップ権限が得られずコンポーネント導入を確認できていないため、実ビルド未検証。
+- 進行記録 (2026-12-18): 利用者確認により、ローカル検証用 toolchain を VS Community 2026 18.13.12514.329 / MSVC compiler 19.44.35230 に固定し直す。既存の MSVC 14.44.35207 toolset と Windows SDK 10.0.26100.0、CPython 3.13.17、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32 は環境検査で確認済み。変更後の固定 manifest による実 wheel ビルド・機能検証はこれから行い、配布承認とは扱わない。
+- 進行記録 (2026-12-18): PR ①の固定 manifest でローカル Windows x64 wheel を生成・監査した。CPython 3.13.17、VS Community 2026 18.13.12514.329 / MSVC 14.44.35207 (compiler 19.44.35230)、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32、`/MD` を記録。wheel は `D:\ortools-pr1-wheel-retry21\ortools-9.15.6755-cp313-cp313-win_amd64.whl`、SHA-256 `a2c23241090d10c01f497184913b2f26770f1a6a0963d4a3aafaa0bcbb5b62ca`。隔離環境でインストール済みバイナリと wheel の一致、CP-SAT 求解、独立評価器を確認し、20 個のネイティブバイナリを棚卸しした。Coin 系文字列・export・PE 依存はいずれも 0、wheel ライセンスは Apache 2.0。任意 solver / MathOpt を無効にしても upstream の wheel は `cp_model_helper` 以外の Python 拡張も含むため、互換性を優先して一式を維持する。対象 48 テスト、Ruff、format、Pyright は成功。生成物と build manifest はリポジトリ外にあり、配布には使用しない。Windows CI runner と Sandbox 検証、BM-Phase 7 は未完了。
 
 ## 1. 目的
 
@@ -85,13 +87,14 @@
 ### PR ① OR-Tools 自前ビルド基盤
 
 - [ ] 着手前: SH-Phase 5 の完了 (全 PR の `main` マージ) と BM-Phase 7 の `0.4.0` 自己利用版・Sandbox 検証完了を確認し、公開 OR-Tools wheel を使う配布経路が現在も拒否されることをテストする。
-- [ ] OR-Tools 9.15.6755 に対応する完全なコミット、submodule / 第三者依存の commit、必要なパッチを固定する manifest と取得スクリプトを追加する。URL・版・浮動する `main` / `latest` だけの指定を許可しない。
-- [ ] Windows x64 / Python 3.13 の `USE_COINOR=OFF` ビルドスクリプトを追加する。MSVC、SDK、CMake、Ninja、Python、uv の版検査、MSVC ランタイムリンク方式 (`/MD` / `/MT`) の確定、ネットワークで取得する入力の事前ハッシュ検証を行う。
-- [ ] CP-SAT と `cp_model_helper` だけに必要な最小機能へ削減できる構成を検証し、採用するオプションと除外対象を記録する。削減できない場合は互換性を優先する構成を採用し、理由を残す。
-- [ ] 固定した空の出力先へ wheel を生成し、隔離 venv へインストールして固定 seed・単一ワーカーの小規模 CP-SAT 求解と独立評価器の一致を確認する。
-- [ ] ビルド出力を棚卸しし、Coin 系 symbol / PE 依存・文字列・ライセンス・版・SHA-256 を自動検査する。検査に失敗した wheel は PyInstaller へ渡さない。
-- [ ] 自前 wheel と `uv.lock` の公開 wheel を誤って混在させない仕組み (開発用 `.venv` へ直接上書きせず配布ビルド専用の隔離 venv で公開 wheel を禁止して自前 wheel を注入し、インストール済み版・配布先・hash を照合する) を設ける。
-- [ ] 検査: Ruff・format・Pyright、対象テスト、Windows runner での wheel ビルド。生成 wheel は成果物保管だけとし Git に追加しない。
+- [x] OR-Tools 9.15.6755 に対応する完全なコミット、submodule / 第三者依存の commit、必要なパッチを固定する manifest と取得スクリプトを追加する。URL・版・浮動する `main` / `latest` だけの指定を許可しない。
+- [x] Windows x64 / Python 3.13 の `USE_COINOR=OFF` ビルドスクリプトを追加する。MSVC、SDK、CMake、Ninja、Python、uv の版検査、MSVC ランタイムリンク方式 (`/MD` / `/MT`) の確定、ネットワークで取得する入力の事前ハッシュ検証を行う。
+- [x] CP-SAT と `cp_model_helper` だけに必要な最小機能へ削減できる構成を検証し、採用するオプションと除外対象を記録する。削減できない場合は互換性を優先する構成を採用し、理由を残す。
+- [x] 固定した空の出力先へ wheel を生成し、隔離 venv へインストールして固定 seed・単一ワーカーの小規模 CP-SAT 求解と独立評価器の一致を確認する。
+- [x] ビルド出力を棚卸しし、Coin 系 symbol / PE 依存・文字列・ライセンス・版・SHA-256 を自動検査する。検査に失敗した wheel は PyInstaller へ渡さない。
+- [x] 自前 wheel と `uv.lock` の公開 wheel を誤って混在させない仕組み (開発用 `.venv` へ直接上書きせず配布ビルド専用の隔離 venv で公開 wheel を禁止して自前 wheel を注入し、インストール済み版・配布先・hash を照合する) を設ける。
+- [x] 検査: Ruff・format・Pyright、対象テストは成功。生成 wheel は成果物保管だけとし Git に追加しない。
+- [ ] GitHub Windows runner での固定 manifest による wheel ビルドを確認する。
 
 ### PR ② シフト管理の配布統合
 

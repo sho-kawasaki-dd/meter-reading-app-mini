@@ -264,7 +264,149 @@ def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None
         dependency["repository"].startswith("https://") for dependency in manifest["dependencies"]
     )
     assert manifest["cmake_options"]["USE_COINOR"] == "OFF"
+    assert manifest["cmake_options"]["USE_GLOP"] == "OFF"
+    assert manifest["cmake_options"]["USE_GUROBI"] == "OFF"
+    assert manifest["cmake_options"]["BUILD_TESTING"] == "OFF"
+    assert manifest["cmake_options"]["BUILD_VENV"] == "OFF"
+    assert manifest["cmake_options"]["GENERATE_PYTHON_STUB"] == "OFF"
+    assert manifest["cmake_options"]["USE_GUROBI"] == "OFF"
+    assert manifest["toolchain"]["visual_studio"] == "18.13.12514.329"
+    assert manifest["toolchain"]["msvc_compiler"] == "19.44.35230"
     assert manifest["toolchain"]["msvc_runtime"] == "/MD"
+    python_build_dependencies = {
+        dependency["name"]: dependency for dependency in manifest["python_build_dependencies"]
+    }
+    assert set(python_build_dependencies) == {
+        "mypy-protobuf",
+        "setuptools",
+        "packaging",
+        "wheel",
+        "typing-extensions",
+    }
+    assert python_build_dependencies["mypy-protobuf"]["version"] == "3.5.0"
+    assert python_build_dependencies["mypy-protobuf"]["sha256"] == (
+        "0d0548c6b9a6faf14ce1a9ce2831c403a5c1f2a9363e85b1e2c51d5d57aa8393"
+    )
+
+
+def test_ortools_build_manifest_rejects_unpinned_python_build_dependency() -> None:
+    manifest = ortools_builder._read_manifest()
+    manifest["python_build_dependencies"][0]["version"] = "latest"
+
+    with pytest.raises(ValueError, match="固定 Python build dependency の版が不正"):
+        ortools_builder._validate_manifest(manifest)
+
+
+def test_ortools_build_pins_upstream_version_environment() -> None:
+    environment: dict[str, str] = {}
+
+    ortools_builder._set_ortools_version_environment(environment, {"ortools_version": "9.15.6755"})
+
+    assert environment == {"OR_TOOLS_PATCH": "6755"}
+
+
+def test_ortools_build_dependency_install_verifies_hash_and_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wheel_content = b"verified wheel content"
+    dependency = {
+        "name": "mypy-protobuf",
+        "version": "3.5.0",
+        "module": "mypy_protobuf",
+        "url": "https://example.test/mypy_protobuf-3.5.0-py3-none-any.whl",
+        "sha256": _digest(wheel_content),
+    }
+    monkeypatch.setattr(
+        ortools_builder,
+        "urlopen",
+        lambda _url, timeout: io.BytesIO(wheel_content),
+    )
+    commands: list[list[str] | str] = []
+
+    def fake_run(command: list[str] | str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        stdout = "3.5.0\n" if len(commands) == 2 else ""
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(ortools_builder, "_run", fake_run)
+    interpreter = tmp_path / "venv" / "Scripts" / "python.exe"
+    records = ortools_builder._install_python_build_dependencies(
+        tmp_path,
+        interpreter,
+        {},
+        {"python_build_dependencies": [dependency]},
+    )
+
+    assert len(commands) == 3
+    assert isinstance(commands[0], list)
+    assert commands[0][:3] == ["uv", "pip", "install"]
+    assert commands[0][-2] == "--no-deps"
+    assert records[0]["installed_version"] == "3.5.0"
+    assert records[0]["sha256"] == dependency["sha256"]
+    assert (
+        tmp_path / "python-build-wheels" / "mypy_protobuf-3.5.0-py3-none-any.whl"
+    ).read_bytes() == (wheel_content)
+    assert commands[2] == [str(interpreter), "-c", "import mypy_protobuf"]
+
+
+def test_ortools_build_dependency_hash_mismatch_stops_before_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dependency = {
+        "name": "mypy-protobuf",
+        "version": "3.5.0",
+        "module": "mypy_protobuf",
+        "url": "https://example.test/mypy_protobuf-3.5.0-py3-none-any.whl",
+        "sha256": "0" * 64,
+    }
+    monkeypatch.setattr(
+        ortools_builder,
+        "urlopen",
+        lambda _url, timeout: io.BytesIO(b"unexpected wheel content"),
+    )
+
+    def fail_install(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("hash が不一致の wheel をインストールしようとしました")
+
+    monkeypatch.setattr(ortools_builder, "_run", fail_install)
+    with pytest.raises(RuntimeError, match="SHA-256 が一致しません"):
+        ortools_builder._install_python_build_dependencies(
+            tmp_path,
+            tmp_path / "venv" / "Scripts" / "python.exe",
+            {},
+            {"python_build_dependencies": [dependency]},
+        )
+
+
+def test_ortools_build_environment_exposes_virtualenv_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = {"PATH": "original-path"}
+
+    def fake_run(command: list[str] | str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if isinstance(command, list) and command[:2] == ["uv", "sync"]:
+            scripts = tmp_path / "verification-venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "python.exe").touch()
+        stdout = (
+            "False\n"
+            if isinstance(command, list) and "importlib.util.find_spec('ortools')" in command[-1]
+            else ""
+        )
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(ortools_builder, "_run", fake_run)
+    monkeypatch.setattr(ortools_builder, "_install_python_build_dependencies", lambda *_args: [])
+
+    virtual_environment, interpreter, dependencies = ortools_builder._prepare_build_environment(
+        tmp_path, environment, {}
+    )
+
+    assert interpreter == virtual_environment / "Scripts" / "python.exe"
+    assert environment["PATH"].split(ortools_builder.os.pathsep)[0] == str(
+        virtual_environment / "Scripts"
+    )
+    assert dependencies == []
 
 
 def test_ortools_build_patches_reject_unexpected_source_and_pin_downloads(
@@ -275,10 +417,13 @@ def test_ortools_build_patches_reject_unexpected_source_and_pin_downloads(
     for patch in manifest["patches"]:
         path = tmp_path / patch["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "\n\n".join(rule["old"] for rule in patch["replacements"]),
-            encoding="utf-8",
-        )
+        source_text = "\n\n".join(rule["old"] for rule in patch["replacements"])
+        if patch["path"] == "cmake/cpp.cmake":
+            source_text += (
+                "\n\n list(APPEND OR_TOOLS_COMPILE_DEFINITIONS "
+                '"OR_PROTO_DLL=__declspec(dllimport)")'
+            )
+        path.write_text(source_text, encoding="utf-8")
 
     records = ortools_builder._apply_patches(tmp_path, patch_set)
 
@@ -292,12 +437,92 @@ def test_ortools_build_patches_reject_unexpected_source_and_pin_downloads(
         encoding="utf-8"
     )
     assert f"URL_HASH SHA256={swig_input['sha256']}" in patched_swig
+    patched_python = (tmp_path / "cmake/python.cmake").read_text(encoding="utf-8")
+    for target in (
+        "math_opt_core_pybind11",
+        "math_opt_elemental_pybind11",
+        "math_opt_io_pybind11",
+        "status_py_extension_stub",
+    ):
+        assert f"$<$<TARGET_EXISTS:{target}>:$<TARGET_FILE:{target}>>" in patched_python
+    patched_setup = (tmp_path / "ortools/python/setup.py.in").read_text(encoding="utf-8")
+    for target in (
+        "math_opt_core_pybind11",
+        "math_opt_elemental_pybind11",
+        "math_opt_io_pybind11",
+        "pdlp_pybind11",
+        "status_py_extension_stub",
+    ):
+        assert f"$<$<TARGET_EXISTS:{target}>:'$<TARGET_FILE_NAME:{target}>',>" in patched_setup
+    patched_model_builder = (
+        tmp_path / "ortools/linear_solver/wrappers/model_builder_helper.cc"
+    ).read_text(encoding="utf-8")
+    assert "#if defined(USE_GUROBI)" in patched_model_builder
+    assert "GurobiIsCorrectlyInstalled();" in patched_model_builder
+    assert "GurobiSolveProto(std::move(request))" in patched_model_builder
+    assert "#if defined(USE_GLOP)" in patched_model_builder
+    assert (
+        "GlopSolveProto(std::move(request), &interrupt_solve_, log_callback_)"
+        in patched_model_builder
+    )
+    patched_cpp = (tmp_path / "cmake/cpp.cmake").read_text(encoding="utf-8")
+    assert '"/utf-8" # Compile UTF-8 source files' in patched_cpp
+    assert (
+        'list(REMOVE_ITEM PROTO_COMPILE_DEFINITIONS "OR_PROTO_DLL=__declspec(dllimport)")'
+        in patched_cpp
+    )
+    assert (
+        "set_property(TARGET ${PROTO_NAME}_proto PROPERTY OR_PROTO_LIBRARY_TARGET TRUE)"
+        in patched_cpp
+    )
+    assert (
+        "target_compile_definitions(${PROTO_NAME}_proto INTERFACE "
+        '"$<$<NOT:$<BOOL:$<TARGET_PROPERTY:OR_PROTO_LIBRARY_TARGET>>>:'
+        'OR_PROTO_DLL=__declspec(dllimport)>")' in patched_cpp
+    )
+    assert (
+        'list(APPEND OR_TOOLS_COMPILE_DEFINITIONS "OR_PROTO_DLL=__declspec(dllimport)")'
+        in patched_cpp
+    )
 
     (tmp_path / "cmake/dependencies/CMakeLists.txt").write_text(
         "unexpected upstream source\n", encoding="utf-8"
     )
     with pytest.raises(RuntimeError, match="patch の前提が一致"):
         ortools_builder._apply_patches(tmp_path, patch_set)
+
+
+def test_ortools_build_msvc_version_probe_uses_non_failing_help_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev_command = tmp_path / "Common7" / "Tools" / "VsDevCmd.bat"
+    dev_command.parent.mkdir(parents=True)
+    dev_command.write_text("", encoding="utf-8")
+    commands: list[list[str] | str] = []
+
+    def fake_run(command: list[str] | str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(
+                command, 0, "VSCMD_ARG_TGT_ARCH=x64\nPATH=fake-path\n", ""
+            )
+        return subprocess.CompletedProcess(command, 0, "Version 19.44.35230 for x64\n", "")
+
+    monkeypatch.setattr(ortools_builder, "_run", fake_run)
+    monkeypatch.setattr(ortools_builder.shutil, "which", lambda _name, path=None: "cl.exe")
+
+    environment, details = ortools_builder._load_msvc_environment(
+        tmp_path, ortools_builder._read_manifest()
+    )
+
+    first_command = commands[0]
+    second_command = commands[1]
+    assert isinstance(first_command, str)
+    assert ' /c "call "' in first_command
+    assert isinstance(second_command, list)
+    assert second_command == ["cl.exe", "/Bv", "/?"]
+    assert environment["VSCMD_ARG_TGT_ARCH"] == "x64"
+    assert "Version 19.44.35230 for x64" in details
 
 
 def test_ortools_build_manifest_rejects_floating_dependency_references() -> None:

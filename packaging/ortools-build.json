@@ -13,9 +13,10 @@
     "platform": "win_amd64"
   },
   "toolchain": {
-    "runner_image": "windows-2022",
-    "visual_studio": "17.14.37906.3",
+    "runner_image": "local-windows-vs-community-2026",
+    "visual_studio": "18.13.12514.329",
     "msvc_toolset": "14.44.35207",
+    "msvc_compiler": "19.44.35230",
     "windows_sdk": "10.0.26100.0",
     "cmake": "4.1.2",
     "ninja": "1.13.2",
@@ -87,6 +88,43 @@
       "fetchcontent_directory": "pybind11_protobuf-src"
     }
   ],
+  "python_build_dependencies": [
+    {
+      "name": "mypy-protobuf",
+      "version": "3.5.0",
+      "module": "mypy_protobuf",
+      "url": "https://files.pythonhosted.org/packages/b3/b8/10a141d38da112507c633eee498aa9939df34dfb417c93f0a246c4931eb7/mypy_protobuf-3.5.0-py3-none-any.whl",
+      "sha256": "0d0548c6b9a6faf14ce1a9ce2831c403a5c1f2a9363e85b1e2c51d5d57aa8393"
+    },
+    {
+      "name": "setuptools",
+      "version": "84.2.1",
+      "module": "setuptools",
+      "url": "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+      "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"
+    },
+    {
+      "name": "packaging",
+      "version": "26.3",
+      "module": "packaging",
+      "url": "https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl",
+      "sha256": "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c"
+    },
+    {
+      "name": "wheel",
+      "version": "0.48.0",
+      "module": "wheel",
+      "url": "https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl",
+      "sha256": "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab"
+    },
+    {
+      "name": "typing-extensions",
+      "version": "4.16.0",
+      "module": "typing_extensions",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
+    }
+  ],
   "network_inputs": [
     {
       "name": "swigwin",
@@ -99,15 +137,18 @@
     "BUILD_PYTHON": "ON",
     "BUILD_DEPS": "ON",
     "BUILD_VENV": "OFF",
+    "BUILD_TESTING": "OFF",
     "FETCH_PYTHON_DEPS": "OFF",
     "BUILD_SAMPLES": "OFF",
     "BUILD_EXAMPLES": "OFF",
+    "GENERATE_PYTHON_STUB": "OFF",
     "BUILD_DOC": "OFF",
     "BUILD_FLATZINC": "OFF",
     "BUILD_MATH_OPT": "OFF",
     "USE_COINOR": "OFF",
     "USE_GLOP": "OFF",
     "USE_GLPK": "OFF",
+    "USE_GUROBI": "OFF",
     "USE_HIGHS": "OFF",
     "USE_PDLP": "OFF",
     "USE_SCIP": "OFF",
@@ -157,6 +198,102 @@
         {
           "old": "  URL \"http://prdownloads.sourceforge.net/swig/swigwin-4.3.0.zip\"",
           "new": "  URL \"https://downloads.sourceforge.net/project/swig/swigwin/swigwin-4.3.0/swigwin-4.3.0.zip\"\n  URL_HASH SHA256=a6de6891a213ade0f993ec43d8737c3e13d9f4d6ce544a417407ade0eeb7976d"
+        }
+      ]
+    },
+    {
+      "path": "cmake/python.cmake",
+      "replacements": [
+        {
+          "old": "$<TARGET_FILE:math_opt_core_pybind11> ${PYTHON_PROJECT}/math_opt/core/python",
+          "new": "$<$<TARGET_EXISTS:math_opt_core_pybind11>:$<TARGET_FILE:math_opt_core_pybind11>> ${PYTHON_PROJECT}/math_opt/core/python"
+        },
+        {
+          "old": "$<TARGET_FILE:math_opt_elemental_pybind11> ${PYTHON_PROJECT}/math_opt/elemental/python",
+          "new": "$<$<TARGET_EXISTS:math_opt_elemental_pybind11>:$<TARGET_FILE:math_opt_elemental_pybind11>> ${PYTHON_PROJECT}/math_opt/elemental/python"
+        },
+        {
+          "old": "$<TARGET_FILE:math_opt_io_pybind11> ${PYTHON_PROJECT}/math_opt/io/python",
+          "new": "$<$<TARGET_EXISTS:math_opt_io_pybind11>:$<TARGET_FILE:math_opt_io_pybind11>> ${PYTHON_PROJECT}/math_opt/io/python"
+        },
+        {
+          "old": "$<TARGET_FILE:status_py_extension_stub> ${PYTHON_PROJECT}/../pybind11_abseil",
+          "new": "$<$<TARGET_EXISTS:status_py_extension_stub>:$<TARGET_FILE:status_py_extension_stub>> ${PYTHON_PROJECT}/../pybind11_abseil"
+        }
+      ]
+    },
+    {
+      "path": "ortools/python/setup.py.in",
+      "replacements": [
+        {
+          "old": "            '$<TARGET_FILE_NAME:status_py_extension_stub>',",
+          "new": "            $<$<TARGET_EXISTS:status_py_extension_stub>:'$<TARGET_FILE_NAME:status_py_extension_stub>',>"
+        },
+        {
+          "old": "            '$<TARGET_FILE_NAME:math_opt_core_pybind11>',",
+          "new": "            $<$<TARGET_EXISTS:math_opt_core_pybind11>:'$<TARGET_FILE_NAME:math_opt_core_pybind11>',>"
+        },
+        {
+          "old": "            '$<TARGET_FILE_NAME:math_opt_elemental_pybind11>',",
+          "new": "            $<$<TARGET_EXISTS:math_opt_elemental_pybind11>:'$<TARGET_FILE_NAME:math_opt_elemental_pybind11>',>"
+        },
+        {
+          "old": "            '$<TARGET_FILE_NAME:math_opt_io_pybind11>',",
+          "new": "            $<$<TARGET_EXISTS:math_opt_io_pybind11>:'$<TARGET_FILE_NAME:math_opt_io_pybind11>',>"
+        },
+        {
+          "old": "            '$<TARGET_FILE_NAME:pdlp_pybind11>',",
+          "new": "            $<$<TARGET_EXISTS:pdlp_pybind11>:'$<TARGET_FILE_NAME:pdlp_pybind11>',>"
+        }
+      ]
+    },
+    {
+      "path": "ortools/linear_solver/wrappers/model_builder_helper.cc",
+      "replacements": [
+        {
+          "old": "#include \"ortools/linear_solver/gurobi_util.h\"",
+          "new": "#if defined(USE_GUROBI)\n#include \"ortools/linear_solver/gurobi_util.h\"\n#endif  // defined(USE_GUROBI)"
+        },
+        {
+          "old": "#include \"ortools/linear_solver/proto_solver/glop_proto_solver.h\"",
+          "new": "#if defined(USE_GLOP)\n#include \"ortools/linear_solver/proto_solver/glop_proto_solver.h\"\n#endif  // defined(USE_GLOP)"
+        },
+        {
+          "old": "#include \"ortools/linear_solver/proto_solver/gurobi_proto_solver.h\"",
+          "new": "#if defined(USE_GUROBI)\n#include \"ortools/linear_solver/proto_solver/gurobi_proto_solver.h\"\n#endif  // defined(USE_GUROBI)"
+        },
+        {
+          "old": "  if (solver_type_.value() == MPModelRequest::GLOP_LINEAR_PROGRAMMING) {\n    return true;\n  }",
+          "new": "#if defined(USE_GLOP)\n  if (solver_type_.value() == MPModelRequest::GLOP_LINEAR_PROGRAMMING) {\n    return true;\n  }\n#endif  // defined(USE_GLOP)"
+        },
+        {
+          "old": "  if (solver_type_.value() ==\n          MPModelRequest::GUROBI_MIXED_INTEGER_PROGRAMMING ||\n      solver_type_.value() == MPModelRequest::GUROBI_LINEAR_PROGRAMMING) {\n    return GurobiIsCorrectlyInstalled();\n  }",
+          "new": "#if defined(USE_GUROBI)\n  if (solver_type_.value() ==\n          MPModelRequest::GUROBI_MIXED_INTEGER_PROGRAMMING ||\n      solver_type_.value() == MPModelRequest::GUROBI_LINEAR_PROGRAMMING) {\n    return GurobiIsCorrectlyInstalled();\n  }\n#endif  // defined(USE_GUROBI)"
+        },
+        {
+          "old": "    case MPModelRequest::GLOP_LINEAR_PROGRAMMING: {\n      response_ =\n          GlopSolveProto(std::move(request), &interrupt_solve_, log_callback_);\n      break;\n    }",
+          "new": "#if defined(USE_GLOP)\n    case MPModelRequest::GLOP_LINEAR_PROGRAMMING: {\n      response_ =\n          GlopSolveProto(std::move(request), &interrupt_solve_, log_callback_);\n      break;\n    }\n#endif  // defined(USE_GLOP)"
+        },
+        {
+          "old": "    case MPModelRequest::\n        GUROBI_LINEAR_PROGRAMMING:  // ABSL_FALLTHROUGH_INTENDED\n    case MPModelRequest::GUROBI_MIXED_INTEGER_PROGRAMMING: {\n      const auto temp = GurobiSolveProto(std::move(request));\n      if (temp.ok()) {\n        response_ = std::move(temp.value());\n      }\n      break;\n    }",
+          "new": "#if defined(USE_GUROBI)\n    case MPModelRequest::\n        GUROBI_LINEAR_PROGRAMMING:  // ABSL_FALLTHROUGH_INTENDED\n    case MPModelRequest::GUROBI_MIXED_INTEGER_PROGRAMMING: {\n      const auto temp = GurobiSolveProto(std::move(request));\n      if (temp.ok()) {\n        response_ = std::move(temp.value());\n      }\n      break;\n    }\n#endif  // defined(USE_GUROBI)"
+        }
+      ]
+    },
+    {
+      "path": "cmake/cpp.cmake",
+      "replacements": [
+        {
+          "old": "    \"/bigobj\" # Allow big object",
+          "new": "    \"/bigobj\" # Allow big object\n    \"/utf-8\" # Compile UTF-8 source files"
+        },
+        {
+          "old": " target_compile_definitions(${PROTO_NAME}_proto PUBLIC ${OR_TOOLS_COMPILE_DEFINITIONS})",
+          "new": " set(PROTO_COMPILE_DEFINITIONS ${OR_TOOLS_COMPILE_DEFINITIONS})\n list(REMOVE_ITEM PROTO_COMPILE_DEFINITIONS \"OR_PROTO_DLL=__declspec(dllimport)\")\n target_compile_definitions(${PROTO_NAME}_proto PUBLIC ${PROTO_COMPILE_DEFINITIONS})"
+        },
+        {
+          "old": "  target_compile_definitions(${PROTO_NAME}_proto INTERFACE \"OR_PROTO_DLL=__declspec(dllimport)\")",
+          "new": "  set_property(TARGET ${PROTO_NAME}_proto PROPERTY OR_PROTO_LIBRARY_TARGET TRUE)\n  target_compile_definitions(${PROTO_NAME}_proto INTERFACE \"$<$<NOT:$<BOOL:$<TARGET_PROPERTY:OR_PROTO_LIBRARY_TARGET>>>:OR_PROTO_DLL=__declspec(dllimport)>\")"
         }
       ]
     }

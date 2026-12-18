@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,7 +82,7 @@ outcome = CpSatShiftSolver().solve(
     lambda _: None,
     NeverStop(),
 )
-assert outcome.status.value in {"optimal", "feasible"}, outcome.status
+assert outcome.status.value in {"OPTIMAL", "FEASIBLE"}, outcome.status
 evaluation = evaluate(replace(problem, assignments=outcome.assignments))
 assert all(issue.category not in {"integrity", "required"} for issue in evaluation.issues)
 print("local OR-Tools wheel: CP-SAT solve and independent evaluator passed")
@@ -123,6 +125,7 @@ def _validate_manifest(manifest: object) -> None:
         "runner_image",
         "visual_studio",
         "msvc_toolset",
+        "msvc_compiler",
         "windows_sdk",
         "cmake",
         "ninja",
@@ -131,6 +134,11 @@ def _validate_manifest(manifest: object) -> None:
     }
     if not isinstance(toolchain, dict) or not required_toolchain <= toolchain.keys():
         raise ValueError("固定 toolchain の情報が不足しています。")
+    for key in ("visual_studio", "msvc_compiler"):
+        if not isinstance(toolchain[key], str) or not re.fullmatch(
+            r"[0-9]+(?:\.[0-9]+){2,3}", toolchain[key]
+        ):
+            raise ValueError(f"固定 toolchain の版が不正です: {key}")
     if toolchain["msvc_runtime"] != "/MD":
         raise ValueError("MSVC runtime は /MD に固定してください。")
 
@@ -157,6 +165,32 @@ def _validate_manifest(manifest: object) -> None:
         if not isinstance(directory, str) or not directory.endswith("-src"):
             raise ValueError(f"FetchContent source directory が不正です: {name}")
 
+    python_build_dependencies = manifest.get("python_build_dependencies")
+    if not isinstance(python_build_dependencies, list) or not python_build_dependencies:
+        raise ValueError("固定 Python build dependency がありません。")
+    python_names: set[str] = set()
+    for dependency in python_build_dependencies:
+        if not isinstance(dependency, dict):
+            raise ValueError("Python build dependency の形式が不正です。")
+        name = dependency.get("name")
+        if not isinstance(name, str) or name in python_names:
+            raise ValueError("Python build dependency 名が不正または重複しています。")
+        python_names.add(name)
+        version = dependency.get("version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+            raise ValueError(f"固定 Python build dependency の版が不正です: {name}")
+        module = dependency.get("module")
+        if not isinstance(module, str) or not re.fullmatch(
+            r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module
+        ):
+            raise ValueError(f"Python build dependency の import 名が不正です: {name}")
+        url = dependency.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError(f"Python build dependency URL は HTTPS が必要です: {name}")
+        digest = dependency.get("sha256")
+        if not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+            raise ValueError(f"Python build dependency の SHA-256 が不正です: {name}")
+
     network_inputs = manifest.get("network_inputs")
     if not isinstance(network_inputs, list) or not network_inputs:
         raise ValueError("SHA-256 を固定したネットワーク入力がありません。")
@@ -173,7 +207,21 @@ def _validate_manifest(manifest: object) -> None:
     options = manifest.get("cmake_options")
     if not isinstance(options, dict) or options.get("USE_COINOR") != "OFF":
         raise ValueError("USE_COINOR=OFF は必須です。")
-    for option in ("USE_HIGHS", "USE_SCIP", "USE_GLPK"):
+    if (
+        options.get("BUILD_TESTING") != "OFF"
+        or options.get("BUILD_VENV") != "OFF"
+        or options.get("GENERATE_PYTHON_STUB") != "OFF"
+    ):
+        raise ValueError("wheel 生成では CMake test・venv・Python stub を無効にしてください。")
+    for option in (
+        "BUILD_MATH_OPT",
+        "USE_GLOP",
+        "USE_GLPK",
+        "USE_GUROBI",
+        "USE_HIGHS",
+        "USE_PDLP",
+        "USE_SCIP",
+    ):
         if options.get(option) != "OFF":
             raise ValueError(f"{option}=OFF は CP-SAT 専用ビルドの必須条件です。")
 
@@ -204,7 +252,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _run(
-    command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None
+    command: list[str] | str, *, cwd: Path | None = None, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -219,8 +267,9 @@ def _run(
         )
     except subprocess.CalledProcessError as error:
         details = f"{error.stdout or ''}\n{error.stderr or ''}".strip()
+        command_name = command[0] if isinstance(command, list) else command
         raise RuntimeError(
-            f"コマンドが失敗しました ({error.returncode}): {command[0]}\n{details}"
+            f"コマンドが失敗しました ({error.returncode}): {command_name}\n{details}"
         ) from error
 
 
@@ -252,6 +301,10 @@ def _find_vswhere() -> Path:
 
 def _visual_studio(manifest: dict[str, Any]) -> tuple[Path, str]:
     expected = manifest["toolchain"]["visual_studio"]
+    version_parts = expected.split(".")
+    version_range = (
+        f"[{version_parts[0]}.{version_parts[1]},{version_parts[0]}.{int(version_parts[1]) + 1})"
+    )
     vswhere = _find_vswhere()
     version = _run(
         [
@@ -260,7 +313,7 @@ def _visual_studio(manifest: dict[str, Any]) -> tuple[Path, str]:
             "-products",
             "*",
             "-version",
-            "[17.14,17.15)",
+            version_range,
             "-property",
             "installationVersion",
         ]
@@ -275,7 +328,7 @@ def _visual_studio(manifest: dict[str, Any]) -> tuple[Path, str]:
                 "-products",
                 "*",
                 "-version",
-                "[17.14,17.15)",
+                version_range,
                 "-property",
                 "installationPath",
             ]
@@ -300,13 +353,11 @@ def _load_msvc_environment(install: Path, manifest: dict[str, Any]) -> tuple[dic
         raise RuntimeError(f"Visual Studio 開発環境起動スクリプトがありません: {dev_command}")
     toolset_family = ".".join(toolchain["msvc_toolset"].split(".")[:2])
     command = (
-        f'"{dev_command}" -arch=x64 -host_arch=x64 '
+        f'call "{dev_command}" -arch=x64 -host_arch=x64 '
         f"-vcvars_ver={toolset_family} -winsdk={toolchain['windows_sdk']} >nul && set"
     )
-    result = _run(
-        [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command],
-        env=os.environ.copy(),
-    )
+    command_line = f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"'
+    result = _run(command_line, env=os.environ.copy())
     environment = os.environ.copy()
     for line in result.stdout.splitlines():
         key, separator, value = line.partition("=")
@@ -317,11 +368,14 @@ def _load_msvc_environment(install: Path, manifest: dict[str, Any]) -> tuple[dic
     compiler = shutil.which("cl.exe", path=environment.get("PATH"))
     if compiler is None:
         raise RuntimeError("固定 Visual Studio toolset の cl.exe を起動できません。")
-    compiler_output = _run([compiler, "/Bv"], env=environment)
+    compiler_output = _run([compiler, "/Bv", "/?"], env=environment)
     details = f"{compiler_output.stdout}\n{compiler_output.stderr}"
     match = re.search(r"Version ([0-9.]+) for x64", details)
-    if not match or not match.group(1).startswith("19.44."):
-        raise RuntimeError("MSVC compiler が固定 14.44 toolset と一致しません。")
+    if not match or match.group(1) != toolchain["msvc_compiler"]:
+        actual = match.group(1) if match else "検出できません"
+        raise RuntimeError(
+            f"MSVC compiler {toolchain['msvc_compiler']} が必要です。検出値: {actual}"
+        )
     return environment, details.strip()
 
 
@@ -356,11 +410,14 @@ def _check_environment(
     ninja_path = shutil.which("ninja", path=environment.get("PATH"))
     if ninja_path is None:
         raise RuntimeError("Ninja executable がありません。")
+    compiler_version = re.search(r"Version ([0-9.]+) for x64", compiler_details)
+    if compiler_version is None:
+        raise RuntimeError("MSVC compiler の版を検出できません。")
     versions = {
         "python": python_version,
         "visual_studio": visual_studio_version,
         "msvc_toolset": manifest["toolchain"]["msvc_toolset"],
-        "msvc_compiler": re.search(r"Version ([0-9.]+) for x64", compiler_details).group(1),
+        "msvc_compiler": compiler_version.group(1),
         "windows_sdk": manifest["toolchain"]["windows_sdk"],
         "cmake": cmake,
         "ninja": ninja,
@@ -424,7 +481,63 @@ def _clone_source(source: Path, manifest: dict[str, Any]) -> None:
         raise RuntimeError("manifest にない OR-Tools gitlink を検出しました。")
 
 
-def _prepare_build_environment(workspace: Path, environment: dict[str, str]) -> tuple[Path, Path]:
+def _install_python_build_dependencies(
+    workspace: Path,
+    interpreter: Path,
+    environment: dict[str, str],
+    manifest: dict[str, Any],
+) -> list[dict[str, str]]:
+    wheelhouse = workspace / "python-build-wheels"
+    wheelhouse.mkdir()
+    installed: list[dict[str, str]] = []
+    for dependency in manifest["python_build_dependencies"]:
+        filename = PurePosixPath(urlsplit(dependency["url"]).path).name
+        if not filename.endswith(".whl"):
+            raise ValueError(f"Python build dependency は wheel が必要です: {dependency['name']}")
+        wheel = wheelhouse / filename
+        with urlopen(dependency["url"], timeout=60) as response, wheel.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        digest = _sha256_file(wheel)
+        if digest != dependency["sha256"]:
+            raise RuntimeError(
+                f"Python build dependency の SHA-256 が一致しません: {dependency['name']}"
+            )
+        _run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(interpreter),
+                "--no-deps",
+                str(wheel),
+            ],
+            env=environment,
+        )
+        installed_version = _run(
+            [
+                str(interpreter),
+                "-c",
+                "import importlib.metadata as metadata, sys; print(metadata.version(sys.argv[1]))",
+                dependency["name"],
+            ],
+            env=environment,
+        ).stdout.strip()
+        if installed_version != dependency["version"]:
+            raise RuntimeError(f"Python build dependency の版が一致しません: {dependency['name']}")
+        _run(
+            [str(interpreter), "-c", f"import {dependency['module']}"],
+            env=environment,
+        )
+        installed.append(
+            {**dependency, "filename": filename, "installed_version": installed_version}
+        )
+    return installed
+
+
+def _prepare_build_environment(
+    workspace: Path, environment: dict[str, str], manifest: dict[str, Any]
+) -> tuple[Path, Path, list[dict[str, str]]]:
     virtual_environment = workspace / "verification-venv"
     environment["UV_PROJECT_ENVIRONMENT"] = str(virtual_environment)
     _run(
@@ -445,6 +558,9 @@ def _prepare_build_environment(workspace: Path, environment: dict[str, str]) -> 
     interpreter = virtual_environment / "Scripts" / "python.exe"
     if not interpreter.is_file():
         raise RuntimeError("隔離した wheel 検証用 Python が作成されませんでした。")
+    environment["PATH"] = os.pathsep.join(
+        (str(virtual_environment / "Scripts"), environment.get("PATH", ""))
+    ).rstrip(os.pathsep)
     installed = _run(
         [
             str(interpreter),
@@ -455,7 +571,10 @@ def _prepare_build_environment(workspace: Path, environment: dict[str, str]) -> 
     )
     if installed.stdout.strip() != "False":
         raise RuntimeError("隔離環境に公開 OR-Tools wheel が混入しています。")
-    return virtual_environment, interpreter
+    python_build_dependencies = _install_python_build_dependencies(
+        workspace, interpreter, environment, manifest
+    )
+    return virtual_environment, interpreter, python_build_dependencies
 
 
 def _cmake_arguments(
@@ -481,6 +600,10 @@ def _cmake_arguments(
     ]
     arguments.extend(f"-D{name}={value}" for name, value in manifest["cmake_options"].items())
     return arguments
+
+
+def _set_ortools_version_environment(environment: dict[str, str], manifest: dict[str, Any]) -> None:
+    environment["OR_TOOLS_PATCH"] = manifest["ortools_version"].split(".")[2]
 
 
 def _verify_dependency_commits(build: Path, manifest: dict[str, Any]) -> dict[str, str]:
@@ -676,6 +799,7 @@ def build(output_directory: Path, *, jobs: int = 8) -> Path:
     output_directory.parent.mkdir(parents=True, exist_ok=True)
     start_time = datetime.now(UTC)
     manifest_hash = _sha256_file(MANIFEST_PATH)
+    _set_ortools_version_environment(environment, manifest)
     with tempfile.TemporaryDirectory(
         prefix=f"ortools-{uuid4().hex[:8]}-", dir=output_directory.parent
     ) as work:
@@ -684,7 +808,9 @@ def build(output_directory: Path, *, jobs: int = 8) -> Path:
         build_directory = workspace / "cmake-build"
         _clone_source(source, manifest)
         patch_records = _apply_patches(source, manifest)
-        _, interpreter = _prepare_build_environment(workspace, environment)
+        _, interpreter, python_build_dependencies = _prepare_build_environment(
+            workspace, environment, manifest
+        )
         configure = _cmake_arguments(source, build_directory, interpreter, manifest, environment)
         _run(configure, cwd=source, env=environment)
         cache = (build_directory / "CMakeCache.txt").read_text(encoding="utf-8")
@@ -717,13 +843,12 @@ def build(output_directory: Path, *, jobs: int = 8) -> Path:
         native_files, license_value = _inspect_wheel(wheel, manifest, environment)
         wheel_sha256 = _sha256_file(wheel)
         _verify_installed_wheel(wheel, wheel_sha256, interpreter, environment)
-        generated_swig = build_directory / "depen" / "SWIG" / "download" / "swigwin-4.3.0.zip"
-        for item in manifest["network_inputs"]:
-            if item["name"] == "swigwin":
-                if not generated_swig.is_file():
-                    raise RuntimeError("固定 SWIG archive がダウンロードされていません。")
-                if _sha256_file(generated_swig) != item["sha256"]:
-                    raise RuntimeError("SWIG archive の SHA-256 が manifest と一致しません。")
+        swig_executable = build_directory / "dependencies" / "SWIG" / "source" / "swig.exe"
+        if not swig_executable.is_file():
+            raise RuntimeError("固定 SWIG archive から展開された実行ファイルがありません。")
+        swig_version = _run([str(swig_executable), "-version"], env=environment)
+        if "SWIG Version 4.3.0" not in f"{swig_version.stdout}\n{swig_version.stderr}":
+            raise RuntimeError("固定 SWIG 4.3.0 以外の実行ファイルが使われました。")
         stage = workspace / "result"
         stage.mkdir()
         generated_wheel = stage / wheel.name
@@ -739,6 +864,7 @@ def build(output_directory: Path, *, jobs: int = 8) -> Path:
             "source": manifest["source"],
             "source_manifest_sha256": manifest_hash,
             "third_party_dependencies": dependency_commits,
+            "python_build_dependencies": python_build_dependencies,
             "network_inputs": manifest["network_inputs"],
             "patches": patch_records,
             "toolchain": toolchain,
