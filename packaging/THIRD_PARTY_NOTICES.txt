@@ -17,9 +17,9 @@ licenses/Qt-third-party-notices.txt に収録します。
 PySide6 と shiboken6 は pyside-setup のソースに対応します。
 不要な Qt Network、QML、PDF、翻訳、TLS プラグイン等は同梱しません。
 
-Python 3.13.12 (python-build-standalone 20260211)
+Python 3.13.18 (python-build-standalone 20261215)
 ------------------------------------------------
-Python は PSF License、OpenSSL 3.5.5 は Apache-2.0、SQLite 3.50.4 は
+Python は PSF License、OpenSSL 3.5.10 は Apache-2.0、SQLite 3.55.0 は
 パブリックドメインです。bzip2、liblzma、zlib、expat、mpdecimal、libffi の
 通知原文は licenses/ の python-build-standalone-* にあります。
 libffi のビルドに使われた正確なソースコミットは未確認です。候補を同梱しても

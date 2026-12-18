@@ -8,7 +8,7 @@
     "submodules": []
   },
   "target": {
-    "python": "3.13.17",
+    "python": "3.13.18",
     "python_abi": "cp313",
     "platform": "win_amd64"
   },

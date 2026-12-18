@@ -5,17 +5,18 @@ import os
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
+    collect_all,
     collect_submodules,
     copy_metadata,
 )
 
 root = Path(SPECPATH).parent
 sys.path.insert(0, str(root / "scripts"))
-from build_windows import without_shift_application_entry_point
 
 package = root / "src" / "meter_reading_mini"
 common_package = root / "src" / "building_manager_mini"
 work_log_package = root / "src" / "work_log_mini"
+shift_package = root / "src" / "shift_mini"
 entry_point = root / "src" / "building_manager_mini" / "__main__.py"
 pango_dll_directory = Path(os.environ["WEASYPRINT_DLL_DIRECTORIES"])
 pango_dll_names = tuple(
@@ -40,6 +41,7 @@ datas = [
             "building-manager-mini.ico",
             "meter-reading.png",
             "work-log.png",
+            "shift.png",
         )
     ],
     (
@@ -99,6 +101,10 @@ datas = [
             "schema_v8.sql",
         )
     ],
+    *[
+        (str(shift_package / "db" / name), str(Path("shift_mini") / "db"))
+        for name in ("schema.sql", *(f"schema_v{version}.sql" for version in range(1, 7)))
+    ],
 ]
 datas += [
     (
@@ -120,27 +126,38 @@ if len(application_metadata) != 1:
     raise RuntimeError("building-manager-mini の配布メタデータを一つに特定できません。")
 application_metadata_source, application_metadata_destination = application_metadata[0]
 application_metadata_files = {"entry_points.txt", "METADATA"}
-filtered_metadata_directory = Path(workpath) / "shift-filtered-metadata"
-filtered_metadata_directory.mkdir(parents=True, exist_ok=True)
-filtered_entry_points = filtered_metadata_directory / "entry_points.txt"
-filtered_entry_points.write_text(
-    without_shift_application_entry_point(
-        (Path(application_metadata_source) / "entry_points.txt").read_text(encoding="utf-8")
-    ),
-    encoding="utf-8",
-)
 for name in sorted(application_metadata_files):
     source = Path(application_metadata_source) / name
     if not source.is_file():
         raise RuntimeError(f"アプリの配布メタデータがありません: {source}")
-    if name == "entry_points.txt":
-        source = filtered_entry_points
     datas.append((str(source), application_metadata_destination))
+
+shift_dependency_datas = []
+shift_dependency_binaries = collect_dynamic_libs("ortools")
+shift_dependency_hiddenimports = collect_submodules("ortools.sat")
+for dependency in (
+    "google.protobuf",
+    "absl",
+    "immutabledict",
+    "dateutil",
+    "jpholiday",
+    "openpyxl",
+    "et_xmlfile",
+):
+    dependency_datas, dependency_binaries, dependency_hiddenimports = collect_all(dependency)
+    shift_dependency_datas.extend(
+        entry
+        for entry in dependency_datas
+        if not any(part.casefold().endswith(".dist-info") for part in Path(entry[1]).parts)
+    )
+    shift_dependency_binaries.extend(dependency_binaries)
+    shift_dependency_hiddenimports.extend(dependency_hiddenimports)
+datas.extend(shift_dependency_datas)
 
 analysis = Analysis(
     [str(entry_point)],
     pathex=[str(root / "src")],
-    binaries=[],
+    binaries=shift_dependency_binaries,
     datas=datas,
     hiddenimports=[
         "building_manager_mini.core.settings_service",
@@ -148,35 +165,38 @@ analysis = Analysis(
         "building_manager_mini.db.settings_repository",
         "meter_reading_mini.app",
         "work_log_mini.app",
+        "shift_mini.app",
+        *collect_submodules("shift_mini"),
         "work_log_mini.core.journal_document",
         "work_log_mini.core.output_html",
         "work_log_mini.core.output_photos",
         "work_log_mini.core.output_service",
         "work_log_mini.core.photos",
         "work_log_mini.db.mail_repository",
+        *shift_dependency_hiddenimports,
         *collect_submodules("weasyprint"),
         *collect_submodules("tzdata.zoneinfo"),
     ],
+    # dev 依存の pytest が PyInstaller hook 経由で同梱されないようにする。
+    excludes=[
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "py",
+        "pygments",
+        "colorama",
+    ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[
-        "shift_mini",
-        "jpholiday",
-        "ortools",
-        "numpy",
-        "pandas",
-        "google.protobuf",
-        "absl",
-        "immutabledict",
-        "dateutil",
-        "openpyxl",
-        "et_xmlfile",
-    ],
     noarchive=False,
 )
 analysis.binaries += collect_dynamic_libs("PIL") + pango_binaries
 
 excluded_names = {
+    "_imagingft.cp313-win_amd64.pyd",
+    "api-ms-win-core-fibers-l1-1-0.dll",
+    "api-ms-win-crt-private-l1-1-0.dll",
     "qt6pdf.dll",
     "qt6qml.dll",
     "qt6qmlmeta.dll",
@@ -204,13 +224,16 @@ excluded_directories = (
     "pyside6/plugins/generic/",
     "pyside6/plugins/platforminputcontexts/",
 )
+runtime_metadata_directory = "pydantic-2.14.1.dist-info"
 
 
 def included(entry):
     destination = str(entry[0]).replace("\\", "/").lower()
-    # ZIP manifest の版数取得が自動収集する開発環境のメタデータを除外する。
+    # PyInstaller hooks が集める metadata は、アプリと実行時に使う Pydantic だけを残す。
     if destination.startswith(f"{application_metadata_destination.lower()}/"):
         return destination.rsplit("/", 1)[-1] in {"entry_points.txt", "metadata"}
+    if any(part.endswith(".dist-info") for part in destination.split("/")):
+        return runtime_metadata_directory in destination.split("/")
     return (
         destination.rsplit("/", 1)[-1] not in excluded_names
         and not destination.startswith(excluded_directories)

@@ -377,6 +377,7 @@ function Open-MeterReading([int]$ProcessId) {
     if (Has-Name $hostWindow 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
         return
     }
+    $null = Find-Name $hostWindow 'シフト管理' ([System.Windows.Automation.ControlType]::CheckBox)
     Select-ApplicationTile $hostWindow '検針'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while (
@@ -519,6 +520,7 @@ function Confirm-Restore(
     $selection = Wait-Window $restartedId '建物管理 mini'
     $null = Find-Name $selection '検針' ([System.Windows.Automation.ControlType]::CheckBox)
     $null = Find-Name $selection '業務日誌' ([System.Windows.Automation.ControlType]::CheckBox)
+    $null = Find-Name $selection 'シフト管理' ([System.Windows.Automation.ControlType]::CheckBox)
     $null = Find-Name $selection '共通設定' ([System.Windows.Automation.ControlType]::Button)
     $null = Find-Name $selection 'バックアップ・復元' ([System.Windows.Automation.ControlType]::Button)
     if (Has-Name $selection 'スマホ検針' ([System.Windows.Automation.ControlType]::Button)) {
@@ -921,6 +923,7 @@ Write-Output '共通 DB・業務日誌 DB スキーマの exe 同梱とソース
 $runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("meter-exe-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDirectory | Out-Null
 $dataDirectory = Join-Path $runDirectory 'data'
+$shiftDataDirectory = Join-Path $runDirectory 'shift-only-data'
 $commonV1Directory = Join-Path $runDirectory 'common-v1-data'
 $legacyDataDirectory = Join-Path $runDirectory 'legacy-data'
 $migrationDataDirectory = Join-Path $runDirectory 'migrated-data'
@@ -931,6 +934,7 @@ $workLogV1Directory = Join-Path $runDirectory 'work-log-v1-data'
 $workLogV2Directory = Join-Path $runDirectory 'work-log-v2-data'
 $workLogV6Directory = Join-Path $runDirectory 'work-log-v6-data'
 $workLogV7Directory = Join-Path $runDirectory 'work-log-v7-data'
+$workLogV8Directory = Join-Path $runDirectory 'work-log-v8-data'
 $emptyTimezoneDirectory = Join-Path $runDirectory 'empty-zoneinfo'
 $backupPath = Join-Path $runDirectory 'snapshot.zip'
 $phase2Bundle = Join-Path $runDirectory 'phase2-bundle.zip'
@@ -1417,6 +1421,70 @@ open_database(path, path.parent, backup_timestamp=local_timestamp_for_filename).
     }
     Write-Output '共通 DB のない v8 の異常状態で中止し、共通 DB を作成しないことを確認しました。'
 
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $shiftDataDirectory
+    $shift = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $shift.Id
+    $shiftProcessId = Wait-LockProcess $shiftDataDirectory
+    Register-Process $shiftProcessId
+    $selection = Wait-Window $shiftProcessId '建物管理 mini'
+    foreach ($applicationName in @('検針', '業務日誌', 'シフト管理')) {
+        $null = Find-Name $selection $applicationName ([System.Windows.Automation.ControlType]::CheckBox)
+    }
+    $shiftDatabase = Join-Path $shiftDataDirectory 'shift\shift.db'
+    if (Test-Path -LiteralPath $shiftDatabase) {
+        throw 'シフト管理を選択する前にシフト DB が作成されました。'
+    }
+    Select-ApplicationTile $selection 'シフト管理'
+    $shiftHost = Wait-Window $shiftProcessId '建物管理 mini'
+    $shiftDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (
+        -not (Has-Name $shiftHost '月間シフト' ([System.Windows.Automation.ControlType]::TabItem)) -and
+        [DateTime]::UtcNow -lt $shiftDeadline
+    ) {
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not (Has-Name $shiftHost '月間シフト' ([System.Windows.Automation.ControlType]::TabItem))) {
+        throw 'シフト管理を選択しましたが、月間シフト画面が表示されませんでした。'
+    }
+    $databaseDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (
+        -not (Test-Path -LiteralPath $shiftDatabase) -and
+        [DateTime]::UtcNow -lt $databaseDeadline
+    ) {
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not (Test-Path -LiteralPath $shiftDatabase -PathType Leaf)) {
+        throw "シフト管理選択後にシフト DB が作成されませんでした: $shiftDatabase"
+    }
+    foreach ($unselectedDatabase in @(
+        (Join-Path $shiftDataDirectory 'meter_reading\meter_reading.db'),
+        (Join-Path $shiftDataDirectory 'work_log\work_log.db')
+    )) {
+        if (Test-Path -LiteralPath $unselectedDatabase) {
+            throw "選択していないアプリの DB が作成されました: $unselectedDatabase"
+        }
+    }
+    $shiftHost.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $shiftProcess = Get-Process -Id $shiftProcessId -ErrorAction SilentlyContinue
+    if ($null -ne $shiftProcess -and -not $shiftProcess.WaitForExit(30000)) {
+        throw 'シフト管理の初回起動後に exe を終了できませんでした。'
+    }
+    $shiftSchemaCheck = @'
+import sqlite3
+import sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as connection:
+    actual = connection.execute("PRAGMA user_version").fetchone()[0]
+    if actual != 7:
+        raise RuntimeError(f"シフト DB のスキーマ版が不正: {actual}")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shift_settings'"
+    ).fetchone() is None:
+        raise RuntimeError("シフト DB の初期テーブルがありません")
+'@
+    Invoke-ProjectPython @('-c', $shiftSchemaCheck, $shiftDatabase)
+    Write-Output '3 アプリの選択肢・選択後だけのシフト DB v7 作成を確認しました。'
+
     Invoke-ProjectPython @('scripts\create_manual_test_data.py', '--data-dir', $dataDirectory, '--days-back', '30', '--measured-percent', '100')
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $dataDirectory
     $initial = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -1648,7 +1716,7 @@ from zipfile import ZipFile
 
 path = Path(sys.argv[1])
 kind, expected_markers, *ids = sys.argv[2:]
-versions = {"common": 2, "meter-reading": 9, "work-log": 8}
+versions = {"common": 2, "meter-reading": 9, "work-log": 9}
 live_paths = {
     "common": "common/common.db",
     "meter-reading": "meter_reading/meter_reading.db",
@@ -1918,8 +1986,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v1 の exe 起動時移行後スキーマが v9 ではありません。")
     if connection.execute(
         "SELECT singleton, available_time FROM weather_settings"
     ).fetchone() != (1, "06:00"):
@@ -1947,7 +2015,7 @@ with ZipFile(archives[0]) as archive:
     $phase3Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v1 → v8'
+        'work-log: 置換', 'スキーマ: v1 → v9'
     )
     $workLogV1RestoreId = Restore-Bundle $backup $phase3Bundle $workLogV1Directory $phase3Preview
     Invoke-ProjectPython @(
@@ -1981,8 +2049,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v2 の起動時移行後スキーマが v9 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (8,):
         raise RuntimeError("業務日誌 DB v2 の設定が保持されていません。")
     if connection.execute("SELECT singleton, available_time FROM weather_settings").fetchone() != (1, "06:00"):
@@ -2024,7 +2092,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $phase4Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v2 → v8'
+        'work-log: 置換', 'スキーマ: v2 → v9'
     )
     $workLogV2Id = Restore-Bundle $backup $phase4Bundle $workLogV2Directory $phase4Preview
     Invoke-ProjectPython @(
@@ -2043,7 +2111,7 @@ with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
 '@
     Invoke-ProjectPython @('-c', $checkPhase4Restore, $workLogV2Directory)
     Close-Host $workLogV2Id
-    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v8 移行・設定の復元を確認しました。'
+    Write-Output 'Phase 4 の 3 DB ZIP (業務日誌 v2) の exe 復元・v9 移行・設定の復元を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV6Directory
     $workLogV6Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
@@ -2068,8 +2136,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("業務日誌 DB v6 の起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v6 の起動時移行後スキーマが v9 ではありません。")
     connection.execute("SELECT COUNT(*) FROM mail_dispatches").fetchone()
 archives = sorted((root / "backups").glob("automatic-*.zip"))
 if len(archives) != 1:
@@ -2090,7 +2158,7 @@ with ZipFile(archives[0]) as archive:
     $phase6Preview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v6 → v8'
+        'work-log: 置換', 'スキーマ: v6 → v9'
     )
     $workLogV6RestoreId = Restore-Bundle $backup $phase6Bundle $workLogV6Directory $phase6Preview
     Invoke-ProjectPython @(
@@ -2153,8 +2221,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("業務日誌 DB v7 の exe 起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v7 の exe 起動時移行後スキーマが v9 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (12,):
         raise RuntimeError("業務日誌 DB v7 移行後に既存設定が保持されていません。")
     if connection.execute("PRAGMA foreign_key_check").fetchall():
@@ -2181,7 +2249,81 @@ previous_path.unlink()
 '@
     Invoke-ProjectPython @('-c', $workLogV7MigrationCheck, $workLogV7Directory)
     Close-Host $workLogV7Id
-    Write-Output '業務日誌 DB v7 の exe 起動時 v8 移行と移行前自動保全 ZIP を確認しました。'
+    Write-Output '業務日誌 DB v7 の exe 起動時 v9 移行と移行前自動保全 ZIP を確認しました。'
+
+    $env:BUILDING_MANAGER_MINI_DATA_DIR = $workLogV8Directory
+    $workLogV8Setup = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV8Setup.Id
+    $workLogV8SetupId = Wait-LockProcess $workLogV8Directory
+    Register-Process $workLogV8SetupId
+    Open-MeterReading $workLogV8SetupId
+    Close-Host $workLogV8SetupId
+    $prepareWorkLogV8 = @'
+import sqlite3
+import sys
+from pathlib import Path
+from work_log_mini.db.migrations import _schema_sql, _statements
+
+database = Path(sys.argv[1]) / "work_log" / "work_log.db"
+database.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(database, autocommit=True) as connection:
+    for statement in _statements(_schema_sql(8)):
+        connection.execute(statement)
+    connection.execute(
+        "INSERT INTO work_log_settings (singleton, max_photo_count) VALUES (1, 14)"
+    )
+    connection.execute(
+        "INSERT INTO weather_settings (singleton, available_time) VALUES (1, '06:00')"
+    )
+'@
+    Invoke-ProjectPython @('-c', $prepareWorkLogV8, $workLogV8Directory)
+    $workLogV8 = Start-Process -FilePath $exePath -WorkingDirectory $runDirectory -PassThru
+    Register-Process $workLogV8.Id
+    $workLogV8Id = Wait-LockProcess $workLogV8Directory
+    Register-Process $workLogV8Id
+    $selection = Wait-Window $workLogV8Id '建物管理 mini'
+    Select-ApplicationTile $selection '業務日誌'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $workLogV8Database = Join-Path $workLogV8Directory 'work_log\work_log.db'
+    while (
+        (-not (Test-Path -LiteralPath $workLogV8Database -PathType Leaf) -or
+         -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) -and
+        [DateTime]::UtcNow -lt $deadline
+    ) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-Path -LiteralPath $workLogV8Database -PathType Leaf) -or
+        -not (Has-Name $selection $workLogReadyMessage ([System.Windows.Automation.ControlType]::Text))) {
+        throw '業務日誌 DB v8 の起動時移行と画面表示を確認できませんでした。'
+    }
+    $workLogV8MigrationCheck = @'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+root = Path(sys.argv[1])
+database = root / "work_log" / "work_log.db"
+with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v8 の exe 起動時移行後スキーマが v9 ではありません。")
+    if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (14,):
+        raise RuntimeError("業務日誌 DB v8 移行後に既存設定が保持されていません。")
+    if connection.execute("PRAGMA foreign_key_check").fetchall():
+        raise RuntimeError("業務日誌 DB v8 の移行後に外部キー不整合があります。")
+archives = sorted((root / "backups").glob("automatic-*.zip"))
+if len(archives) != 1:
+    raise RuntimeError("業務日誌 DB v8 移行前の自動保全 ZIP 数が不正です。")
+with ZipFile(archives[0]) as archive:
+    manifest = json.loads(archive.read("manifest.json"))
+    databases = {item["database_id"]: item for item in manifest["databases"]}
+    if databases["work-log"]["schema_version"] != 8:
+        raise RuntimeError("業務日誌 DB v8 移行前の自動保全 ZIP が v8 ではありません。")
+'@
+    Invoke-ProjectPython @('-c', $workLogV8MigrationCheck, $workLogV8Directory)
+    Close-Host $workLogV8Id
+    Write-Output '業務日誌 DB v8 の exe 起動時 v9 移行・移行前自動保全 ZIP を確認しました。'
 
     $prepareWorkLogV4 = @'
 import sqlite3
@@ -2241,8 +2383,8 @@ from zipfile import ZipFile
 root = Path(sys.argv[1])
 database = root / "work_log" / "work_log.db"
 with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 8:
-        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v8 ではありません。")
+    if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+        raise RuntimeError("業務日誌 DB v4 の exe 起動時移行後スキーマが v9 ではありません。")
     if connection.execute("SELECT max_photo_count FROM work_log_settings").fetchone() != (13,):
         raise RuntimeError("業務日誌 DB v4 移行後に既存設定が保持されていません。")
     if connection.execute(
@@ -2273,7 +2415,7 @@ with ZipFile(matching[0]) as archive, TemporaryDirectory(dir=root) as directory:
 '@
     Invoke-ProjectPython @('-c', $workLogV4MigrationCheck, $workLogV1Directory)
     Close-Host $workLogV4Id
-    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v8 移行・新項目の初期値を確認しました。'
+    Write-Output '既存の業務日誌 DB v4 の exe 起動時 v9 移行・新項目の初期値を確認しました。'
 
     $env:BUILDING_MANAGER_MINI_DATA_DIR = $threeDbDirectory
     Write-Output '3 DB 検証用の新規保存先を初期化します。'
@@ -2328,7 +2470,7 @@ with sqlite3.connect(Path(sys.argv[1]) / "work_log" / "work_log.db", autocommit=
     $threeDbPreview = @(
         'common: 置換', 'スキーマ: v2 → v2',
         'meter-reading: 置換', 'スキーマ: v9 → v9',
-        'work-log: 置換', 'スキーマ: v8 → v8'
+        'work-log: 置換', 'スキーマ: v9 → v9'
     )
     $threeDbId = Restore-Bundle $backup $threeDbBackup $threeDbDirectory $threeDbPreview
     Invoke-ProjectPython @('-c', $checkRestore, $threeDbDirectory, 'live', '0', 'common', 'meter-reading', 'work-log')
@@ -2502,13 +2644,15 @@ catch {
     }
     foreach ($directory in @(
         $dataDirectory,
+        $shiftDataDirectory,
         $commonOnlyDirectory,
         $threeDbDirectory,
         $migrationDataDirectory,
         (Join-Path $runDirectory 'current-root-data'),
         (Join-Path $runDirectory 'abnormal-data'),
         (Join-Path $runDirectory 'new-york'),
-        $emptyDataDirectory
+        $emptyDataDirectory,
+        $workLogV8Directory
     )) {
         $log = Join-Path $directory 'logs\app.log'
         if (Test-Path -LiteralPath $log -PathType Leaf) {

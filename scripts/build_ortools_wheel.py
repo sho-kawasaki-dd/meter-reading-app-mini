@@ -114,7 +114,7 @@ def _validate_manifest(manifest: object) -> None:
 
     target = manifest.get("target")
     if not isinstance(target, dict) or target != {
-        "python": "3.13.17",
+        "python": "3.13.18",
         "python_abi": "cp313",
         "platform": "win_amd64",
     }:

@@ -126,6 +126,7 @@ pyproject.toml
 scripts/build_distribution.py
 scripts/build_windows.py
 scripts/build_ortools_wheel.py
+scripts/diagnose_shift_dll_coexistence.py
 scripts/create_manual_test_data.py
 scripts/create_work_log_photo_test_data.py
 scripts/fetch_dependency_sources.py
