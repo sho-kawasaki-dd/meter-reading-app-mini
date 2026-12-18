@@ -1,0 +1,64 @@
+name: SH Phase 6 OR-Tools wheel 検証
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/sh-phase6-ortools-self-build]
+    paths:
+      - .github/workflows/sh-phase6-ortools-wheel.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 固定 manifest による Windows wheel 検証
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13.17"
+          architecture: x64
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.11.32"
+
+      - name: 固定ビルドツールを検証・準備
+        shell: pwsh
+        run: |
+          $tools = @(
+            @{
+              url = 'https://files.pythonhosted.org/packages/be/36/77db223c6619aa11817040d9b0a9c232c9e26c86780cd676ff83e110ae73/cmake-4.1.2-py3-none-win_amd64.whl'
+              sha256 = '0a5edb762341220649794580b3b9608ea782b5ba6a3f7fe4e21eb4a4f705ec39'
+            },
+            @{
+              url = 'https://files.pythonhosted.org/packages/3f/dd/3766b5f4d32e8a9b97d195496b0b01fbbe2e1a41669dab0cd6492a6ce199/ninja-1.13.2-py3-none-win_amd64.whl'
+              sha256 = '1293f4078278b70d0ee4b6cc8f3a9e030656c9b2f59909970343c4fe76070118'
+            }
+          )
+          foreach ($tool in $tools) {
+            $wheel = Join-Path $env:RUNNER_TEMP ([System.IO.Path]::GetFileName($tool.url))
+            Invoke-WebRequest -Uri $tool.url -OutFile $wheel
+            if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $tool.sha256) {
+              throw "ビルドツールの SHA-256 が一致しません: $wheel"
+            }
+            python -m pip install --no-deps --no-index $wheel
+            if ($LASTEXITCODE -ne 0) { throw "ビルドツールのインストールに失敗しました: $wheel" }
+          }
+
+      - name: 固定 manifest から wheel をビルド・検証
+        run: python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel --jobs 2
+
+      - name: 検証成果物を一時保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase6-ortools-wheel-not-for-distribution
+          path: C:\ortools-wheel\
+          if-no-files-found: error
+          retention-days: 7
