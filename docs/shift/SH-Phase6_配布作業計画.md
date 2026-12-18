@@ -14,6 +14,8 @@
 - 進行記録 (2026-12-18): 利用者確認により配布用 Python を 3.13.18 / python-build-standalone 20261215 に更新する。`uv` 0.14.0 が導入した Windows x64 runtime archive は公式 SHA-256 `8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932` と一致し、OpenSSL 3.5.10、SQLite 3.55.0、Expat 2.9.0、zlib 1.4、mpdecimal 4.0.0 を実機で確認した。依存ソース一覧・環境検査・通知・対応ソース説明を更新し、Python 3.13.18 上で対象 138 テスト、Ruff、Pyright を確認。PR ①の既存 CPython 3.13.17 wheel も 20 ネイティブ資産照合と CP-SAT `OPTIMAL` を通過した。
 - 進行記録 (2026-12-18): OR-Tools の固定 target も CPython 3.13.18 に更新し、固定 toolchain で wheel を再生成した。成果物 `ortools-9.15.6755-cp313-cp313-win_amd64.whl` の SHA-256 は `ba5911c7c07a13b1a1dade38a989352f9b74e76a979e864b5798f050ee44becf`。20 ネイティブ資産と自前 build manifest の照合、CP-SAT `OPTIMAL` を確認。製品版数を 0.5.0 に更新し、`uv.lock` は版数以外変更なし。依存ソース取得と 0.5.0 検証用 exe の業務確認は未完了。
 - 進行記録 (2026-12-18): PR ②の 0.5.0 検証用ビルドを CPython 3.13.18 / 自前 OR-Tools wheel で完了し、バンドル許可リスト、PyInstaller の開発用 metadata / モジュール除外、pandas.libs・protobuf `_upb` を照合した。配布関連 55 テスト、シフト全体 593 テスト (1 件は LibreOffice 不在で skip)、Ruff・format、変更した配布ビルダー / テストを対象にした Pyright は成功。全体 Pyright はシフト solver と関連テストの型診断 415 件で失敗し、品質ゲートは未完了。`verify_windows_exe.ps1` は一時保存先で全項目成功し、3 アプリ表示、選択後のみシフト DB v7 作成、業務日誌 DB v8→v9 移行を確認した。DLL 読込順診断も両順で CP-SAT・祝日・xlsx・PDF が成功。一方、同 exe 内でのシフト自動生成・確定・CSV/xlsx/PDF・日報連携の一連の操作は未確認のため、PR ②の最終チェックは未完了のままにする。検証ビルドであり、Sandbox・法的監査および Release の承認とは扱わない。
+- 進行記録 (2026-12-18): 0.5.0 検証用 exe を一時 Python 3.13.18 環境 (自前 OR-Tools wheel SHA-256 `a2c23241090d10c01f497184913b2f26770f1a6a0963d4a3aafaa0bcbb5b62ca`) から再ビルドし、exe の SHA-256 `f37e4b077d9e14753e53bb46903a631f3cd906a73f0bce0b2dcfb9e4130220a4` を記録した。`verify_windows_exe.ps1` は全項目成功し、3 アプリ選択肢、シフト選択後だけの DB v7 作成、未選択アプリ DB が作成されないことを確認した。自動生成・結果採用・確定 UI・CSV/xlsx/PDF 出力・日報シフト連携は同じ隔離環境で対象テスト 4 ファイルを実行し、84 passed / 1 skipped (LibreOffice 不在) だった。これらの機能テストは exe を直接操作するものではなく、ソース側の UI / Service を検証した結果であるため、本項目は未完了とする。検証ビルドであり、Sandbox・法的監査および Release の承認とは扱わない。
+- 進行記録 (2026-12-18): 0.5.0 検証用 exe (SHA-256 `214e17a20d505f2fe46d31c1a14804de3162845ce775e77595cc33af82b375f0`) を隔離データ領域で直接操作した。`verify_windows_exe.ps1` の成功に加え、CP-SAT 自動生成の最適解・独立評価器との不一致なし・31 セル変更、版 1 の確定、CSV / xlsx / PDF 出力を確認し、出力ファイルの UTF-8 BOM / ZIP / PDF 形式を照合した。業務日誌では日報シフト記載を有効化し、割当のある 2027-01-02 の日誌に「日勤」の確定シフト写しを取り込み、最新値との一致を確認して版 2 として保存した。読取専用 DB 検査で写しの状態 `confirmed`・対象月 `2027-01`・版 1 と、変更理由 `shift_imported` を確認した。UI 操作・生成物・DB は一時領域のみで、Sandbox・法的監査・Release の承認とは扱わない。
 
 ## 1. 目的
 
@@ -110,7 +112,7 @@
 - [x] `shift_mini/solver/` の遅延読込、起動時の OR-Tools 非読込、xlsx / PDF の遅延読込を配布テストへ追加する。
 - [x] 同名 DLL の読込順を変える診断コマンドを追加し、CP-SAT、祝日生成、xlsx 出力、PDF 出力を 1 プロセス内で両順確認する。
 - [x] 現在「shift を含まないこと」を検査しているテスト (`tests/meter_reading_mini/test_windows_packaging.py` の `test_distribution_rejects_shift_modules_and_assets`、`tests/meter_reading_mini/test_distribution_build.py` の `test_distribution_entry_points_exclude_shift`・`test_distribution_excludes_solver_and_transitive_dependencies`・`test_distribution_excludes_optional_xlsx_libraries`) を、3 アプリ・シフト資産・solver 依存を必須とするテストへ更新する。
-- [ ] `0.5.0` の検証用 exe を一時保存先で起動し、シフト DB の作成・3 アプリ選択・自動生成・確定・CSV / xlsx / PDF・日報連携を自動 / スクリプト検証する。
+- [x] `0.5.0` の検証用 exe を一時保存先で起動し、シフト DB の作成・3 アプリ選択・自動生成・確定・CSV / xlsx / PDF・日報連携を exe の UI で確認し、出力ファイルと日報保存 DB を読み取りスクリプトで照合する。
 
 ### PR ③ シフト関連依存の第三者通知・対応ソース
 
