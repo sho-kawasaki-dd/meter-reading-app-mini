@@ -38,6 +38,18 @@ et-xmlfile、python-dateutil の対応ソースは
 packaging/dependency-sources/manifest.json と uv.lock の版・sdist を基準に取得します。
 実配布バイナリへ実際に収録された wheel とネイティブファイルは、ファイル単位の
 版・SHA256・取得元・ライセンスを照合し、対応確認できない資産は配布へ進めません。
+
+NumPy 2.5.5 の OpenBLAS DLL は公式 `scipy-openblas64` 0.3.34.237.2 Windows wheel
+内のファイルと SHA-256 が一致します。PyPI 発行 attestation と GitHub Actions run から
+publisher commit `596ed7c42625e6a85b03cd1112b019d2e4c4b350` を確認し、同 commit が固定する
+OpenBLAS commit `1ad90fb122f1e5d06646c40d807c7d48f38f7d9b` と両ソースアーカイブを
+packaging/dependency-sources/manifest.json に登録しました。該当 wheel に sdist はなく、
+source archive からの独立再ビルドは未実施です。
+
+Microsoft runtime はトップレベル VCRUNTIME 2 件を VS 2026 Redist と hash 照合しましたが、
+wheel 同梱 runtime の再配布条件と app-local UCRT / API-set の対応元が未確定です。
+シフト監査が pending の間、この検証用 source ZIP / installer を配布しないでください。
+
 配布成果物の manifest にはバンドル内の `.dll`・`.exe`・`.pyd` を相対パス、
 サイズ、SHA256で記録します。これはネイティブ資産の棚卸しを固定し、
 ライセンス原文と対応ソースの最終照合自体を完了させるものではありません。

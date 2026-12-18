@@ -114,6 +114,48 @@ packaging/dependency-sources/manifest.json に登録します。
 ライセンスは原則 NumPy / pandas / protobuf / Abseil / python-dateutil を
 BSD または Apache 系、immutabledict / jpholiday / openpyxl / et-xmlfile を
 MIT とします。実ファイルのライセンス原文と対応ソースは配布時に照合します。
+
+NumPy 2.5.5 の Windows wheel は OpenBLAS 0.3.34.237.2 を含みます。
+検証バンドルの
+`numpy.libs/libscipy_openblas64_-4e39871015dc1470c682dc512497ee22.dll`
+(SHA-256 `4e39871015dc1470c682dc512497ee22cc0dd189fc35aac1d6767605843f2a7a`)
+は、公式 `scipy-openblas64-0.3.34.237.2-py3-none-win_amd64.whl`
+(SHA-256 `a9115196d496c31db5065144b214d2906835843bd150b25ea175051993f0c44d`)
+内の DLL と一致しました。PyPI の PEP 740 attestation はこの wheel の hash と publisher
+`MacPython/openblas-libs` / `publish.yml` を結び付けます。成功した GitHub Actions run
+`39048610721` の source commit は `596ed7c42625e6a85b03cd1112b019d2e4c4b350` で、
+その `openblas_commit.txt` は `v0.3.34-237-g1ad90fb1`、完全な OpenBLAS commit は
+`1ad90fb122f1e5d06646c40d807c7d48f38f7d9b` です。該当 PyPI release に sdist はありませんが、
+この二つの commit 固定 source archive と SHA-256 を
+packaging/dependency-sources/manifest.json に記録します。
+
+wheel の license metadata は MacPython 部分を BSD-2-Clause、OpenBLAS / LAPACK を
+BSD-3-Clause-Attribution、GCC runtime library を GPL-3.0-with-GCC-exception として列挙します。
+対応するソース側の LICENSE.txt、Windows 用ライセンス通知、OpenBLAS / LAPACK の license
+ファイルは上記 source archive に含めます。wheel の `tools/LICENSE_win32.txt` は DLL に
+OpenBLAS と LAPACK を bundled dependency として記し、GCC runtime library は statically linked
+libgfortran と説明します。独立した OpenBLAS 再ビルドや法的判断とは扱いません。
+
+発行証跡: https://pypi.org/integrity/scipy-openblas64/0.3.34.237.2/scipy_openblas64-0.3.34.237.2-py3-none-win_amd64.whl/provenance
+GitHub Actions: https://github.com/MacPython/openblas-libs/actions/runs/39048610721
+publisher source: https://github.com/MacPython/openblas-libs/tree/596ed7c42625e6a85b03cd1112b019d2e4c4b350
+OpenBLAS source: https://github.com/OpenMathLib/OpenBLAS/tree/1ad90fb122f1e5d06646c40d807c7d48f38f7d9b
+
+成果物 manifest のトップレベル `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll` は、
+VS 2026 Community の `VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT` 内の
+ファイルと SHA-256 が一致しました。一方、PySide6 / shiboken6 wheel 由来の runtime、
+NumPy / pandas wheel 内の `msvcp140`、app-local `ucrtbase.dll` / API-set DLL も収録されています。
+wheel 由来ファイルの Microsoft 再配布条件は wheel に含まれることや Authenticode 署名だけでは
+確定できません。UCRT / API-set の hash は確認した Windows SDK 10.0.26100.0 / 10.0.28000.0
+Redist と一致しません。Microsoft の [Visual Studio 2026 REDIST 一覧](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)
+は該当ライセンス条項の下で未変更ファイルの再配布を認め、
+[UCRT 文書](https://learn.microsoft.com/en-us/cpp/porting/upgrade-your-code-to-the-universal-crt?view=msvc-180)
+は SDK Redist からの app-local 配置を説明しています。
+[Qt 6.12 の Windows 配置文書](https://doc.qt.io/qt-6/windows-deployment.html)は、
+開発者環境由来の個別 compiler runtime DLL は再配布対象として許諾されないと警告し、
+公式 VCRedist を推奨しています。したがってシフト関連監査は pending です。
+Microsoft runtime の根拠が確定するまで配布へ使用せず、System Libraries とみなす判断も行いません。
+
 この棚卸しはシフト関連監査の技術記録であり、実バイナリとの最終対応、
 第三者ソースの再ビルド、法的助言の完了を意味しません。
 配布ビルダーは検証用・自己利用版の成果物 manifest に、バンドル内の

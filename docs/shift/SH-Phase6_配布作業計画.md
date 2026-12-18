@@ -19,6 +19,12 @@
 - 進行記録 (2026-12-18): PR ③としてシフト関連依存の監査区分を実装した。`COMMON_AUDITED_MODULES` と `SHIFT_AUDITED_MODULES` を分離し、OR-Tools・NumPy・pandas・protobuf・Abseil・immutabledict・jpholiday・openpyxl・et-xmlfile・推移の python-dateutil を固定依存 manifest と第三者通知へ追加した。共通基盤の `audit_status: pending`、`sandbox_validation_status: pending`、シフト専用の `shift_audit_status: pending` を維持し、通常 release の拒否は回帰テスト済みとする。CPython 3.13.18 の検証 wheel `ba5911c7c07a13b1a1dade38a989352f9b74e76a979e864b5798f050ee44becf` と固定 build manifest の 20 ネイティブ資産を記録したが、実配布 exe のファイル単位照合、対応ソース再ビルド、最終ライセンス原文照合、法的監査完了は未実施である。
 - 進行記録 (2026-12-18): PR ③の専用監査ゲートを配布ビルダーへ追加した。`shift_audit_status` が `complete` でない限り通常の `release` ビルドを拒否し、不正な状態値を検査で拒否する。対象 76 テスト、Ruff、format、対象 Pyright は成功した。実配布バイナリ棚卸し、wheel の隔離再ビルド、ファイル単位ライセンス照合は証拠成果物がないため未完了のままとする。
 - 進行記録 (2026-12-18): PR ③の実バイナリ棚卸し残務へ配布成果物 manifest の自動記録を追加した。`build_distribution.py` が配布バンドル内の `.dll`・`.exe`・`.pyd` を相対パス・サイズ・SHA-256で列挙し、検証用・自己利用版の manifest に `native_binary_inventory` を記録する。配布ビルダー全 59 テスト、Ruff、format、対象 Pyright は成功した。対応ソースの隔離再ビルドとライセンス原文のファイル単位最終照合は証拠成果物がないため未完了のままとする。
+- 進行記録 (2026-12-18): 0.5.0 の `local-verification` 成果物をソース ZIP から新規隔離展開して再ビルドした。620 個の許可ソースと 169 個の依存ソースを含む ZIP を検査し、OR-Tools 9.15.6755 を commit `551ad10d94835c99e5e1e684500d3db398c0e345`、CPython 3.13.18、VS 18.13.12514.329 / MSVC 14.44.35207 (compiler 19.44.35230)、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32 で再ビルドした。wheel SHA-256 `5130f80aff5fdeb301fc33b97a832a0325ebccbb266d51fde9ab5b9c55769ca6`、ネイティブ資産 20 件。`USE_COINOR=OFF`・x64・Coin 系不在、CP-SAT 求解と独立評価器の検査に成功した。検証用アプリ成果物 manifest は 210 件の native inventory とソース ZIP・installer の SHA-256 を記録し、OR-Tools 9/20、NumPy 15/21、pandas 46/46、protobuf 1/1 の収録ネイティブ資産を固定 wheel の実ファイルへ照合した。NumPy 内の OpenBLAS DLL は公式 `scipy-openblas64` 0.3.34.237.2 wheel とバイト一致したが、同版の対応ソース・ビルド由来を確認できず、ライセンス適用範囲も未確定。Microsoft runtime の REDIST 由来・条件も未照合のため、`shift_audit_status` は `pending` のままとし、法的監査・配布承認とは扱わない。
+- 進行記録 (2026-12-18): OpenBLAS DLL の出所を追加調査し、wheel SHA-256 `a9115196d496c31db5065144b214d2906835843bd150b25ea175051993f0c44d` の PyPI PEP 740 publish attestation、成功した GitHub Actions run `39048610721`、publisher `MacPython/openblas-libs` の commit `596ed7c42625e6a85b03cd1112b019d2e4c4b350` を照合した。commit の `openblas_commit.txt` は `v0.3.34-237-g1ad90fb1`、完全な OpenBLAS commit は `1ad90fb122f1e5d06646c40d807c7d48f38f7d9b`。両リポジトリの commit 固定ソースアーカイブを SHA-256 付きで依存ソース manifest に追加した。Microsoft 側はトップレベル `VCRUNTIME140.dll` / `_1.dll` のみ VS 2026 Redist と SHA 一致を確認。wheel 内の Qt・NumPy 等由来 runtime と app-local UCRT / API-set の再配布根拠は未完了であり、監査状態を `pending` に維持する。
+
+- 進行記録 (2026-12-18): Microsoft / Qt の一次資料を照合した。[Visual Studio 2026 REDIST](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution) は、有効な Visual Studio ライセンスの下で `VC\redist` の未変更ファイルと公式 VCRedist パッケージを再配布可能としている。一方、[Microsoft の配布手順](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-180)は中央配置パッケージを推奨し、[Qt 6.12 の Windows 配置文書](https://doc.qt.io/qt-6/windows-deployment.html)は開発環境由来の共有 runtime DLL を直接同梱せず、公式 Microsoft Redistributable installer を使うよう明記している。したがって PySide6 / shiboken6 wheel に DLL が入っていることや署名だけでは再配布根拠にならず、公式 installer を使う場合は wheel 内コピーを除外してロードを検証する必要がある。
+- 本アプリの `packaging/building_manager_mini.iss` は `MinVersion=10.0` を指定している。[Universal CRT の配置文書](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment?view=msvc-180)によれば Windows 10 以降では UCRT は OS コンポーネントで、app-local コピーがあってもシステム版が使われるため、現在のサポート範囲では `ucrtbase.dll` と 13 個の `api-ms-win-crt-*` は同梱不要と判断する。bundle allowlist から除外し、クリーンな Windows 10 / 11 で検証する。
+- NumPy / pandas / zopfli の hash 付き `msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll` は、公式 REDIST の同一ファイル・ハッシュとの照合と、通常名の runtime で wheel の依存を満たす方法の検証が未完了。wheel 同梱の根拠だけで適法性を判断せず、これらと PySide6 / shiboken6 のコピーを除外して公式 installer で代替できること、または適用可能な REDIST 条件をファイル単位で確認するまで `shift_audit_status` は `pending` とし、配布を承認しない。
 
 ## 1. 目的
 
@@ -119,11 +125,13 @@
 
 ### PR ③ シフト関連依存の第三者通知・対応ソース
 
-- [ ] 実配布バイナリの棚卸しから、PR ① の OR-Tools と配布に実際に入った推移 wheel を確定し、SH-Phase 0 の試作一覧を今回の実ファイルへ置き換える。
-- [ ] NumPy / OpenBLAS、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で照合する。
+- [x] 0.5.0 検証用バンドルの実ファイルから OR-Tools と実際に収録された推移 wheel を確定し、Phase 6 の成果物 manifest に native inventory を記録する。検証用成果物であり、配布承認とは扱わない。
+- [x] NumPy 内 OpenBLAS DLL を公式 `scipy-openblas64` wheel、PyPI 発行 attestation、成功した GitHub Actions run、固定 publisher / OpenBLAS commits に対応付け、双方のソースアーカイブを hash-pinned で記録する。独立した OpenBLAS 再ビルドや法的判断とは扱わない。
+- [ ] NumPy、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で最終照合する。OpenBLAS の source / publisher 対応は記録済み。Microsoft runtime の REDIST 条件と wheel 同梱 DLL の再配布根拠が未確定。
 - [x] 自前ビルドした OR-Tools のビルドに実際に含まれる部品だけ通知へ載せる。除外した Coin-OR / SCIP / SoPlex / HiGHS 等は「除外した」記録として残し、含まれないことの検査へ結び付ける。
-- [x] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実配布物の一覧と照合する。あわせて `build_distribution.py` の `AUDITED_MODULES` を、未監査の共通依存とシフト関連の監査済み依存が区別できる構成へ整理する。
-- [ ] 対応ソース ZIP を新しい隔離フォルダーへ展開し、記載した固定入力とスクリプトから OR-Tools wheel を再生成する。生成結果は 2.1・2.2 の互換検査を通すこと。
+- [x] `build_distribution.py` の監査対象を、未監査の共通依存と監査対象のシフト依存に区別する。
+- [ ] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実バイナリ一覧と最終照合する。OpenBLAS と Microsoft runtime の対応ソース・ライセンスが未確定のため、最終一致は未完了。
+- [x] 対応ソース ZIP を新しい隔離フォルダーへ展開し、固定入力とスクリプトから OR-Tools wheel を再生成する。生成結果は 2.1・2.2 の互換検査を通す。検証成果物であり、配布承認とは扱わない。
 - [x] シフト関連監査は専用の結果として `pending`/`complete` を保持できるようにし、共通基盤の `audit_status` は `pending` のままとし、通常の `release` ビルドが拒否されることを回帰試験する。
 
 ### PR ④ CI・配布品質ゲート
