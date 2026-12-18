@@ -32,6 +32,7 @@ from fetch_dependency_sources import (
     SOURCE_DIRECTORY,
     Source,
     read_cargo_sources,
+    read_shift_audit_status,
     read_sources,
     sha256_file,
     source_records,
@@ -845,6 +846,8 @@ def build(
     if mode == "release":
         if audit != "complete":
             raise ValueError("対応ソースの監査が未完了です。配布用ビルドはできません。")
+        if read_shift_audit_status() != "complete":
+            raise ValueError("シフト関連依存の監査が未完了です。配布用ビルドはできません。")
         if sandbox_validation != "complete":
             raise ValueError("Sandbox / VM 検証が未完了です。配布用ビルドはできません。")
     snapshot = snapshot_source_files()

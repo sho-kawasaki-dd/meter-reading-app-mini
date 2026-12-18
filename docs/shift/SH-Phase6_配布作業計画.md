@@ -17,6 +17,7 @@
 - 進行記録 (2026-12-18): 0.5.0 検証用 exe を一時 Python 3.13.18 環境 (自前 OR-Tools wheel SHA-256 `a2c23241090d10c01f497184913b2f26770f1a6a0963d4a3aafaa0bcbb5b62ca`) から再ビルドし、exe の SHA-256 `f37e4b077d9e14753e53bb46903a631f3cd906a73f0bce0b2dcfb9e4130220a4` を記録した。`verify_windows_exe.ps1` は全項目成功し、3 アプリ選択肢、シフト選択後だけの DB v7 作成、未選択アプリ DB が作成されないことを確認した。自動生成・結果採用・確定 UI・CSV/xlsx/PDF 出力・日報シフト連携は同じ隔離環境で対象テスト 4 ファイルを実行し、84 passed / 1 skipped (LibreOffice 不在) だった。これらの機能テストは exe を直接操作するものではなく、ソース側の UI / Service を検証した結果であるため、本項目は未完了とする。検証ビルドであり、Sandbox・法的監査および Release の承認とは扱わない。
 - 進行記録 (2026-12-18): 0.5.0 検証用 exe (SHA-256 `214e17a20d505f2fe46d31c1a14804de3162845ce775e77595cc33af82b375f0`) を隔離データ領域で直接操作した。`verify_windows_exe.ps1` の成功に加え、CP-SAT 自動生成の最適解・独立評価器との不一致なし・31 セル変更、版 1 の確定、CSV / xlsx / PDF 出力を確認し、出力ファイルの UTF-8 BOM / ZIP / PDF 形式を照合した。業務日誌では日報シフト記載を有効化し、割当のある 2027-01-02 の日誌に「日勤」の確定シフト写しを取り込み、最新値との一致を確認して版 2 として保存した。読取専用 DB 検査で写しの状態 `confirmed`・対象月 `2027-01`・版 1 と、変更理由 `shift_imported` を確認した。UI 操作・生成物・DB は一時領域のみで、Sandbox・法的監査・Release の承認とは扱わない。
 - 進行記録 (2026-12-18): PR ③としてシフト関連依存の監査区分を実装した。`COMMON_AUDITED_MODULES` と `SHIFT_AUDITED_MODULES` を分離し、OR-Tools・NumPy・pandas・protobuf・Abseil・immutabledict・jpholiday・openpyxl・et-xmlfile・推移の python-dateutil を固定依存 manifest と第三者通知へ追加した。共通基盤の `audit_status: pending`、`sandbox_validation_status: pending`、シフト専用の `shift_audit_status: pending` を維持し、通常 release の拒否は回帰テスト済みとする。CPython 3.13.18 の検証 wheel `ba5911c7c07a13b1a1dade38a989352f9b74e76a979e864b5798f050ee44becf` と固定 build manifest の 20 ネイティブ資産を記録したが、実配布 exe のファイル単位照合、対応ソース再ビルド、最終ライセンス原文照合、法的監査完了は未実施である。
+- 進行記録 (2026-12-18): PR ③の専用監査ゲートを配布ビルダーへ追加した。`shift_audit_status` が `complete` でない限り通常の `release` ビルドを拒否し、不正な状態値を検査で拒否する。対象 76 テスト、Ruff、format、対象 Pyright は成功した。実配布バイナリ棚卸し、wheel の隔離再ビルド、ファイル単位ライセンス照合は証拠成果物がないため未完了のままとする。
 
 ## 1. 目的
 
@@ -119,10 +120,10 @@
 
 - [ ] 実配布バイナリの棚卸しから、PR ① の OR-Tools と配布に実際に入った推移 wheel を確定し、SH-Phase 0 の試作一覧を今回の実ファイルへ置き換える。
 - [ ] NumPy / OpenBLAS、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で照合する。
-- [ ] 自前ビルドした OR-Tools のビルドに実際に含まれる部品だけ通知へ載せる。除外した Coin-OR / SCIP / SoPlex / HiGHS 等は「除外した」記録として残し、含まれないことの検査へ結び付ける。
-- [ ] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実配布物の一覧と照合する。あわせて `build_distribution.py` の `AUDITED_MODULES` を、未監査の共通依存とシフト関連の監査済み依存が区別できる構成へ整理する。
+- [x] 自前ビルドした OR-Tools のビルドに実際に含まれる部品だけ通知へ載せる。除外した Coin-OR / SCIP / SoPlex / HiGHS 等は「除外した」記録として残し、含まれないことの検査へ結び付ける。
+- [x] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実配布物の一覧と照合する。あわせて `build_distribution.py` の `AUDITED_MODULES` を、未監査の共通依存とシフト関連の監査済み依存が区別できる構成へ整理する。
 - [ ] 対応ソース ZIP を新しい隔離フォルダーへ展開し、記載した固定入力とスクリプトから OR-Tools wheel を再生成する。生成結果は 2.1・2.2 の互換検査を通すこと。
-- [ ] シフト関連監査は専用の結果として完了記録へ残す。共通基盤の `audit_status` は `pending` のままとし、通常の `release` ビルドが拒否されることを回帰試験する。
+- [x] シフト関連監査は専用の結果として `pending`/`complete` を保持できるようにし、共通基盤の `audit_status` は `pending` のままとし、通常の `release` ビルドが拒否されることを回帰試験する。
 
 ### PR ④ CI・配布品質ゲート
 

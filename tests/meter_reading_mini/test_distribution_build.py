@@ -1153,8 +1153,20 @@ def test_release_is_refused_when_sandbox_validation_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(builder, "read_sources", lambda: ("complete", "pending", []))
+    monkeypatch.setattr(builder, "read_shift_audit_status", lambda: "complete")
     output = tmp_path / "output"
     with pytest.raises(ValueError, match="Sandbox / VM 検証が未完了"):
+        builder.build(output, tmp_path, verification_only=False)
+    assert not output.exists()
+
+
+def test_release_is_refused_when_shift_audit_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(builder, "read_sources", lambda: ("complete", "complete", []))
+    monkeypatch.setattr(builder, "read_shift_audit_status", lambda: "pending")
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="シフト関連依存の監査が未完了"):
         builder.build(output, tmp_path, verification_only=False)
     assert not output.exists()
 

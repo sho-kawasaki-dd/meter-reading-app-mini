@@ -164,6 +164,8 @@ def test_manifest_rejects_invalid_shift_audit_status(tmp_path: Path) -> None:
     manifest.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="シフト関連監査"):
         sources.read_sources(manifest, lock)
+    with pytest.raises(ValueError, match="シフト関連監査"):
+        sources.read_shift_audit_status(manifest)
 
 
 def test_fetch_verifies_hash_and_reuses_only_matching_file(tmp_path: Path) -> None:
