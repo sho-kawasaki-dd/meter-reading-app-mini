@@ -62,22 +62,11 @@ REQUIRED_ROOT_FILES = (
     "THIRD_PARTY_NOTICES.txt",
     "SOURCE_CODE.txt",
 )
-AUDITED_MODULES = frozenset(
+COMMON_AUDITED_MODULES = frozenset(
     {
         "building_manager_mini",
         "meter_reading_mini",
         "work_log_mini",
-        "shift_mini",
-        "ortools",
-        "numpy",
-        "pandas",
-        "google",
-        "absl",
-        "immutabledict",
-        "dateutil",
-        "jpholiday",
-        "openpyxl",
-        "et_xmlfile",
         "PySide6",
         "shiboken6",
         "bs4",
@@ -108,6 +97,24 @@ AUDITED_MODULES = frozenset(
         "_pyi_rth_utils",
     }
 )
+
+SHIFT_AUDITED_MODULES = frozenset(
+    {
+        "shift_mini",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "jpholiday",
+        "openpyxl",
+        "et_xmlfile",
+    }
+)
+
+AUDITED_MODULES = COMMON_AUDITED_MODULES | SHIFT_AUDITED_MODULES
 
 
 def _sha256_stream(stream: IO[bytes]) -> str:

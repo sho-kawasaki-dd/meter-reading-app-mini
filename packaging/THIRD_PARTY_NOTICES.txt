@@ -93,6 +93,26 @@ webencodings 0.6.1 (BSD-3-Clause) を依存ソース一覧に記録します。
 フォント Noto Sans JP は SIL Open Font License 1.1 で、原文を
 licenses/OFL-1.1.txt に収録します。
 
+シフト管理の依存 (SH-Phase 6)
+-----------------------------
+OR-Tools 9.15.6755 は Apache-2.0 です。配布には公開 wheel を使わず、
+USE_COINOR=OFF の固定ソースから生成した Windows x64 / CPython 3.13.18 wheel
+を使用します。実バイナリの wheel SHA-256、実ファイル、PE 依存、symbol、
+toolchain は packaging/ortools-build.json と配布時の成果物 manifest に記録します。
+Coin-OR、SCIP、SoPlex、Cbc、Clp、Cgl、Osi、HiGHS は含めない構成とし、
+文字列・PE 依存・リンク成果物・PyInstaller 収録一覧で除外を確認します。
+
+シフトが直接または推移的に使用する NumPy 2.5.5、pandas 3.1.2、
+protobuf 6.33.6、Abseil Python 2.5.1、immutabledict 4.3.1、
+jpholiday 1.0.3、openpyxl 3.1.5、et-xmlfile 2.0.0、
+python-dateutil 4.0.0 の版とロック済み sdist は
+packaging/dependency-sources/manifest.json に登録します。
+ライセンスは原則 NumPy / pandas / protobuf / Abseil / python-dateutil を
+BSD または Apache 系、immutabledict / jpholiday / openpyxl / et-xmlfile を
+MIT とします。実ファイルのライセンス原文と対応ソースは配布時に照合します。
+この棚卸しはシフト関連監査の技術記録であり、実バイナリとの最終対応、
+第三者ソースの再ビルド、法的助言の完了を意味しません。
+
 MSYS2 UCRT64 Pango 実行 DLL
 --------------------------
 実際の日本語 PDF 組版でロードされた DLL と、`pacman -Qo` で確認した MSYS2

@@ -24,3 +24,17 @@ Inno Setup 6.7.3 と Windows 標準の
 SHA256 は破損・変更の検出用であり、発行者の認証ではありません。
 初版は Authenticode 署名を行わないため、発行元不明の警告が表示される場合があります。
 インストール・更新・削除・復元後の再起動は実データのない Sandbox / VM で確認してください。
+
+シフト関連の再ビルド
+--------------------
+OR-Tools 9.15.6755 は packaging/ortools-build.json の固定 commit、
+submodule、依存 commit、CMake option、toolchain、patch を使用します。
+USE_COINOR=OFF を維持し、公開 wheel は配布専用環境へ注入しません。
+固定 manifest から生成した wheel は packaging/ortools-build.json の SHA256 ではなく、
+配布ビルド時の wheel / native binary manifest で照合します。
+
+NumPy、pandas、protobuf、Abseil、immutabledict、jpholiday、openpyxl、
+et-xmlfile、python-dateutil の対応ソースは
+packaging/dependency-sources/manifest.json と uv.lock の版・sdist を基準に取得します。
+実配布バイナリへ実際に収録された wheel とネイティブファイルは、ファイル単位の
+版・SHA256・取得元・ライセンスを照合し、対応確認できない資産は配布へ進めません。

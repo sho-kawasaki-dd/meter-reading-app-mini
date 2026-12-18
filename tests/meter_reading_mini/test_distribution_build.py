@@ -655,6 +655,66 @@ def test_distribution_requires_shift_solver_dependencies() -> None:
     assert "excludes=[" in spec_text
 
 
+def test_shift_audit_modules_are_separate_from_common_audit() -> None:
+    assert {
+        "shift_mini",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google",
+        "absl",
+        "immutabledict",
+        "jpholiday",
+        "openpyxl",
+        "et_xmlfile",
+    } <= builder.SHIFT_AUDITED_MODULES
+    assert "shift_mini" not in builder.COMMON_AUDITED_MODULES
+    assert "ortools" not in builder.COMMON_AUDITED_MODULES
+    assert builder.AUDITED_MODULES == (
+        builder.COMMON_AUDITED_MODULES | builder.SHIFT_AUDITED_MODULES
+    )
+
+
+def test_shift_audit_documents_and_dependency_manifest_are_present() -> None:
+    notices = (ROOT / "packaging" / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    source_code = (ROOT / "packaging" / "SOURCE_CODE.txt").read_text(encoding="utf-8")
+    manifest = json.loads(
+        (ROOT / "packaging" / "dependency-sources" / "manifest.json").read_text(encoding="utf-8")
+    )
+
+    assert "シフト管理の依存 (SH-Phase 6)" in notices
+    assert "USE_COINOR=OFF" in notices
+    assert "シフト関連の再ビルド" in source_code
+    assert manifest["audit_status"] == "pending"
+    assert manifest["sandbox_validation_status"] == "pending"
+    shift_pypi = {item["name"]: item["version"] for item in manifest["pypi"]}
+    assert {
+        name: version
+        for name, version in {
+            "absl-py": "2.5.1",
+            "et-xmlfile": "2.0.0",
+            "immutabledict": "4.3.1",
+            "jpholiday": "1.0.3",
+            "numpy": "2.5.5",
+            "openpyxl": "3.1.5",
+            "pandas": "3.1.2",
+            "protobuf": "6.33.6",
+            "python-dateutil": "4.0.0",
+        }.items()
+        if name in shift_pypi
+    } == {
+        "absl-py": "2.5.1",
+        "et-xmlfile": "2.0.0",
+        "immutabledict": "4.3.1",
+        "jpholiday": "1.0.3",
+        "numpy": "2.5.5",
+        "openpyxl": "3.1.5",
+        "pandas": "3.1.2",
+        "protobuf": "6.33.6",
+        "python-dateutil": "4.0.0",
+    }
+
+
 def _create_ortools_build_artifacts(
     tmp_path: Path,
 ) -> tuple[Path, Path, Path, dict[str, str]]:
