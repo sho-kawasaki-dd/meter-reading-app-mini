@@ -29,6 +29,33 @@ jobs:
         with:
           version: "0.11.32"
 
+      - name: 固定 Visual Studio Build Tools を準備
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
+          $url = 'https://download.visualstudio.microsoft.com/download/pr/9c7f87fc-cb71-46b9-8031-d25fdb20ff5a/d21268058d4c823964e42a1dd475b60df473f95ea2a0d4bcdb71b47311c2ab91/vs_BuildTools.exe'
+          $sha256 = 'd21268058d4c823964e42a1dd475b60df473f95ea2a0d4bcdb71b47311c2ab91'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Visual Studio インストーラーの SHA-256 が一致しません。'
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or
+              $signature.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation,') {
+            throw 'Visual Studio インストーラーの署名を検証できません。'
+          }
+          $arguments = @(
+            '--installPath', 'C:\VSBuildTools',
+            '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+            '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64',
+            '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100',
+            '--quiet', '--wait', '--norestart', '--nocache'
+          )
+          $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Visual Studio のインストールに失敗しました: $($process.ExitCode)"
+          }
+
       - name: 固定ビルドツールを検証・準備
         shell: pwsh
         run: |
