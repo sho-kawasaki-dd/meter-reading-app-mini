@@ -141,7 +141,8 @@ GitHub Actions: https://github.com/MacPython/openblas-libs/actions/runs/39048610
 publisher source: https://github.com/MacPython/openblas-libs/tree/596ed7c42625e6a85b03cd1112b019d2e4c4b350
 OpenBLAS source: https://github.com/OpenMathLib/OpenBLAS/tree/1ad90fb122f1e5d06646c40d807c7d48f38f7d9b
 
-成果物 manifest のトップレベル `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll` は、
+0.5.0 の旧 verification 成果物 manifest のトップレベル
+`VCRUNTIME140.dll` / `VCRUNTIME140_1.dll` は、
 VS 2026 Community の `VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT` 内の
 ファイルと SHA-256 が一致しました。一方、PySide6 / shiboken6 wheel 由来の runtime、
 NumPy / pandas wheel 内の `msvcp140`、app-local `ucrtbase.dll` / API-set DLL も収録されています。
@@ -153,8 +154,24 @@ Redist と一致しません。Microsoft の [Visual Studio 2026 REDIST 一覧](
 は SDK Redist からの app-local 配置を説明しています。
 [Qt 6.12 の Windows 配置文書](https://doc.qt.io/qt-6/windows-deployment.html)は、
 開発者環境由来の個別 compiler runtime DLL は再配布対象として許諾されないと警告し、
-公式 VCRedist を推奨しています。したがってシフト関連監査は pending です。
-Microsoft runtime の根拠が確定するまで配布へ使用せず、System Libraries とみなす判断も行いません。
+公式 VCRedist を推奨しています。
+
+後続ビルドでは公式 Microsoft VC Redistributable x64 14.52.37025.0
+(`https://aka.ms/vc14/vc_redist.x64.exe`) を同梱し、SHA-256
+`7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835` を固定します。
+署名は Microsoft Corporation、取得ファイルの Authenticode 状態は Valid です。
+インストーラーは既存 runtime の版を確認し、必要な場合だけ公式 installer を昇格実行します。
+アプリの同梱物から MSVC CRT、UCRT、API-set DLL を除外し、wheel 内で hash 付き
+`msvcp140-<hash>.dll` を参照する 4 個の `.pyd` の import 名を `MSVCP140.dll` に
+正規化するビルド処理を追加しました。これは wheel 内バイナリへの変更を伴います。
+0.5.0 verification build を実行し、bundle 1,329 ファイルと native inventory 184 件を確認しました。
+import 名を変更したファイルは `_internal/numpy/_core/_multiarray_umath.cp313-win_amd64.pyd`、
+`_internal/numpy/fft/_pocketfft_umath.cp313-win_amd64.pyd`、
+`_internal/pandas/_libs/window/aggregations.cp313-win_amd64.pyd`、
+`_internal/zopfli/zopfli.pyd` です。app-local runtime の残存がないことも検査しました。
+Sandbox / VM でのインストール確認は未実施で、Microsoft の再配布条件も個別に確認中です。
+監査状態は pending のままで、検証用 source ZIP / installer を配布に使用せず、
+System Libraries とみなす判断も行いません。
 
 この棚卸しはシフト関連監査の技術記録であり、実バイナリとの最終対応、
 第三者ソースの再ビルド、法的助言の完了を意味しません。

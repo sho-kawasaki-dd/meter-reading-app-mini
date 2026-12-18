@@ -26,6 +26,8 @@
 - 本アプリの `packaging/building_manager_mini.iss` は `MinVersion=10.0` を指定している。[Universal CRT の配置文書](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment?view=msvc-180)によれば Windows 10 以降では UCRT は OS コンポーネントで、app-local コピーがあってもシステム版が使われるため、現在のサポート範囲では `ucrtbase.dll` と 13 個の `api-ms-win-crt-*` は同梱不要と判断する。bundle allowlist から除外し、クリーンな Windows 10 / 11 で検証する。
 - NumPy / pandas / zopfli の hash 付き `msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll` は、公式 REDIST の同一ファイル・ハッシュとの照合と、通常名の runtime で wheel の依存を満たす方法の検証が未完了。wheel 同梱の根拠だけで適法性を判断せず、これらと PySide6 / shiboken6 のコピーを除外して公式 installer で代替できること、または適用可能な REDIST 条件をファイル単位で確認するまで `shift_audit_status` は `pending` とし、配布を承認しない。
 
+- 進行記録 (2026-12-18): Microsoft runtime のビルド経路を更新した。公式 VC Redistributable x64 14.52.37025.0 を固定 SHA-256 `7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835` で取得し、Microsoft Corporation の有効な Authenticode 署名を確認した。PyInstaller から app-local CRT / UCRT / API-set を除外し、4 個の hash 付き MSVCP import を `MSVCP140.dll` に正規化して対応 DLL を削除する処理、bundle の残存検査、版確認後に必要時のみ昇格実行する installer 処理を追加した。対象 60 テスト、Ruff / Pyright、Inno Setup compile と新規 0.5.0 verification build が成功し、bundle 1,329 ファイル・native inventory 184 件を確認した。Sandbox / VM インストール検証と Microsoft のライセンス条件最終確認は未実施のため、全監査状態を `pending` のままとする。
+
 ## 1. 目的
 
 シフト管理を Windows の `building-manager-mini` 0.5.0 の自己利用版へ同梱し、固定したソースから生成した CP-SAT 対応 OR-Tools を、公開 wheel を使わずに収録する。生成・入力・確定・出力・日報連携・バックアップ / 復元をインストール版で確認し、シフトに新たに追加した依存だけについて第三者通知、対応ソース、実バイナリの由来を追跡できるようにする。
@@ -127,10 +129,12 @@
 
 - [x] 0.5.0 検証用バンドルの実ファイルから OR-Tools と実際に収録された推移 wheel を確定し、Phase 6 の成果物 manifest に native inventory を記録する。検証用成果物であり、配布承認とは扱わない。
 - [x] NumPy 内 OpenBLAS DLL を公式 `scipy-openblas64` wheel、PyPI 発行 attestation、成功した GitHub Actions run、固定 publisher / OpenBLAS commits に対応付け、双方のソースアーカイブを hash-pinned で記録する。独立した OpenBLAS 再ビルドや法的判断とは扱わない。
-- [ ] NumPy、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で最終照合する。OpenBLAS の source / publisher 対応は記録済み。Microsoft runtime の REDIST 条件と wheel 同梱 DLL の再配布根拠が未確定。
+- [x] Microsoft runtime の固定 Redist、CRT/UCRT 除外、hash 付き import の正規化・対応 DLL 削除、bundle 検査、installer prerequisite を実装し、新しい verification build で 1,329 bundle files / 184 native binaries と hash を検証する。検証成果物であり、配布承認とは扱わない。
+- [ ] NumPy、pandas、protobuf / `_upb`、Abseil、immutabledict、jpholiday、openpyxl、et-xmlfile、シフト追加分の Microsoft runtime について、版・SHA-256・取得元・対応ソース・パッチ・ライセンス・必要な表示をファイル単位で最終照合する。OpenBLAS の source / publisher 対応は記録済み。Microsoft 条件と全依存の法的監査は未完了。
+- [ ] Windows Sandbox / VM で verification installer を実行し、VC Redistributable の事前確認・必要時の昇格導入、アプリ起動、runtime DLL 解決を確認する。監査・実データ環境への導入承認とは扱わない。
 - [x] 自前ビルドした OR-Tools のビルドに実際に含まれる部品だけ通知へ載せる。除外した Coin-OR / SCIP / SoPlex / HiGHS 等は「除外した」記録として残し、含まれないことの検査へ結び付ける。
 - [x] `build_distribution.py` の監査対象を、未監査の共通依存と監査対象のシフト依存に区別する。
-- [ ] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実バイナリ一覧と最終照合する。OpenBLAS と Microsoft runtime の対応ソース・ライセンスが未確定のため、最終一致は未完了。
+- [ ] `THIRD_PARTY_NOTICES.txt`、`SOURCE_CODE.txt`、`dependency-sources/manifest.json`、ライセンス原文、再ビルド手順を実バイナリ一覧と最終照合する。OpenBLAS と Microsoft runtime の対応ソース・ライセンス条件の確認、および新規成果物との最終一致は未完了。
 - [x] 対応ソース ZIP を新しい隔離フォルダーへ展開し、固定入力とスクリプトから OR-Tools wheel を再生成する。生成結果は 2.1・2.2 の互換検査を通す。検証成果物であり、配布承認とは扱わない。
 - [x] シフト関連監査は専用の結果として `pending`/`complete` を保持できるようにし、共通基盤の `audit_status` は `pending` のままとし、通常の `release` ビルドが拒否されることを回帰試験する。
 

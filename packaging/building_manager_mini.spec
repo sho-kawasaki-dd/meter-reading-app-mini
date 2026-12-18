@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import os
+import re
 
 from PyInstaller.utils.hooks import (
     collect_data_files,
@@ -196,7 +197,6 @@ analysis.binaries += collect_dynamic_libs("PIL") + pango_binaries
 excluded_names = {
     "_imagingft.cp313-win_amd64.pyd",
     "api-ms-win-core-fibers-l1-1-0.dll",
-    "api-ms-win-crt-private-l1-1-0.dll",
     "qt6pdf.dll",
     "qt6qml.dll",
     "qt6qmlmeta.dll",
@@ -227,6 +227,17 @@ excluded_directories = (
 runtime_metadata_directory = "pydantic-2.14.1.dist-info"
 
 
+def is_app_local_microsoft_runtime(filename):
+    name = filename.rsplit("/", 1)[-1].casefold()
+    return (
+        name == "ucrtbase.dll"
+        or name.startswith("api-ms-win-crt-")
+        or re.fullmatch(r"(?:msvcp140(?:_[12])?|vcruntime140(?:_[12])?)\.dll", name)
+        is not None
+        or re.fullmatch(r"msvcp140-[0-9a-f]{32}\.dll", name) is not None
+    )
+
+
 def included(entry):
     destination = str(entry[0]).replace("\\", "/").lower()
     # PyInstaller hooks が集める metadata は、アプリと実行時に使う Pydantic だけを残す。
@@ -235,6 +246,8 @@ def included(entry):
     if any(part.endswith(".dist-info") for part in destination.split("/")):
         return runtime_metadata_directory in destination.split("/")
     return (
+        not is_app_local_microsoft_runtime(destination)
+        and
         destination.rsplit("/", 1)[-1] not in excluded_names
         and not destination.startswith(excluded_directories)
     )

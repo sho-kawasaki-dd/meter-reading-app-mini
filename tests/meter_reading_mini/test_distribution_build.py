@@ -12,8 +12,12 @@ import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from scripts.fetch_dependency_sources import Source
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -39,6 +43,17 @@ ortools_spec.loader.exec_module(ortools_builder)
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _fake_vc_redist_source() -> Source:
+    return builder.Source(
+        component=builder.VC_REDIST_COMPONENT,
+        version="14.52.37025.0",
+        filename="vc_redist.x64-14.52.37025.0.exe",
+        url="https://aka.ms/vc14/vc_redist.x64.exe",
+        sha256=_digest(b"redist"),
+        license="Microsoft Visual Studio License Terms",
+    )
 
 
 def _mock_python_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -906,7 +921,7 @@ def _fresh_distribution(working: Path, **_kwargs: object) -> Path:
 
 def _fake_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Path, dict[str, str], Path]:
+) -> tuple[Path, dict[str, str], Path, Source]:
     stage = tmp_path / "stage"
     allowlist = tmp_path / "bundle-files.txt"
     allowlist.write_text(
@@ -914,6 +929,8 @@ def _fake_bundle(
         encoding="utf-8",
     )
     _file(stage / "app" / "building-manager-mini.exe")
+    vc_redist = _fake_vc_redist_source()
+    _file(stage / builder.VC_REDIST_STAGE_PATH, b"redist")
     _file(stage / "app" / "_internal" / "python313.dll")
     _file(stage / "app" / "_internal" / "shift_mini" / "data.bin")
     _file(stage / "building-manager-mini.exe")
@@ -938,40 +955,103 @@ def _fake_bundle(
     monkeypatch.setattr(
         builder, "tzdata_files", lambda: {"_internal/tzdata/zoneinfo/Asia/Tokyo": timezone}
     )
-    return stage, snapshot, allowlist
+    return stage, snapshot, allowlist, vc_redist
 
 
 def test_bundle_requires_exact_files_and_verified_timezone_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage, snapshot, allowlist = _fake_bundle(tmp_path, monkeypatch)
-    result = builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+    stage, snapshot, allowlist, vc_redist = _fake_bundle(tmp_path, monkeypatch)
+    result = builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     assert result["app/_internal/tzdata/zoneinfo/Asia/Tokyo"] == _digest(b"zone")
+    assert result[builder.VC_REDIST_STAGE_PATH] == vc_redist.sha256
+
+    runtime = stage / "app" / "_internal" / "MSVCP140.dll"
+    _file(runtime, b"runtime")
+    with pytest.raises(ValueError, match="Microsoft runtime が残っています"):
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+    runtime.unlink()
+
+    redist = stage / builder.VC_REDIST_STAGE_PATH
+    redist.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="Redistributable の SHA256"):
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+    redist.write_bytes(b"redist")
 
     unexpected = stage / "app" / "data.db"
     _file(unexpected, b"private")
     with pytest.raises(ValueError, match="許可対象外"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     unexpected.unlink()
     _file(stage / "app" / "meter-reading-mini.exe", b"old")
     with pytest.raises(ValueError, match="許可対象外"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     (stage / "app" / "meter-reading-mini.exe").unlink()
     (stage / "app" / "_internal" / "tzdata" / "zoneinfo" / "Asia" / "Tokyo").write_bytes(b"old")
     with pytest.raises(ValueError, match="タイムゾーン資産"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
 
 
 def test_bundle_rejects_missing_or_changed_legal_notices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage, snapshot, allowlist = _fake_bundle(tmp_path, monkeypatch)
+    stage, snapshot, allowlist, vc_redist = _fake_bundle(tmp_path, monkeypatch)
     (stage / "licenses" / "original.txt").write_bytes(b"modified")
     with pytest.raises(ValueError, match="ライセンス原文"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     (stage / "SOURCE_CODE.txt").unlink()
     with pytest.raises(ValueError, match="不足"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+
+
+def test_normalize_msvcp_imports_rewrites_all_matching_pe_import_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_name = b"msvcp140-" + b"a" * 32 + b".dll"
+    replacement = b"MSVCP140.dll\0"
+    offset = len(b"prefix")
+    paths = [tmp_path / f"module-{index}.pyd" for index in range(4)]
+    for path in paths:
+        path.write_bytes(b"prefix" + old_name + b"\0tail")
+    runtime_copies = [
+        tmp_path / directory / (old_name.decode("ascii"))
+        for directory in ("numpy.libs", "pandas.libs", "zopfli.libs")
+    ]
+    for path in runtime_copies:
+        _file(path, b"runtime")
+
+    class FakePE:
+        def __init__(self, path: str, *, fast_load: bool) -> None:
+            assert fast_load
+            self.path = Path(path)
+            self.DIRECTORY_ENTRY_IMPORT = []
+
+        def parse_data_directories(self, *, directories: list[int]) -> None:
+            assert directories == [1]
+            if old_name in self.path.read_bytes():
+                self.DIRECTORY_ENTRY_IMPORT = [
+                    SimpleNamespace(dll=old_name, struct=SimpleNamespace(Name=offset))
+                ]
+
+        def get_offset_from_rva(self, rva: int) -> int:
+            assert rva == offset
+            return offset
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pefile",
+        SimpleNamespace(PE=FakePE, DIRECTORY_ENTRY={"IMAGE_DIRECTORY_ENTRY_IMPORT": 1}),
+    )
+
+    assert builder.normalize_msvcp_imports(tmp_path) == [path.name for path in paths]
+    for path in paths:
+        assert (
+            path.read_bytes() == b"prefix" + replacement + old_name[len(replacement) :] + b"\0tail"
+        )
+    assert all(not path.exists() for path in runtime_copies)
 
 
 def test_pyz_rejects_unaudited_python_modules(
@@ -1146,7 +1226,8 @@ def test_source_archive_contains_only_allowlisted_inputs_and_checks_hashes(
 def test_release_is_refused_when_source_audit_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     output = tmp_path / "output"
     with pytest.raises(ValueError, match="監査が未完了"):
         builder.build(output, tmp_path, verification_only=False)
@@ -1229,7 +1310,8 @@ def test_personal_build_rejects_previous_distribution(
     _file(inno)
     old_distribution = tmp_path / "previous" / builder.APP_NAME
     old_distribution.mkdir(parents=True)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1256,7 +1338,8 @@ def test_failed_build_removes_only_new_output(
     _file(output / "previous" / "sentinel.txt", b"keep")
     inno = tmp_path / "ISCC.exe"
     _file(inno)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1264,6 +1347,7 @@ def test_failed_build_removes_only_new_output(
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
+    monkeypatch.setattr(builder, "normalize_msvcp_imports", lambda directory: [])
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
     monkeypatch.setattr(builder, "verify_bundle", lambda *args, **kwargs: {})
 
@@ -1291,7 +1375,8 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     _file(output / "previous" / "sentinel.txt", b"keep")
     inno = tmp_path / "ISCC.exe"
     _file(inno)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1301,6 +1386,7 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
+    monkeypatch.setattr(builder, "normalize_msvcp_imports", lambda directory: [])
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
     monkeypatch.setattr(
         builder, "verify_bundle", lambda *args, **kwargs: {"app/file": _digest(b"app")}

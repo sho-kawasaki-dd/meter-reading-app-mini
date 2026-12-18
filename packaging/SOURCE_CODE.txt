@@ -46,8 +46,13 @@ OpenBLAS commit `1ad90fb122f1e5d06646c40d807c7d48f38f7d9b` と両ソースアー
 packaging/dependency-sources/manifest.json に登録しました。該当 wheel に sdist はなく、
 source archive からの独立再ビルドは未実施です。
 
-Microsoft runtime はトップレベル VCRUNTIME 2 件を VS 2026 Redist と hash 照合しましたが、
-wheel 同梱 runtime の再配布条件と app-local UCRT / API-set の対応元が未確定です。
+0.5.0 の旧バンドルで確認した Microsoft runtime の出所と再配布条件は未確定です。
+後続ビルドでは公式 VC Redistributable x64 14.52.37025.0 を
+packaging/dependency-sources/manifest.json の URL・SHA256 で固定し、対応ソース ZIP に含めます。
+アプリ内の MSVC CRT / UCRT は除外し、wheel 内の hash 付き MSVCP import 名を通常名へ
+正規化するビルド処理を追加しました。0.5.0 verification build は完了し、manifest に
+bundle 1,329 ファイルと native inventory 184 件を記録しました。Sandbox / VM の
+インストール検証と Microsoft のライセンス条件の最終確認は未完了です。
 シフト監査が pending の間、この検証用 source ZIP / installer を配布しないでください。
 
 配布成果物の manifest にはバンドル内の `.dll`・`.exe`・`.pyd` を相対パス、

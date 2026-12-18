@@ -49,7 +49,8 @@ RestartApplications=no
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Files]
-Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleDir}\*"; DestDir: "{app}"; Excludes: "\prerequisites\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleDir}\prerequisites\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
@@ -66,6 +67,7 @@ const
   MRM_ERROR_LOCK_VIOLATION = 33;
   OldAppId = '{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}';
   OldInstallDirectory = '{localappdata}\Programs\meter-reading-mini';
+  VCRedistRegistryKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
 
 var
   GuardHandle: Integer;
@@ -76,6 +78,28 @@ begin
   WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 +
     '自己利用版です。第三者へ渡さないでください。Release への添付も禁止です。';
 #endif
+end;
+
+function IsVCRedistCurrent: Boolean;
+var
+  Installed, Major, Minor, Build: Cardinal;
+begin
+  Result := False;
+  if not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Installed', Installed) or
+    (Installed <> 1) then
+    exit;
+  if not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Major', Major) or
+    not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Minor', Minor) or
+    not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Bld', Build) then
+    exit;
+
+  if Major > 14 then
+    Result := True
+  else if Major = 14 then
+    if Minor > 52 then
+      Result := True
+    else if Minor = 52 then
+      Result := Build >= 37025;
 end;
 
 function CreateFileW(Name: String; Access, Share: Cardinal; Security: Integer;
@@ -248,11 +272,44 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RedistPath: String;
+  ErrorCode: Integer;
 begin
   Result := '';
   if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')),
     RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Programs\building-manager-mini'))) <> 0 then
+  begin
     Result := 'インストール先はユーザー専用の既定フォルダーである必要があります。';
+    exit;
+  end;
+
+  if IsVCRedistCurrent then
+    exit;
+
+  ExtractTemporaryFile('vc_redist.x64.exe');
+  RedistPath := ExpandConstant('{tmp}\vc_redist.x64.exe');
+  if not ShellExec(
+    'runas',
+    RedistPath,
+    '/install /quiet /norestart',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ErrorCode) then
+  begin
+    Result := 'Microsoft Visual C++ Redistributable を起動できません。' + #13#10 +
+      SysErrorMessage(ErrorCode);
+    exit;
+  end;
+  if ErrorCode = 3010 then
+  begin
+    NeedsRestart := True;
+    exit;
+  end;
+  if (ErrorCode <> 0) and not IsVCRedistCurrent then
+    Result := Format(
+      'Microsoft Visual C++ Redistributable の導入に失敗しました (終了コード %d)。', [ErrorCode]);
 end;
 
 procedure DeinitializeSetup;

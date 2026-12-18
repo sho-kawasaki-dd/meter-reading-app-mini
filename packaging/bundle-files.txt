@@ -1,7 +1,4 @@
 # PYZ 内の ZIP・旧単体復元モジュールは scripts/build_windows.py で別に照合する。
-_internal/PySide6/MSVCP140.dll
-_internal/PySide6/MSVCP140_1.dll
-_internal/PySide6/MSVCP140_2.dll
 _internal/PySide6/Qt6Charts.dll
 _internal/PySide6/Qt6Core.dll
 _internal/PySide6/Qt6Gui.dll
@@ -15,8 +12,6 @@ _internal/PySide6/QtGui.pyd
 _internal/PySide6/QtOpenGL.pyd
 _internal/PySide6/QtOpenGLWidgets.pyd
 _internal/PySide6/QtWidgets.pyd
-_internal/PySide6/VCRUNTIME140.dll
-_internal/PySide6/VCRUNTIME140_1.dll
 _internal/PySide6/plugins/iconengines/qsvgicon.dll
 _internal/PySide6/plugins/imageformats/qgif.dll
 _internal/PySide6/plugins/imageformats/qico.dll
@@ -25,8 +20,6 @@ _internal/PySide6/plugins/imageformats/qsvg.dll
 _internal/PySide6/plugins/platforms/qwindows.dll
 _internal/PySide6/plugins/styles/qmodernwindowsstyle.dll
 _internal/PySide6/pyside6.abi3.dll
-_internal/VCRUNTIME140.dll
-_internal/VCRUNTIME140_1.dll
 _internal/_asyncio.pyd
 _internal/_bz2.pyd
 _internal/_ctypes.pyd
@@ -67,19 +60,6 @@ _internal/api-ms-win-core-synch-l1-2-0.dll
 _internal/api-ms-win-core-sysinfo-l1-1-0.dll
 _internal/api-ms-win-core-timezone-l1-1-0.dll
 _internal/api-ms-win-core-util-l1-1-0.dll
-_internal/api-ms-win-crt-conio-l1-1-0.dll
-_internal/api-ms-win-crt-convert-l1-1-0.dll
-_internal/api-ms-win-crt-environment-l1-1-0.dll
-_internal/api-ms-win-crt-filesystem-l1-1-0.dll
-_internal/api-ms-win-crt-heap-l1-1-0.dll
-_internal/api-ms-win-crt-locale-l1-1-0.dll
-_internal/api-ms-win-crt-math-l1-1-0.dll
-_internal/api-ms-win-crt-process-l1-1-0.dll
-_internal/api-ms-win-crt-runtime-l1-1-0.dll
-_internal/api-ms-win-crt-stdio-l1-1-0.dll
-_internal/api-ms-win-crt-string-l1-1-0.dll
-_internal/api-ms-win-crt-time-l1-1-0.dll
-_internal/api-ms-win-crt-utility-l1-1-0.dll
 _internal/base_library.zip
 _internal/building_manager_mini-0.5.0.dist-info/METADATA
 _internal/building_manager_mini-0.5.0.dist-info/entry_points.txt
@@ -150,13 +130,9 @@ _internal/python3.dll
 _internal/python313.dll
 _internal/select.pyd
 _internal/setuptools/_vendor/jaraco/text/Lorem ipsum.txt
-_internal/shiboken6/MSVCP140.dll
 _internal/shiboken6/Shiboken.pyd
-_internal/shiboken6/VCRUNTIME140.dll
-_internal/shiboken6/VCRUNTIME140_1.dll
 _internal/shiboken6/shiboken6.abi3.dll
 _internal/sqlite3.dll
-_internal/ucrtbase.dll
 _internal/unicodedata.pyd
 building-manager-mini.exe
 _internal/_brotli.cp313-win_amd64.pyd
@@ -283,5 +259,4 @@ _internal/weasyprint/css/html5_ua.css
 _internal/weasyprint/pdf/sRGB2014.icc
 _internal/building_manager_mini/pdf_render/fonts/NotoSansJP[wght].ttf
 _internal/zlib1.dll
-_internal/zopfli.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll
 _internal/zopfli/zopfli.pyd
