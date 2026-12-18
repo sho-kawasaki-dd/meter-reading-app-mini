@@ -675,6 +675,24 @@ def test_shift_audit_modules_are_separate_from_common_audit() -> None:
     )
 
 
+def test_native_binary_inventory_records_size_and_sha256(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    native = bundle / "app" / "numpy.libs"
+    native.mkdir(parents=True)
+    (native / "numpy.dll").write_bytes(b"native")
+    (native / "readme.txt").write_text("not native", encoding="utf-8")
+
+    inventory = builder.inventory_native_binaries(bundle)
+
+    assert inventory == [
+        {
+            "path": "app/numpy.libs/numpy.dll",
+            "size": 6,
+            "sha256": hashlib.sha256(b"native").hexdigest(),
+        }
+    ]
+
+
 def test_shift_audit_documents_and_dependency_manifest_are_present() -> None:
     notices = (ROOT / "packaging" / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
     source_code = (ROOT / "packaging" / "SOURCE_CODE.txt").read_text(encoding="utf-8")
@@ -1323,6 +1341,7 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     assert manifest["source_audit"] == "pending"
     assert manifest["sandbox_validation"] == "pending"
     assert manifest["build_type"] == build_type
+    assert isinstance(manifest["native_binary_inventory"], list)
     sums = (result / "SHA256SUMS.txt").read_text(encoding="ascii")
     for name in names:
         if name != "SHA256SUMS.txt":

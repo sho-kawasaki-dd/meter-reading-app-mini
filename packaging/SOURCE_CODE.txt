@@ -38,3 +38,6 @@ et-xmlfile、python-dateutil の対応ソースは
 packaging/dependency-sources/manifest.json と uv.lock の版・sdist を基準に取得します。
 実配布バイナリへ実際に収録された wheel とネイティブファイルは、ファイル単位の
 版・SHA256・取得元・ライセンスを照合し、対応確認できない資産は配布へ進めません。
+配布成果物の manifest にはバンドル内の `.dll`・`.exe`・`.pyd` を相対パス、
+サイズ、SHA256で記録します。これはネイティブ資産の棚卸しを固定し、
+ライセンス原文と対応ソースの最終照合自体を完了させるものではありません。

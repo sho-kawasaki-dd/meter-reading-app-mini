@@ -492,6 +492,22 @@ def verify_bundle(
     return {name: sha256_file(directory / name) for name in sorted(actual)}
 
 
+def inventory_native_binaries(directory: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for path in sorted(directory.rglob("*"), key=lambda item: item.as_posix()):
+        if not path.is_file() or path.suffix.casefold() not in {".dll", ".exe", ".pyd"}:
+            continue
+        relative = path.relative_to(directory).as_posix()
+        records.append(
+            {
+                "path": relative,
+                "size": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+        )
+    return records
+
+
 def write_qt_notices(sources: list[Source], source_dir: Path, destination: Path) -> None:
     qt_sources = [
         source for source in sources if source.component in {"Qt-qtbase", "Qt-qtsvg", "Qt-qtcharts"}
@@ -893,6 +909,7 @@ def build(
                 snapshot,
                 ortools_native_binaries=ortools_native_binaries,
             )
+            native_inventory = inventory_native_binaries(stage)
             subprocess.run(
                 [
                     str(inno),
@@ -926,6 +943,7 @@ def build(
             "dependency_sources": source_records(sources),
             "application_source_sha256": snapshot,
             "bundled_files_sha256": bundled,
+            "native_binary_inventory": native_inventory,
             "setup_sha256": sha256_file(setup),
             "source_archive_sha256": sha256_file(source_archive),
         }

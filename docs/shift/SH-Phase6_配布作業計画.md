@@ -18,6 +18,7 @@
 - 進行記録 (2026-12-18): 0.5.0 検証用 exe (SHA-256 `214e17a20d505f2fe46d31c1a14804de3162845ce775e77595cc33af82b375f0`) を隔離データ領域で直接操作した。`verify_windows_exe.ps1` の成功に加え、CP-SAT 自動生成の最適解・独立評価器との不一致なし・31 セル変更、版 1 の確定、CSV / xlsx / PDF 出力を確認し、出力ファイルの UTF-8 BOM / ZIP / PDF 形式を照合した。業務日誌では日報シフト記載を有効化し、割当のある 2027-01-02 の日誌に「日勤」の確定シフト写しを取り込み、最新値との一致を確認して版 2 として保存した。読取専用 DB 検査で写しの状態 `confirmed`・対象月 `2027-01`・版 1 と、変更理由 `shift_imported` を確認した。UI 操作・生成物・DB は一時領域のみで、Sandbox・法的監査・Release の承認とは扱わない。
 - 進行記録 (2026-12-18): PR ③としてシフト関連依存の監査区分を実装した。`COMMON_AUDITED_MODULES` と `SHIFT_AUDITED_MODULES` を分離し、OR-Tools・NumPy・pandas・protobuf・Abseil・immutabledict・jpholiday・openpyxl・et-xmlfile・推移の python-dateutil を固定依存 manifest と第三者通知へ追加した。共通基盤の `audit_status: pending`、`sandbox_validation_status: pending`、シフト専用の `shift_audit_status: pending` を維持し、通常 release の拒否は回帰テスト済みとする。CPython 3.13.18 の検証 wheel `ba5911c7c07a13b1a1dade38a989352f9b74e76a979e864b5798f050ee44becf` と固定 build manifest の 20 ネイティブ資産を記録したが、実配布 exe のファイル単位照合、対応ソース再ビルド、最終ライセンス原文照合、法的監査完了は未実施である。
 - 進行記録 (2026-12-18): PR ③の専用監査ゲートを配布ビルダーへ追加した。`shift_audit_status` が `complete` でない限り通常の `release` ビルドを拒否し、不正な状態値を検査で拒否する。対象 76 テスト、Ruff、format、対象 Pyright は成功した。実配布バイナリ棚卸し、wheel の隔離再ビルド、ファイル単位ライセンス照合は証拠成果物がないため未完了のままとする。
+- 進行記録 (2026-12-18): PR ③の実バイナリ棚卸し残務へ配布成果物 manifest の自動記録を追加した。`build_distribution.py` が配布バンドル内の `.dll`・`.exe`・`.pyd` を相対パス・サイズ・SHA-256で列挙し、検証用・自己利用版の manifest に `native_binary_inventory` を記録する。配布ビルダー全 59 テスト、Ruff、format、対象 Pyright は成功した。対応ソースの隔離再ビルドとライセンス原文のファイル単位最終照合は証拠成果物がないため未完了のままとする。
 
 ## 1. 目的
 
