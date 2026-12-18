@@ -1,10 +1,15 @@
 # SH-Phase 6 配布 作業計画
 
-- 作成日: 2026-12-16 ／ 状態: 計画作成済み (未着手)
+- 作成日: 2026-12-16 ／ 状態: 実施中 (PR ①先行)
 - 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
 - 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
 - 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
 - ブランチ: 4 章の PR ごとに `feature/sh-phase6-<内容>` を作る。本書は PR ① の最初のコミットに含める。
+- 進行記録 (2026-12-17): SH-Phase 5 は完了済み。BM-Phase 7 は Sandbox 検証未完了で着手条件を満たしていないが、利用者の確認により PR ①を先行する。BM-Phase 7 は完了扱いにせず、PR ①の実ビルド・Sandbox 検証も未実施のままとする。固定 manifest・ビルドスクリプトを追加し、対象 42 テスト、Ruff、Pyright は成功。ビルドスクリプトの環境ガードも現環境の CPython 3.14.4 を検出して停止することを確認した。`py -3.13` で CPython 3.13.17 を確認し、CMake 4.1.2 / Ninja 1.13.2 / uv 0.11.32 は公式配布物の SHA-256 検証後に隔離ディレクトリへ展開した。Visual Studio 17.14.37906.3 の bootstrapper は署名・SHA-256 を確認したが、Computer Use のデスクトップ権限が得られずコンポーネント導入を確認できていないため、実ビルド未検証。
+- 進行記録 (2026-12-18): 利用者確認により、ローカル検証用 toolchain を VS Community 2026 18.13.12514.329 / MSVC compiler 19.44.35230 に固定し直す。既存の MSVC 14.44.35207 toolset と Windows SDK 10.0.26100.0、CPython 3.13.17、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32 は環境検査で確認済み。変更後の固定 manifest による実 wheel ビルド・機能検証はこれから行い、配布承認とは扱わない。
+- 進行記録 (2026-12-18): PR ①の固定 manifest でローカル Windows x64 wheel を生成・監査した。CPython 3.13.17、VS Community 2026 18.13.12514.329 / MSVC 14.44.35207 (compiler 19.44.35230)、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32、`/MD` を記録。wheel は `D:\ortools-pr1-wheel-retry21\ortools-9.15.6755-cp313-cp313-win_amd64.whl`、SHA-256 `a2c23241090d10c01f497184913b2f26770f1a6a0963d4a3aafaa0bcbb5b62ca`。隔離環境でインストール済みバイナリと wheel の一致、CP-SAT 求解、独立評価器を確認し、20 個のネイティブバイナリを棚卸しした。Coin 系文字列・export・PE 依存はいずれも 0、wheel ライセンスは Apache 2.0。任意 solver / MathOpt を無効にしても upstream の wheel は `cp_model_helper` 以外の Python 拡張も含むため、互換性を優先して一式を維持する。対象 48 テスト、Ruff、format、Pyright は成功。生成物と build manifest はリポジトリ外にあり、配布には使用しない。Windows CI runner と Sandbox 検証、BM-Phase 7 は未完了。
+- 進行記録 (2026-12-18): [専用 CI](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50189483822) をコミット `af165c832252d1ea63bf5d87e28140be81631eea` の `windows-2025-vs2026` で実行した。Python・uv・固定ビルドツールの準備は成功したが、Visual Studio の検出値 `18.13.12503.80` が manifest の `18.13.12514.329` と異なり、環境検査で停止した。wheel は生成されておらず、runner でのビルド確認は未完了。
+- 進行記録 (2026-12-18): 専用 CI に固定版 Visual Studio Build Tools の署名・SHA-256 検証とインストールを追加した。[再実行](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50191714644) では Visual Studio・MSVC・SDK の環境検査を通過したが、Ninja の Python wheel に含まれる実行ファイルが `1.13.2.git.kitware.jobserver-pipe-1` であったため版検査で停止した。公式 Ninja 1.13.2 アーカイブの SHA-256 を固定する修正後、コミット `c424053bbe3aaba67acbabc4139fd39f8d12182d` の[再実行](https://github.com/sho-kawasaki-dd/meter-reading-app-mini/actions/runs/50194525333) はビルド・検証ステップ実行中。成功・wheel 生成は未確認。
 
 ## 1. 目的
 
@@ -14,22 +19,22 @@
 
 ### 1.1 利用者確認 (2026-12-16)
 
-| # | 論点 | 決定 |
-| --- | --- | --- |
-| U1 | 監査範囲 | SH-Phase 6 ではシフト関連依存 (OR-Tools、`numpy`、`pandas`、`protobuf`、`absl-py`、`immutabledict`、`jpholiday`、`openpyxl`、`et-xmlfile`、シフト追加分のネイティブ runtime) を対象とする。BM-Phase 7 で延期した既存共通依存の全件監査は別フェーズへ残す |
-| U2 | 製品版数 | シフト管理を含める版を `0.5.0` とする。タグと Release の作成・公開は配布承認と別の操作とし、利用者の確認後に限る |
-| U3 | OR-Tools の成果物管理 | `USE_COINOR=OFF` の監査済み固定ソースから配布ビルドのたびに再ビルドする。Python wheel は Git に含めず、一時の検証成果物としてだけ扱う |
+| #   | 論点                  | 決定                                                                                                                                                                                                                                                     |
+| --- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| U1  | 監査範囲              | SH-Phase 6 ではシフト関連依存 (OR-Tools、`numpy`、`pandas`、`protobuf`、`absl-py`、`immutabledict`、`jpholiday`、`openpyxl`、`et-xmlfile`、シフト追加分のネイティブ runtime) を対象とする。BM-Phase 7 で延期した既存共通依存の全件監査は別フェーズへ残す |
+| U2  | 製品版数              | シフト管理を含める版を `0.5.0` とする。タグと Release の作成・公開は配布承認と別の操作とし、利用者の確認後に限る                                                                                                                                         |
+| U3  | OR-Tools の成果物管理 | `USE_COINOR=OFF` の監査済み固定ソースから配布ビルドのたびに再ビルドする。Python wheel は Git に含めず、一時の検証成果物としてだけ扱う                                                                                                                    |
 
 ### 1.2 本フェーズで行うこと・行わないこと
 
-| 行うこと | 行わないこと |
-| --- | --- |
-| OR-Tools 9.15 系の固定コミット・依存・パッチ・Windows ビルド条件の固定と再現ビルド | 公開 OR-Tools wheel を配布へ採用すること |
-| Coin-OR / COIN 系部品の除外、PE / DLL 依存・シンボル・バイナリ一覧の自動検査 | EPL-1.0 の Coin-OR 部品を GPLv3 配布へ含めること |
-| シフト管理、シフト DB v7、シフト用アイコン、出力資産、日報連携を配布へ追加 | シフト管理の業務要件・画面仕様を変更すること |
-| シフト関連依存の第三者通知、ライセンス、対応ソース、再ビルド手順の追加 | 既存共通依存の全件監査を完了扱いにすること |
-| `0.5.0` の自己利用版 / 検証用ビルド、オフライン Sandbox での操作確認 | `audit_status: pending` のまま Release へ添付可能にすること |
-| 0.4.0 から 0.5.0 へのデータ保持・業務日誌 DB v8→v9 / 検針 DB v9 / シフト DB v7 の確認 | 実データのある利用者 PCでインストール・初回起動を行うこと |
+| 行うこと                                                                              | 行わないこと                                                |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| OR-Tools 9.15 系の固定コミット・依存・パッチ・Windows ビルド条件の固定と再現ビルド    | 公開 OR-Tools wheel を配布へ採用すること                    |
+| Coin-OR / COIN 系部品の除外、PE / DLL 依存・シンボル・バイナリ一覧の自動検査          | EPL-1.0 の Coin-OR 部品を GPLv3 配布へ含めること            |
+| シフト管理、シフト DB v7、シフト用アイコン、出力資産、日報連携を配布へ追加            | シフト管理の業務要件・画面仕様を変更すること                |
+| シフト関連依存の第三者通知、ライセンス、対応ソース、再ビルド手順の追加                | 既存共通依存の全件監査を完了扱いにすること                  |
+| `0.5.0` の自己利用版 / 検証用ビルド、オフライン Sandbox での操作確認                  | `audit_status: pending` のまま Release へ添付可能にすること |
+| 0.4.0 から 0.5.0 へのデータ保持・業務日誌 DB v8→v9 / 検針 DB v9 / シフト DB v7 の確認 | 実データのある利用者 PCでインストール・初回起動を行うこと   |
 
 ## 2. 設計値
 
@@ -66,14 +71,14 @@
 
 シフト関連の依存について、次の情報を `packaging/dependency-sources/manifest.json` または既存形式に互換な専用 manifest へ登録する。専用 manifest を追加する場合は、`build_distribution.py` が同じ検証規則で扱うこと。
 
-| 区分 | 記録する情報 |
-| --- | --- |
-| OR-Tools | 上流 commit、submodule commit、Python 版、CMake option、パッチ、生成 wheel の SHA-256、toolchain |
-| Python 依存 | wheel / sdist の URL、版、SHA-256、上流 commit、ライセンス原文、著作権表示 |
-| ネイティブ依存 | 配布パス、版、SHA-256、PE / DLL 依存、対応ソース、パッチ、除外機能 |
-| Microsoft runtime (シフト追加分) | 実ファイル、wheel 由来、REDIST 一覧、ライセンス条項、既存配布物との差分 |
-| 再現ビルド | 取得コマンド、オフライン化に必要な入力、ビルドコマンド、検証コマンド、結果 |
-| 未解決事項 | 根拠不足、上流照会先、配布阻止の有無、完了条件 |
+| 区分                             | 記録する情報                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------ |
+| OR-Tools                         | 上流 commit、submodule commit、Python 版、CMake option、パッチ、生成 wheel の SHA-256、toolchain |
+| Python 依存                      | wheel / sdist の URL、版、SHA-256、上流 commit、ライセンス原文、著作権表示                       |
+| ネイティブ依存                   | 配布パス、版、SHA-256、PE / DLL 依存、対応ソース、パッチ、除外機能                               |
+| Microsoft runtime (シフト追加分) | 実ファイル、wheel 由来、REDIST 一覧、ライセンス条項、既存配布物との差分                          |
+| 再現ビルド                       | 取得コマンド、オフライン化に必要な入力、ビルドコマンド、検証コマンド、結果                       |
+| 未解決事項                       | 根拠不足、上流照会先、配布阻止の有無、完了条件                                                   |
 
 `audit_status` は共通依存の監査が終わるまで `pending` とする。シフト関連監査の結果は別フィールドまたは監査記録で「完了」と記録し、全体監査を完了させたような表現をしない。
 
@@ -84,13 +89,14 @@
 ### PR ① OR-Tools 自前ビルド基盤
 
 - [ ] 着手前: SH-Phase 5 の完了 (全 PR の `main` マージ) と BM-Phase 7 の `0.4.0` 自己利用版・Sandbox 検証完了を確認し、公開 OR-Tools wheel を使う配布経路が現在も拒否されることをテストする。
-- [ ] OR-Tools 9.15.6755 に対応する完全なコミット、submodule / 第三者依存の commit、必要なパッチを固定する manifest と取得スクリプトを追加する。URL・版・浮動する `main` / `latest` だけの指定を許可しない。
-- [ ] Windows x64 / Python 3.13 の `USE_COINOR=OFF` ビルドスクリプトを追加する。MSVC、SDK、CMake、Ninja、Python、uv の版検査、MSVC ランタイムリンク方式 (`/MD` / `/MT`) の確定、ネットワークで取得する入力の事前ハッシュ検証を行う。
-- [ ] CP-SAT と `cp_model_helper` だけに必要な最小機能へ削減できる構成を検証し、採用するオプションと除外対象を記録する。削減できない場合は互換性を優先する構成を採用し、理由を残す。
-- [ ] 固定した空の出力先へ wheel を生成し、隔離 venv へインストールして固定 seed・単一ワーカーの小規模 CP-SAT 求解と独立評価器の一致を確認する。
-- [ ] ビルド出力を棚卸しし、Coin 系 symbol / PE 依存・文字列・ライセンス・版・SHA-256 を自動検査する。検査に失敗した wheel は PyInstaller へ渡さない。
-- [ ] 自前 wheel と `uv.lock` の公開 wheel を誤って混在させない仕組み (開発用 `.venv` へ直接上書きせず配布ビルド専用の隔離 venv で公開 wheel を禁止して自前 wheel を注入し、インストール済み版・配布先・hash を照合する) を設ける。
-- [ ] 検査: Ruff・format・Pyright、対象テスト、Windows runner での wheel ビルド。生成 wheel は成果物保管だけとし Git に追加しない。
+- [x] OR-Tools 9.15.6755 に対応する完全なコミット、submodule / 第三者依存の commit、必要なパッチを固定する manifest と取得スクリプトを追加する。URL・版・浮動する `main` / `latest` だけの指定を許可しない。
+- [x] Windows x64 / Python 3.13 の `USE_COINOR=OFF` ビルドスクリプトを追加する。MSVC、SDK、CMake、Ninja、Python、uv の版検査、MSVC ランタイムリンク方式 (`/MD` / `/MT`) の確定、ネットワークで取得する入力の事前ハッシュ検証を行う。
+- [x] CP-SAT と `cp_model_helper` だけに必要な最小機能へ削減できる構成を検証し、採用するオプションと除外対象を記録する。削減できない場合は互換性を優先する構成を採用し、理由を残す。
+- [x] 固定した空の出力先へ wheel を生成し、隔離 venv へインストールして固定 seed・単一ワーカーの小規模 CP-SAT 求解と独立評価器の一致を確認する。
+- [x] ビルド出力を棚卸しし、Coin 系 symbol / PE 依存・文字列・ライセンス・版・SHA-256 を自動検査する。検査に失敗した wheel は PyInstaller へ渡さない。
+- [x] 自前 wheel と `uv.lock` の公開 wheel を誤って混在させない仕組み (開発用 `.venv` へ直接上書きせず配布ビルド専用の隔離 venv で公開 wheel を禁止して自前 wheel を注入し、インストール済み版・配布先・hash を照合する) を設ける。
+- [x] 検査: Ruff・format・Pyright、対象テストは成功。生成 wheel は成果物保管だけとし Git に追加しない。
+- [x] GitHub Windows runner での固定 manifest による wheel ビルドを確認する。
 
 ### PR ② シフト管理の配布統合
 

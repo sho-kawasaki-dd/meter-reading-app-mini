@@ -1,0 +1,100 @@
+name: SH Phase 6 OR-Tools wheel 検証
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/sh-phase6-ortools-self-build]
+    paths:
+      - .github/workflows/sh-phase6-ortools-wheel.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 固定 manifest による Windows wheel 検証
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13.17"
+          architecture: x64
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.11.32"
+
+      - name: 固定 Visual Studio Build Tools を準備
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
+          $url = 'https://download.visualstudio.microsoft.com/download/pr/9c7f87fc-cb71-46b9-8031-d25fdb20ff5a/d21268058d4c823964e42a1dd475b60df473f95ea2a0d4bcdb71b47311c2ab91/vs_BuildTools.exe'
+          $sha256 = 'd21268058d4c823964e42a1dd475b60df473f95ea2a0d4bcdb71b47311c2ab91'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Visual Studio インストーラーの SHA-256 が一致しません。'
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or
+              $signature.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation,') {
+            throw 'Visual Studio インストーラーの署名を検証できません。'
+          }
+          $arguments = @(
+            '--installPath', 'C:\VSBuildTools',
+            '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+            '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64',
+            '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100',
+            '--quiet', '--wait', '--norestart', '--nocache'
+          )
+          $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Visual Studio のインストールに失敗しました: $($process.ExitCode)"
+          }
+
+      - name: 固定ビルドツールを検証・準備
+        shell: pwsh
+        run: |
+          $tools = @(
+            @{
+              url = 'https://files.pythonhosted.org/packages/be/36/77db223c6619aa11817040d9b0a9c232c9e26c86780cd676ff83e110ae73/cmake-4.1.2-py3-none-win_amd64.whl'
+              sha256 = '0a5edb762341220649794580b3b9608ea782b5ba6a3f7fe4e21eb4a4f705ec39'
+            }
+          )
+          foreach ($tool in $tools) {
+            $wheel = Join-Path $env:RUNNER_TEMP ([System.IO.Path]::GetFileName($tool.url))
+            Invoke-WebRequest -Uri $tool.url -OutFile $wheel
+            if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $tool.sha256) {
+              throw "ビルドツールの SHA-256 が一致しません: $wheel"
+            }
+            python -m pip install --no-deps --no-index $wheel
+            if ($LASTEXITCODE -ne 0) { throw "ビルドツールのインストールに失敗しました: $wheel" }
+          }
+          $ninjaArchive = Join-Path $env:RUNNER_TEMP 'ninja-win.zip'
+          $ninjaDir = Join-Path $env:RUNNER_TEMP 'ortools-ninja'
+          Invoke-WebRequest -Uri 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip' -OutFile $ninjaArchive
+          if ((Get-FileHash -LiteralPath $ninjaArchive -Algorithm SHA256).Hash -ne
+              '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65') {
+            throw 'Ninja アーカイブの SHA-256 が一致しません。'
+          }
+          Expand-Archive -LiteralPath $ninjaArchive -DestinationPath $ninjaDir
+          $ninjaVersion = & (Join-Path $ninjaDir 'ninja.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $ninjaVersion -ne '1.13.2') {
+            throw "Ninja の版が一致しません: $ninjaVersion"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+
+      - name: 固定 manifest から wheel をビルド・検証
+        run: python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel --jobs 2
+
+      - name: 検証成果物を一時保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-phase6-ortools-wheel-not-for-distribution
+          path: C:\ortools-wheel\
+          if-no-files-found: error
+          retention-days: 7

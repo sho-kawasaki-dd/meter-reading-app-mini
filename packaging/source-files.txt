@@ -38,6 +38,7 @@ packaging/SOURCE_CODE.txt
 packaging/THIRD_PARTY_NOTICES.txt
 packaging/bundle-files.txt
 packaging/dependency-sources/manifest.json
+packaging/ortools-build.json
 packaging/pango-dlls.txt
 packaging/licenses/Apache-2.0.txt
 packaging/licenses/beautifulsoup4-LICENSE.txt
@@ -124,6 +125,7 @@ packaging/windows_launcher.cs
 pyproject.toml
 scripts/build_distribution.py
 scripts/build_windows.py
+scripts/build_ortools_wheel.py
 scripts/create_manual_test_data.py
 scripts/create_work_log_photo_test_data.py
 scripts/fetch_dependency_sources.py
