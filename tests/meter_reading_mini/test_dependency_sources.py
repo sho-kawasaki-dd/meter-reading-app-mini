@@ -43,6 +43,7 @@ def _manifest(tmp_path: Path, external: list[dict[str, str]]) -> tuple[Path, Pat
                 "schema_version": 1,
                 "audit_status": "pending",
                 "sandbox_validation_status": "pending",
+                "shift_audit_status": "pending",
                 "external": external,
                 "pypi": [],
             }
@@ -153,6 +154,15 @@ def test_manifest_rejects_invalid_sandbox_validation_status(tmp_path: Path) -> N
     data["sandbox_validation_status"] = "unknown"
     manifest.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="Sandbox / VM"):
+        sources.read_sources(manifest, lock)
+
+
+def test_manifest_rejects_invalid_shift_audit_status(tmp_path: Path) -> None:
+    manifest, lock = _manifest(tmp_path, [sources.source_records([_source()])[0]])
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["shift_audit_status"] = "unknown"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="シフト関連監査"):
         sources.read_sources(manifest, lock)
 
 

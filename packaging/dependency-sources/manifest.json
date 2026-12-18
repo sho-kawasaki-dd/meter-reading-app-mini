@@ -2,6 +2,8 @@
   "schema_version": 1,
   "audit_status": "pending",
   "sandbox_validation_status": "pending",
+  "shift_audit_status": "pending",
+  "shift_audit_note": "OR-Tools 9.15.6755 の固定 build manifest と SH-Phase 6 の依存一覧を登録した。実配布 exe のファイル単位棚卸し、対応ソース再ビルド、ライセンス原文の最終照合は未完了。",
   "audit_note": "Pillow 13.0.0 の Windows/Linux wheel を棚卸しし、Pillow sdist と Linux wheel に同梱されたネイティブ依存のソース候補を登録した。WeasyPrint と推移依存の sdist は uv.lock から登録した。Pango 系 DLL は実組版でロードされた UCRT64 DLL と pacman の所有パッケージ・版を記録したが、各 DLL と再現可能なソースアーカイブとのビルド対応は未立証。LGPL DLL の MSYS2 対応ソースの取得・保持、libffi の実ビルドコミット、pydantic-core バイナリと Rust 依存・標準ライブラリ、Rust 通知、Qt バイナリとの対応および Microsoft 製コンポーネントの条件も未監査。候補を同梱しても対応確認済みとは扱いません。手順: ../LICENSING_AUDIT_PROCEDURE.md と ../PANGO_SOURCES.md。配布には使用しない。",
   "external": [
     {

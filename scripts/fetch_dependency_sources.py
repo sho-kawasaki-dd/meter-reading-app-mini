@@ -73,6 +73,9 @@ def read_sources(manifest: Path = MANIFEST, lock: Path = LOCK) -> tuple[str, str
     sandbox_validation = _text(data, "sandbox_validation_status")
     if sandbox_validation not in {"pending", "complete"}:
         raise ValueError("Sandbox / VM 検証の状態が不正です。")
+    shift_audit = data.get("shift_audit_status")
+    if shift_audit not in {"pending", "complete"}:
+        raise ValueError("シフト関連監査の状態が不正です。")
     external = data.get("external")
     pypi = data.get("pypi")
     packages = locked.get("package")

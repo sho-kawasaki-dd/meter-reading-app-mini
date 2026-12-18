@@ -687,6 +687,7 @@ def test_shift_audit_documents_and_dependency_manifest_are_present() -> None:
     assert "シフト関連の再ビルド" in source_code
     assert manifest["audit_status"] == "pending"
     assert manifest["sandbox_validation_status"] == "pending"
+    assert manifest["shift_audit_status"] == "pending"
     shift_pypi = {item["name"]: item["version"] for item in manifest["pypi"]}
     assert {
         name: version
