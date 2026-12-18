@@ -63,10 +63,6 @@ jobs:
             @{
               url = 'https://files.pythonhosted.org/packages/be/36/77db223c6619aa11817040d9b0a9c232c9e26c86780cd676ff83e110ae73/cmake-4.1.2-py3-none-win_amd64.whl'
               sha256 = '0a5edb762341220649794580b3b9608ea782b5ba6a3f7fe4e21eb4a4f705ec39'
-            },
-            @{
-              url = 'https://files.pythonhosted.org/packages/3f/dd/3766b5f4d32e8a9b97d195496b0b01fbbe2e1a41669dab0cd6492a6ce199/ninja-1.13.2-py3-none-win_amd64.whl'
-              sha256 = '1293f4078278b70d0ee4b6cc8f3a9e030656c9b2f59909970343c4fe76070118'
             }
           )
           foreach ($tool in $tools) {
@@ -78,6 +74,19 @@ jobs:
             python -m pip install --no-deps --no-index $wheel
             if ($LASTEXITCODE -ne 0) { throw "ビルドツールのインストールに失敗しました: $wheel" }
           }
+          $ninjaArchive = Join-Path $env:RUNNER_TEMP 'ninja-win.zip'
+          $ninjaDir = Join-Path $env:RUNNER_TEMP 'ortools-ninja'
+          Invoke-WebRequest -Uri 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip' -OutFile $ninjaArchive
+          if ((Get-FileHash -LiteralPath $ninjaArchive -Algorithm SHA256).Hash -ne
+              '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65') {
+            throw 'Ninja アーカイブの SHA-256 が一致しません。'
+          }
+          Expand-Archive -LiteralPath $ninjaArchive -DestinationPath $ninjaDir
+          $ninjaVersion = & (Join-Path $ninjaDir 'ninja.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $ninjaVersion -ne '1.13.2') {
+            throw "Ninja の版が一致しません: $ninjaVersion"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
 
       - name: 固定 manifest から wheel をビルド・検証
         run: python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel --jobs 2
