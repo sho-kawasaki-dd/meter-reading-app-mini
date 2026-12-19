@@ -24,3 +24,37 @@ Inno Setup 6.7.3 と Windows 標準の
 SHA256 は破損・変更の検出用であり、発行者の認証ではありません。
 初版は Authenticode 署名を行わないため、発行元不明の警告が表示される場合があります。
 インストール・更新・削除・復元後の再起動は実データのない Sandbox / VM で確認してください。
+
+シフト関連の再ビルド
+--------------------
+OR-Tools 9.15.6755 は packaging/ortools-build.json の固定 commit、
+submodule、依存 commit、CMake option、toolchain、patch を使用します。
+USE_COINOR=OFF を維持し、公開 wheel は配布専用環境へ注入しません。
+固定 manifest から生成した wheel は packaging/ortools-build.json の SHA256 ではなく、
+配布ビルド時の wheel / native binary manifest で照合します。
+
+NumPy、pandas、protobuf、Abseil、immutabledict、jpholiday、openpyxl、
+et-xmlfile、python-dateutil の対応ソースは
+packaging/dependency-sources/manifest.json と uv.lock の版・sdist を基準に取得します。
+実配布バイナリへ実際に収録された wheel とネイティブファイルは、ファイル単位の
+版・SHA256・取得元・ライセンスを照合し、対応確認できない資産は配布へ進めません。
+
+NumPy 2.5.5 の OpenBLAS DLL は公式 `scipy-openblas64` 0.3.34.237.2 Windows wheel
+内のファイルと SHA-256 が一致します。PyPI 発行 attestation と GitHub Actions run から
+publisher commit `596ed7c42625e6a85b03cd1112b019d2e4c4b350` を確認し、同 commit が固定する
+OpenBLAS commit `1ad90fb122f1e5d06646c40d807c7d48f38f7d9b` と両ソースアーカイブを
+packaging/dependency-sources/manifest.json に登録しました。該当 wheel に sdist はなく、
+source archive からの独立再ビルドは未実施です。
+
+0.5.0 の旧バンドルで確認した Microsoft runtime の出所と再配布条件は未確定です。
+後続ビルドでは公式 VC Redistributable x64 14.52.37025.0 を
+packaging/dependency-sources/manifest.json の URL・SHA256 で固定し、対応ソース ZIP に含めます。
+アプリ内の MSVC CRT / UCRT は除外し、wheel 内の hash 付き MSVCP import 名を通常名へ
+正規化するビルド処理を追加しました。0.5.0 verification build は完了し、manifest に
+bundle 1,329 ファイルと native inventory 184 件を記録しました。Sandbox / VM の
+インストール検証と Microsoft のライセンス条件の最終確認は未完了です。
+シフト監査が pending の間、この検証用 source ZIP / installer を配布しないでください。
+
+配布成果物の manifest にはバンドル内の `.dll`・`.exe`・`.pyd` を相対パス、
+サイズ、SHA256で記録します。これはネイティブ資産の棚卸しを固定し、
+ライセンス原文と対応ソースの最終照合自体を完了させるものではありません。

@@ -452,11 +452,16 @@ def test_installer_uses_new_identity_and_preserves_user_data_on_uninstall() -> N
     assert (
         "OldInstallDirectory = '{localappdata}\\Programs\\meter-reading-mini'" in installer_source
     )
-    assert 'AppName "建物管理 mini"' in installer_source
+    assert 'AppName "Building Manager Mini"' in installer_source
+    assert 'Name: "english"; MessagesFile: "compiler:Default.isl"' in installer_source
     assert 'Name: "{userprograms}\\{#AppName}"' in installer_source
-    assert 'Name: "{userprograms}\\{#AppName} のライセンス"' in installer_source
-    assert 'Name: "{userprograms}\\{#AppName} の第三者通知"' in installer_source
-    assert 'Name: "{userprograms}\\{#AppName} の対応ソース"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} License"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} Third-Party Notices"' in installer_source
+    assert 'Name: "{userprograms}\\{#AppName} Corresponding Source"' in installer_source
+    assert not any(
+        "\u3040" <= character <= "\u30ff" or "\u4e00" <= character <= "\u9fff"
+        for character in installer_source
+    )
     assert "[UninstallDelete]" not in installer_source
 
 
@@ -476,14 +481,15 @@ def test_installer_checks_old_guard_then_uninstalls_legacy_version() -> None:
     assert (
         setup_code.index("AcquireGuardAt(")
         < setup_code.index("ReleaseGuard;")
-        < setup_code.index("AcquireGuard('インストールまたは更新')")
+        < setup_code.index("AcquireGuard('installation or update')")
         < setup_code.index("UninstallOldVersion")
     )
     assert "ewWaitUntilTerminated" in installer_source
     assert "RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey)" in installer_source
     assert "UninstallExitCode <> 0" in installer_source
-    assert "旧版との並存はできない" in installer_source
-    assert "手動でアンインストール" in installer_source
+    assert "The versions cannot be installed side by side." in installer_source
+    assert "Uninstall the previous version manually" in installer_source
+    assert "The previous Meter Reading Mini version is installed." in installer_source
     assert "ExpandConstant('{localappdata}\\building-manager-mini')" in installer_source
 
 

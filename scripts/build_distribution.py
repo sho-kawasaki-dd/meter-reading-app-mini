@@ -32,6 +32,7 @@ from fetch_dependency_sources import (
     SOURCE_DIRECTORY,
     Source,
     read_cargo_sources,
+    read_shift_audit_status,
     read_sources,
     sha256_file,
     source_records,
@@ -56,28 +57,19 @@ PYTHON_RUNTIME_ARCHIVE_URL = (
     "cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 )
 PYTHON_RUNTIME_ARCHIVE_SHA256 = "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932"
+VC_REDIST_COMPONENT = "Microsoft-VC-Redistributable-x64"
+VC_REDIST_STAGE_PATH = "prerequisites/vc_redist.x64.exe"
 REQUIRED_ROOT_FILES = (
     "LICENSE",
     "DISTRIBUTION_LICENSE.txt",
     "THIRD_PARTY_NOTICES.txt",
     "SOURCE_CODE.txt",
 )
-AUDITED_MODULES = frozenset(
+COMMON_AUDITED_MODULES = frozenset(
     {
         "building_manager_mini",
         "meter_reading_mini",
         "work_log_mini",
-        "shift_mini",
-        "ortools",
-        "numpy",
-        "pandas",
-        "google",
-        "absl",
-        "immutabledict",
-        "dateutil",
-        "jpholiday",
-        "openpyxl",
-        "et_xmlfile",
         "PySide6",
         "shiboken6",
         "bs4",
@@ -108,6 +100,24 @@ AUDITED_MODULES = frozenset(
         "_pyi_rth_utils",
     }
 )
+
+SHIFT_AUDITED_MODULES = frozenset(
+    {
+        "shift_mini",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google",
+        "absl",
+        "immutabledict",
+        "dateutil",
+        "jpholiday",
+        "openpyxl",
+        "et_xmlfile",
+    }
+)
+
+AUDITED_MODULES = COMMON_AUDITED_MODULES | SHIFT_AUDITED_MODULES
 
 
 def _sha256_stream(stream: IO[bytes]) -> str:
@@ -420,6 +430,7 @@ def verify_bundle(
     directory: Path,
     snapshot: dict[str, str],
     *,
+    vc_redist: Source,
     allowlist: Path = BUNDLE_ALLOWLIST,
     ortools_native_binaries: dict[str, str] | None = None,
 ) -> dict[str, str]:
@@ -431,6 +442,7 @@ def verify_bundle(
     tzdata = tzdata_files()
     expected: set[str] = set(REQUIRED_ROOT_FILES)
     expected.add(f"{APP_NAME}.exe")
+    expected.add(VC_REDIST_STAGE_PATH)
     expected.add("licenses/Qt-third-party-notices.txt")
     expected.add("licenses/Rust-third-party-notices.txt")
     for name in app_files:
@@ -461,6 +473,8 @@ def verify_bundle(
         _reject_link(path, directory)
         name = path.relative_to(directory).as_posix()
         if path.is_file():
+            if name.startswith("app/") and _is_app_local_microsoft_runtime(path.name):
+                raise ValueError(f"アプリ内に Microsoft runtime が残っています: {name}")
             actual.add(name)
         elif path.is_dir() and name not in expected_directories:
             raise ValueError(f"許可リストにない同梱ディレクトリがあります: {name}")
@@ -468,6 +482,8 @@ def verify_bundle(
         missing = sorted(expected - actual)
         unexpected = sorted(actual - expected)
         raise ValueError(f"同梱ファイルの不一致: 不足={missing}、許可対象外={unexpected}")
+    if sha256_file(directory / VC_REDIST_STAGE_PATH) != vc_redist.sha256:
+        raise ValueError("同梱する Microsoft Visual C++ Redistributable の SHA256 が一致しません。")
     for relative, source in tzdata.items():
         if sha256_file(directory / "app" / relative) != sha256_file(source):
             raise ValueError(f"タイムゾーン資産が一致しません: {relative}")
@@ -482,6 +498,100 @@ def verify_bundle(
             raise ValueError(f"配布通知が一致しません: {name}")
     _verify_pyz(directory / "app" / f"{APP_NAME}.exe")
     return {name: sha256_file(directory / name) for name in sorted(actual)}
+
+
+def _is_app_local_microsoft_runtime(filename: str) -> bool:
+    name = filename.casefold()
+    return (
+        name == "ucrtbase.dll"
+        or name.startswith("api-ms-win-crt-")
+        or re.fullmatch(r"(?:msvcp140(?:_[12])?|vcruntime140(?:_[12])?)\.dll", name) is not None
+        or re.fullmatch(r"msvcp140-[0-9a-f]{32}\.dll", name) is not None
+    )
+
+
+def _vc_redist_source(sources: list[Source]) -> Source:
+    matches = [source for source in sources if source.component == VC_REDIST_COMPONENT]
+    if len(matches) != 1 or matches[0].version != "14.52.37025.0":
+        raise ValueError("固定版 Microsoft Visual C++ Redistributable x64 が必要です。")
+    return matches[0]
+
+
+def normalize_msvcp_imports(directory: Path) -> list[str]:
+    import pefile
+
+    normalized: list[str] = []
+    import_pattern = re.compile(rb"msvcp140-[0-9a-f]{32}\.dll", re.IGNORECASE)
+    replacement = b"MSVCP140.dll\0"
+    for path in sorted(directory.rglob("*.pyd")):
+        pe = pefile.PE(str(path), fast_load=True)
+        patches: list[tuple[int, bytes]] = []
+        try:
+            pe.parse_data_directories(
+                directories=[
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                ]
+            )
+            for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                if not import_pattern.fullmatch(entry.dll):
+                    continue
+                offset = pe.get_offset_from_rva(entry.struct.Name)
+                original = entry.dll + b"\0"
+                if len(replacement) > len(original):
+                    raise ValueError(f"MSVCP import name is too short to normalize: {path}")
+                patches.append((offset, original))
+        finally:
+            pe.close()
+        if not patches:
+            continue
+        with path.open("r+b") as binary:
+            for offset, original in patches:
+                binary.seek(offset)
+                if binary.read(len(original)) != original:
+                    raise ValueError(f"MSVCP import table changed during normalization: {path}")
+                binary.seek(offset)
+                binary.write(replacement)
+        normalized.append(path.relative_to(directory).as_posix())
+        pe = pefile.PE(str(path), fast_load=True)
+        try:
+            pe.parse_data_directories(
+                directories=[
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                ]
+            )
+            if any(
+                import_pattern.fullmatch(entry.dll)
+                for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])
+            ):
+                raise ValueError(f"hash 付き MSVCP import が残っています: {path}")
+        finally:
+            pe.close()
+    if len(normalized) != 4:
+        raise ValueError(
+            "正規化対象の hash 付き MSVCP import は4件である必要があります。"
+            f" (検出: {len(normalized)})"
+        )
+    for path in directory.rglob("*.dll"):
+        if path.is_file() and re.fullmatch(r"msvcp140-[0-9a-f]{32}\.dll", path.name.casefold()):
+            _reject_link(path, directory)
+            path.unlink()
+    return normalized
+
+
+def inventory_native_binaries(directory: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for path in sorted(directory.rglob("*"), key=lambda item: item.as_posix()):
+        if not path.is_file() or path.suffix.casefold() not in {".dll", ".exe", ".pyd"}:
+            continue
+        relative = path.relative_to(directory).as_posix()
+        records.append(
+            {
+                "path": relative,
+                "size": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+        )
+    return records
 
 
 def write_qt_notices(sources: list[Source], source_dir: Path, destination: Path) -> None:
@@ -754,6 +864,10 @@ def _assemble_bundle(
         _reject_link(path, distribution)
     stage.mkdir()
     shutil.copytree(distribution, stage / "app")
+    vc_redist = _vc_redist_source(sources)
+    redist_path = stage / VC_REDIST_STAGE_PATH
+    redist_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source_dir / vc_redist.filename, redist_path)
     for name in REQUIRED_ROOT_FILES:
         source = ROOT / name if name == "LICENSE" else ROOT / "packaging" / name
         shutil.copyfile(source, stage / name)
@@ -838,6 +952,8 @@ def build(
     if mode == "release":
         if audit != "complete":
             raise ValueError("対応ソースの監査が未完了です。配布用ビルドはできません。")
+        if read_shift_audit_status() != "complete":
+            raise ValueError("シフト関連依存の監査が未完了です。配布用ビルドはできません。")
         if sandbox_validation != "complete":
             raise ValueError("Sandbox / VM 検証が未完了です。配布用ビルドはできません。")
     snapshot = snapshot_source_files()
@@ -857,6 +973,7 @@ def build(
     inno = (inno_compiler or _find_inno()).resolve()
     if not inno.is_file() or _inno_version(inno) != "6.7.3":
         raise ValueError("Inno Setup 6.7.3 が必要です。")
+    vc_redist = _vc_redist_source(sources)
     version = _project_version()
     output_root = output_root.expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
@@ -876,13 +993,16 @@ def build(
                 working, ortools_native_binaries=ortools_native_binaries
             )
             _require_current_distribution(distribution, working)
+            normalize_msvcp_imports(distribution)
             stage = working / "bundle"
             _assemble_bundle(distribution, stage, snapshot, sources, source_dir)
             bundled = verify_bundle(
                 stage,
                 snapshot,
+                vc_redist=vc_redist,
                 ortools_native_binaries=ortools_native_binaries,
             )
+            native_inventory = inventory_native_binaries(stage)
             subprocess.run(
                 [
                     str(inno),
@@ -916,6 +1036,7 @@ def build(
             "dependency_sources": source_records(sources),
             "application_source_sha256": snapshot,
             "bundled_files_sha256": bundled,
+            "native_binary_inventory": native_inventory,
             "setup_sha256": sha256_file(setup),
             "source_archive_sha256": sha256_file(source_archive),
         }

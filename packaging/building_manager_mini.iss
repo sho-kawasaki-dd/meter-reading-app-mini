@@ -1,21 +1,21 @@
-; 必須定義: /DAppVersion=<版数> /DOutputName=<名前> /DBundleDir=<検証済み配置>
+; Required defines: /DAppVersion=<version> /DOutputName=<name> /DBundleDir=<verified bundle>
 
 #ifndef AppVersion
-  #error "AppVersion を指定してください。"
+  #error "Define AppVersion."
 #endif
 #ifndef OutputName
-  #error "OutputName を指定してください。"
+  #error "Define OutputName."
 #endif
 #ifndef BundleDir
-  #error "BundleDir を指定してください。"
+  #error "Define BundleDir."
 #endif
 #ifdef VerificationOnly
   #ifdef PersonalUse
-    #error "検証用と自己利用版は同時に指定できません。"
+    #error "VerificationOnly and PersonalUse cannot be specified together."
   #endif
 #endif
 
-#define AppName "建物管理 mini"
+#define AppName "Building Manager Mini"
 #define AppExeName "building-manager-mini.exe"
 
 [Setup]
@@ -23,9 +23,9 @@ AppId={{A7B61D3E-914F-4F28-9AC2-6D52B2E437C1}
 AppName={#AppName}
 AppVersion={#AppVersion}
 #ifdef VerificationOnly
-AppVerName={#AppName} {#AppVersion}（検証用）
+AppVerName={#AppName} {#AppVersion} (Verification Build)
 #elif defined(PersonalUse)
-AppVerName={#AppName} {#AppVersion}（自己利用版・第三者への譲渡禁止）
+AppVerName={#AppName} {#AppVersion} (Personal Use - Not for Redistribution)
 #endif
 VersionInfoVersion={#AppVersion}
 SetupIconFile=..\src\building_manager_mini\assets\building-manager-mini.ico
@@ -46,16 +46,17 @@ CloseApplications=no
 RestartApplications=no
 
 [Languages]
-Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleDir}\*"; DestDir: "{app}"; Excludes: "\prerequisites\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleDir}\prerequisites\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
-Name: "{userprograms}\{#AppName} のライセンス"; Filename: "{app}\licenses\GPL-3.0.txt"
-Name: "{userprograms}\{#AppName} の第三者通知"; Filename: "{app}\THIRD_PARTY_NOTICES.txt"
-Name: "{userprograms}\{#AppName} の対応ソース"; Filename: "{app}\SOURCE_CODE.txt"
+Name: "{userprograms}\{#AppName} License"; Filename: "{app}\licenses\GPL-3.0.txt"
+Name: "{userprograms}\{#AppName} Third-Party Notices"; Filename: "{app}\THIRD_PARTY_NOTICES.txt"
+Name: "{userprograms}\{#AppName} Corresponding Source"; Filename: "{app}\SOURCE_CODE.txt"
 
 [Code]
 const
@@ -66,6 +67,7 @@ const
   MRM_ERROR_LOCK_VIOLATION = 33;
   OldAppId = '{E78AA3AE-60B5-47C4-9EFA-32AE6BDF0C44}';
   OldInstallDirectory = '{localappdata}\Programs\meter-reading-mini';
+  VCRedistRegistryKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
 
 var
   GuardHandle: Integer;
@@ -74,8 +76,30 @@ procedure InitializeWizard;
 begin
 #ifdef PersonalUse
   WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 +
-    '自己利用版です。第三者へ渡さないでください。Release への添付も禁止です。';
+    'This personal-use build must not be transferred to third parties or attached to a release.';
 #endif
+end;
+
+function IsVCRedistCurrent: Boolean;
+var
+  Installed, Major, Minor, Build: Cardinal;
+begin
+  Result := False;
+  if not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Installed', Installed) or
+    (Installed <> 1) then
+    exit;
+  if not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Major', Major) or
+    not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Minor', Minor) or
+    not RegQueryDWordValue(HKLM64, VCRedistRegistryKey, 'Bld', Build) then
+    exit;
+
+  if Major > 14 then
+    Result := True
+  else if Major = 14 then
+    if Minor > 52 then
+      Result := True
+    else if Minor = 52 then
+      Result := Build >= 37025;
 end;
 
 function CreateFileW(Name: String; Access, Share: Cardinal; Security: Integer;
@@ -93,7 +117,7 @@ begin
   Result := False;
   GuardHandle := -1;
   if not ForceDirectories(DirectoryName) then begin
-    MsgBox('更新・削除ガードの保存先を作成できません。アクセス権を確認してください。', mbError, MB_OK);
+    MsgBox('Could not create the installation guard directory. Check your permissions.', mbError, MB_OK);
     exit;
   end;
   GuardPath := AddBackslash(DirectoryName) + 'installation.guard';
@@ -103,9 +127,9 @@ begin
     ErrorCode := DLLGetLastError;
     if (ErrorCode = MRM_ERROR_SHARING_VIOLATION) or
       (ErrorCode = MRM_ERROR_LOCK_VIOLATION) then
-      MessageText := BusyMessage + ' ' + ActionName + 'を中止します。'
+      MessageText := BusyMessage + ' ' + ActionName + ' has been cancelled.'
     else
-      MessageText := '更新・削除ガードを確保できません。' + #13#10 + SysErrorMessage(ErrorCode);
+      MessageText := 'Could not acquire the installation guard.' + #13#10 + SysErrorMessage(ErrorCode);
     MsgBox(MessageText, mbError, MB_OK);
     exit;
   end;
@@ -117,14 +141,14 @@ begin
   Result := AcquireGuardAt(
     ExpandConstant('{localappdata}\building-manager-mini'),
     ActionName,
-    'アプリケーションまたは別のインストーラーが実行中です。');
+    'The application or another installer is already running.');
 end;
 
 procedure ReleaseGuard;
 begin
   if (GuardHandle <> -1) and (GuardHandle <> 0) then begin
     if not CloseHandle(GuardHandle) then
-      MsgBox('更新・削除ガードを解放できません。' + #13#10 +
+      MsgBox('Could not release the installation guard.' + #13#10 +
         SysErrorMessage(DLLGetLastError), mbError, MB_OK);
     GuardHandle := -1;
   end;
@@ -173,15 +197,15 @@ begin
   Result := False;
   if not RegQueryStringValue(HKEY_CURRENT_USER, OldUninstallKey, 'UninstallString',
     UninstallCommand) then begin
-    MsgBox('旧「検針管理 mini」のアンインストール情報を読み取れません。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    MsgBox('Could not read the uninstall information for the previous Meter Reading Mini installation.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbError, MB_OK);
     exit;
   end;
 
   if not ParseUninstallCommand(UninstallCommand, UninstallerPath,
     UninstallerParameters) then begin
-    MsgBox('旧「検針管理 mini」のアンインストール情報が不正です。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    MsgBox('The uninstall information for the previous Meter Reading Mini installation is invalid.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbError, MB_OK);
     exit;
   end;
   OldDirectory := ExpandConstant(OldInstallDirectory);
@@ -189,36 +213,37 @@ begin
     (CompareText(ExtractFileExt(UninstallerPath), '.exe') <> 0) or
     (CompareText(Copy(ExtractFileName(UninstallerPath), 1, 5), 'unins') <> 0) or
     not FileExists(UninstallerPath) then begin
-    MsgBox('旧「検針管理 mini」のアンインストーラーを確認できません。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    MsgBox('Could not verify the uninstaller for the previous Meter Reading Mini installation.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbError, MB_OK);
     exit;
   end;
 
-  if MsgBox('旧「検針管理 mini」が導入されています。データは削除されず、新しいアプリが' +
-    '初回の検針選択時に旧 DB を複写して引き継ぎます。旧版をアンインストールしてから続けます。' + #13#10#13#10 +
-    '旧版をアンインストールしますか？',
+  if MsgBox('The previous Meter Reading Mini version is installed. Its data will not be deleted. ' +
+    'The new application will copy and migrate the old database when Meter Reading is first selected. ' +
+    'Setup will uninstall the previous version before continuing.' + #13#10#13#10 +
+    'Uninstall the previous version now?',
     mbConfirmation, MB_YESNO) <> IDYES then begin
-    MsgBox('旧版との並存はできないため、新規インストールを中止しました。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbInformation, MB_OK);
+    MsgBox('Setup was cancelled because the previous version cannot be installed side by side.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbInformation, MB_OK);
     exit;
   end;
 
   if not Exec(UninstallerPath, UninstallerParameters, OldDirectory, SW_SHOW,
     ewWaitUntilTerminated, UninstallExitCode) then begin
-    MsgBox('旧版のアンインストーラーを起動できません。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    MsgBox('Could not start the previous version uninstaller.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbError, MB_OK);
     exit;
   end;
   if UninstallExitCode <> 0 then begin
-    MsgBox('旧版のアンインストールが完了しませんでした (終了コード: ' +
-      IntToStr(UninstallExitCode) + ')。' + #13#10 +
-      '旧版との並存はできません。旧版を手動でアンインストールしてから、もう一度実行してください。',
+    MsgBox('The previous version could not be uninstalled (exit code: ' +
+      IntToStr(UninstallExitCode) + ').' + #13#10 +
+      'The versions cannot be installed side by side. Uninstall the previous version manually, then run Setup again.',
       mbError, MB_OK);
     exit;
   end;
   if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
-    MsgBox('旧版の登録が残っているため、新規インストールを中止しました。' + #13#10 +
-      '旧版を手動でアンインストールしてから、もう一度実行してください。', mbError, MB_OK);
+    MsgBox('Setup was cancelled because the previous version is still registered.' + #13#10 +
+      'Uninstall the previous version manually, then run Setup again.', mbError, MB_OK);
     exit;
   end;
   Result := True;
@@ -230,13 +255,13 @@ begin
   if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
     if not AcquireGuardAt(
       ExpandConstant('{localappdata}\meter-reading-mini'),
-      '新アプリのインストール',
-      '旧「検針管理 mini」が実行中です。終了してから再実行してください。') then
+      'new application installation',
+      'The previous Meter Reading Mini application is running. Close it and try again.') then
       exit;
     ReleaseGuard;
   end;
 
-  if not AcquireGuard('インストールまたは更新') then
+  if not AcquireGuard('installation or update') then
     exit;
   if RegKeyExists(HKEY_CURRENT_USER, OldUninstallKey) then begin
     if not UninstallOldVersion then begin
@@ -248,11 +273,44 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RedistPath: String;
+  ErrorCode: Integer;
 begin
   Result := '';
   if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')),
     RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Programs\building-manager-mini'))) <> 0 then
-    Result := 'インストール先はユーザー専用の既定フォルダーである必要があります。';
+  begin
+    Result := 'The installation folder must be the default per-user folder.';
+    exit;
+  end;
+
+  if IsVCRedistCurrent then
+    exit;
+
+  ExtractTemporaryFile('vc_redist.x64.exe');
+  RedistPath := ExpandConstant('{tmp}\vc_redist.x64.exe');
+  if not ShellExec(
+    'runas',
+    RedistPath,
+    '/install /quiet /norestart',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ErrorCode) then
+  begin
+    Result := 'Could not start the Microsoft Visual C++ Redistributable installer.' + #13#10 +
+      SysErrorMessage(ErrorCode);
+    exit;
+  end;
+  if ErrorCode = 3010 then
+  begin
+    NeedsRestart := True;
+    exit;
+  end;
+  if (ErrorCode <> 0) and not IsVCRedistCurrent then
+    Result := Format(
+      'Microsoft Visual C++ Redistributable installation failed (exit code %d).', [ErrorCode]);
 end;
 
 procedure DeinitializeSetup;
@@ -262,7 +320,7 @@ end;
 
 function InitializeUninstall: Boolean;
 begin
-  Result := AcquireGuard('アンインストール');
+  Result := AcquireGuard('uninstallation');
 end;
 
 procedure DeinitializeUninstall;

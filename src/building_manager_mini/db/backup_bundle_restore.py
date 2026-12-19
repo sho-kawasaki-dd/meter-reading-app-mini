@@ -9,7 +9,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -65,7 +65,7 @@ class PreparedBundleRestore:
     workspace_parent: Path
     preview: BundleRestorePreview
     candidate_paths: Mapping[str, Path]
-    preserved_database_digests: Mapping[str, tuple[int, str]]
+    preserved_database_digests: Mapping[str, str]
     lineage_choices: Mapping[str, str]
     lineage_assignments: Mapping[str, str]
     archive_identity: _ArchiveIdentity
@@ -132,20 +132,27 @@ def _database_size(path: Path) -> int:
     return total
 
 
-def _database_digest(path: Path) -> tuple[int, str]:
+def _revalidation_preview(preview: BundleRestorePreview) -> BundleRestorePreview:
+    return replace(
+        preview,
+        databases=tuple(
+            replace(database, size=0) if not database.will_replace else database
+            for database in preview.databases
+        ),
+    )
+
+
+def _database_content_digest(path: Path) -> str:
     digest = hashlib.sha256()
-    size = 0
-    for suffix in ("", *_SIDECARS):
-        candidate = path if not suffix else Path(f"{path}{suffix}")
-        if not _file_exists(candidate):
-            continue
-        info = _regular_file(candidate)
-        digest.update(suffix.encode("ascii") + b"\0" + str(info.st_size).encode("ascii") + b"\0")
-        with candidate.open("rb") as stream:
-            while chunk := stream.read(_CHUNK_BYTES):
-                size += len(chunk)
-                digest.update(chunk)
-    return size, digest.hexdigest()
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        for pragma in ("application_id", "user_version"):
+            value = connection.execute(f"PRAGMA {pragma}").fetchone()[0]
+            digest.update(f"{pragma}={value}\n".encode("ascii"))
+        for statement in connection.iterdump():
+            digest.update(statement.encode("utf-8"))
+            digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def database_size(path: Path) -> int:
@@ -472,7 +479,7 @@ def prepare_restore_bundle(
 
         preserved_ids = sorted(set(databases) - {item.database_id for item in manifest.databases})
         preserved_snapshots: dict[str, Path] = {}
-        preserved_database_digests: dict[str, tuple[int, str]] = {}
+        preserved_database_digests: dict[str, str] = {}
         dependent_preserved: list[str] = []
         for identifier in preserved_ids:
             database = databases[identifier]
@@ -488,7 +495,7 @@ def prepare_restore_bundle(
             preserved_snapshots[identifier] = snapshot
             database.validate_candidate(snapshot)
             database.validate_against_common(snapshot, common_candidate)
-            preserved_database_digests[identifier] = _database_digest(snapshot)
+            preserved_database_digests[identifier] = _database_content_digest(snapshot)
             dependency_check = business_date_dependencies.get(identifier)
             if dependency_check is None:
                 raise BackupBundleError(f"復元対象外 DB の業務日依存を判定できません: {identifier}")
@@ -608,7 +615,7 @@ def revalidate_restore_bundle(
             lineage_choices=prepared.lineage_choices,
             lineage_assignments=prepared.lineage_assignments,
         )
-        if refreshed.preview != prepared.preview:
+        if _revalidation_preview(refreshed.preview) != _revalidation_preview(prepared.preview):
             refreshed.close()
             raise BackupBundleError("復元候補がプレビュー時と異なります。再選択してください。")
         if refreshed.preserved_database_digests != prepared.preserved_database_digests:

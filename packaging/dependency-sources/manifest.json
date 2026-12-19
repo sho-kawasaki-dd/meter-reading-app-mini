@@ -2,8 +2,34 @@
   "schema_version": 1,
   "audit_status": "pending",
   "sandbox_validation_status": "pending",
+  "shift_audit_status": "pending",
+  "shift_audit_note": "0.5.0 local-verification の native inventory で OR-Tools・NumPy・pandas・protobuf の収録資産を照合し、OR-Tools は隔離ソースから再ビルドした。NumPy 内 OpenBLAS DLL は PyPI wheel hash と PEP 740 attestation、GitHub Actions run 39048610721、publisher commit 596ed7c42625e6a85b03cd1112b019d2e4c4b350、OpenBLAS commit 1ad90fb122f1e5d06646c40d807c7d48f38f7d9b まで対応付け、両ソースアーカイブを external に登録。トップレベル VCRUNTIME140 DLL 2 件は VS 2026 Redist と hash 一致するが、wheel 同梱 MSVC runtime と app-local UCRT / API-set の再配布根拠は未確定。最終通知照合・法的監査未完了のため pending を維持する。",
   "audit_note": "Pillow 13.0.0 の Windows/Linux wheel を棚卸しし、Pillow sdist と Linux wheel に同梱されたネイティブ依存のソース候補を登録した。WeasyPrint と推移依存の sdist は uv.lock から登録した。Pango 系 DLL は実組版でロードされた UCRT64 DLL と pacman の所有パッケージ・版を記録したが、各 DLL と再現可能なソースアーカイブとのビルド対応は未立証。LGPL DLL の MSYS2 対応ソースの取得・保持、libffi の実ビルドコミット、pydantic-core バイナリと Rust 依存・標準ライブラリ、Rust 通知、Qt バイナリとの対応および Microsoft 製コンポーネントの条件も未監査。候補を同梱しても対応確認済みとは扱いません。手順: ../LICENSING_AUDIT_PROCEDURE.md と ../PANGO_SOURCES.md。配布には使用しない。",
   "external": [
+    {
+      "component": "NumPy-vendored-scipy-openblas64",
+      "version": "0.3.34.237.2",
+      "filename": "openblas-libs-596ed7c42625e6a85b03cd1112b019d2e4c4b350.tar.gz",
+      "url": "https://codeload.github.com/MacPython/openblas-libs/tar.gz/596ed7c42625e6a85b03cd1112b019d2e4c4b350",
+      "sha256": "2b5c5ce203fa20a6f70931a87c112e721b8563f960847362cbe066cb4dcee94f",
+      "license": "BSD-2-Clause; bundled OpenBLAS/LAPACK BSD-3-Clause-Attribution and GCC runtime exception notices"
+    },
+    {
+      "component": "NumPy-vendored-OpenBLAS",
+      "version": "v0.3.34-237-g1ad90fb1",
+      "filename": "OpenBLAS-1ad90fb122f1e5d06646c40d807c7d48f38f7d9b.tar.gz",
+      "url": "https://codeload.github.com/OpenMathLib/OpenBLAS/tar.gz/1ad90fb122f1e5d06646c40d807c7d48f38f7d9b",
+      "sha256": "416fb9c60c551ae2dc36124e092948274931acf6af49e9d64e9fdf558d51be93",
+      "license": "BSD-3-Clause-Attribution"
+    },
+    {
+      "component": "Microsoft-VC-Redistributable-x64",
+      "version": "14.52.37025.0",
+      "filename": "vc_redist.x64-14.52.37025.0.exe",
+      "url": "https://aka.ms/vc14/vc_redist.x64.exe",
+      "sha256": "7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835",
+      "license": "Microsoft Visual Studio License Terms; official VC v14 x64 Redistributable for licensed Visual Studio users"
+    },
     {
       "component": "Pillow-libXau",
       "version": "1.0.9",
@@ -262,17 +288,25 @@
     }
   ],
   "pypi": [
+    {"name": "absl-py", "version": "2.5.1", "license": "Apache-2.0"},
     {"name": "altgraph", "version": "0.17.5", "license": "MIT"},
     {"name": "annotated-types", "version": "0.8.0", "license": "MIT"},
     {"name": "beautifulsoup4", "version": "4.15.0", "license": "MIT"},
     {"name": "brotli", "version": "1.2.1", "license": "MIT"},
     {"name": "cffi", "version": "2.1.1", "license": "MIT-0"},
     {"name": "cssselect2", "version": "0.10.1", "license": "BSD-3-Clause"},
+    {"name": "et-xmlfile", "version": "2.0.0", "license": "MIT"},
     {"name": "fonttools", "version": "4.69.1", "license": "MIT"},
+    {"name": "immutabledict", "version": "4.3.1", "license": "MIT"},
+    {"name": "jpholiday", "version": "1.0.3", "license": "MIT"},
+    {"name": "numpy", "version": "2.5.5", "license": "BSD-3-Clause"},
+    {"name": "openpyxl", "version": "3.1.5", "license": "MIT"},
     {"name": "packaging", "version": "26.3", "license": "Apache-2.0 OR BSD-2-Clause"},
+    {"name": "pandas", "version": "3.1.2", "license": "BSD-3-Clause"},
     {"name": "pefile", "version": "2024.8.26", "license": "MIT"},
     {"name": "pillow", "version": "13.0.0", "license": "MIT-CMU"},
     {"name": "platformdirs", "version": "4.13.5", "license": "MIT"},
+    {"name": "protobuf", "version": "6.33.6", "license": "BSD-3-Clause"},
     {"name": "pydantic", "version": "2.14.1", "license": "MIT"},
     {"name": "pydantic-core", "version": "2.50.1", "license": "MIT"},
     {"name": "pycparser", "version": "3.12", "license": "BSD-3-Clause"},
@@ -280,6 +314,7 @@
     {"name": "pyphen", "version": "0.19.0", "license": "GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1"},
     {"name": "pyinstaller", "version": "6.22.3", "license": "GPL-2.0-or-later WITH bootloader-exception"},
     {"name": "pyinstaller-hooks-contrib", "version": "2026.9", "license": "Apache-2.0"},
+    {"name": "python-dateutil", "version": "4.0.0", "license": "Apache-2.0 OR BSD-3-Clause"},
     {"name": "pywin32-ctypes", "version": "0.2.3", "license": "BSD-3-Clause"},
     {"name": "setuptools", "version": "84.2.1", "license": "MIT"},
     {"name": "soupsieve", "version": "4.1.4", "license": "MIT"},

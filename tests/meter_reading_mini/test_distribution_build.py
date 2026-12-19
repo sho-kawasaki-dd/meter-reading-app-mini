@@ -12,8 +12,12 @@ import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from scripts.fetch_dependency_sources import Source
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -39,6 +43,17 @@ ortools_spec.loader.exec_module(ortools_builder)
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _fake_vc_redist_source() -> Source:
+    return builder.Source(
+        component=builder.VC_REDIST_COMPONENT,
+        version="14.52.37025.0",
+        filename="vc_redist.x64-14.52.37025.0.exe",
+        url="https://aka.ms/vc14/vc_redist.x64.exe",
+        sha256=_digest(b"redist"),
+        license="Microsoft Visual Studio License Terms",
+    )
 
 
 def _mock_python_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -655,6 +670,85 @@ def test_distribution_requires_shift_solver_dependencies() -> None:
     assert "excludes=[" in spec_text
 
 
+def test_shift_audit_modules_are_separate_from_common_audit() -> None:
+    assert {
+        "shift_mini",
+        "ortools",
+        "numpy",
+        "pandas",
+        "google",
+        "absl",
+        "immutabledict",
+        "jpholiday",
+        "openpyxl",
+        "et_xmlfile",
+    } <= builder.SHIFT_AUDITED_MODULES
+    assert "shift_mini" not in builder.COMMON_AUDITED_MODULES
+    assert "ortools" not in builder.COMMON_AUDITED_MODULES
+    assert builder.AUDITED_MODULES == (
+        builder.COMMON_AUDITED_MODULES | builder.SHIFT_AUDITED_MODULES
+    )
+
+
+def test_native_binary_inventory_records_size_and_sha256(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    native = bundle / "app" / "numpy.libs"
+    native.mkdir(parents=True)
+    (native / "numpy.dll").write_bytes(b"native")
+    (native / "readme.txt").write_text("not native", encoding="utf-8")
+
+    inventory = builder.inventory_native_binaries(bundle)
+
+    assert inventory == [
+        {
+            "path": "app/numpy.libs/numpy.dll",
+            "size": 6,
+            "sha256": hashlib.sha256(b"native").hexdigest(),
+        }
+    ]
+
+
+def test_shift_audit_documents_and_dependency_manifest_are_present() -> None:
+    notices = (ROOT / "packaging" / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    source_code = (ROOT / "packaging" / "SOURCE_CODE.txt").read_text(encoding="utf-8")
+    manifest = json.loads(
+        (ROOT / "packaging" / "dependency-sources" / "manifest.json").read_text(encoding="utf-8")
+    )
+
+    assert "シフト管理の依存 (SH-Phase 6)" in notices
+    assert "USE_COINOR=OFF" in notices
+    assert "シフト関連の再ビルド" in source_code
+    assert manifest["audit_status"] == "pending"
+    assert manifest["sandbox_validation_status"] == "pending"
+    assert manifest["shift_audit_status"] == "pending"
+    shift_pypi = {item["name"]: item["version"] for item in manifest["pypi"]}
+    assert {
+        name: version
+        for name, version in {
+            "absl-py": "2.5.1",
+            "et-xmlfile": "2.0.0",
+            "immutabledict": "4.3.1",
+            "jpholiday": "1.0.3",
+            "numpy": "2.5.5",
+            "openpyxl": "3.1.5",
+            "pandas": "3.1.2",
+            "protobuf": "6.33.6",
+            "python-dateutil": "4.0.0",
+        }.items()
+        if name in shift_pypi
+    } == {
+        "absl-py": "2.5.1",
+        "et-xmlfile": "2.0.0",
+        "immutabledict": "4.3.1",
+        "jpholiday": "1.0.3",
+        "numpy": "2.5.5",
+        "openpyxl": "3.1.5",
+        "pandas": "3.1.2",
+        "protobuf": "6.33.6",
+        "python-dateutil": "4.0.0",
+    }
+
+
 def _create_ortools_build_artifacts(
     tmp_path: Path,
 ) -> tuple[Path, Path, Path, dict[str, str]]:
@@ -827,7 +921,7 @@ def _fresh_distribution(working: Path, **_kwargs: object) -> Path:
 
 def _fake_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Path, dict[str, str], Path]:
+) -> tuple[Path, dict[str, str], Path, Source]:
     stage = tmp_path / "stage"
     allowlist = tmp_path / "bundle-files.txt"
     allowlist.write_text(
@@ -835,6 +929,8 @@ def _fake_bundle(
         encoding="utf-8",
     )
     _file(stage / "app" / "building-manager-mini.exe")
+    vc_redist = _fake_vc_redist_source()
+    _file(stage / builder.VC_REDIST_STAGE_PATH, b"redist")
     _file(stage / "app" / "_internal" / "python313.dll")
     _file(stage / "app" / "_internal" / "shift_mini" / "data.bin")
     _file(stage / "building-manager-mini.exe")
@@ -859,40 +955,103 @@ def _fake_bundle(
     monkeypatch.setattr(
         builder, "tzdata_files", lambda: {"_internal/tzdata/zoneinfo/Asia/Tokyo": timezone}
     )
-    return stage, snapshot, allowlist
+    return stage, snapshot, allowlist, vc_redist
 
 
 def test_bundle_requires_exact_files_and_verified_timezone_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage, snapshot, allowlist = _fake_bundle(tmp_path, monkeypatch)
-    result = builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+    stage, snapshot, allowlist, vc_redist = _fake_bundle(tmp_path, monkeypatch)
+    result = builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     assert result["app/_internal/tzdata/zoneinfo/Asia/Tokyo"] == _digest(b"zone")
+    assert result[builder.VC_REDIST_STAGE_PATH] == vc_redist.sha256
+
+    runtime = stage / "app" / "_internal" / "MSVCP140.dll"
+    _file(runtime, b"runtime")
+    with pytest.raises(ValueError, match="Microsoft runtime が残っています"):
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+    runtime.unlink()
+
+    redist = stage / builder.VC_REDIST_STAGE_PATH
+    redist.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="Redistributable の SHA256"):
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+    redist.write_bytes(b"redist")
 
     unexpected = stage / "app" / "data.db"
     _file(unexpected, b"private")
     with pytest.raises(ValueError, match="許可対象外"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     unexpected.unlink()
     _file(stage / "app" / "meter-reading-mini.exe", b"old")
     with pytest.raises(ValueError, match="許可対象外"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     (stage / "app" / "meter-reading-mini.exe").unlink()
     (stage / "app" / "_internal" / "tzdata" / "zoneinfo" / "Asia" / "Tokyo").write_bytes(b"old")
     with pytest.raises(ValueError, match="タイムゾーン資産"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
 
 
 def test_bundle_rejects_missing_or_changed_legal_notices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage, snapshot, allowlist = _fake_bundle(tmp_path, monkeypatch)
+    stage, snapshot, allowlist, vc_redist = _fake_bundle(tmp_path, monkeypatch)
     (stage / "licenses" / "original.txt").write_bytes(b"modified")
     with pytest.raises(ValueError, match="ライセンス原文"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
     (stage / "SOURCE_CODE.txt").unlink()
     with pytest.raises(ValueError, match="不足"):
-        builder.verify_bundle(stage, snapshot, allowlist=allowlist)
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+
+
+def test_normalize_msvcp_imports_rewrites_all_matching_pe_import_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_name = b"msvcp140-" + b"a" * 32 + b".dll"
+    replacement = b"MSVCP140.dll\0"
+    offset = len(b"prefix")
+    paths = [tmp_path / f"module-{index}.pyd" for index in range(4)]
+    for path in paths:
+        path.write_bytes(b"prefix" + old_name + b"\0tail")
+    runtime_copies = [
+        tmp_path / directory / (old_name.decode("ascii"))
+        for directory in ("numpy.libs", "pandas.libs", "zopfli.libs")
+    ]
+    for path in runtime_copies:
+        _file(path, b"runtime")
+
+    class FakePE:
+        def __init__(self, path: str, *, fast_load: bool) -> None:
+            assert fast_load
+            self.path = Path(path)
+            self.DIRECTORY_ENTRY_IMPORT = []
+
+        def parse_data_directories(self, *, directories: list[int]) -> None:
+            assert directories == [1]
+            if old_name in self.path.read_bytes():
+                self.DIRECTORY_ENTRY_IMPORT = [
+                    SimpleNamespace(dll=old_name, struct=SimpleNamespace(Name=offset))
+                ]
+
+        def get_offset_from_rva(self, rva: int) -> int:
+            assert rva == offset
+            return offset
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pefile",
+        SimpleNamespace(PE=FakePE, DIRECTORY_ENTRY={"IMAGE_DIRECTORY_ENTRY_IMPORT": 1}),
+    )
+
+    assert builder.normalize_msvcp_imports(tmp_path) == [path.name for path in paths]
+    for path in paths:
+        assert (
+            path.read_bytes() == b"prefix" + replacement + old_name[len(replacement) :] + b"\0tail"
+        )
+    assert all(not path.exists() for path in runtime_copies)
 
 
 def test_pyz_rejects_unaudited_python_modules(
@@ -1067,7 +1226,8 @@ def test_source_archive_contains_only_allowlisted_inputs_and_checks_hashes(
 def test_release_is_refused_when_source_audit_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     output = tmp_path / "output"
     with pytest.raises(ValueError, match="監査が未完了"):
         builder.build(output, tmp_path, verification_only=False)
@@ -1092,8 +1252,20 @@ def test_release_is_refused_when_sandbox_validation_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(builder, "read_sources", lambda: ("complete", "pending", []))
+    monkeypatch.setattr(builder, "read_shift_audit_status", lambda: "complete")
     output = tmp_path / "output"
     with pytest.raises(ValueError, match="Sandbox / VM 検証が未完了"):
+        builder.build(output, tmp_path, verification_only=False)
+    assert not output.exists()
+
+
+def test_release_is_refused_when_shift_audit_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(builder, "read_sources", lambda: ("complete", "complete", []))
+    monkeypatch.setattr(builder, "read_shift_audit_status", lambda: "pending")
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="シフト関連依存の監査が未完了"):
         builder.build(output, tmp_path, verification_only=False)
     assert not output.exists()
 
@@ -1138,7 +1310,8 @@ def test_personal_build_rejects_previous_distribution(
     _file(inno)
     old_distribution = tmp_path / "previous" / builder.APP_NAME
     old_distribution.mkdir(parents=True)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1165,7 +1338,8 @@ def test_failed_build_removes_only_new_output(
     _file(output / "previous" / "sentinel.txt", b"keep")
     inno = tmp_path / "ISCC.exe"
     _file(inno)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1173,6 +1347,7 @@ def test_failed_build_removes_only_new_output(
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
+    monkeypatch.setattr(builder, "normalize_msvcp_imports", lambda directory: [])
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
     monkeypatch.setattr(builder, "verify_bundle", lambda *args, **kwargs: {})
 
@@ -1200,7 +1375,8 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     _file(output / "previous" / "sentinel.txt", b"keep")
     inno = tmp_path / "ISCC.exe"
     _file(inno)
-    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", []))
+    sources = [_fake_vc_redist_source()]
+    monkeypatch.setattr(builder, "read_sources", lambda: ("pending", "pending", sources))
     monkeypatch.setattr(builder, "read_cargo_sources", lambda sources, directory: [])
     monkeypatch.setattr(builder, "snapshot_source_files", lambda: {})
     monkeypatch.setattr(builder, "verify_sources", lambda sources, directory: None)
@@ -1210,6 +1386,7 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     monkeypatch.setattr(builder, "_inno_version", lambda compiler: "6.7.3")
     monkeypatch.setattr(builder, "_project_version", lambda: "0.1.0")
     monkeypatch.setattr(builder.build_windows, "build", _fresh_distribution)
+    monkeypatch.setattr(builder, "normalize_msvcp_imports", lambda directory: [])
     monkeypatch.setattr(builder, "_assemble_bundle", lambda *args: None)
     monkeypatch.setattr(
         builder, "verify_bundle", lambda *args, **kwargs: {"app/file": _digest(b"app")}
@@ -1250,6 +1427,7 @@ def test_successful_non_release_output_has_exact_artifacts_and_hashes(
     assert manifest["source_audit"] == "pending"
     assert manifest["sandbox_validation"] == "pending"
     assert manifest["build_type"] == build_type
+    assert isinstance(manifest["native_binary_inventory"], list)
     sums = (result / "SHA256SUMS.txt").read_text(encoding="ascii")
     for name in names:
         if name != "SHA256SUMS.txt":
