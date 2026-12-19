@@ -2,10 +2,18 @@ name: SH Phase 6 OR-Tools wheel 検証
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/sh-phase6-ortools-self-build]
+  pull_request:
+    branches: [main]
     paths:
       - .github/workflows/sh-phase6-ortools-wheel.yml
+      - packaging/ortools-build.json
+      - packaging/source-files.txt
+      - pyproject.toml
+      - scripts/build_distribution.py
+      - scripts/build_ortools_wheel.py
+      - src/shift_mini/**
+      - tests/meter_reading_mini/test_distribution_build.py
+      - tests/shift_mini/**
 
 permissions:
   contents: read
@@ -22,12 +30,13 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.13.17"
+          python-version: "3.13.18"
           architecture: x64
 
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: "0.11.32"
+          enable-cache: false
 
       - name: 固定 Visual Studio Build Tools を準備
         shell: pwsh
@@ -87,6 +96,16 @@ jobs:
             throw "Ninja の版が一致しません: $ninjaVersion"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+
+      - name: ビルド用ディスク容量を検査
+        shell: pwsh
+        run: |
+          $freeBytes = (Get-PSDrive -Name C).Free
+          $freeGiB = [math]::Round($freeBytes / 1GB, 1)
+          Write-Host "OR-Tools ビルド開始前の C: 空き容量: $freeGiB GiB"
+          if ($freeBytes -lt 15GB) {
+            throw "OR-Tools ビルドには C: に 15 GiB 以上の空き容量が必要です。"
+          }
 
       - name: 固定 manifest から wheel をビルド・検証
         run: python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel --jobs 2
