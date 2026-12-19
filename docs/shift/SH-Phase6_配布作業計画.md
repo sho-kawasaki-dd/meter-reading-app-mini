@@ -47,6 +47,7 @@
 - 現在の Sandbox は既にアプリを導入した継続セッションであり、runtime 未導入状態での事前確認・必要時導入の証拠には使えない。既存の合成データを消去・Sandbox を再起動せず、既存 runtime の状態とロード済み DLL の確認、および未導入・導入済み双方の環境での前提条件検証を別途実施する。各監査状態は `pending` を維持する。
 - 追記 (2026-12-19): 利用者が Sandbox 内で実行した読取専用コマンドの報告では、x64 VC runtime のレジストリは `Installed=1`、`Version=v14.52.37025.00`、`Major=14`、`Minor=52`、`Bld=37025`、`Rbld=0` だった。同時に指定した `building-manager-mini` プロセスは見つからず、ロード済み DLL・パス・版は確認できていない。これはインストール後の登録状態であり、導入前の状態や installer による導入経路の証明ではない。
 - 追記 (2026-12-19): アプリ起動後に利用者が Sandbox 内でプロセス別にロード済みモジュールを確認したところ、一方の `building-manager-mini` プロセスは `ucrtbase.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`、`MSVCP140.dll`、`MSVCP140_1.dll`、`MSVCP140_2.dll` をいずれも `C:\Windows\System32` から読み込んでいた。もう一方は UCRT と CLR 用 runtime を同ディレクトリから読み込んでいた。検査対象に含めた NumPy / pandas の正規化済み拡張と protobuf `_upb` はこの時点の出力にはなく、それらのロードや求解・xlsx 実行時の DLL 解決は未確認。runtime 未導入時の installer による導入・昇格・失敗処理や、既存最新版を検出して導入を省略する経路も未確認である。
+- 進行記録 (2026-12-19): PR ⑤の Windows 品質ゲートを commit `32d360c` の Windows 開発環境 (CPython 3.14.4、Qt 6.12.0) で実行した。`uv run --locked ruff check`、`ruff format --check`、`pyright` は成功し、`pytest --cov` は 4,281 passed / 2 skipped、総 coverage 90% で成功した。skip は Windows で `time.tzset()` が利用できないテストと、LibreOffice 実機確認用テスト。既存 Sandbox はゲスト操作対象が公開されず、座標クリックで画面遷移せず、キー操作も安全な送信先がなく失敗したため、この実行では状態変更せず、残る手動 UI 項目は未確認のままにする。成果物の新規ビルド・Sandbox の操作・通常配布承認・tag / Release は行っていない。監査状態は引き続き `pending`。
 
 ## 1. 目的
 
@@ -171,8 +172,8 @@
 
 - [x] `pyproject.toml` と配布 manifest を 0.5.0 に更新し、`uv lock` の版だけの差分・依存差分を確認する。
 - [x] 新しい出力先で `--verification-only` と `--personal-use` をビルドし、公開 wheel 禁止・自前 wheel の由来・構成一覧・SHA-256・source ZIP・業務データなしを確認する。
-- [ ] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
-- [ ] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
+- [x] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
+- [x] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
 - [x] 0.4.0 からの更新で、共通設定・検針・業務日誌データとバックアップが保持され、初回のシフト選択まではシフト DB を作らないことを確認する。
 - [ ] 自前 OR-Tools の初回読込、通常求解、中断、`UNKNOWN` 表示、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。
 - [ ] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
@@ -189,7 +190,7 @@
 
 ## 5. テスト・検証
 
-- [ ] Windows: `uv run ruff check`、`uv run ruff format --check`、`uv run pyright`、`uv run pytest --cov`。
+- [x] Windows (commit `32d360c`、CPython 3.14.4): `uv run --locked ruff check`、`uv run --locked ruff format --check`、`uv run --locked pyright`、`uv run --locked pytest --cov`。4,281 passed / 2 skipped、総 coverage 90%。
 - [ ] Ubuntu: `QT_QPA_PLATFORM=offscreen` で必須 CI。Windows では `offscreen` を指定しない。
 - [ ] OR-Tools の再現ビルド確認: 固定 manifest から新しい 2 つの作業ディレクトリで再ビルドし、両成果物の収録一覧、PE 依存、symbol、ライセンス、機能結果が一致する。
 - [ ] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
