@@ -847,6 +847,49 @@ def test_revalidation_discards_preview_when_preserved_database_changes(
     assert not workspace.exists()
 
 
+def test_revalidation_accepts_preserved_database_wal_checkpoint(tmp_path: Path) -> None:
+    paths, databases = _environment(
+        tmp_path, with_meter=False, with_shift=True, register_shift=True
+    )
+    source = tmp_path / "common-only.zip"
+    _create_bundle(source, {"common": databases["common"]})
+
+    with closing(sqlite3.connect(paths.shift_db_path, autocommit=True)) as connection:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 0")
+        connection.execute("PRAGMA user_version = 8")
+        connection.execute("PRAGMA user_version = 7")
+        wal_path = Path(f"{paths.shift_db_path}-wal")
+        assert wal_path.stat().st_size > 0
+        prepared = _prepare(source, databases, paths.data_dir)
+
+    prepared_shift = next(
+        item for item in prepared.preview.databases if item.database_id == "shift"
+    )
+    prepared_size = prepared_shift.size
+    prepared_record_counts = prepared_shift.record_counts
+    assert not wal_path.exists()
+
+    try:
+        refreshed = revalidate_restore_bundle(
+            prepared,
+            databases,
+            business_date_dependencies={
+                "meter-reading": lambda: False,
+                "shift": lambda: False,
+            },
+        )
+    finally:
+        prepared.close()
+
+    with refreshed:
+        refreshed_shift = next(
+            item for item in refreshed.preview.databases if item.database_id == "shift"
+        )
+        assert refreshed_shift.size != prepared_size
+        assert refreshed_shift.record_counts == prepared_record_counts
+
+
 def test_rejects_bundle_with_an_unregistered_database(tmp_path: Path) -> None:
     paths, databases = _environment(tmp_path)
     unknown_path = tmp_path / "unknown.db"
