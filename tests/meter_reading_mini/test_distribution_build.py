@@ -400,6 +400,17 @@ def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None
     )
 
 
+def test_ortools_workflow_uses_verified_distribution_python() -> None:
+    workflow = (ROOT / ".github/workflows/sh-phase6-ortools-wheel.yml").read_text(encoding="utf-8")
+
+    assert builder.PYTHON_RUNTIME_ARCHIVE_URL in workflow
+    assert builder.PYTHON_RUNTIME_ARCHIVE_SHA256 in workflow
+    assert workflow.index("Get-FileHash -LiteralPath $archive") < workflow.index("tar -xf $archive")
+    assert "actions/setup-python@" not in workflow
+    assert "Add-Content -Path $env:GITHUB_PATH -Value $pythonDir" in workflow
+    assert "uv pip install --python (Get-Command python).Source --no-deps --no-index" in workflow
+
+
 def test_ortools_build_manifest_rejects_unpinned_python_build_dependency() -> None:
     manifest = ortools_builder._read_manifest()
     manifest["python_build_dependencies"][0]["version"] = "latest"
