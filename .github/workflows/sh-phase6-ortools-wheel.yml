@@ -28,15 +28,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13.18"
-          architecture: x64
-
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: "0.11.32"
           enable-cache: false
+
+      - name: 固定 Python を検証・準備
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'python-runtime.tar.gz'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
+          $sha256 = '8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Python アーカイブの SHA-256 が一致しません。'
+          }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Python アーカイブの展開に失敗しました。' }
+          $pythonDir = Join-Path $env:RUNNER_TEMP 'python'
+          if (-not (Test-Path -LiteralPath (Join-Path $pythonDir 'python.exe'))) {
+            throw '固定 Python が見つかりません。'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $pythonDir
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $pythonDir 'Scripts')
 
       - name: 固定 Visual Studio Build Tools を準備
         shell: pwsh
@@ -80,7 +94,7 @@ jobs:
             if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $tool.sha256) {
               throw "ビルドツールの SHA-256 が一致しません: $wheel"
             }
-            python -m pip install --no-deps --no-index $wheel
+            uv pip install --python (Get-Command python).Source --no-deps --no-index $wheel
             if ($LASTEXITCODE -ne 0) { throw "ビルドツールのインストールに失敗しました: $wheel" }
           }
           $ninjaArchive = Join-Path $env:RUNNER_TEMP 'ninja-win.zip'
