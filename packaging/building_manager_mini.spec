@@ -165,6 +165,7 @@ analysis = Analysis(
         "building_manager_mini.db.migrations",
         "building_manager_mini.db.settings_repository",
         "meter_reading_mini.app",
+        *collect_submodules("meter_reading_mini.public_api"),
         "work_log_mini.app",
         "shift_mini.app",
         *collect_submodules("shift_mini"),

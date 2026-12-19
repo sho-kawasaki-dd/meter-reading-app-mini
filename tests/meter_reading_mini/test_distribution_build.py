@@ -203,6 +203,24 @@ def test_source_snapshot_rejects_unlisted_and_business_files(tmp_path: Path) -> 
         builder.snapshot_source_files(root, manifest)
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/customer-export.html",
+        "src/customer-export.json",
+        "src/customer-export.csv",
+        "src/app.log",
+    ],
+)
+def test_source_snapshot_rejects_generated_or_business_artifacts(tmp_path: Path, name: str) -> None:
+    root, manifest, names = _source_tree(tmp_path)
+    _file(root / name)
+    manifest.write_text("\n".join([*names, name]) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="業務データ|生成 HTML / JSON"):
+        builder.snapshot_source_files(root, manifest)
+
+
 def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     snapshot = builder.snapshot_source_files()
     bundle_files = builder.read_allowlist(builder.BUNDLE_ALLOWLIST, allow_tree_patterns=True)
@@ -380,6 +398,17 @@ def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None
     assert python_build_dependencies["mypy-protobuf"]["sha256"] == (
         "0d0548c6b9a6faf14ce1a9ce2831c403a5c1f2a9363e85b1e2c51d5d57aa8393"
     )
+
+
+def test_ortools_workflow_uses_verified_distribution_python() -> None:
+    workflow = (ROOT / ".github/workflows/sh-phase6-ortools-wheel.yml").read_text(encoding="utf-8")
+
+    assert builder.PYTHON_RUNTIME_ARCHIVE_URL in workflow
+    assert builder.PYTHON_RUNTIME_ARCHIVE_SHA256 in workflow
+    assert workflow.index("Get-FileHash -LiteralPath $archive") < workflow.index("tar -xf $archive")
+    assert "actions/setup-python@" not in workflow
+    assert "Add-Content -Path $env:GITHUB_PATH -Value $pythonDir" in workflow
+    assert "uv pip install --python (Get-Command python).Source --no-deps --no-index" in workflow
 
 
 def test_ortools_build_manifest_rejects_unpinned_python_build_dependency() -> None:
@@ -636,8 +665,17 @@ def test_distribution_requires_shift_solver_dependencies() -> None:
     required = {
         "shift_mini.app",
         "shift_mini.runtime",
+        "shift_mini.ui.main_window",
+        "shift_mini.public_api",
+        "shift_mini.public_api.contracts",
+        "shift_mini.public_api.reader",
+        "shift_mini.public_api.roster",
         "shift_mini.solver._cp_sat",
         "shift_mini.xlsx_export.writer",
+        "meter_reading_mini.public_api",
+        "meter_reading_mini.public_api.contracts",
+        "meter_reading_mini.public_api.reader",
+        "meter_reading_mini.public_api.value_reader",
         "jpholiday",
         "ortools.sat.python.cp_model",
         "numpy",
@@ -651,6 +689,7 @@ def test_distribution_requires_shift_solver_dependencies() -> None:
     assert required <= builder.build_windows.REQUIRED_RUNTIME_MODULES
     spec_text = (ROOT / "packaging" / "building_manager_mini.spec").read_text(encoding="utf-8")
     assert 'collect_submodules("shift_mini")' in spec_text
+    assert 'collect_submodules("meter_reading_mini.public_api")' in spec_text
     assert 'collect_dynamic_libs("ortools")' in spec_text
     assert 'collect_submodules("ortools.sat")' in spec_text
     assert "collect_all(dependency)" in spec_text
@@ -846,6 +885,38 @@ def test_distribution_rejects_changed_ortools_wheel(
         builder.verify_ortools_build(wheel, manifest)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pe_dependencies", ["CoinUtils.dll"]),
+        ("coin_solver_strings", ["CoinUtils"]),
+        ("coin_solver_exports", ["SCIPsolve"]),
+    ],
+)
+def test_distribution_rejects_coin_solver_artifacts_in_ortools_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: list[str],
+) -> None:
+    wheel, manifest_path, installed_root, digests = _create_ortools_build_artifacts(tmp_path)
+    monkeypatch.setattr(
+        builder.importlib.metadata,
+        "distribution",
+        lambda name: SimpleNamespace(
+            version="9.15.6755",
+            files=tuple(PurePosixPath(name) for name in digests),
+            locate_file=lambda relative: installed_root.joinpath(*relative.parts),
+        ),
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["wheel"]["native_binaries"][0][field] = value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="ネイティブ資産の記録が不正"):
+        builder.verify_ortools_build(wheel, manifest_path)
+
+
 def test_current_history_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針履歴閲覧・CSV出力計画.md"
@@ -925,7 +996,7 @@ def _fake_bundle(
     stage = tmp_path / "stage"
     allowlist = tmp_path / "bundle-files.txt"
     allowlist.write_text(
-        "building-manager-mini.exe\n_internal/python313.dll\n_internal/shift_mini/**\n",
+        "building-manager-mini.exe\n_internal/python313.dll\n_internal/shift_mini/data.bin\n",
         encoding="utf-8",
     )
     _file(stage / "app" / "building-manager-mini.exe")
@@ -989,6 +1060,28 @@ def test_bundle_requires_exact_files_and_verified_timezone_data(
     (stage / "app" / "meter-reading-mini.exe").unlink()
     (stage / "app" / "_internal" / "tzdata" / "zoneinfo" / "Asia" / "Tokyo").write_bytes(b"old")
     with pytest.raises(ValueError, match="タイムゾーン資産"):
+        builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "app/_internal/shift_mini/generated.html",
+        "app/_internal/shift_mini/customer.json",
+        "app/_internal/shift_mini/app.log",
+        "app/_internal/shift_mini/customer.db",
+        "app/_internal/shift_mini/personal-data.txt",
+    ],
+)
+def test_bundle_rejects_generated_or_business_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
+    stage, snapshot, allowlist, vc_redist = _fake_bundle(tmp_path, monkeypatch)
+    _file(stage / relative, b"private business data")
+
+    with pytest.raises(ValueError, match="許可対象外"):
         builder.verify_bundle(stage, snapshot, vc_redist=vc_redist, allowlist=allowlist)
 
 

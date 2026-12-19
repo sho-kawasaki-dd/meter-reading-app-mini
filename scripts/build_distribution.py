@@ -49,6 +49,23 @@ INSTALLER = ROOT / "packaging" / "building_manager_mini.iss"
 LAUNCHER = ROOT / "packaging" / "windows_launcher.cs"
 APP_NAME = "building-manager-mini"
 PYTHON_BUILD = "20261215"
+ALLOWED_SOURCE_HTML = frozenset(
+    {
+        "src/meter_reading_mini/core/mobile_reading_assets/sheet.html",
+        "tests/work_log_mini/fixtures/jma/kyoto_2026-10.html",
+        "tests/work_log_mini/fixtures/jma/kyoto_2026-11.html",
+        "tests/work_log_mini/fixtures/jma/kyotanabe_2026-10.html",
+        "tests/work_log_mini/fixtures/jma/kyotanabe_2026-11.html",
+        "tests/work_log_mini/fixtures/jma/processed/kyoto_2026-11_missing-day-28.html",
+        "tests/work_log_mini/fixtures/jma/processed/kyotanabe_2026-11_missing-day-28.html",
+    }
+)
+ALLOWED_SOURCE_JSON = frozenset(
+    {
+        "packaging/dependency-sources/manifest.json",
+        "packaging/ortools-build.json",
+    }
+)
 PYTHON_RUNTIME_ARCHIVE = (
     "cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 )
@@ -178,9 +195,29 @@ def snapshot_source_files(root: Path = ROOT, allowlist: Path = SOURCE_ALLOWLIST)
             raise ValueError(f"許可リストのソースがありません: {name}")
         lowered = name.casefold()
         if lowered.endswith(
-            (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".bak", ".log")
-        ) or any(part.casefold() in {"backups", "logs"} for part in PurePosixPath(name).parts):
+            (
+                ".db",
+                ".db-wal",
+                ".db-shm",
+                ".sqlite",
+                ".sqlite3",
+                ".bak",
+                ".log",
+                ".csv",
+                ".xlsx",
+                ".pdf",
+                ".eml",
+                ".msg",
+            )
+        ) or any(
+            part.casefold() in {"backups", "data", "exports", "logs"}
+            for part in PurePosixPath(name).parts
+        ):
             raise ValueError(f"業務データをソースに含められません: {name}")
+        if (lowered.endswith(".html") and name not in ALLOWED_SOURCE_HTML) or (
+            lowered.endswith(".json") and name not in ALLOWED_SOURCE_JSON
+        ):
+            raise ValueError(f"生成 HTML / JSON をソースに含められません: {name}")
         snapshot[name] = sha256_file(path)
 
     expected = set(names)

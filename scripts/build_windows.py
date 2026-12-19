@@ -138,6 +138,7 @@ REQUIRED_BACKUP_MODULES = frozenset(
         "building_manager_mini.db.backup_bundle_restore",
         "building_manager_mini.db.legacy_restore",
         "building_manager_mini.ui.backup_restore_dialog",
+        "shift_mini.runtime",
     }
 )
 REQUIRED_RUNTIME_MODULES = frozenset(
@@ -145,8 +146,17 @@ REQUIRED_RUNTIME_MODULES = frozenset(
         "typing_extensions",
         "shift_mini.app",
         "shift_mini.runtime",
+        "shift_mini.ui.main_window",
+        "shift_mini.public_api",
+        "shift_mini.public_api.contracts",
+        "shift_mini.public_api.reader",
+        "shift_mini.public_api.roster",
         "shift_mini.solver._cp_sat",
         "shift_mini.xlsx_export.writer",
+        "meter_reading_mini.public_api",
+        "meter_reading_mini.public_api.contracts",
+        "meter_reading_mini.public_api.reader",
+        "meter_reading_mini.public_api.value_reader",
         "jpholiday",
         "ortools.sat.python.cp_model",
         "numpy",
