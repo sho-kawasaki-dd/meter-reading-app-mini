@@ -627,6 +627,73 @@ def test_manual_shift_grid_start_edit_evaluate_and_navigate(
     window.close()
 
 
+def test_month_page_displays_multiple_paid_leave_assignments(
+    month_ui_database,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, service, _, _, target_ids = month_ui_database
+    assert QApplication.instance() is qapp
+    full_paid_leave = next(
+        item for item in service.list_shift_types() if item.paid_leave_half_units == 2
+    )
+    half_paid_leave = next(
+        item for item in service.list_shift_types() if item.paid_leave_half_units == 1
+    )
+    service.save_shift_type(replace(full_paid_leave, credited_hours_start="0"))
+    service.save_shift_type(
+        replace(
+            half_paid_leave,
+            start_time="09:00",
+            end_time="13:00",
+            credited_hours_start="4",
+        )
+    )
+    months = service.months
+    assert months is not None
+    month_id = months.create_month("2027-04", target_ids)
+    months.start_drafting(month_id)
+    target = months.list_targets(month_id)[0]
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-01"),),
+        full_paid_leave.shift_type_id,
+    )
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-02"),),
+        half_paid_leave.shift_type_id,
+    )
+    errors: list[tuple[object, ...]] = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args))
+
+    window = ShiftMainWindow(
+        service,
+        open_common_settings=lambda: None,
+        open_backup_restore=lambda: None,
+    )
+    page = window.months_page
+    page.reload()
+
+    assert errors == []
+    assert page.status_label.text() == "作成中"
+    paid_leave = page.individual_summary_table.item(0, 5)
+    assert paid_leave is not None
+    assert paid_leave.text() == "1.5"
+
+    months.save_assignments(
+        month_id,
+        ((target.shift_month_target_id, "2027-04-02"),),
+        full_paid_leave.shift_type_id,
+    )
+    page.reload()
+    paid_leave = page.individual_summary_table.item(0, 5)
+    assert errors == []
+    assert paid_leave is not None
+    assert paid_leave.text() == "2"
+    window.close()
+
+
 def test_assignment_tooltip_shows_repeated_staffing_shortage_once(
     month_ui_database,
     qapp: QApplication,
