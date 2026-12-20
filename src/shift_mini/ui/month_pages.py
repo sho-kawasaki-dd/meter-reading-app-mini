@@ -833,7 +833,7 @@ class ShiftMonthsPage(QWidget):
                 _format_workday_units(summary.workday_units, conversion_unit),
                 str(summary.days_off),
                 str(summary.public_work_days),
-                ("0", "0.5", "1")[summary.paid_leave_half_units],
+                _format_half_day_units(summary.paid_leave_half_units),
                 preference_rate,
             )
             for column, value in enumerate(values):
@@ -2198,7 +2198,11 @@ def _format_minutes(value: int) -> str:
 
 
 def _format_workday_units(value: int, conversion_unit: int) -> str:
-    whole, half = divmod(value * conversion_unit, 2)
+    return _format_half_day_units(value * conversion_unit)
+
+
+def _format_half_day_units(value: int) -> str:
+    whole, half = divmod(value, 2)
     return f"{whole}.5" if half else str(whole)
 
 
