@@ -51,6 +51,9 @@
 
 - 進行記録 (2026-12-19): commit `9b6a0c39daf99dd8f133c36df28eab7954164c20` から、固定 toolchain で OR-Tools wheel を新規生成し、SHA-256 `75f10a328026d616ec622d07bbd8ccd32be618fdd8acea7e18e79d4156def929` を記録した。同 wheel と現行ソースで `building-manager-mini` 0.5.0 の自己利用版を再ビルドし、installer `dist/distribution/building-manager-mini-0.5.0-personal-use-e9dc7b9ca0dc442a9027eef8cb71483c/building-manager-mini-0.5.0-personal-use-setup.exe` の SHA-256 `d3af643e30208a4c7916f78fdd23970423b2d17678d3afdb4b387b4a8468436b`、source ZIP の SHA-256 `e0b258b59c9d6c4ef140ae28864420bd0e4548bea4e6297d4665c061cd0f1e79` を確認した。`SHA256SUMS.txt`・manifest と照合済み、native inventory は 184 件。今回の成果物の Sandbox 実行確認は未実施で、監査 `pending`、第三者譲渡・Release 添付は禁止。
 
+- 進行記録 (2026-12-19): 利用者によるネットワーク無効の Windows 11 Enterprise 10.0.26100 x64 Sandbox 検証。使用したと報告された `0.5.0 verification-restorefix` の共有フォルダー内 installer は SHA-256 `841d4d14d1053aeb343008cc6b06ba55deb8d29e7ab9ee3192c36170189faf43`、88,710,229 bytes、インストール先のファイル合計は 1,330 件・243,232,212 bytes (231.96 MiB)。installer とインストール済みファイルの独立照合は行っていない。合成データ 1 人の 2027-03 月案で、同じ入力・開始日・設定 (時間上限 10 秒、ワーカー 4) の 2 回の履歴はともに最適解・完了・破棄で、モデル構築 / 求解はそれぞれ 9 / 36 ms、10 / 29 ms。初回 DLL 読込時間と生成開始から結果表示までの時間は未計測。中断は処理が速くボタンを押せず、`UNKNOWN` も未確認。
+- 同 Sandbox で利用者がアプリを再起動して操作し、PDF → xlsx → 求解、および求解 → xlsx → PDF は各操作成功・警告や異常終了なしと報告した。さらにロード前後を別途確認し、PDF 先行時は同一 PID 1504 で Pango が先に存在し、その後 `cp_model_helper` が追加された。求解先行時は同一 PID 1408 で `cp_model_helper` が先に存在し、最適解・完了後の PDF 出力成功に伴い Pango が追加された。逆順での共存時、CP-SAT・Pango / HarfBuzz はインストール先、VC runtime は `System32` からロードされていた。これは利用者による画面操作とプロセス一覧の確認であり、全 DLL の順序・出力内容・外部通信の独立検証ではない。既存の 2026 年度カレンダーの 2027-01-01 は「元日」と画面表示されたが、祝日計算の独立実行ではない。シフト PDF / xlsx の単独再確認は利用者の指示で省略し、業務日誌 PDF、祝日計算、負荷をかけた中断・`UNKNOWN`、初回読込時間は今回未確認のままとする。対象チェック欄および監査状態は変更しない。
+
 ## 1. 目的
 
 シフト管理を Windows の `building-manager-mini` 0.5.0 の自己利用版へ同梱し、固定したソースから生成した CP-SAT 対応 OR-Tools を、公開 wheel を使わずに収録する。生成・入力・確定・出力・日報連携・バックアップ / 復元をインストール版で確認し、シフトに新たに追加した依存だけについて第三者通知、対応ソース、実バイナリの由来を追跡できるようにする。
