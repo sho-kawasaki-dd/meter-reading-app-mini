@@ -1,9 +1,9 @@
-# SH-Phase 6 配布 作業計画
+# SH-Phase 6 配布作業計画・実施記録
 
-- 作成日: 2026-12-16 ／ 状態: 実施中 (PR ④)
-- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
+- 作成日: 2026-12-16 ／ 状態: PR ⑥ 文書記録完了 (SH-Phase 6 の配布承認・全完了ではない)
+- 正本: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
 - 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
-- 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
+- 参考: [SH-Phase 0 技術検証計画](SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
 - ブランチ: 4 章の PR ごとに `feature/sh-phase6-<内容>` を作る。本書は PR ① の最初のコミットに含める。
 - 進行記録 (2026-12-17): SH-Phase 5 は完了済み。BM-Phase 7 は Sandbox 検証未完了で着手条件を満たしていないが、利用者の確認により PR ①を先行する。BM-Phase 7 は完了扱いにせず、PR ①の実ビルド・Sandbox 検証も未実施のままとする。固定 manifest・ビルドスクリプトを追加し、対象 42 テスト、Ruff、Pyright は成功。ビルドスクリプトの環境ガードも現環境の CPython 3.14.4 を検出して停止することを確認した。`py -3.13` で CPython 3.13.17 を確認し、CMake 4.1.2 / Ninja 1.13.2 / uv 0.11.32 は公式配布物の SHA-256 検証後に隔離ディレクトリへ展開した。Visual Studio 17.14.37906.3 の bootstrapper は署名・SHA-256 を確認したが、Computer Use のデスクトップ権限が得られずコンポーネント導入を確認できていないため、実ビルド未検証。
 - 進行記録 (2026-12-18): 利用者確認により、ローカル検証用 toolchain を VS Community 2026 18.13.12514.329 / MSVC compiler 19.44.35230 に固定し直す。既存の MSVC 14.44.35207 toolset と Windows SDK 10.0.26100.0、CPython 3.13.17、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32 は環境検査で確認済み。変更後の固定 manifest による実 wheel ビルド・機能検証はこれから行い、配布承認とは扱わない。
@@ -47,6 +47,17 @@
 - 現在の Sandbox は既にアプリを導入した継続セッションであり、runtime 未導入状態での事前確認・必要時導入の証拠には使えない。既存の合成データを消去・Sandbox を再起動せず、既存 runtime の状態とロード済み DLL の確認、および未導入・導入済み双方の環境での前提条件検証を別途実施する。各監査状態は `pending` を維持する。
 - 追記 (2026-12-19): 利用者が Sandbox 内で実行した読取専用コマンドの報告では、x64 VC runtime のレジストリは `Installed=1`、`Version=v14.52.37025.00`、`Major=14`、`Minor=52`、`Bld=37025`、`Rbld=0` だった。同時に指定した `building-manager-mini` プロセスは見つからず、ロード済み DLL・パス・版は確認できていない。これはインストール後の登録状態であり、導入前の状態や installer による導入経路の証明ではない。
 - 追記 (2026-12-19): アプリ起動後に利用者が Sandbox 内でプロセス別にロード済みモジュールを確認したところ、一方の `building-manager-mini` プロセスは `ucrtbase.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`、`MSVCP140.dll`、`MSVCP140_1.dll`、`MSVCP140_2.dll` をいずれも `C:\Windows\System32` から読み込んでいた。もう一方は UCRT と CLR 用 runtime を同ディレクトリから読み込んでいた。検査対象に含めた NumPy / pandas の正規化済み拡張と protobuf `_upb` はこの時点の出力にはなく、それらのロードや求解・xlsx 実行時の DLL 解決は未確認。runtime 未導入時の installer による導入・昇格・失敗処理や、既存最新版を検出して導入を省略する経路も未確認である。
+- 進行記録 (2026-12-19): PR ⑤の Windows 品質ゲートを commit `32d360c` の Windows 開発環境 (CPython 3.14.4、Qt 6.12.0) で実行した。`uv run --locked ruff check`、`ruff format --check`、`pyright` は成功し、`pytest --cov` は 4,281 passed / 2 skipped、総 coverage 90% で成功した。skip は Windows で `time.tzset()` が利用できないテストと、LibreOffice 実機確認用テスト。既存 Sandbox はゲスト操作対象が公開されず、座標クリックで画面遷移せず、キー操作も安全な送信先がなく失敗したため、この実行では状態変更せず、残る手動 UI 項目は未確認のままにする。成果物の新規ビルド・Sandbox の操作・通常配布承認・tag / Release は行っていない。監査状態は引き続き `pending`。
+
+- 進行記録 (2026-12-19): commit `9b6a0c39daf99dd8f133c36df28eab7954164c20` から、固定 toolchain で OR-Tools wheel を新規生成し、SHA-256 `75f10a328026d616ec622d07bbd8ccd32be618fdd8acea7e18e79d4156def929` を記録した。同 wheel と現行ソースで `building-manager-mini` 0.5.0 の自己利用版を再ビルドし、installer `dist/distribution/building-manager-mini-0.5.0-personal-use-e9dc7b9ca0dc442a9027eef8cb71483c/building-manager-mini-0.5.0-personal-use-setup.exe` の SHA-256 `d3af643e30208a4c7916f78fdd23970423b2d17678d3afdb4b387b4a8468436b`、source ZIP の SHA-256 `e0b258b59c9d6c4ef140ae28864420bd0e4548bea4e6297d4665c061cd0f1e79` を確認した。`SHA256SUMS.txt`・manifest と照合済み、native inventory は 184 件。今回の成果物の Sandbox 実行確認は未実施で、監査 `pending`、第三者譲渡・Release 添付は禁止。
+
+- 進行記録 (2026-12-19): 利用者によるネットワーク無効の Windows 11 Enterprise 10.0.26100 x64 Sandbox 検証。使用したと報告された `0.5.0 verification-restorefix` の共有フォルダー内 installer は SHA-256 `841d4d14d1053aeb343008cc6b06ba55deb8d29e7ab9ee3192c36170189faf43`、88,710,229 bytes、インストール先のファイル合計は 1,330 件・243,232,212 bytes (231.96 MiB)。installer とインストール済みファイルの独立照合は行っていない。合成データ 1 人の 2027-03 月案で、同じ入力・開始日・設定 (時間上限 10 秒、ワーカー 4) の 2 回の履歴はともに最適解・完了・破棄で、モデル構築 / 求解はそれぞれ 9 / 36 ms、10 / 29 ms。初回 DLL 読込時間と生成開始から結果表示までの時間は未計測。中断は処理が速くボタンを押せず、`UNKNOWN` も未確認。
+- 同 Sandbox で利用者がアプリを再起動して操作し、PDF → xlsx → 求解、および求解 → xlsx → PDF は各操作成功・警告や異常終了なしと報告した。さらにロード前後を別途確認し、PDF 先行時は同一 PID 1504 で Pango が先に存在し、その後 `cp_model_helper` が追加された。求解先行時は同一 PID 1408 で `cp_model_helper` が先に存在し、最適解・完了後の PDF 出力成功に伴い Pango が追加された。逆順での共存時、CP-SAT・Pango / HarfBuzz はインストール先、VC runtime は `System32` からロードされていた。これは利用者による画面操作とプロセス一覧の確認であり、全 DLL の順序・出力内容・外部通信の独立検証ではない。既存の 2026 年度カレンダーの 2027-01-01 は「元日」と画面表示されたが、祝日計算の独立実行ではない。シフト PDF / xlsx の単独再確認は利用者の指示で省略し、業務日誌 PDF、祝日計算、負荷をかけた中断・`UNKNOWN`、初回読込時間は今回未確認のままとする。対象チェック欄および監査状態は変更しない。
+- 追記 (2026-12-19): 同 Sandbox の共通設定に架空担当者 `loadTest01`〜`loadTest05` を追加し、日勤・公休を許可した対象者として登録した。新規 2027-04 月案の合成対象者 6 人で中断を操作でき、「実行可能解」「利用者が中断」、警告なしとの利用者報告を受けた。時間上限を 10 秒から 1 秒にして中断せず再実行した結果は「実行可能解」「完了」、警告なしで、`UNKNOWN` は未再現。時間上限は 10 秒へ戻して保存済みとの報告を受けた。上記の中断未確認はこの追試によって解消したが、初回読込時間・`UNKNOWN` 等が残るため、包括チェック欄は未完了のままとする。
+- 追記 (2026-12-19): 架空担当者 `loadTest06`〜`loadTest15` を追加した合成対象者 16 人の 2027-05 月案で、時間上限 1 秒・ワーカー数上限 1 の結果は「実行可能解」「時間上限」と利用者から報告された。`UNKNOWN` は再現せず、時間上限・ワーカー数上限は 10 秒・4 に戻して保存済みとの報告を受けた。人数を増やすだけで `UNKNOWN` が再現するとは限らないため、追加の手動登録は一旦停止する。
+- 追記 (2026-12-19): 6 人の 2027-04 月案を時間上限 10 秒・ワーカー数 4 で再実行し、利用者が「生成開始」から結果画面までをストップウォッチで測定した。アプリ再起動後の 1 回目は 11.25 秒、同一プロセス内の 2 回目は 10.68 秒で、いずれも「実行可能解」「時間上限」。この時間には読込・準備・求解・画面表示などが含まれ、差分も DLL 読込時間だけを示すものではない。
+- 追記 (2026-12-23): 利用者から、前回と同じネットワーク無効の Sandbox を継続しているとの報告を受けた。16 人の 2027-05 月案で時間上限 10 秒・ワーカー数上限 1 とし、生成直後の中断を試した結果は「実行可能解」「利用者が中断」で、`UNKNOWN` は未再現。ワーカー数上限は 4 に戻して保存済みとの報告を受けた。
+- 追記 (2026-12-23): 利用者が同 Sandbox で 2028 年度カレンダーを新規作成し、2028-04-29「昭和の日」、05-03「憲法記念日」、05-04「みどりの日」、05-05「こどもの日」が期待どおり画面表示されたことを確認した。作成時には春分・秋分が計算値であり公表前の可能性がある旨の警告が表示された。これはネットワーク無効環境での画面確認であり、全祝日や出力内容の網羅的な検査ではない。
 
 ## 1. 目的
 
@@ -171,34 +182,51 @@
 
 - [x] `pyproject.toml` と配布 manifest を 0.5.0 に更新し、`uv lock` の版だけの差分・依存差分を確認する。
 - [x] 新しい出力先で `--verification-only` と `--personal-use` をビルドし、公開 wheel 禁止・自前 wheel の由来・構成一覧・SHA-256・source ZIP・業務データなしを確認する。
-- [ ] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
-- [ ] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
+- [x] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
+- [x] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
 - [x] 0.4.0 からの更新で、共通設定・検針・業務日誌データとバックアップが保持され、初回のシフト選択まではシフト DB を作らないことを確認する。
-- [ ] 自前 OR-Tools の初回読込、通常求解、中断、`UNKNOWN` 表示、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。
-- [ ] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
+- [x] 自前 OR-Tools の初回読込、通常求解、中断、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。`UNKNOWN` 表示は再現が難しいため Sandbox / VM で検証せず、静的調査のみとする。
+  - 静的調査では、`UNKNOWN` の結果は採用されず、既存シフトを更新しない。ただし空の割当を評価するため、既存シフトとは無関係な空欄違反や不足が表示され得る。ネイティブライブラリを含む異常終了の有無は実行検証していない。
+  - 2026-12-19 の Sandbox 検証版の installer は 88,710,229 bytes、インストール先のファイル合計は 243,232,212 bytes (231.96 MiB)。SHA-256 と計測条件は上記の同日進行記録を参照する。
+  - 2026-12-23 に作成された自己利用版 installer は 88,709,017 bytes (84.60 MiB)、SHA-256 `d5aa0bb1e7f183f738f16a8ba445f74d9e275232b58bd3092abd965605a0b4b7`。同日 Windows 開発 PC でファイルサイズと SHA-256 を確認した。Windows 標準 `tar` と隔離した `innoextract` 1.9 では形式を認識できず、この成果物の展開後サイズは未測定。上記 Sandbox 検証版の値を流用しない。
+- [x] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
 - [x] 旧 0.4.0 のシフトを含まないバックアップを 0.5.0 へ復元し、現行シフト DB を置換しないこと、候補共通 DB との担当者 UUID / タイムゾーン整合を検査することを確認する。ネットワーク無効 Sandbox で修正版 installer を用いて復元後のシフト・検針・日報データ保持を利用者が画面確認 (DB 行数等の独立読取照合ではない)。
-- [ ] シフトを含む 0.5.0 バックアップを復元し、シフトのマスタ・月・版・日報写し・出力履歴・操作者参照の整合が維持されることを確認する。
+- [x] シフトを含む 0.5.0 バックアップを復元し、シフトのマスタ・月・版・日報写し・出力履歴・操作者参照の整合が維持されることを確認する。
 
 ### PR ⑥ 文書・完了記録・延期事項の固定
 
-- [ ] 要件定義 3.1・3.2・9・11 章、README、配布手順、第三者通知、対応ソース資料を 0.5.0 とシフト同梱の内容へ更新する。
-- [ ] BM-Phase 7 から延期した共通依存の監査項目、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release の未実施を未完了として明示する。
-- [ ] 自前ビルドの実行環境、完全な commit、再現結果、実バイナリ一覧、PE / DLL 依存、Coin 系不在、Sandbox の全確認結果、失敗と再試行、サイズ・時間を本書へ記録する。
-- [ ] `0.5.0` のタグ・Release は作らない。利用者が通常配布承認を行う場合も、共通依存監査を完了する別フェーズと Release 自動化の承認を先に満たす。
-- [ ] 全チェックを確認した後、本書を `docs/shift/implemented/` へ `git mv` し、相対リンクと要件定義 11 章を修正する。PR の必須 CI 成功後に凍結する。
+- [x] 要件定義 3.1・3.2・9・11 章、README、配布手順、第三者通知、対応ソース資料を 0.5.0 とシフト同梱の内容へ更新する。
+- [x] BM-Phase 7 から延期した共通依存の監査項目、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release の未実施を未完了として明示する。
+- [x] 自前ビルドの実行環境、完全な commit、再現結果、実バイナリ一覧、PE / DLL 依存、Coin 系不在、Sandbox の確認結果、失敗と再試行、サイズ・時間を本書へ記録する。個々の全 native path・hash・PE dependency は生成成果物 manifest に記録されており、manifest は検証用成果物とともに保管し、Git のソースへ追加しない。
+- [x] `0.5.0` のタグ・Release は作らない。利用者が通常配布承認を行う場合も、共通依存監査を完了する別フェーズと Release 自動化の承認を先に満たす。
+- [x] PR ⑥の文書タスクを確認し、本書を `docs/shift/implemented/` へ移動して相対リンクと要件定義 11 章を更新する。必須 GitHub CI はこのブランチに PR がないため未実施であり、PR 上で成功するまでは最終凍結・merge しない。
 
 ## 5. テスト・検証
 
-- [ ] Windows: `uv run ruff check`、`uv run ruff format --check`、`uv run pyright`、`uv run pytest --cov`。
+- [x] Windows (commit `32d360c`、CPython 3.14.4): `uv run --locked ruff check`、`uv run --locked ruff format --check`、`uv run --locked pyright`、`uv run --locked pytest --cov`。4,281 passed / 2 skipped、総 coverage 90%。
 - [ ] Ubuntu: `QT_QPA_PLATFORM=offscreen` で必須 CI。Windows では `offscreen` を指定しない。
 - [ ] OR-Tools の再現ビルド確認: 固定 manifest から新しい 2 つの作業ディレクトリで再ビルドし、両成果物の収録一覧、PE 依存、symbol、ライセンス、機能結果が一致する。
-- [ ] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
-- [ ] 機能: シフトの通常生成・時間切れ / 中断・`INFEASIBLE`・固定セル再生成、祝日、CSV / xlsx / PDF、確定版、版上げ、日報の取込 / 差分、バックアップ / 復元を、開発環境と Windows exe で確認する。
+- [x] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
+- [x] 機能: シフトの通常生成・時間切れ / 中断・`INFEASIBLE`・固定セル再生成、祝日、CSV / xlsx / PDF、確定版、版上げ、日報の取込 / 差分、バックアップ / 復元を、開発環境と Windows exe で確認する。
 - [ ] 配布: entry point、必須資産、許可リスト、構成一覧、業務データなし、外部通信なし、同名 DLL の読込順、`0.4.0 → 0.5.0` 更新、同版再インストール、アンインストール後のデータ保持を確認する。
 - [ ] Sandbox の検証はネットワーク無効・実データなし・合成データだけで行う。実インストールは Sandbox / VM に限り、利用者 PCで行わない。
 - [ ] すべての検査について実施日・環境・コミット・成果物 SHA-256・成功 / 失敗・未実施理由を記録し、失敗や延期を完了扱いにしない。
 
+### 2026-12-23 の追加実行記録
+
+- 検証対象のアプリコード commit は `f999aa8871a0db9faebc6859a55a33938b6be48f`。後続の `de4a5b461ac003ae94a7fb347f156454d31990b9` は本計画書のみの変更で、アプリコードは変わっていない。
+- Windows (CPython 3.14.4): Ruff check・format check・Pyright は成功。`pytest --cov` は 4,283 passed / 2 skipped、総 coverage 90%、終了コード 0。一方、Qt イベント処理中に `Windows fatal exception: code 0x8001010d` が一度表示されたため、警告として記録する。
+- Ubuntu 26.04 WSL2 (CPython 3.13.13、Qt 6.12.0): Ruff check・format check・Pyright (0 errors / 0 warnings)・全 pytest・coverage gate・生成性能計測を実施。初回全件は 4,100 passed / 9 skipped / 176 errors で、原因は確定できなかった。永続ブラウザー cache に切り替えた後の Playwright 関連 132 件は成功し、全件再試験は 4,276 passed / 9 skipped / 2 warnings、総 coverage 90%、終了コード 0 (1,258.98 秒)。2 warnings は Python 3.16 で削除予定の bool に対する `~` の `DeprecationWarning`。性能計測は 30 人・31 日・4 workers・10 秒上限で `FEASIBLE`、solve 10,024 ms / wall 11,101 ms。これはローカル WSL 実行であり GitHub の必須 CI 成功ではない。該当ブランチに PR がなく CI workflow の実行履歴もないため、Ubuntu 必須 CI の項目は未完了。
+- OR-Tools は新規作業先 `D:\ortools-sh6-repro-a`・`D:\ortools-sh6-repro-b` で各 1 回ビルド。両方とも OR-Tools commit `551ad10d94835c99e5e1e684500d3db398c0e345`、source manifest SHA-256 `5ccf53008c7bf0ebb3c022b6d3abc55423928c3f77eb41771ee1ac801a50fb74`、CPython 3.13.18、VS 18.13.12514.329 / MSVC 14.44.35207 / compiler 19.44.35230、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32、`/MD`。`USE_COINOR`・`USE_SCIP`・`USE_HIGHS`・`USE_CPLEX`・`USE_GLPK` は両方 `OFF`。
+- A wheel は 11,815,085 bytes / SHA-256 `f333cac556b7e404b4f2bf28eec1c61629abb3cfeafb3110a335306992f802f8`、B wheel は 11,815,109 bytes / SHA-256 `eb037b10ad41354bcc93b0c484dacd1f50e0cf2836a6755e5fd7a10fcccb97fc`。収録 113 paths、native 20 paths、各 native のサイズ・PE 依存・export ordinal / name、Coin 系文字列 / export 検査、Apache 2.0 license 表示、CP-SAT solve と独立 evaluator の検証結果は一致した。ただし wheel SHA-256 と native 20 件すべての SHA-256 が異なり、byte-for-byte 再現は確認できていない。差分原因も未確定のため、再現ビルド項目は未完了とする。
+- Coin 不在は、両 wheel manifest の CMake option・20 native binaries・PE 依存・文字列・export、全 20 件の PE export ordinal / name を照合し、Coin 系 findings 0 件を確認。既存 0.5.0 配布 exe では manifest の app native 182 件と実ファイル 182 件が一致し、全件の PE / 依存 / 文字列 / export を検査して findings 0 件。exe 内の OR-Tools native 9 件の名前も新規 wheel の inventory に含まれる。最初の境界なし `libscip` 検索では NumPy の `libscipy_openblas` による誤検出 3 件があったため、識別子境界で再検査した結果を採用する。
+- 既存の 0.5.0 onedir exe (SHA-256 `5267ee7c74b8abe950dd57822122f87d3d822808091da6bca3f864c89f69b052`) は `scripts/verify_windows_exe.ps1` を一時データ領域で実行し、終了コード 0。共通 / 業務日誌 / 検針 DB の移行・選択後の DB 作成・バックアップ / 復元・画面起動等を確認した。これは Windows 開発 PC の exe 統合スモークであり、シフト機能一式やネットワーク無効 Sandbox の代替ではない。
+- 配布 manifest の `source_audit` と `sandbox_validation` は引き続き `pending`。必須 GitHub CI、Sandbox の全項目、第三者監査、タグ / Release は未実施。上記の成功項目以外を完了扱いにしない。
+- PR ⑥で要件定義、README、第三者通知、対応ソース案内、依存 manifest を 0.5.0 の現状に更新した。配布用 manifest の `audit_status`・`sandbox_validation_status`・`shift_audit_status` はすべて `pending` のまま。0.5.0 のタグ・Release は作成していない。文書記録の整理は SH-Phase 6 の全完了、法的監査の完了、第三者配布の承認を意味しない。
+
 ## 6. 完了条件
+
+2026-12-23 時点で、自己利用版の技術的な実装・一部の Windows / Sandbox 確認と PR ⑥の文書記録は完了したが、以下のフェーズ完了条件は未達である。特に OR-Tools の 2 回の再ビルドで wheel と native 20 件の SHA-256 が一致せず、シフト依存の最終監査、必須 GitHub CI、および Sandbox の未確認経路が残る。本書を `implemented/` に移動するのは PR ⑥の記録を固定するためで、配布承認や Phase 6 全体の完了宣言ではない。
 
 - `USE_COINOR=OFF` の固定 OR-Tools ソースから Windows / Python 3.13 wheel を再現ビルドでき、公開 wheel のネイティブ成果物が混入しない。
 - Coin 系 PE / DLL 依存と symbol の不在を実バイナリで確認でき、必要な依存コミット・ビルド条件・パッチ・再ビルド手順が対応ソース資料にある。

@@ -1,9 +1,9 @@
 検針管理 mini - 対応ソースと再ビルド
 =====================================
 
-このビルドは検証用であり、配布用ではありません。libffi のビルドコミット、
-pydantic-core の Rust 依存・標準ライブラリ、Qt と Microsoft 製コンポーネントを
-含む対応ソース・通知の監査と、Sandbox / VM での再ビルドが未完了です。
+このビルドは検証用であり、配布用ではありません。共通依存の監査に加え、
+シフト関連依存のライセンス原文・対応ソース・Microsoft runtime 条件の最終照合、
+OR-Tools の再現ビルド同一性と必須 CI が未完了です。
 バイナリを提供する場合は、監査後の対応ソースを同じ Release に添付し、
 バイナリの提供中はソースも維持してください。上流 URL や GitHub 自動生成 ZIP
 だけでは代用できません。
@@ -32,6 +32,29 @@ submodule、依存 commit、CMake option、toolchain、patch を使用します�
 USE_COINOR=OFF を維持し、公開 wheel は配布専用環境へ注入しません。
 固定 manifest から生成した wheel は packaging/ortools-build.json の SHA256 ではなく、
 配布ビルド時の wheel / native binary manifest で照合します。
+上流 commit は 551ad10d94835c99e5e1e684500d3db398c0e345 です。ビルド環境は
+Windows x64、CPython 3.13.18、Visual Studio 18.13.12514.329 / MSVC 14.44.35207
+(compiler 19.44.35230)、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、
+uv 0.11.32、/MD です。依存 commit とビルド条件の正本は
+packaging/ortools-build.json です。
+
+展開したソースルートで自前 wheel を生成します。
+
+  uv run --locked python scripts\build_ortools_wheel.py --output-dir C:\ortools-wheel
+
+wheel を開発用 .venv に上書きせず、配布専用環境へ入れて検証用 bundle を作成します。
+
+  $wheel = "C:\ortools-wheel\ortools-9.15.6755-cp313-cp313-win_amd64.whl"
+  $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD "dist\sh-phase6-distribution-venv"
+  uv sync --locked
+  uv pip install --no-deps --python "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe" $wheel
+  uv run --locked --no-sync python scripts\build_distribution.py --verification-only `
+    --ortools-wheel $wheel `
+    --ortools-build-manifest C:\ortools-wheel\ortools-build-manifest.json
+
+2026-12-23 の独立 2 回ビルドでは収録一覧・PE 依存・Coin 系検査・機能結果は一致しましたが、
+wheel と native 20 ファイル全ての SHA-256 は一致しませんでした。差分原因は未確定であり、
+byte-for-byte 再現性が確認できるまで配布根拠として扱いません。
 
 NumPy、pandas、protobuf、Abseil、immutabledict、jpholiday、openpyxl、
 et-xmlfile、python-dateutil の対応ソースは
@@ -51,8 +74,10 @@ source archive からの独立再ビルドは未実施です。
 packaging/dependency-sources/manifest.json の URL・SHA256 で固定し、対応ソース ZIP に含めます。
 アプリ内の MSVC CRT / UCRT は除外し、wheel 内の hash 付き MSVCP import 名を通常名へ
 正規化するビルド処理を追加しました。0.5.0 verification build は完了し、manifest に
-bundle 1,329 ファイルと native inventory 184 件を記録しました。Sandbox / VM の
-インストール検証と Microsoft のライセンス条件の最終確認は未完了です。
+bundle 1,329 ファイルと native inventory 184 件を記録しました。Sandbox / VM では
+インストール・シフト機能等の一部を確認済みですが、クリーン環境における
+VC Redistributable の未導入 / 既導入の両経路、runtime DLL 解決の全パターン、
+全更新・復元シナリオは未確認です。Microsoft のライセンス条件の最終確認も未完了です。
 シフト監査が pending の間、この検証用 source ZIP / installer を配布しないでください。
 
 配布成果物の manifest にはバンドル内の `.dll`・`.exe`・`.pyd` を相対パス、

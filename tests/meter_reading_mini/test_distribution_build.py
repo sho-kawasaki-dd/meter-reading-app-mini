@@ -400,6 +400,13 @@ def test_ortools_build_manifest_pins_source_dependencies_and_toolchain() -> None
     )
 
 
+def test_ortools_workflow_runs_only_on_manual_dispatch() -> None:
+    workflow = (ROOT / ".github/workflows/sh-phase6-ortools-wheel.yml").read_text(encoding="utf-8")
+    triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+
+    assert triggers.strip() == "workflow_dispatch:"
+
+
 def test_ortools_workflow_uses_verified_distribution_python() -> None:
     workflow = (ROOT / ".github/workflows/sh-phase6-ortools-wheel.yml").read_text(encoding="utf-8")
 
@@ -932,6 +939,10 @@ def test_building_manager_documents_are_in_source_snapshot() -> None:
     assert "docs/periodic_work/定期作業記録アプリ要件定義.md" in snapshot
     assert "docs/shift/シフト管理アプリ要件定義.md" in snapshot
     assert "docs/work_log/業務日誌開発計画書.md" in snapshot
+
+
+def test_shift_phase6_plan_is_included_in_source_snapshot() -> None:
+    assert "docs/shift/implemented/SH-Phase6_配布作業計画.md" in builder.snapshot_source_files()
 
 
 def test_current_sheet_datetime_plan_is_included_in_source_snapshot() -> None:
