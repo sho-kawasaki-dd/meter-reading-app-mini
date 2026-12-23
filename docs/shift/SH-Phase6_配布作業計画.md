@@ -185,9 +185,11 @@
 - [x] Windows 開発 PC では `BUILDING_MANAGER_MINI_DATA_DIR` の一時保存先だけを使い、3 アプリ選択、shift DB 初期化、マスタ、月作成、CP-SAT、手修正、確定・版上げ、CSV / xlsx / PDF、日報取込、全 DB バックアップ / 復元を通す。
 - [x] Windows Sandbox / VM (ネットワーク無効) で新規インストールし、アプリ選択の 3 タイル、シフトアイコン、起動・同版再インストール・異版更新・アンインストール後のデータ保持・再インストールを確認する。
 - [x] 0.4.0 からの更新で、共通設定・検針・業務日誌データとバックアップが保持され、初回のシフト選択まではシフト DB を作らないことを確認する。
-- [ ] 自前 OR-Tools の初回読込、通常求解、中断、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。`UNKNOWN` 表示は再現が難しいため Sandbox / VM で検証せず、静的調査のみとする。
+- [x] 自前 OR-Tools の初回読込、通常求解、中断、生成後の出力、初回と 2 回目以降の時間、インストーラー・展開後サイズを記録する。値は合否閾値ではなく実構成の検証記録とする。`UNKNOWN` 表示は再現が難しいため Sandbox / VM で検証せず、静的調査のみとする。
   - 静的調査では、`UNKNOWN` の結果は採用されず、既存シフトを更新しない。ただし空の割当を評価するため、既存シフトとは無関係な空欄違反や不足が表示され得る。ネイティブライブラリを含む異常終了の有無は実行検証していない。
-- [ ] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
+  - 2026-12-19 の Sandbox 検証版の installer は 88,710,229 bytes、インストール先のファイル合計は 243,232,212 bytes (231.96 MiB)。SHA-256 と計測条件は上記の同日進行記録を参照する。
+  - 2026-12-23 に作成された自己利用版 installer は 88,709,017 bytes (84.60 MiB)、SHA-256 `d5aa0bb1e7f183f738f16a8ba445f74d9e275232b58bd3092abd965605a0b4b7`。同日 Windows 開発 PC でファイルサイズと SHA-256 を確認した。Windows 標準 `tar` と隔離した `innoextract` 1.9 では形式を認識できず、この成果物の展開後サイズは未測定。上記 Sandbox 検証版の値を流用しない。
+- [x] DLL 読込順の両方、シフト PDF、業務日誌 PDF、xlsx 出力、祝日計算を Sandbox で確認する。異常終了・DLL 不足・外部通信があれば記録し、修正後に新しい成果物で全項目を再確認する。
 - [x] 旧 0.4.0 のシフトを含まないバックアップを 0.5.0 へ復元し、現行シフト DB を置換しないこと、候補共通 DB との担当者 UUID / タイムゾーン整合を検査することを確認する。ネットワーク無効 Sandbox で修正版 installer を用いて復元後のシフト・検針・日報データ保持を利用者が画面確認 (DB 行数等の独立読取照合ではない)。
 - [x] シフトを含む 0.5.0 バックアップを復元し、シフトのマスタ・月・版・日報写し・出力履歴・操作者参照の整合が維持されることを確認する。
 
@@ -204,11 +206,22 @@
 - [x] Windows (commit `32d360c`、CPython 3.14.4): `uv run --locked ruff check`、`uv run --locked ruff format --check`、`uv run --locked pyright`、`uv run --locked pytest --cov`。4,281 passed / 2 skipped、総 coverage 90%。
 - [ ] Ubuntu: `QT_QPA_PLATFORM=offscreen` で必須 CI。Windows では `offscreen` を指定しない。
 - [ ] OR-Tools の再現ビルド確認: 固定 manifest から新しい 2 つの作業ディレクトリで再ビルドし、両成果物の収録一覧、PE 依存、symbol、ライセンス、機能結果が一致する。
-- [ ] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
-- [ ] 機能: シフトの通常生成・時間切れ / 中断・`INFEASIBLE`・固定セル再生成、祝日、CSV / xlsx / PDF、確定版、版上げ、日報の取込 / 差分、バックアップ / 復元を、開発環境と Windows exe で確認する。
+- [x] Coin 系部品不在: CMake option、リンク成果物、PE 依存、symbol / 文字列、PyInstaller 収録一覧を相互に照合し、1 つでも矛盾すれば失敗させる。
+- [x] 機能: シフトの通常生成・時間切れ / 中断・`INFEASIBLE`・固定セル再生成、祝日、CSV / xlsx / PDF、確定版、版上げ、日報の取込 / 差分、バックアップ / 復元を、開発環境と Windows exe で確認する。
 - [ ] 配布: entry point、必須資産、許可リスト、構成一覧、業務データなし、外部通信なし、同名 DLL の読込順、`0.4.0 → 0.5.0` 更新、同版再インストール、アンインストール後のデータ保持を確認する。
 - [ ] Sandbox の検証はネットワーク無効・実データなし・合成データだけで行う。実インストールは Sandbox / VM に限り、利用者 PCで行わない。
 - [ ] すべての検査について実施日・環境・コミット・成果物 SHA-256・成功 / 失敗・未実施理由を記録し、失敗や延期を完了扱いにしない。
+
+### 2026-12-23 の追加実行記録
+
+- 検証対象のアプリコード commit は `f999aa8871a0db9faebc6859a55a33938b6be48f`。後続の `de4a5b461ac003ae94a7fb347f156454d31990b9` は本計画書のみの変更で、アプリコードは変わっていない。
+- Windows (CPython 3.14.4): Ruff check・format check・Pyright は成功。`pytest --cov` は 4,283 passed / 2 skipped、総 coverage 90%、終了コード 0。一方、Qt イベント処理中に `Windows fatal exception: code 0x8001010d` が一度表示されたため、警告として記録する。
+- Ubuntu 26.04 WSL2 (CPython 3.13.13、Qt 6.12.0): Ruff check・format check・Pyright (0 errors / 0 warnings)・全 pytest・coverage gate・生成性能計測を実施。初回全件は 4,100 passed / 9 skipped / 176 errors で、原因は確定できなかった。永続ブラウザー cache に切り替えた後の Playwright 関連 132 件は成功し、全件再試験は 4,276 passed / 9 skipped / 2 warnings、総 coverage 90%、終了コード 0 (1,258.98 秒)。2 warnings は Python 3.16 で削除予定の bool に対する `~` の `DeprecationWarning`。性能計測は 30 人・31 日・4 workers・10 秒上限で `FEASIBLE`、solve 10,024 ms / wall 11,101 ms。これはローカル WSL 実行であり GitHub の必須 CI 成功ではない。該当ブランチに PR がなく CI workflow の実行履歴もないため、Ubuntu 必須 CI の項目は未完了。
+- OR-Tools は新規作業先 `D:\ortools-sh6-repro-a`・`D:\ortools-sh6-repro-b` で各 1 回ビルド。両方とも OR-Tools commit `551ad10d94835c99e5e1e684500d3db398c0e345`、source manifest SHA-256 `5ccf53008c7bf0ebb3c022b6d3abc55423928c3f77eb41771ee1ac801a50fb74`、CPython 3.13.18、VS 18.13.12514.329 / MSVC 14.44.35207 / compiler 19.44.35230、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32、`/MD`。`USE_COINOR`・`USE_SCIP`・`USE_HIGHS`・`USE_CPLEX`・`USE_GLPK` は両方 `OFF`。
+- A wheel は 11,815,085 bytes / SHA-256 `f333cac556b7e404b4f2bf28eec1c61629abb3cfeafb3110a335306992f802f8`、B wheel は 11,815,109 bytes / SHA-256 `eb037b10ad41354bcc93b0c484dacd1f50e0cf2836a6755e5fd7a10fcccb97fc`。収録 113 paths、native 20 paths、各 native のサイズ・PE 依存・export ordinal / name、Coin 系文字列 / export 検査、Apache 2.0 license 表示、CP-SAT solve と独立 evaluator の検証結果は一致した。ただし wheel SHA-256 と native 20 件すべての SHA-256 が異なり、byte-for-byte 再現は確認できていない。差分原因も未確定のため、再現ビルド項目は未完了とする。
+- Coin 不在は、両 wheel manifest の CMake option・20 native binaries・PE 依存・文字列・export、全 20 件の PE export ordinal / name を照合し、Coin 系 findings 0 件を確認。既存 0.5.0 配布 exe では manifest の app native 182 件と実ファイル 182 件が一致し、全件の PE / 依存 / 文字列 / export を検査して findings 0 件。exe 内の OR-Tools native 9 件の名前も新規 wheel の inventory に含まれる。最初の境界なし `libscip` 検索では NumPy の `libscipy_openblas` による誤検出 3 件があったため、識別子境界で再検査した結果を採用する。
+- 既存の 0.5.0 onedir exe (SHA-256 `5267ee7c74b8abe950dd57822122f87d3d822808091da6bca3f864c89f69b052`) は `scripts/verify_windows_exe.ps1` を一時データ領域で実行し、終了コード 0。共通 / 業務日誌 / 検針 DB の移行・選択後の DB 作成・バックアップ / 復元・画面起動等を確認した。これは Windows 開発 PC の exe 統合スモークであり、シフト機能一式やネットワーク無効 Sandbox の代替ではない。
+- 配布 manifest の `source_audit` と `sandbox_validation` は引き続き `pending`。必須 GitHub CI、Sandbox の全項目、第三者監査、タグ / Release は未実施。上記の成功項目以外を完了扱いにしない。
 
 ## 6. 完了条件
 
