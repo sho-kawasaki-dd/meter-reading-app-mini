@@ -564,6 +564,9 @@ MSVC 14.44.35207、Windows SDK 10.0.26100.0、CMake 4.1.2、Ninja 1.13.2、uv 0.
 mpdecimal 4.0.0 と依存の版も検査します。
 依存ソースの初回取得にはネットワークが必要です。
 
+OR-Tools wheel の専用 CI は PR 時に自動実行せず、必要な場合に GitHub Actions の
+「SH Phase 6 OR-Tools wheel 検証」を手動実行します。成果物は検証記録用であり、配布には使用しません。
+
 ```powershell
 uv sync --locked
 uv run --locked python scripts\fetch_dependency_sources.py

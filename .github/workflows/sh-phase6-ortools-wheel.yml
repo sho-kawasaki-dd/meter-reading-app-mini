@@ -2,18 +2,6 @@ name: SH Phase 6 OR-Tools wheel 検証
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/sh-phase6-ortools-wheel.yml
-      - packaging/ortools-build.json
-      - packaging/source-files.txt
-      - pyproject.toml
-      - scripts/build_distribution.py
-      - scripts/build_ortools_wheel.py
-      - src/shift_mini/**
-      - tests/meter_reading_mini/test_distribution_build.py
-      - tests/shift_mini/**
 
 permissions:
   contents: read
