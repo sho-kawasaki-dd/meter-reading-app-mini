@@ -934,6 +934,10 @@ def test_building_manager_documents_are_in_source_snapshot() -> None:
     assert "docs/work_log/業務日誌開発計画書.md" in snapshot
 
 
+def test_shift_phase6_plan_is_included_in_source_snapshot() -> None:
+    assert "docs/shift/implemented/SH-Phase6_配布作業計画.md" in builder.snapshot_source_files()
+
+
 def test_current_sheet_datetime_plan_is_included_in_source_snapshot() -> None:
     assert (
         "docs/meter_reading/implemented/検針シート予定日表示・日付時刻分類計画.md"

@@ -1,9 +1,9 @@
-# SH-Phase 6 配布 作業計画
+# SH-Phase 6 配布作業計画・実施記録
 
-- 作成日: 2026-12-16 ／ 状態: 実施中 (PR ④)
-- 正本: [シフト管理アプリ要件定義](シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
+- 作成日: 2026-12-16 ／ 状態: PR ⑥ 文書記録完了 (SH-Phase 6 の配布承認・全完了ではない)
+- 正本: [シフト管理アプリ要件定義](../シフト管理アプリ要件定義.md) 2 章 (S26・S31)、3.1 節 (配布からの除外解除・依存方向)、3.2 節 (バックアップ・復元)、8 章 (出力)、9 章 (外部依存・監査)、11 章 (SH-Phase 6)。共通配布は [BM-Phase 7 配布作業計画](../../building_manager/BM-Phase7_配布作業計画.md)、監査は [第三者ソフトウェア・対応ソース監査手順](../../../packaging/LICENSING_AUDIT_PROCEDURE.md) を正本とする。
 - 着手条件: [SH-Phase 5 日報連携作業計画](SH-Phase5_日報連携作業計画.md) が完了し、対象 PR がすべて `main` へマージされていること。BM-Phase 7 の自己利用版の配布基盤が完了し、版数・名称・ガード・インストーラー・Sandbox 手順を再利用できること。
-- 参考: [SH-Phase 0 技術検証計画](implemented/SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
+- 参考: [SH-Phase 0 技術検証計画](SH-Phase0_技術検証計画.md) 6.7〜6.11、7 章。公開 OR-Tools wheel は GPLv3 方針との組合せで不合格であり、`USE_COINOR=OFF` の自前ビルドを配布の必須条件とする。
 - ブランチ: 4 章の PR ごとに `feature/sh-phase6-<内容>` を作る。本書は PR ① の最初のコミットに含める。
 - 進行記録 (2026-12-17): SH-Phase 5 は完了済み。BM-Phase 7 は Sandbox 検証未完了で着手条件を満たしていないが、利用者の確認により PR ①を先行する。BM-Phase 7 は完了扱いにせず、PR ①の実ビルド・Sandbox 検証も未実施のままとする。固定 manifest・ビルドスクリプトを追加し、対象 42 テスト、Ruff、Pyright は成功。ビルドスクリプトの環境ガードも現環境の CPython 3.14.4 を検出して停止することを確認した。`py -3.13` で CPython 3.13.17 を確認し、CMake 4.1.2 / Ninja 1.13.2 / uv 0.11.32 は公式配布物の SHA-256 検証後に隔離ディレクトリへ展開した。Visual Studio 17.14.37906.3 の bootstrapper は署名・SHA-256 を確認したが、Computer Use のデスクトップ権限が得られずコンポーネント導入を確認できていないため、実ビルド未検証。
 - 進行記録 (2026-12-18): 利用者確認により、ローカル検証用 toolchain を VS Community 2026 18.13.12514.329 / MSVC compiler 19.44.35230 に固定し直す。既存の MSVC 14.44.35207 toolset と Windows SDK 10.0.26100.0、CPython 3.13.17、CMake 4.1.2、Ninja 1.13.2、uv 0.11.32 は環境検査で確認済み。変更後の固定 manifest による実 wheel ビルド・機能検証はこれから行い、配布承認とは扱わない。
@@ -195,11 +195,11 @@
 
 ### PR ⑥ 文書・完了記録・延期事項の固定
 
-- [ ] 要件定義 3.1・3.2・9・11 章、README、配布手順、第三者通知、対応ソース資料を 0.5.0 とシフト同梱の内容へ更新する。
-- [ ] BM-Phase 7 から延期した共通依存の監査項目、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release の未実施を未完了として明示する。
-- [ ] 自前ビルドの実行環境、完全な commit、再現結果、実バイナリ一覧、PE / DLL 依存、Coin 系不在、Sandbox の全確認結果、失敗と再試行、サイズ・時間を本書へ記録する。
-- [ ] `0.5.0` のタグ・Release は作らない。利用者が通常配布承認を行う場合も、共通依存監査を完了する別フェーズと Release 自動化の承認を先に満たす。
-- [ ] 全チェックを確認した後、本書を `docs/shift/implemented/` へ `git mv` し、相対リンクと要件定義 11 章を修正する。PR の必須 CI 成功後に凍結する。
+- [x] 要件定義 3.1・3.2・9・11 章、README、配布手順、第三者通知、対応ソース資料を 0.5.0 とシフト同梱の内容へ更新する。
+- [x] BM-Phase 7 から延期した共通依存の監査項目、`audit_status: pending`、通常 `release` の利用禁止、タグ / Release の未実施を未完了として明示する。
+- [x] 自前ビルドの実行環境、完全な commit、再現結果、実バイナリ一覧、PE / DLL 依存、Coin 系不在、Sandbox の確認結果、失敗と再試行、サイズ・時間を本書へ記録する。個々の全 native path・hash・PE dependency は生成成果物 manifest に記録されており、manifest は検証用成果物とともに保管し、Git のソースへ追加しない。
+- [x] `0.5.0` のタグ・Release は作らない。利用者が通常配布承認を行う場合も、共通依存監査を完了する別フェーズと Release 自動化の承認を先に満たす。
+- [x] PR ⑥の文書タスクを確認し、本書を `docs/shift/implemented/` へ移動して相対リンクと要件定義 11 章を更新する。必須 GitHub CI はこのブランチに PR がないため未実施であり、PR 上で成功するまでは最終凍結・merge しない。
 
 ## 5. テスト・検証
 
@@ -222,8 +222,11 @@
 - Coin 不在は、両 wheel manifest の CMake option・20 native binaries・PE 依存・文字列・export、全 20 件の PE export ordinal / name を照合し、Coin 系 findings 0 件を確認。既存 0.5.0 配布 exe では manifest の app native 182 件と実ファイル 182 件が一致し、全件の PE / 依存 / 文字列 / export を検査して findings 0 件。exe 内の OR-Tools native 9 件の名前も新規 wheel の inventory に含まれる。最初の境界なし `libscip` 検索では NumPy の `libscipy_openblas` による誤検出 3 件があったため、識別子境界で再検査した結果を採用する。
 - 既存の 0.5.0 onedir exe (SHA-256 `5267ee7c74b8abe950dd57822122f87d3d822808091da6bca3f864c89f69b052`) は `scripts/verify_windows_exe.ps1` を一時データ領域で実行し、終了コード 0。共通 / 業務日誌 / 検針 DB の移行・選択後の DB 作成・バックアップ / 復元・画面起動等を確認した。これは Windows 開発 PC の exe 統合スモークであり、シフト機能一式やネットワーク無効 Sandbox の代替ではない。
 - 配布 manifest の `source_audit` と `sandbox_validation` は引き続き `pending`。必須 GitHub CI、Sandbox の全項目、第三者監査、タグ / Release は未実施。上記の成功項目以外を完了扱いにしない。
+- PR ⑥で要件定義、README、第三者通知、対応ソース案内、依存 manifest を 0.5.0 の現状に更新した。配布用 manifest の `audit_status`・`sandbox_validation_status`・`shift_audit_status` はすべて `pending` のまま。0.5.0 のタグ・Release は作成していない。文書記録の整理は SH-Phase 6 の全完了、法的監査の完了、第三者配布の承認を意味しない。
 
 ## 6. 完了条件
+
+2026-12-23 時点で、自己利用版の技術的な実装・一部の Windows / Sandbox 確認と PR ⑥の文書記録は完了したが、以下のフェーズ完了条件は未達である。特に OR-Tools の 2 回の再ビルドで wheel と native 20 件の SHA-256 が一致せず、シフト依存の最終監査、必須 GitHub CI、および Sandbox の未確認経路が残る。本書を `implemented/` に移動するのは PR ⑥の記録を固定するためで、配布承認や Phase 6 全体の完了宣言ではない。
 
 - `USE_COINOR=OFF` の固定 OR-Tools ソースから Windows / Python 3.13 wheel を再現ビルドでき、公開 wheel のネイティブ成果物が混入しない。
 - Coin 系 PE / DLL 依存と symbol の不在を実バイナリで確認でき、必要な依存コミット・ビルド条件・パッチ・再ビルド手順が対応ソース資料にある。
