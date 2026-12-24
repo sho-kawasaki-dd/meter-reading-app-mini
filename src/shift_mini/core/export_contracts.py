@@ -15,6 +15,19 @@ ExportCell = str | int | Decimal | None
 
 
 @dataclass(frozen=True, slots=True)
+class ExportCellStyle:
+    fill_color: str
+    font_color: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExportLegendEntry:
+    name: str
+    abbreviation: str
+    style: ExportCellStyle
+
+
+@dataclass(frozen=True, slots=True)
 class ExportDocument:
     shift_month_id: str
     target_month: str
@@ -31,6 +44,8 @@ class ExportDocument:
     staffing_rows: tuple[tuple[ExportCell, ...], ...]
     detail_rows: tuple[tuple[ExportCell, ...], ...]
     support_rows: tuple[tuple[ExportCell, ...], ...]
+    roster_styles: tuple[tuple[ExportCellStyle | None, ...], ...] = ()
+    legend: tuple[ExportLegendEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

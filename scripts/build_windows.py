@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from contextlib import ExitStack
 from email.parser import BytesHeaderParser
@@ -94,6 +95,13 @@ PANGO_DLL_NAMES = tuple(
     if line.strip() and not line.startswith("#")
 )
 PANGO_REQUIRED_FILES = tuple(INTERNAL / name for name in PANGO_DLL_NAMES)
+HASHED_MSVCP_PATTERN = re.compile(r"msvcp140-[0-9a-f]{32}\.dll", re.IGNORECASE)
+REQUIRED_HASHED_MSVCP_FILES = tuple(
+    INTERNAL / relative.name / path.name
+    for relative in (Path("numpy.libs"), Path("pandas.libs"), Path("zopfli.libs"))
+    for path in sorted((Path(sysconfig.get_path("platlib")) / relative).glob("*.dll"))
+    if HASHED_MSVCP_PATTERN.fullmatch(path.name)
+)
 REQUIRED_FILES = (
     Path(f"{APP_NAME}.exe"),
     APP_ENTRY_POINTS,
@@ -208,7 +216,10 @@ def _validate_executable(path: Path) -> None:
 
 
 def _validate_distribution(
-    directory: Path, *, ortools_native_binaries: dict[str, str] | None = None
+    directory: Path,
+    *,
+    ortools_native_binaries: dict[str, str] | None = None,
+    require_hashed_msvcp: bool = True,
 ) -> None:
     missing = [name for name in REQUIRED_FILES if not (directory / name).is_file()]
     if missing:
@@ -271,6 +282,16 @@ def _validate_distribution(
         raise RuntimeError(
             f"OR-Tools の実行時ネイティブ資産がありません: {missing_runtime_native_files}"
         )
+    if require_hashed_msvcp:
+        missing_hashed_msvcp_files = [
+            path.relative_to(internal).as_posix()
+            for relative in REQUIRED_HASHED_MSVCP_FILES
+            if not (path := directory / relative).is_file()
+        ]
+        if missing_hashed_msvcp_files:
+            raise RuntimeError(
+                f"NumPy 等の実行時ネイティブ資産がありません: {missing_hashed_msvcp_files}"
+            )
     if ortools_native_binaries is not None:
         expected_native_paths = set(ortools_native_binaries)
         packaged_native_paths = {

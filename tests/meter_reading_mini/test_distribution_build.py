@@ -341,7 +341,7 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/meter_reading_mini/db/schema_v6.sql" in bundle_files
     assert "_internal/meter_reading_mini/db/schema_v7.sql" in bundle_files
     assert "_internal/meter_reading_mini/db/schema_v8.sql" in bundle_files
-    assert "_internal/building_manager_mini-0.5.0.dist-info/entry_points.txt" in bundle_files
+    assert "_internal/building_manager_mini-0.5.1.dist-info/entry_points.txt" in bundle_files
     assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
     assert {
         "packaging/licenses/beautifulsoup4-LICENSE.txt",
@@ -1156,6 +1156,7 @@ def test_normalize_msvcp_imports_rewrites_all_matching_pe_import_names(
             path.read_bytes() == b"prefix" + replacement + old_name[len(replacement) :] + b"\0tail"
         )
     assert all(not path.exists() for path in runtime_copies)
+    assert all(not path.parent.exists() for path in runtime_copies)
 
 
 def test_pyz_rejects_unaudited_python_modules(

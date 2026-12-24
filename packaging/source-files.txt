@@ -30,6 +30,7 @@ docs/shift/implemented/SH-Phase6_配布作業計画.md
 docs/shift/implemented/SH-Phase3_CP-SAT自動生成作業計画.md
 docs/shift/implemented/SH-Phase4_確定・版数・変更履歴・出力作業計画.md
 docs/shift/implemented/月別対象者月間条件編集作業計画.md
+docs/shift/implemented/v0.5.1_勤務種類色の出力反映計画.md
 docs/work_log/業務日誌開発計画書.md
 packaging/DISTRIBUTION_LICENSE.txt
 packaging/LICENSING_AUDIT_PROCEDURE.md

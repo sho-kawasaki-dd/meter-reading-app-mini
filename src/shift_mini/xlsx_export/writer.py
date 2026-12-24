@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from copy import copy
 from decimal import Decimal
 from io import BytesIO
 from typing import TYPE_CHECKING, cast
 
-from shift_mini.core.export_contracts import ExportCell, ExportDocument
+from shift_mini.core.export_contracts import ExportCell, ExportCellStyle, ExportDocument
 
 if TYPE_CHECKING:
     from openpyxl.cell.cell import Cell
@@ -54,6 +55,25 @@ def render_xlsx(document: ExportDocument) -> bytes:
     summary_start = header_row + len(document.roster_rows) + 2
     for row_number, values in enumerate(document.staffing_rows, summary_start):
         _write_row(roster, row_number, (*values, *("" for _ in range(len(headers) - len(values)))))
+    if document.roster_styles and len(document.roster_styles) != len(document.roster_rows):
+        raise ValueError("シフト表のセル色と出力行数が一致しません。")
+    for row_index, styles in enumerate(document.roster_styles):
+        values = document.roster_rows[row_index]
+        if len(styles) != len(values):
+            raise ValueError("シフト表のセル色と出力列数が一致しません。")
+        for column, style in enumerate(styles, 1):
+            if style is not None:
+                _apply_cell_style(
+                    cast("Cell", roster.cell(header_row + row_index + 1, column)),
+                    style,
+                    PatternFill,
+                )
+    if document.legend:
+        legend_start = summary_start + len(document.staffing_rows) + 1
+        _write_row(roster, legend_start, ("凡例",))
+        for row_number, entry in enumerate(document.legend, legend_start + 1):
+            _write_row(roster, row_number, (entry.name, entry.abbreviation))
+            _apply_cell_style(cast("Cell", roster.cell(row_number, 2)), entry.style, PatternFill)
     roster.freeze_panes = f"B{header_row + 1}"
     roster.column_dimensions["A"].width = 18
     for column in range(2, len(headers) + 1):
@@ -124,6 +144,18 @@ def _write_row(worksheet: Worksheet, row_number: int, values: tuple[ExportCell, 
             cell.data_type = "s"
             if value and value[0] in _FORMULA_PREFIXES:
                 cell.quotePrefix = True
+
+
+def _apply_cell_style(
+    cell: Cell,
+    style: ExportCellStyle,
+    fill_type: type[PatternFill],
+) -> None:
+    if style.fill_color.upper() != "#FFFFFF":
+        cell.fill = fill_type(fill_type="solid", fgColor=f"FF{style.fill_color[1:]}")
+    font = cast("Font", copy(cell.font))
+    font.color = f"FF{style.font_color[1:]}"
+    cell.font = font
 
 
 def _style_header(
