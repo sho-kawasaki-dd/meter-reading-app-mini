@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 from playwright.sync_api import expect
-from PySide6.QtCore import QDate, QSignalBlocker, Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QMessageBox
 from pytestqt.qtbot import QtBot
 
@@ -388,9 +388,8 @@ def test_link_dialog_date_typing_invalidates_preview_until_date_is_committed(
     date_line_edit = dialog.effective_date.lineEdit()
     assert date_line_edit is not None
     date_line_edit.setFocus()
-    blocker = QSignalBlocker(dialog.effective_date)
-    date_line_edit.setText("2026/02/02")
-    blocker.unblock()
+    date_line_edit.setSelection(8, 2)
+    qtbot.keyClicks(date_line_edit, "02")
 
     assert len(calls) == initial_call_count
     assert not dialog.apply_button.isEnabled()
@@ -401,12 +400,22 @@ def test_link_dialog_date_typing_invalidates_preview_until_date_is_committed(
         for button in (dialog.preview_button, dialog.apply_button)
     )
 
-    dialog.effective_date.dateChanged.emit(dialog.effective_date.date())
-    assert len(calls) == initial_call_count + 1
     qtbot.mouseClick(dialog.preview_button, Qt.MouseButton.LeftButton)
+    assert len(calls) == initial_call_count + 1
     assert calls[-1][1] == date(2026, 2, 2)
     assert dialog._previewed is not None
     assert dialog._previewed[0].effective_from_date == date(2026, 2, 2)
+
+    date_line_edit.setFocus()
+    date_line_edit.setSelection(8, 2)
+    qtbot.keyClicks(date_line_edit, "03")
+    qtbot.keyClick(date_line_edit, Qt.Key.Key_Return)
+
+    assert len(calls) == initial_call_count + 2
+    assert calls[-1][1] == date(2026, 2, 3)
+    assert dialog._previewed is None
+    assert not dialog.apply_button.isEnabled()
+    assert not dialog.preview_text.toPlainText()
 
 
 def test_link_dialog_reports_unexpected_preview_errors(

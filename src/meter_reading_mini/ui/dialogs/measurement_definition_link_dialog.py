@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, tzinfo
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QSignalBlocker, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -65,6 +65,7 @@ class MeasurementDefinitionLinkDialog(QDialog):
             tuple[MeasurementDefinitionLinkChange, MeasurementDefinitionLinkPreview] | None
         ) = None
         self._candidate_context: tuple[date, bool] | None = None
+        self._pending_effective_date: date | None = None
         self.setWindowTitle("連動の解除" if unlink else "連動の設定")
         self.resize(760, 620)
 
@@ -129,9 +130,13 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self.effective_date.dateChanged.connect(self._date_changed)
         date_line_edit = self.effective_date.lineEdit()
         if date_line_edit is not None:
+            date_line_edit.installEventFilter(self)
             date_line_edit.textChanged.connect(self._invalidate_preview)
+            date_line_edit.textEdited.connect(self._date_text_edited)
+            date_line_edit.editingFinished.connect(self._commit_effective_date_text)
         self.staff_combo.currentIndexChanged.connect(self._staff_changed)
         self.reason_edit.textChanged.connect(self._invalidate_preview)
+        self.preview_button.installEventFilter(self)
         self.preview_button.clicked.connect(lambda: run_guarded(self, self._preview))
         self.apply_button.clicked.connect(lambda: run_guarded(self, self._apply))
         close_button.clicked.connect(self.reject)
@@ -148,9 +153,31 @@ class MeasurementDefinitionLinkDialog(QDialog):
         )
 
     def _date_changed(self, *_args: object) -> None:
+        if self._pending_effective_date == python_date(self.effective_date.date()):
+            self._pending_effective_date = None
         self._invalidate_preview()
         if not self._unlink:
             self._refresh_candidates_if_needed()
+
+    def _date_text_edited(self, text: str) -> None:
+        parsed = QDate.fromString(text, self.effective_date.displayFormat())
+        self._pending_effective_date = python_date(parsed) if parsed.isValid() else None
+
+    def _commit_pending_effective_date(self) -> None:
+        pending = self._pending_effective_date
+        self._pending_effective_date = None
+        if pending is not None and pending != python_date(self.effective_date.date()):
+            self.effective_date.setDate(qdate(pending))
+        if pending is not None and not self._unlink:
+            self._refresh_candidates_if_needed()
+
+    def _commit_effective_date_text(self) -> None:
+        date_line_edit = self.effective_date.lineEdit()
+        if date_line_edit is not None:
+            parsed = QDate.fromString(date_line_edit.text(), self.effective_date.displayFormat())
+            if parsed.isValid():
+                self._pending_effective_date = python_date(parsed)
+        self._commit_pending_effective_date()
 
     def _staff_changed(self, *_args: object) -> None:
         self._invalidate_preview()
@@ -210,7 +237,15 @@ class MeasurementDefinitionLinkDialog(QDialog):
             return None
         return staff_id or None
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (watched is self.preview_button and event.type() == QEvent.Type.MouseButtonPress) or (
+            watched is self.effective_date.lineEdit() and event.type() == QEvent.Type.FocusOut
+        ):
+            self._commit_effective_date_text()
+        return super().eventFilter(watched, event)
+
     def _preview(self) -> None:
+        self._commit_effective_date_text()
         self._invalidate_preview()
         source_id = None if self._unlink else selected_value(self.source_combo, "主定義")
         change = self._change(source_id)
