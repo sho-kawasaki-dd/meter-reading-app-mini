@@ -18,7 +18,7 @@ from meter_reading_mini.core.contract_models import (
     ResultStatus,
     ValueSchema,
 )
-from meter_reading_mini.core.errors import MasterInUseError, ValidationError
+from meter_reading_mini.core.errors import DomainError, MasterInUseError, ValidationError
 from meter_reading_mini.core.measurement_definition_link_service import (
     MeasurementDefinitionLinkChange,
     MeasurementDefinitionLinkService,
@@ -420,6 +420,161 @@ def test_link_configuration_rejects_invalid_relationships_without_changes(
     before = _database_state(conn)
     with pytest.raises(ValidationError, match=message):
         service.preview(change)
+    assert _database_state(conn) == before
+
+
+@pytest.mark.parametrize("staff_id", [None, "", "   "])
+def test_source_candidates_without_staff_skip_generation_and_transaction(
+    file_database_repository: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    staff_id: str | None,
+) -> None:
+    conn, repository = file_database_repository
+    staff = TestStaffRepository()
+    with transaction(conn):
+        _create_definitions(repository)
+        inactive_id = "definition-link-source-inactive"
+        weekly_id = "definition-link-source-weekly"
+        _create_additional_definition(repository, inactive_id)
+        _create_additional_definition(repository, weekly_id, cycle=ReadingCycle.WEEKLY)
+        conn.execute(
+            "UPDATE measurement_definitions SET is_active = 0 WHERE measurement_definition_id = ?",
+            (inactive_id,),
+        )
+    service, _ = _service(conn, repository, staff)
+    monkeypatch.setattr(
+        service,
+        "_transaction_factory",
+        lambda: pytest.fail("候補がない場合はトランザクションを開始しない"),
+    )
+
+    candidates = service.list_source_candidates(LINKED_ID, BUSINESS_DATE, staff_id)
+
+    by_id = {item.definition.measurement_definition_id: item for item in candidates}
+    assert by_id[LINKED_ID].excluded_reason == "同じ定義です"
+    assert by_id[SOURCE_ID].excluded_reason == "担当者を選択してください"
+    assert by_id[inactive_id].excluded_reason == "無効です"
+    assert by_id[weekly_id].excluded_reason == "日次定義ではありません"
+
+
+def test_source_candidates_generate_once_and_preserve_candidate_order(
+    file_database_repository: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    staff = TestStaffRepository()
+    staff.add_staff("連動試験担当")
+    extra_id = "definition-link-source-extra"
+    with transaction(conn):
+        _create_definitions(repository)
+        _create_additional_definition(repository, extra_id)
+    service, _ = _service(conn, repository, staff)
+    generated: list[date] = []
+    monkeypatch.setattr(service, "_ensure_generated_through", generated.append)
+    before = _database_state(conn)
+
+    candidates = service.list_source_candidates(LINKED_ID, BUSINESS_DATE, f" {TEST_STAFF_ID} ")
+
+    by_id = {item.definition.measurement_definition_id: item for item in candidates}
+    assert generated == [BUSINESS_DATE]
+    assert by_id[SOURCE_ID].excluded_reason is None
+    assert by_id[extra_id].excluded_reason is None
+    assert [item.definition.measurement_definition_id for item in candidates] == [
+        item.measurement_definition_id
+        for item in repository.list_measurement_definitions(show_inactive=True)
+    ]
+    assert _database_state(conn) == before
+
+
+def test_source_candidate_domain_error_does_not_skip_other_definitions(
+    file_database_repository: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    staff = TestStaffRepository()
+    staff.add_staff("連動試験担当")
+    bad_id = "definition-link-source-bad"
+    with transaction(conn):
+        _create_definitions(repository)
+        _create_additional_definition(repository, bad_id)
+        conn.execute(
+            "UPDATE measurement_definitions SET category = 'gas' "
+            "WHERE measurement_definition_id = ?",
+            (bad_id,),
+        )
+    service, _ = _service(conn, repository, staff)
+    generated: list[date] = []
+    monkeypatch.setattr(service, "_ensure_generated_through", generated.append)
+    before = _database_state(conn)
+
+    candidates = service.list_source_candidates(LINKED_ID, BUSINESS_DATE, TEST_STAFF_ID)
+
+    by_id = {item.definition.measurement_definition_id: item for item in candidates}
+    assert generated == [BUSINESS_DATE]
+    assert by_id[SOURCE_ID].excluded_reason is None
+    assert by_id[bad_id].excluded_reason == (
+        "主定義と連動定義の場所・カテゴリ・値形式・計算条件が一致しません。"
+    )
+    assert _database_state(conn) == before
+
+
+def test_source_candidate_generation_failure_rolls_back_and_reports_domain_message(
+    file_database_repository: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    staff = TestStaffRepository()
+    staff.add_staff("連動試験担当")
+    with transaction(conn):
+        _create_definitions(repository)
+    service, _ = _service(conn, repository, staff)
+    before = _database_state(conn)
+
+    def fail_generation(business_date: date) -> None:
+        _create_plan(repository, "generated-before-failure", SOURCE_ID, business_date)
+        raise DomainError("予定枠の補完に失敗しました")
+
+    monkeypatch.setattr(service, "_ensure_generated_through", fail_generation)
+
+    candidates = service.list_source_candidates(LINKED_ID, BUSINESS_DATE, TEST_STAFF_ID)
+
+    by_id = {item.definition.measurement_definition_id: item for item in candidates}
+    assert by_id[SOURCE_ID].excluded_reason == "予定枠の補完に失敗しました"
+    assert _database_state(conn) == before
+
+
+def test_source_candidate_reports_mismatching_existing_results_without_changes(
+    file_database_repository: tuple,
+) -> None:
+    conn, repository = file_database_repository
+    staff = TestStaffRepository()
+    staff.add_staff("連動試験担当")
+    with transaction(conn):
+        _create_definitions(repository)
+        _create_plan(repository, "source-result-plan", SOURCE_ID)
+        _create_plan(repository, "linked-result-plan", LINKED_ID)
+    service, writer = _service(conn, repository, staff)
+    for planned_id, value in (("source-result-plan", "100"), ("linked-result-plan", "101")):
+        writer.save_manual_reading(
+            ManualReadingInput(
+                planned_id,
+                ResultStatus.MEASURED,
+                RECORDED_AT,
+                Decimal(value),
+                None,
+            ),
+            staff_id=TEST_STAFF_ID,
+        )
+    before = _database_state(conn)
+
+    candidates = service.list_source_candidates(LINKED_ID, BUSINESS_DATE, TEST_STAFF_ID)
+
+    source_candidate = next(
+        item for item in candidates if item.definition.measurement_definition_id == SOURCE_ID
+    )
+    assert source_candidate.excluded_reason is not None
+    assert "主定義と連動定義の既存結果が一致しません" in source_candidate.excluded_reason
+    assert service.list_history(LINKED_ID) == []
     assert _database_state(conn) == before
 
 

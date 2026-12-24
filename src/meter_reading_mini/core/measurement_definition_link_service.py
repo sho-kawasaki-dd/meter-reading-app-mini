@@ -132,6 +132,12 @@ class MeasurementDefinitionLinkChange:
 
 
 @dataclass(frozen=True, slots=True)
+class MeasurementDefinitionLinkCandidate:
+    definition: MeasurementDefinitionRecord
+    excluded_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class MeasurementDefinitionLinkSlotAction:
     action: str
     source_planned_reading_id: str
@@ -201,6 +207,78 @@ class MeasurementDefinitionLinkService:
         self, source_definition_id: str, business_date: date
     ) -> list[str]:
         return self._repository.list_linked_definition_ids(source_definition_id, business_date)
+
+    def list_source_candidates(
+        self, linked_definition_id: str, effective_from_date: date, staff_id: str | None
+    ) -> list[MeasurementDefinitionLinkCandidate]:
+        normalized_staff_id = staff_id.strip() if staff_id is not None else ""
+        definitions = self._repository.list_measurement_definitions(show_inactive=True)
+        excluded_reasons: dict[str, str] = {}
+        eligible: list[MeasurementDefinitionRecord] = []
+        for definition in definitions:
+            definition_id = definition.measurement_definition_id
+            if definition_id == linked_definition_id:
+                excluded_reasons[definition_id] = "同じ定義です"
+            elif not definition.is_active:
+                excluded_reasons[definition_id] = "無効です"
+            elif definition.reading_cycle not in self._SOURCE_CYCLES:
+                excluded_reasons[definition_id] = "日次定義ではありません"
+            elif not normalized_staff_id:
+                excluded_reasons[definition_id] = "担当者を選択してください"
+            else:
+                eligible.append(definition)
+
+        if not eligible:
+            return [
+                MeasurementDefinitionLinkCandidate(
+                    definition, excluded_reasons.get(definition.measurement_definition_id)
+                )
+                for definition in definitions
+            ]
+
+        generation_error: DomainError | None = None
+        try:
+            with self._transaction_factory():
+                today = self._business_date()
+                try:
+                    self._ensure_generated_through(today)
+                except DomainError as exc:
+                    generation_error = exc
+                    raise
+                for definition in eligible:
+                    definition_id = definition.measurement_definition_id
+                    change = MeasurementDefinitionLinkChange(
+                        linked_definition_id,
+                        definition_id,
+                        effective_from_date,
+                        normalized_staff_id,
+                    )
+                    try:
+                        actions, issues, _snapshot_source_id = self._build_preview_details(
+                            change, today
+                        )
+                    except DomainError as exc:
+                        excluded_reasons[definition_id] = exc.message
+                        continue
+                    if issues:
+                        excluded_reasons[definition_id] = " / ".join(issues)
+                    elif any(action.error for action in actions):
+                        excluded_reasons[definition_id] = (
+                            next(action.error for action in actions if action.error)
+                            or "設定条件を満たしません"
+                        )
+        except DomainError as exc:
+            if exc is not generation_error:
+                raise
+            for definition in eligible:
+                excluded_reasons[definition.measurement_definition_id] = exc.message
+
+        return [
+            MeasurementDefinitionLinkCandidate(
+                definition, excluded_reasons.get(definition.measurement_definition_id)
+            )
+            for definition in definitions
+        ]
 
     def preview(self, change: MeasurementDefinitionLinkChange) -> MeasurementDefinitionLinkPreview:
         normalized = self._normalize_change(change)
@@ -439,18 +517,28 @@ class MeasurementDefinitionLinkService:
     def _build_preview(
         self, change: MeasurementDefinitionLinkChange, today: date
     ) -> MeasurementDefinitionLinkPreview:
+        actions, issues, snapshot_source_id = self._build_preview_details(change, today)
+        return MeasurementDefinitionLinkPreview(
+            change,
+            actions,
+            issues,
+            self._state_snapshot(change, today, snapshot_source_id),
+        )
+
+    def _build_preview_details(
+        self, change: MeasurementDefinitionLinkChange, today: date
+    ) -> tuple[
+        tuple[MeasurementDefinitionLinkSlotAction, ...],
+        tuple[str, ...],
+        str | None,
+    ]:
         linked = self._require_definition(change.linked_definition_id)
         history = self._repository.list_measurement_definition_link_history(
             change.linked_definition_id
         )
         self._validate_change(change, linked, history, today)
         if change.source_definition_id is None:
-            return MeasurementDefinitionLinkPreview(
-                change,
-                (),
-                (),
-                self._state_snapshot(change, today, history[-1].source_definition_id),
-            )
+            return (), (), history[-1].source_definition_id
 
         source = self._require_definition(change.source_definition_id)
         self._validate_pair(source, linked, change.effective_from_date, None)
@@ -460,12 +548,7 @@ class MeasurementDefinitionLinkService:
             for action in actions
             if action.error is not None
         )
-        return MeasurementDefinitionLinkPreview(
-            change,
-            tuple(actions),
-            issues,
-            self._state_snapshot(change, today, change.source_definition_id),
-        )
+        return tuple(actions), issues, change.source_definition_id
 
     def _state_snapshot(
         self,
@@ -1126,6 +1209,7 @@ def linked_target_to_planned(target: MobileReadingImportTargetRecord) -> Planned
 
 
 __all__ = [
+    "MeasurementDefinitionLinkCandidate",
     "MeasurementDefinitionLinkChange",
     "MeasurementDefinitionLinkPreview",
     "MeasurementDefinitionLinkService",
