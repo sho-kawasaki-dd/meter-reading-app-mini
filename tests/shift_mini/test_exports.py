@@ -24,7 +24,11 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
 from shift_mini.core.common_settings import CommonStaff
-from shift_mini.core.export_contracts import ExportCellStyle, ExportDocument
+from shift_mini.core.export_contracts import (
+    ExportCellStyle,
+    ExportDocument,
+    ExportLegendEntry,
+)
 from shift_mini.core.export_html import build_export_html
 from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
@@ -281,6 +285,35 @@ def test_export_document_builds_roster_styles_and_legend_from_snapshot(
     assert document.legend[0].style == ExportCellStyle("#FFFFFF", "#000000")
 
 
+def test_html_export_renders_cell_colors_and_escaped_legend(export_environment):
+    _connection, _service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+    styles = tuple(
+        ExportCellStyle("#123456", "#FFFFFF") if index == 1 else None
+        for index in range(len(document.roster_rows[0]))
+    )
+    document = replace(
+        document,
+        roster_styles=(styles,),
+        legend=(
+            ExportLegendEntry(
+                "勤務 <種類>",
+                "<A>",
+                ExportCellStyle("#123456", "#FFFFFF"),
+            ),
+            ExportLegendEntry("白", "W", ExportCellStyle("#FFFFFF", "#000000")),
+        ),
+    )
+
+    html_text, _stylesheet = build_export_html(document)
+
+    assert '<td style="background-color:#123456;color:#FFFFFF">' in html_text
+    assert "勤務 &lt;種類&gt;" in html_text
+    assert "&lt;A&gt;" in html_text
+    assert "凡例" in html_text
+    assert 'style="color:#000000">W</span>' in html_text
+
+
 def test_export_document_rejects_invalid_snapshot_shift_type_color(export_environment, monkeypatch):
     _connection, service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
     month_service = service.months
@@ -379,7 +412,15 @@ def test_pdf_export_layout_repeats_headers_and_keeps_rows_together(
         title="【案・未確定】" if target_count == 30 else "シフト表 (版 3)",
         day_headers=day_headers,
         roster_rows=roster_rows,
+        roster_styles=tuple(
+            tuple(
+                ExportCellStyle("#123456", "#FFFFFF") if column == 1 else None
+                for column in range(len(row))
+            )
+            for row in roster_rows
+        ),
         staffing_rows=staffing_rows,
+        legend=(ExportLegendEntry("勤務 <種類>", "<A>", ExportCellStyle("#123456", "#FFFFFF")),),
         support_rows=(
             (
                 "2027-03-31",
@@ -396,6 +437,9 @@ def test_pdf_export_layout_repeats_headers_and_keeps_rows_together(
     html_text, stylesheet = build_export_html(document)
     assert "<script>" not in html_text
     assert "&lt;script&gt;" in html_text
+    assert "勤務 &lt;種類&gt;" in html_text
+    assert "&lt;A&gt;" in html_text
+    assert "background-color:#123456;color:#FFFFFF" in html_text
     assert "http://" not in html_text and "https://" not in html_text
 
     renderer = WeasyPrintRenderer()
@@ -523,6 +567,11 @@ def test_export_csv_and_xlsx_keep_formula_like_values_as_text():
         (("不足区間数", 1),),
         (("2027-04-01", "00:00", "一般", 2, None, 0, 0, 0, 2, 1, 1, 0),),
         (),
+        ((ExportCellStyle("#123456", "#FFFFFF"),) + (None,) * 6,),
+        (
+            ExportLegendEntry("勤務", "=legend", ExportCellStyle("#F0E000", "#000000")),
+            ExportLegendEntry("白", "W", ExportCellStyle("#FFFFFF", "#000000")),
+        ),
     )
     from shift_mini.core.csv_export import render_csv
 
@@ -552,6 +601,19 @@ def test_export_csv_and_xlsx_keep_formula_like_values_as_text():
         assert cell.value == value
         assert cell.data_type == "s"
         assert cell.quotePrefix is True
+    assert roster["A8"].fill.fgColor.rgb == "FF123456"
+    assert roster["A8"].font.color is not None
+    assert roster["A8"].font.color.rgb == "FFFFFFFF"
+    assert roster["A13"].value == "勤務"
+    assert roster["B13"].value == "=legend"
+    assert roster["B13"].data_type == "s"
+    assert roster["B13"].quotePrefix is True
+    assert roster["B13"].fill.fgColor.rgb == "FFF0E000"
+    assert roster["B13"].font.color is not None
+    assert roster["B13"].font.color.rgb == "FF000000"
+    assert roster["B14"].fill.fill_type is None
+    assert roster["B14"].font.color is not None
+    assert roster["B14"].font.color.rgb == "FF000000"
     assert roster["F8"].data_type == "s"
     assert roster["F8"].quotePrefix is True
     assert str(roster["G8"].value) == "1.5"
