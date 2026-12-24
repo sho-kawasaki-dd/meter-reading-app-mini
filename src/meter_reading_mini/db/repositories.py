@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import json
 import sqlite3
+from bisect import bisect_right
 from collections.abc import Callable, Collection
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
@@ -355,6 +356,40 @@ def _deserialize_schedule(cycle: ReadingCycle, raw: str) -> ScheduleSettings:
 deserialize_schedule_json = _deserialize_schedule
 
 
+def _resolve_regular_planned_reading_generation_schedule(
+    measurement_definition_id: str,
+    reading_cycle: ReadingCycle,
+    business_date: date,
+    definition_schedule: MeasurementDefinitionScheduleRecord | None,
+    default_schedule: ReadingCycleScheduleDefaultRecord | None,
+    *,
+    deserialize: Callable[[ReadingCycle, str], ScheduleSettings] = _deserialize_schedule,
+) -> ScheduleSettings:
+    raw_schedule = definition_schedule.schedule_json if definition_schedule is not None else None
+    if raw_schedule is None:
+        raw_schedule = default_schedule.schedule_json if default_schedule is not None else None
+    if raw_schedule is None:
+        raise ScheduleHistoryResolutionError(
+            measurement_definition_id,
+            business_date.isoformat(),
+            business_date.isoformat(),
+            "適用可能なスケジュール履歴がありません",
+        )
+    try:
+        return deserialize(reading_cycle, raw_schedule)
+    except ValidationError as error:
+        raise ScheduleHistoryResolutionError(
+            measurement_definition_id,
+            (
+                definition_schedule.effective_from_date.isoformat()
+                if definition_schedule is not None
+                else business_date.isoformat()
+            ),
+            business_date.isoformat(),
+            f"スケジュール履歴が不正です: {error}",
+        ) from error
+
+
 def _schedule_integer(data: dict[str, Any], key: str, default: int) -> int:
     value = data.get(key, default)
     if type(value) is not int:
@@ -455,6 +490,14 @@ class SQLiteRepository:
             ).fetchone()[0]
             == 1
         )
+
+    def list_linked_definition_min_effective_dates(self) -> dict[str, date]:
+        rows = self._conn.execute(
+            "SELECT linked_definition_id, MIN(effective_from_date) "
+            "FROM measurement_definition_links WHERE source_definition_id IS NOT NULL "
+            "GROUP BY linked_definition_id ORDER BY linked_definition_id"
+        ).fetchall()
+        return {str(row[0]): _read_date(str(row[1])) for row in rows}
 
     def get_link_source_definition(
         self, linked_definition_id: str, business_date: date
@@ -1099,6 +1142,97 @@ class SQLiteRepository:
         )
         return apply_monthly_reading_date_override(override_schedule, current.reading_date)
 
+    def load_planned_reading_generation_schedule_resolver(
+        self, measurement_definition_id: str, reading_cycle: ReadingCycle
+    ) -> Callable[[date], ScheduleSettings]:
+        definition_history = self.list_measurement_definition_schedule_history(
+            measurement_definition_id
+        )
+        definition_effective_dates = [record.effective_from_date for record in definition_history]
+        default_history = self.list_reading_cycle_schedule_defaults(reading_cycle)
+        default_effective_dates = [record.effective_from_date for record in default_history]
+        monthly_reading_dates = (
+            self._list_current_monthly_reading_dates_for_definition(measurement_definition_id)
+            if reading_cycle in (ReadingCycle.MONTHLY, ReadingCycle.EVERY_TWO_MONTHS)
+            else {}
+        )
+        deserialize_cache: dict[tuple[ReadingCycle, str], ScheduleSettings | str] = {}
+
+        def deserialize_cached(cycle: ReadingCycle, raw_schedule: str) -> ScheduleSettings:
+            key = (cycle, raw_schedule)
+            cached = deserialize_cache.get(key)
+            if isinstance(cached, str):
+                raise ValidationError(cached)
+            if cached is not None:
+                return cached
+            try:
+                schedule = _deserialize_schedule(cycle, raw_schedule)
+            except ValidationError as error:
+                deserialize_cache[key] = error.message
+                raise
+            deserialize_cache[key] = schedule
+            return schedule
+
+        def resolve_regular(business_date: date) -> ScheduleSettings:
+            definition_index = bisect_right(definition_effective_dates, business_date) - 1
+            definition_schedule = (
+                definition_history[definition_index] if definition_index >= 0 else None
+            )
+            default_index = bisect_right(default_effective_dates, business_date) - 1
+            default_schedule = default_history[default_index] if default_index >= 0 else None
+            return _resolve_regular_planned_reading_generation_schedule(
+                measurement_definition_id,
+                reading_cycle,
+                business_date,
+                definition_schedule,
+                default_schedule,
+                deserialize=deserialize_cached,
+            )
+
+        def resolve(business_date: date) -> ScheduleSettings:
+            schedule = resolve_regular(business_date)
+            if reading_cycle not in (ReadingCycle.MONTHLY, ReadingCycle.EVERY_TWO_MONTHS):
+                return schedule
+            current = monthly_reading_dates.get(business_date.strftime("%Y-%m"))
+            if current is None or current.reading_date is None:
+                return schedule
+            override_schedule = (
+                schedule
+                if current.reading_date == business_date
+                else resolve_regular(current.reading_date)
+            )
+            return apply_monthly_reading_date_override(override_schedule, current.reading_date)
+
+        return resolve
+
+    def _list_current_monthly_reading_dates_for_definition(
+        self, measurement_definition_id: str
+    ) -> dict[str, MonthlyReadingDateRecord]:
+        rows = self._conn.execute(
+            "SELECT m.measurement_definition_id, m.target_month, m.revision, m.reading_date, "
+            "m.staff_id, m.staff_name, m.reason, m.recorded_at "
+            "FROM monthly_reading_dates AS m "
+            "JOIN (SELECT target_month, MAX(revision) AS revision "
+            "FROM monthly_reading_dates WHERE measurement_definition_id = ? "
+            "GROUP BY target_month) AS current "
+            "ON current.target_month = m.target_month AND current.revision = m.revision "
+            "WHERE m.measurement_definition_id = ?",
+            (measurement_definition_id, measurement_definition_id),
+        ).fetchall()
+        return {
+            str(row[1]): MonthlyReadingDateRecord(
+                measurement_definition_id=str(row[0]),
+                target_month=str(row[1]),
+                revision=int(row[2]),
+                reading_date=_read_date(str(row[3])) if row[3] is not None else None,
+                staff_id=str(row[4]),
+                staff_name=str(row[5]),
+                reason=str(row[6]) if row[6] is not None else None,
+                recorded_at=parse_utc(str(row[7])),
+            )
+            for row in rows
+        }
+
     def get_regular_planned_reading_generation_schedule(
         self,
         measurement_definition_id: str,
@@ -1108,33 +1242,18 @@ class SQLiteRepository:
         definition_schedule = self.get_measurement_definition_schedule_for_date(
             measurement_definition_id, business_date
         )
-        raw_schedule = (
-            definition_schedule.schedule_json if definition_schedule is not None else None
+        default_schedule = (
+            self.get_reading_cycle_schedule_default(reading_cycle, business_date)
+            if definition_schedule is None or definition_schedule.schedule_json is None
+            else None
         )
-        if raw_schedule is None:
-            default = self.get_reading_cycle_schedule_default(reading_cycle, business_date)
-            raw_schedule = default.schedule_json if default is not None else None
-        if raw_schedule is None:
-            raise ScheduleHistoryResolutionError(
-                measurement_definition_id,
-                business_date.isoformat(),
-                business_date.isoformat(),
-                "適用可能なスケジュール履歴がありません",
-            )
-        try:
-            schedule = _deserialize_schedule(reading_cycle, raw_schedule)
-        except ValidationError as error:
-            raise ScheduleHistoryResolutionError(
-                measurement_definition_id,
-                (
-                    definition_schedule.effective_from_date.isoformat()
-                    if definition_schedule is not None
-                    else business_date.isoformat()
-                ),
-                business_date.isoformat(),
-                f"スケジュール履歴が不正です: {error}",
-            ) from error
-        return schedule
+        return _resolve_regular_planned_reading_generation_schedule(
+            measurement_definition_id,
+            reading_cycle,
+            business_date,
+            definition_schedule,
+            default_schedule,
+        )
 
     def list_measurement_definition_link_history(
         self, linked_definition_id: str

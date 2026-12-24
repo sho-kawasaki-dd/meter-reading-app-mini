@@ -148,14 +148,29 @@ class PlannedReadingGeneratorService:
     def ensure_generated_through(self, target_business_date: date) -> None:
         """生成開始日から対象業務日までを14日単位で照合し、不足枠をすべて生成する。"""
 
-        definitions = self._repository.list_planned_reading_generation_definitions()
+        definitions = [
+            definition
+            for definition in self._repository.list_planned_reading_generation_definitions()
+            if definition.generation_start_date <= target_business_date
+        ]
         if not definitions:
             return
 
         first_business_date = min(definition.generation_start_date for definition in definitions)
-        if first_business_date > target_business_date:
-            return
         scheduled_tzinfo = self._scheduled_timezone_provider()
+        schedule_resolvers = {
+            definition.measurement_definition_id: (
+                self._repository.load_planned_reading_generation_schedule_resolver(
+                    definition.measurement_definition_id, definition.reading_cycle
+                )
+            )
+            for definition in definitions
+        }
+        linked_min_effective_dates = (
+            self._link_reconciler.list_linked_definition_min_effective_dates()
+            if self._link_reconciler is not None
+            else {}
+        )
         chunk_start = first_business_date
         total_generated = 0
 
@@ -175,26 +190,27 @@ class PlannedReadingGeneratorService:
                     definition_start,
                     chunk_end,
                 )
+                linked_min_effective_date = linked_min_effective_dates.get(
+                    definition.measurement_definition_id
+                )
                 existing_keys = {
                     (slot.business_date, slot.reading_session)
                     for slot in existing_slots
                     if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
                 }
-                existing_ids.extend(
-                    slot.planned_reading_id
-                    for slot in existing_slots
-                    if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
-                )
+                if linked_min_effective_date is not None:
+                    existing_ids.extend(
+                        slot.planned_reading_id
+                        for slot in existing_slots
+                        if slot.task_state is not PlannedReadingTaskState.SUPERSEDED
+                        and slot.business_date >= linked_min_effective_date
+                    )
                 schedules: dict[date, ScheduleSettings] = {}
                 current_business_date = definition_start
                 while current_business_date <= chunk_end:
-                    schedules[current_business_date] = (
-                        self._repository.get_planned_reading_generation_schedule(
-                            definition.measurement_definition_id,
-                            definition.reading_cycle,
-                            current_business_date,
-                        )
-                    )
+                    schedules[current_business_date] = schedule_resolvers[
+                        definition.measurement_definition_id
+                    ](current_business_date)
                     current_business_date += timedelta(days=1)
                 for slot in missing_planned_reading_logical_slots(
                     definition_start,
@@ -244,7 +260,16 @@ class PlannedReadingGeneratorService:
                     )
                 total_generated += generated
             if self._link_reconciler is not None:
-                new_ids = [request.planned_reading_id for request in planned_reading_requests]
+                new_ids: list[str] = []
+                for request in planned_reading_requests:
+                    linked_min_effective_date = linked_min_effective_dates.get(
+                        request.measurement_definition_id
+                    )
+                    if (
+                        linked_min_effective_date is not None
+                        and request.business_date >= linked_min_effective_date
+                    ):
+                        new_ids.append(request.planned_reading_id)
                 self._link_reconciler.reconcile(existing_ids + new_ids, new_ids=new_ids)
             chunk_start = chunk_end + timedelta(days=1)
 

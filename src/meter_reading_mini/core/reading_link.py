@@ -111,6 +111,9 @@ class ReadingLinkReconciler:
         self._repository = repository
         self._write_reading = write_reading
 
+    def list_linked_definition_min_effective_dates(self) -> dict[str, date]:
+        return self._repository.list_linked_definition_min_effective_dates()
+
     def reconcile(self, planned_ids: Collection[str], *, new_ids: Collection[str]) -> None:
         if not planned_ids or not self._repository.has_measurement_definition_links():
             return

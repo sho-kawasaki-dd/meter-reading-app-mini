@@ -14,23 +14,32 @@ from meter_reading_mini.core.contract_models import (
     Purpose,
     ReadingCycle,
     ReadingSession,
+    ResultStatus,
     ValueSchema,
 )
 from meter_reading_mini.core.errors import (
     MeterAssignmentResolutionError,
     ScheduleHistoryResolutionError,
+    ValidationError,
 )
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     EveryTwoMonthsSchedule,
+    ManualReadingInput,
     MeasurementDefinitionCreateRequest,
+    MeasurementDefinitionLinkRecord,
     MeterMasterCreateRequest,
+    MonthlyReadingDateRecord,
     MonthlySchedule,
     MonthlyScheduleSelectorType,
     MonthParity,
     PlannedReadingCloseReason,
     PlannedReadingCreateRequest,
+    StaffRecord,
+    UpsertDisposition,
+    UpsertOutcome,
     WeeklySchedule,
 )
+from meter_reading_mini.core.reading_link import ReadingLinkReconciler
 from meter_reading_mini.core.schedule_settings import ReleaseOffsetSettingsService
 from meter_reading_mini.core.timezone_settings import build_scheduled_at
 from meter_reading_mini.core.work_package_download import (
@@ -138,7 +147,10 @@ def _build_download_service(
 
 
 def _build_generator(
-    conn: sqlite3.Connection, repository: SQLiteRepository
+    conn: sqlite3.Connection,
+    repository: SQLiteRepository,
+    *,
+    link_reconciler: ReadingLinkReconciler | None = None,
 ) -> PlannedReadingGeneratorService:
     def transaction_factory():
         return transaction(conn)
@@ -157,6 +169,7 @@ def _build_generator(
         repository,
         release_date_calculator=release_offset_service,
         scheduled_timezone_provider=lambda: _CURRENT_TIMEZONE,
+        link_reconciler=link_reconciler,
     )
 
 
@@ -228,6 +241,493 @@ def test_backfill_uses_one_timezone_snapshot_for_the_whole_operation(
         "WHERE measurement_definition_id = ? ORDER BY business_date",
         ("definition-timezone-snapshot",),
     ).fetchall() == [("2026-02-04 23:00:00",), ("2026-02-05 23:00:00",)]
+
+
+def test_backfill_schedule_resolver_matches_point_lookup_across_history_and_month_overrides(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    definition_id = "definition-schedule-resolver"
+    initial_schedule = (
+        '{"selector_type":"day_of_month","day_of_month":5,"reading_session":"08:00","day_offset":0}'
+    )
+    default_before = (
+        '{"selector_type":"day_of_month","day_of_month":8,"reading_session":"06:00","day_offset":1}'
+    )
+    default_after = (
+        '{"selector_type":"day_of_month","day_of_month":12,'
+        '"reading_session":"14:00","day_offset":2}'
+    )
+    later_definition_schedule = (
+        '{"selector_type":"day_of_month","day_of_month":16,'
+        '"reading_session":"17:00","day_offset":0}'
+    )
+    _create_definition(
+        conn,
+        repository,
+        definition_id=definition_id,
+        cycle=ReadingCycle.MONTHLY,
+        generation_start_date=date(2026, 2, 5),
+        schedule_json=initial_schedule,
+    )
+    staff_id = "00000000-0000-4000-8000-000000000001"
+    with transaction(conn):
+        repository.save_reading_cycle_schedule_default(
+            ReadingCycle.MONTHLY,
+            date(2026, 2, 1),
+            default_before,
+            created_at=_FIXED_CLOCK,
+        )
+        repository.save_reading_cycle_schedule_default(
+            ReadingCycle.MONTHLY,
+            date(2026, 2, 15),
+            default_after,
+            created_at=_FIXED_CLOCK,
+        )
+        repository.upsert_measurement_definition_schedule(
+            definition_id,
+            None,
+            effective_from_date=date(2026, 2, 10),
+            created_at=_FIXED_CLOCK,
+        )
+        repository.upsert_measurement_definition_schedule(
+            definition_id,
+            later_definition_schedule,
+            effective_from_date=date(2026, 3, 1),
+            created_at=_FIXED_CLOCK,
+        )
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                definition_id,
+                "2026-02",
+                1,
+                date(2026, 2, 22),
+                staff_id,
+                "試験担当",
+                None,
+                _FIXED_CLOCK,
+            )
+        )
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                definition_id,
+                "2026-03",
+                1,
+                date(2026, 3, 10),
+                staff_id,
+                "試験担当",
+                None,
+                _FIXED_CLOCK,
+            )
+        )
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                definition_id,
+                "2026-03",
+                2,
+                None,
+                staff_id,
+                "試験担当",
+                "取消",
+                _FIXED_CLOCK,
+            )
+        )
+
+    resolve = repository.load_planned_reading_generation_schedule_resolver(
+        definition_id, ReadingCycle.MONTHLY
+    )
+    for business_date in (
+        date(2026, 2, 5),
+        date(2026, 2, 10),
+        date(2026, 2, 14),
+        date(2026, 2, 20),
+        date(2026, 2, 22),
+        date(2026, 2, 28),
+        date(2026, 3, 1),
+        date(2026, 3, 10),
+        date(2026, 3, 20),
+    ):
+        assert resolve(business_date) == repository.get_planned_reading_generation_schedule(
+            definition_id, ReadingCycle.MONTHLY, business_date
+        )
+
+
+def test_backfill_schedule_resolver_defers_invalid_history_outside_requested_range(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    definition_id = "definition-out-of-range-schedule"
+    _create_definition(conn, repository, definition_id=definition_id)
+    with transaction(conn):
+        repository.upsert_measurement_definition_schedule(
+            definition_id,
+            "{invalid json",
+            effective_from_date=date(2050, 1, 1),
+            created_at=_FIXED_CLOCK,
+        )
+
+    resolve = repository.load_planned_reading_generation_schedule_resolver(
+        definition_id, ReadingCycle.DAILY_1X
+    )
+    assert resolve(date(2026, 2, 5)) == repository.get_planned_reading_generation_schedule(
+        definition_id, ReadingCycle.DAILY_1X, date(2026, 2, 5)
+    )
+
+
+def test_backfill_schedule_resolver_matches_point_lookup_for_every_two_months(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    definition_id = "definition-every-two-months-resolver"
+    schedule_json = (
+        '{"selector_type":"day_of_month","month_parity":"odd","day_of_month":9,'
+        '"reading_session":"08:00","day_offset":1}'
+    )
+    _create_definition(
+        conn,
+        repository,
+        definition_id=definition_id,
+        cycle=ReadingCycle.EVERY_TWO_MONTHS,
+        generation_start_date=date(2026, 2, 5),
+        schedule_json=schedule_json,
+    )
+    with transaction(conn):
+        repository.append_monthly_reading_date(
+            MonthlyReadingDateRecord(
+                definition_id,
+                "2026-02",
+                1,
+                date(2026, 2, 19),
+                "00000000-0000-4000-8000-000000000001",
+                "試験担当",
+                None,
+                _FIXED_CLOCK,
+            )
+        )
+
+    resolve = repository.load_planned_reading_generation_schedule_resolver(
+        definition_id, ReadingCycle.EVERY_TWO_MONTHS
+    )
+    for business_date in (
+        date(2026, 2, 5),
+        date(2026, 2, 19),
+        date(2026, 2, 28),
+        date(2026, 3, 5),
+    ):
+        assert resolve(business_date) == repository.get_planned_reading_generation_schedule(
+            definition_id, ReadingCycle.EVERY_TWO_MONTHS, business_date
+        )
+
+
+def test_backfill_schedule_resolver_preserves_missing_history_error(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    definition_id = "definition-missing-schedule-history"
+    _create_definition(
+        conn,
+        repository,
+        definition_id=definition_id,
+        schedule_json=None,
+    )
+    with transaction(conn):
+        conn.execute(
+            "DELETE FROM measurement_definition_schedules WHERE measurement_definition_id = ?",
+            (definition_id,),
+        )
+        conn.execute(
+            "DELETE FROM reading_cycle_schedule_defaults WHERE reading_cycle = ?",
+            (ReadingCycle.DAILY_1X.value,),
+        )
+
+    resolve = repository.load_planned_reading_generation_schedule_resolver(
+        definition_id, ReadingCycle.DAILY_1X
+    )
+    with pytest.raises(ScheduleHistoryResolutionError) as resolver_error:
+        resolve(date(2026, 2, 5))
+    with pytest.raises(ScheduleHistoryResolutionError) as point_error:
+        repository.get_planned_reading_generation_schedule(
+            definition_id, ReadingCycle.DAILY_1X, date(2026, 2, 5)
+        )
+    assert resolver_error.value.message == point_error.value.message
+
+
+def test_backfill_schedule_history_queries_do_not_scale_with_date_range(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    _create_definition(conn, repository, definition_id="definition-query-count")
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        _build_generator(conn, repository).ensure_generated_through(date(2026, 3, 6))
+    finally:
+        conn.set_trace_callback(None)
+
+    schedule_history_selects = [
+        statement.upper()
+        for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and (
+            "FROM MEASUREMENT_DEFINITION_SCHEDULES" in statement.upper()
+            or "FROM READING_CYCLE_SCHEDULE_DEFAULTS" in statement.upper()
+            or "FROM MONTHLY_READING_DATES" in statement.upper()
+        )
+    ]
+    assert len(schedule_history_selects) == 2
+
+
+def test_backfill_skips_resolver_for_definitions_starting_after_target(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    _create_definition(
+        conn,
+        repository,
+        definition_id="definition-starts-later",
+        generation_start_date=date(2026, 2, 10),
+    )
+    monkeypatch.setattr(
+        repository,
+        "load_planned_reading_generation_schedule_resolver",
+        lambda *_args, **_kwargs: pytest.fail("対象外の定義の履歴を読んだ"),
+    )
+
+    _build_generator(conn, repository).ensure_generated_through(date(2026, 2, 9))
+
+    assert conn.execute("SELECT COUNT(*) FROM planned_readings").fetchone() == (0,)
+
+
+def test_backfill_does_not_read_link_dates_without_reconciler(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    _create_definition(conn, repository, definition_id="definition-without-link-reconciler")
+    monkeypatch.setattr(
+        repository,
+        "list_linked_definition_min_effective_dates",
+        lambda: pytest.fail("連動照合が無効なのに連動履歴を読んだ"),
+    )
+
+    _build_generator(conn, repository).ensure_generated_through(date(2026, 2, 5))
+
+
+def test_backfill_reconciles_only_linked_definitions_on_or_after_first_link_date(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn, repository = file_database_repository
+    for definition_id in (
+        "definition-link-source",
+        "definition-link-target",
+        "definition-link-unrelated",
+    ):
+        _create_definition(
+            conn,
+            repository,
+            definition_id=definition_id,
+            generation_start_date=date(2026, 2, 5),
+        )
+    _build_generator(conn, repository).ensure_generated_through(date(2026, 2, 6))
+    with transaction(conn):
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                "definition-link-target",
+                date(2026, 2, 7),
+                "definition-link-source",
+                "00000000-0000-4000-8000-000000000001",
+                "試験担当",
+                None,
+                _FIXED_CLOCK,
+            )
+        )
+
+    reconciler = ReadingLinkReconciler(
+        repository,
+        write_reading=lambda _request: UpsertOutcome(UpsertDisposition.INSERTED),
+    )
+    reconciliation_calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(
+        reconciler,
+        "reconcile",
+        lambda planned_ids, *, new_ids: reconciliation_calls.append(
+            (list(planned_ids), list(new_ids))
+        ),
+    )
+    min_date_queries = 0
+    list_min_dates = repository.list_linked_definition_min_effective_dates
+
+    def track_min_date_queries() -> dict[str, date]:
+        nonlocal min_date_queries
+        min_date_queries += 1
+        return list_min_dates()
+
+    monkeypatch.setattr(
+        repository, "list_linked_definition_min_effective_dates", track_min_date_queries
+    )
+
+    _build_generator(conn, repository, link_reconciler=reconciler).ensure_generated_through(
+        date(2026, 2, 25)
+    )
+
+    assert min_date_queries == 1
+    reconciled_ids = {
+        planned_id for planned_ids, _new_ids in reconciliation_calls for planned_id in planned_ids
+    }
+    expected_ids = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT planned_reading_id FROM planned_readings "
+            "WHERE measurement_definition_id = ? AND business_date >= ?",
+            ("definition-link-target", "2026-02-07"),
+        )
+    }
+    assert reconciled_ids == expected_ids
+    assert all(planned_ids == new_ids for planned_ids, new_ids in reconciliation_calls)
+
+
+def test_backfill_copies_source_results_only_to_new_linked_slots_after_start_date(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    source_id = "definition-copy-source"
+    linked_id = "definition-copy-target"
+    for definition_id in (source_id, linked_id):
+        _create_definition(
+            conn,
+            repository,
+            definition_id=definition_id,
+            generation_start_date=date(2026, 2, 5),
+        )
+    _build_generator(conn, repository).ensure_generated_through(date(2026, 2, 9))
+
+    staff_id = "00000000-0000-4000-8000-000000000001"
+    staff = StaffRecord(staff_id, "試験担当", True)
+
+    class TestStaffs:
+        def list_staff(self, *, include_inactive: bool = False) -> list[StaffRecord]:
+            return [staff] if include_inactive or staff.is_active else []
+
+        def get_staff(self, staff_id: str) -> StaffRecord | None:
+            return staff if staff_id == staff.staff_id else None
+
+    now = datetime(2026, 2, 25, 3, 0, tzinfo=UTC)
+    services = create_app_context(
+        conn,
+        clock=lambda: now,
+        staff_repository=TestStaffs(),
+        timezone_provider=lambda: _CURRENT_TIMEZONE,
+    )
+    for day in range(7, 10):
+        source_planned_id = str(
+            conn.execute(
+                "SELECT planned_reading_id FROM planned_readings "
+                "WHERE measurement_definition_id = ? AND business_date = ?",
+                (source_id, f"2026-02-{day:02d}"),
+            ).fetchone()[0]
+        )
+        outcome = services.reading_writer.save_manual_reading(
+            ManualReadingInput(
+                source_planned_id,
+                ResultStatus.MEASURED,
+                build_scheduled_at(date(2026, 2, day), "08:00", tzinfo=_CURRENT_TIMEZONE),
+                Decimal(str(day)),
+                None,
+            ),
+            staff_id=staff_id,
+        )
+        assert outcome.accepted
+
+    with transaction(conn):
+        conn.execute(
+            "DELETE FROM planned_readings "
+            "WHERE measurement_definition_id = ? AND business_date >= ?",
+            (linked_id, "2026-02-07"),
+        )
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                linked_id,
+                date(2026, 2, 7),
+                source_id,
+                staff_id,
+                staff.display_name,
+                None,
+                now,
+            )
+        )
+    reconciler = ReadingLinkReconciler(
+        repository, write_reading=services.reading_writer.upsert_reading
+    )
+
+    with transaction(conn):
+        _build_generator(conn, repository, link_reconciler=reconciler).ensure_generated_through(
+            date(2026, 2, 9)
+        )
+
+    linked_slots = conn.execute(
+        "SELECT planned_reading_id, business_date FROM planned_readings "
+        "WHERE measurement_definition_id = ? ORDER BY business_date",
+        (linked_id,),
+    ).fetchall()
+    linked_results = repository.get_mobile_reading_import_targets(
+        [str(row[0]) for row in linked_slots]
+    )
+    assert linked_results[str(linked_slots[0][0])].existing_result is None
+    assert linked_results[str(linked_slots[1][0])].existing_result is None
+    for row in linked_slots[2:]:
+        target_id = str(row[0])
+        target_result = linked_results[target_id].existing_result
+        assert target_result is not None
+        assert target_result.raw_reading == Decimal(row[1][-2:])
+        assert (
+            target_result.linked_source_planned_reading_id
+            == conn.execute(
+                "SELECT planned_reading_id FROM planned_readings "
+                "WHERE measurement_definition_id = ? AND business_date = ?",
+                (source_id, row[1]),
+            ).fetchone()[0]
+        )
+
+
+def test_backfill_keeps_link_schedule_consistency_check_for_existing_linked_slots(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+) -> None:
+    conn, repository = file_database_repository
+    for definition_id in ("definition-check-source", "definition-check-target"):
+        _create_definition(
+            conn,
+            repository,
+            definition_id=definition_id,
+            generation_start_date=date(2026, 2, 5),
+        )
+    _build_generator(conn, repository).ensure_generated_through(date(2026, 2, 9))
+    with transaction(conn):
+        repository.append_measurement_definition_link(
+            MeasurementDefinitionLinkRecord(
+                "definition-check-target",
+                date(2026, 2, 7),
+                "definition-check-source",
+                "00000000-0000-4000-8000-000000000001",
+                "試験担当",
+                None,
+                _FIXED_CLOCK,
+            )
+        )
+        conn.execute(
+            "UPDATE planned_readings SET scheduled_at = ? "
+            "WHERE measurement_definition_id = ? AND business_date = ?",
+            ("2026-02-07 00:00:00", "definition-check-target", "2026-02-07"),
+        )
+        reconciler = ReadingLinkReconciler(
+            repository,
+            write_reading=lambda _request: UpsertOutcome(UpsertDisposition.INSERTED),
+        )
+        with pytest.raises(ValidationError, match="連動する予定枠の予定日時が一致しません"):
+            _build_generator(conn, repository, link_reconciler=reconciler).ensure_generated_through(
+                date(2026, 2, 9)
+            )
 
 
 def test_backfill_does_not_treat_a_superseded_slot_as_an_existing_active_slot(
