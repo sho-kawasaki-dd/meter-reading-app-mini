@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from decimal import Decimal
 
 from shift_mini.core.confirmation_contracts import VersionTarget
 from shift_mini.core.evaluator import EvaluationResult, StaffingPoint
-from shift_mini.core.export_contracts import ExportCell, ExportDocument, ExportKind
+from shift_mini.core.export_contracts import (
+    ExportCell,
+    ExportCellStyle,
+    ExportDocument,
+    ExportKind,
+    ExportLegendEntry,
+)
 from shift_mini.core.month_snapshot import MonthSnapshot
 from shift_mini.core.problem import ProblemAssignment, ShiftProblem
 from shift_mini.core.support_contracts import SupportSlot
 
 _WEEKDAYS = ("月", "火", "水", "木", "金", "土", "日")
+_COLOR = re.compile(r"#[0-9A-Fa-f]{6}\Z")
 _SUPPORT_STATUS = {
     "confirmed": "確定",
     "unconfirmed": "未確定",
@@ -47,6 +55,7 @@ def build_export_document(
         points_by_date.setdefault(point.date, []).append(point)
     day_headers: list[str] = []
     roster_rows: list[tuple[ExportCell, ...]] = []
+    roster_styles: list[tuple[ExportCellStyle | None, ...]] = []
     ordered_targets = sorted(
         targets, key=lambda item: (item.display_order, item.shift_month_target_id)
     )
@@ -55,7 +64,18 @@ def build_export_document(
         for item in problem.assignments
         if not item.is_boundary
     }
-    abbreviations = {item.shift_type_id: item.abbreviation for item in snapshot.shift_types}
+    shift_types = {item.shift_type_id: item for item in snapshot.shift_types}
+    shift_styles: dict[str, ExportCellStyle] = {}
+    for shift_type in snapshot.shift_types:
+        color = shift_type.display_color
+        if _COLOR.fullmatch(color) is None:
+            raise ValueError(f"勤務種類の表示色が不正です: {shift_type.name}")
+        red, green, blue = (int(color[index : index + 2], 16) for index in (1, 3, 5))
+        font_color = (
+            "#000000" if (299 * red + 587 * green + 114 * blue) // 1000 >= 128 else "#FFFFFF"
+        )
+        shift_styles[shift_type.shift_type_id] = ExportCellStyle(color, font_color)
+    used_shift_type_ids: set[str] = set()
     summaries = {item.target_id: item for item in evaluation.individuals}
 
     for day in problem.days:
@@ -76,6 +96,7 @@ def build_export_document(
         if summary is None:
             raise ValueError("対象者の評価結果が見つかりません。")
         cells: list[ExportCell] = [target.staff_name_snapshot]
+        styles: list[ExportCellStyle | None] = [None]
         for day in problem.days:
             if (
                 problem_target.employment_start_date is not None
@@ -85,12 +106,20 @@ def build_export_document(
                 and day.calendar_date > problem_target.employment_end_date
             ):
                 cells.append("／")
+                styles.append(None)
                 continue
             assignment = assignments.get((target.shift_target_id, day.calendar_date))
-            abbreviation = (
-                None if assignment is None else abbreviations.get(assignment.shift_type_id)
-            )
+            shift_type = None if assignment is None else shift_types.get(assignment.shift_type_id)
+            abbreviation = None if shift_type is None else shift_type.abbreviation
             cells.append("" if abbreviation is None else abbreviation)
+            style = (
+                None
+                if shift_type is None or shift_type.display_color.upper() == "#FFFFFF"
+                else shift_styles[shift_type.shift_type_id]
+            )
+            styles.append(style)
+            if shift_type is not None:
+                used_shift_type_ids.add(shift_type.shift_type_id)
         cells.extend(
             (
                 f"{summary.work_minutes // 60}:{summary.work_minutes % 60:02d}",
@@ -103,8 +132,21 @@ def build_export_document(
                 else Decimal(summary.preference_fulfillment_per_mille) / 10,
             )
         )
+        styles.extend((None,) * (len(cells) - len(styles)))
         roster_rows.append(tuple(cells))
+        roster_styles.append(tuple(styles))
 
+    legend = tuple(
+        ExportLegendEntry(
+            shift_type.name,
+            shift_type.abbreviation,
+            shift_styles[shift_type.shift_type_id],
+        )
+        for shift_type in sorted(
+            (item for item in snapshot.shift_types if item.shift_type_id in used_shift_type_ids),
+            key=lambda item: (item.display_order, item.shift_type_id),
+        )
+    )
     staffing_rows = _daily_staffing_rows(problem, evaluation)
     detail_rows = _staffing_detail_rows(problem, evaluation, snapshot)
     support_rows = tuple(
@@ -154,6 +196,8 @@ def build_export_document(
         staffing_rows,
         detail_rows,
         support_rows,
+        tuple(roster_styles),
+        legend,
     )
 
 

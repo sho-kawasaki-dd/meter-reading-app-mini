@@ -24,7 +24,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from building_manager_mini.pdf_render.weasy_renderer import WeasyPrintRenderer
 from shift_mini.core.common_settings import CommonStaff
-from shift_mini.core.export_contracts import ExportDocument
+from shift_mini.core.export_contracts import ExportCellStyle, ExportDocument
 from shift_mini.core.export_html import build_export_html
 from shift_mini.core.export_service import ShiftExportService
 from shift_mini.core.master_contracts import TargetMonthlyConditionOverrides
@@ -210,6 +210,94 @@ def test_export_document_has_daily_summaries_and_48_interval_details(export_envi
     assert all(len(row) == 1 + len(document.day_headers) for row in document.staffing_rows)
     assert len(document.detail_rows) == len(document.day_headers) * 48
     assert all(len(row) == 12 for row in document.detail_rows)
+
+
+def test_export_document_builds_roster_styles_and_legend_from_snapshot(
+    export_environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _connection, service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    month_service = service.months
+    assert month_service is not None
+    targets = month_service.list_targets(month_id)
+    shift_types = month_service.get_snapshot(month_id).shift_types
+    dark, white, bright = shift_types[:3]
+    month_service.save_assignments(
+        month_id,
+        tuple(
+            (targets[0].shift_month_target_id, f"2027-04-{day:02d}")
+            for day in range(1, 31)
+            if day not in (2, 3, 4)
+        ),
+        dark.shift_type_id,
+    )
+    month_service.save_assignments(
+        month_id, ((targets[0].shift_month_target_id, "2027-04-02"),), white.shift_type_id
+    )
+    month_service.save_assignments(
+        month_id, ((targets[0].shift_month_target_id, "2027-04-03"),), bright.shift_type_id
+    )
+    month_service.save_assignments(
+        month_id, ((targets[0].shift_month_target_id, "2027-04-04"),), None
+    )
+
+    snapshot = month_service.get_snapshot(month_id)
+    styled_types = tuple(
+        replace(
+            item,
+            display_color={
+                dark.shift_type_id: "#123456",
+                white.shift_type_id: "#FFFFFF",
+                bright.shift_type_id: "#F0E000",
+            }.get(item.shift_type_id, item.display_color),
+            display_order={
+                dark.shift_type_id: 20,
+                white.shift_type_id: 10,
+                bright.shift_type_id: 30,
+            }.get(item.shift_type_id, item.display_order),
+        )
+        for item in snapshot.shift_types
+    )
+    snapshot = replace(snapshot, shift_types=styled_types)
+    monkeypatch.setattr(month_service, "get_snapshot", lambda _month_id: snapshot)
+    service.save_shift_type(replace(dark, display_color="#00FF00"))
+
+    document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
+
+    styles = document.roster_styles[0]
+    assert len(styles) == len(document.roster_rows[0])
+    assert styles[0] is None
+    assert styles[1] == ExportCellStyle("#123456", "#FFFFFF")
+    assert styles[2] is None
+    assert styles[3] == ExportCellStyle("#F0E000", "#000000")
+    assert document.roster_rows[0][4] == ""
+    assert styles[4] is None
+    assert all(style is None for style in styles[-6:])
+    assert [(item.name, item.abbreviation) for item in document.legend] == [
+        (white.name, white.abbreviation),
+        (dark.name, dark.abbreviation),
+        (bright.name, bright.abbreviation),
+    ]
+    assert document.legend[1].style == ExportCellStyle("#123456", "#FFFFFF")
+    assert document.legend[0].style == ExportCellStyle("#FFFFFF", "#000000")
+
+
+def test_export_document_rejects_invalid_snapshot_shift_type_color(export_environment, monkeypatch):
+    _connection, service, exporter, month_id, staff_id, _common, _tmp_path = export_environment
+    month_service = service.months
+    assert month_service is not None
+    snapshot = month_service.get_snapshot(month_id)
+    invalid_types = (
+        replace(snapshot.shift_types[0], display_color="red"),
+        *snapshot.shift_types[1:],
+    )
+    monkeypatch.setattr(
+        month_service,
+        "get_snapshot",
+        lambda _month_id: replace(snapshot, shift_types=invalid_types),
+    )
+
+    with pytest.raises(ValueError, match="表示色が不正"):
+        exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
 
 
 def test_paid_leave_summary_flows_to_csv_xlsx_and_pdf(export_environment):
