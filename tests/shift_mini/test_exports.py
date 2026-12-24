@@ -888,7 +888,12 @@ def test_libreoffice_import_export_keeps_formula_like_cells_text(
     _connection, _service, exporter, month_id, staff_id, _common, work = export_environment
     document = exporter.prepare(month_id, version=None, exported_by_staff_id=staff_id)
     formulas = ("=1+1", "+cmd", "-2", "@SUM(A1)", "\ttext", "\rtext")
-    document = replace(document, roster_rows=(formulas,), day_headers=())
+    document = replace(
+        document,
+        roster_rows=(formulas,),
+        roster_styles=(tuple(None for _ in formulas),),
+        day_headers=(),
+    )
     csv_path = work / "libreoffice.csv"
     from shift_mini.core.csv_export import render_csv
 
