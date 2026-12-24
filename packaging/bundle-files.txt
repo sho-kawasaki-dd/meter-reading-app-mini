@@ -61,8 +61,8 @@ _internal/api-ms-win-core-sysinfo-l1-1-0.dll
 _internal/api-ms-win-core-timezone-l1-1-0.dll
 _internal/api-ms-win-core-util-l1-1-0.dll
 _internal/base_library.zip
-_internal/building_manager_mini-0.5.0.dist-info/METADATA
-_internal/building_manager_mini-0.5.0.dist-info/entry_points.txt
+_internal/building_manager_mini-0.5.1.dist-info/METADATA
+_internal/building_manager_mini-0.5.1.dist-info/entry_points.txt
 _internal/building_manager_mini/assets/building-manager-mini.ico
 _internal/building_manager_mini/assets/meter-reading.png
 _internal/building_manager_mini/assets/work-log.png
