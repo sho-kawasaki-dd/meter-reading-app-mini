@@ -235,7 +235,6 @@ def is_app_local_microsoft_runtime(filename):
         or name.startswith("api-ms-win-crt-")
         or re.fullmatch(r"(?:msvcp140(?:_[12])?|vcruntime140(?:_[12])?)\.dll", name)
         is not None
-        or re.fullmatch(r"msvcp140-[0-9a-f]{32}\.dll", name) is not None
     )
 
 

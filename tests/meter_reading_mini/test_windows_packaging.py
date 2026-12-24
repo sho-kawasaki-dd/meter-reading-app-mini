@@ -56,6 +56,10 @@ def _populate_distribution(directory: Path) -> None:
         target = directory / build_windows.INTERNAL / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"test")
+    for relative in build_windows.REQUIRED_HASHED_MSVCP_FILES:
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"test")
     header = bytearray(0x86)
     header[:2] = b"MZ"
     struct.pack_into("<I", header, 60, 0x80)
@@ -172,6 +176,17 @@ def test_distribution_rejects_missing_runtime_module(
     archive_modules.remove("typing_extensions")
 
     with pytest.raises(RuntimeError, match="実行時モジュールが不足.*typing_extensions"):
+        build_windows._validate_distribution(tmp_path)
+
+
+def test_distribution_requires_package_local_hashed_msvcp_runtime(tmp_path: Path) -> None:
+    if not build_windows.REQUIRED_HASHED_MSVCP_FILES:
+        pytest.skip("実行環境に hash 付き MSVCP runtime がありません。")
+    _populate_distribution(tmp_path)
+    missing = tmp_path / build_windows.REQUIRED_HASHED_MSVCP_FILES[0]
+    missing.unlink()
+
+    with pytest.raises(RuntimeError, match="NumPy 等の実行時ネイティブ資産がありません"):
         build_windows._validate_distribution(tmp_path)
 
 

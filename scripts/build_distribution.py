@@ -472,7 +472,9 @@ def verify_bundle(
     ortools_native_binaries: dict[str, str] | None = None,
 ) -> dict[str, str]:
     build_windows._validate_distribution(
-        directory / "app", ortools_native_binaries=ortools_native_binaries
+        directory / "app",
+        ortools_native_binaries=ortools_native_binaries,
+        require_hashed_msvcp=False,
     )
     build_windows._validate_executable(directory / f"{APP_NAME}.exe")
     app_files = read_allowlist(allowlist, allow_tree_patterns=True)
@@ -608,10 +610,17 @@ def normalize_msvcp_imports(directory: Path) -> list[str]:
             "正規化対象の hash 付き MSVCP import は4件である必要があります。"
             f" (検出: {len(normalized)})"
         )
+    runtime_directories: set[Path] = set()
     for path in directory.rglob("*.dll"):
         if path.is_file() and re.fullmatch(r"msvcp140-[0-9a-f]{32}\.dll", path.name.casefold()):
             _reject_link(path, directory)
             path.unlink()
+            runtime_directories.add(path.parent)
+    for runtime_directory in sorted(
+        runtime_directories, key=lambda path: len(path.parts), reverse=True
+    ):
+        if runtime_directory.is_dir() and not any(runtime_directory.iterdir()):
+            runtime_directory.rmdir()
     return normalized
 
 

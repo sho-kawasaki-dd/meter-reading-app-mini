@@ -1156,6 +1156,7 @@ def test_normalize_msvcp_imports_rewrites_all_matching_pe_import_names(
             path.read_bytes() == b"prefix" + replacement + old_name[len(replacement) :] + b"\0tail"
         )
     assert all(not path.exists() for path in runtime_copies)
+    assert all(not path.parent.exists() for path in runtime_copies)
 
 
 def test_pyz_rejects_unaudited_python_modules(
