@@ -230,6 +230,11 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/building_manager_mini/assets/building-manager-mini.ico" in bundle_files
     assert "_internal/building_manager_mini/assets/shift.png" in bundle_files
     assert "building-manager-mini.exe" in bundle_files
+    assert {
+        "_internal/api-ms-win-core-fibers-l1-1-1.dll",
+        "_internal/api-ms-win-core-sysinfo-l1-2-0.dll",
+    } <= set(bundle_files)
+    assert "_internal/api-ms-win-core-file-l2-1-0.dll" not in bundle_files
     assert not any("meter-reading-mini.exe" in name for name in bundle_files)
     assert {
         "src/meter_reading_mini/public_api/__init__.py",
@@ -341,7 +346,7 @@ def test_current_schema_is_included_in_source_and_bundle_allowlists() -> None:
     assert "_internal/meter_reading_mini/db/schema_v6.sql" in bundle_files
     assert "_internal/meter_reading_mini/db/schema_v7.sql" in bundle_files
     assert "_internal/meter_reading_mini/db/schema_v8.sql" in bundle_files
-    assert "_internal/building_manager_mini-0.5.1.dist-info/entry_points.txt" in bundle_files
+    assert "_internal/building_manager_mini-0.5.2.dist-info/entry_points.txt" in bundle_files
     assert "packaging/licenses/Pillow-LICENSE.txt" in snapshot
     assert {
         "packaging/licenses/beautifulsoup4-LICENSE.txt",

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import tzinfo
+from datetime import date, tzinfo
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QSignalBlocker, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -20,8 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from meter_reading_mini.app_context import AppContext
-from meter_reading_mini.core.contract_models import ReadingCycle
-from meter_reading_mini.core.errors import DomainError, ValidationError
+from meter_reading_mini.core.errors import ValidationError
 from meter_reading_mini.core.measurement_definition_link_service import (
     MeasurementDefinitionLinkChange,
     MeasurementDefinitionLinkPreview,
@@ -36,11 +35,6 @@ from meter_reading_mini.ui.widgets.form_helpers import python_date, qdate, selec
 from meter_reading_mini.ui.widgets.master_common import confirm
 from meter_reading_mini.ui.widgets.staff_combo import StaffComboBox
 
-_DAILY_CYCLES = {
-    ReadingCycle.DAILY_1X,
-    ReadingCycle.DAILY_2X,
-    ReadingCycle.DAILY_3X,
-}
 _ACTION_LABELS = {
     "copy_source_to_linked": "主定義の結果を連動定義へ書き写す",
     "mark_linked_source": "一致する既存結果に連動元を記録する",
@@ -70,6 +64,8 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self._previewed: (
             tuple[MeasurementDefinitionLinkChange, MeasurementDefinitionLinkPreview] | None
         ) = None
+        self._candidate_context: tuple[date, bool] | None = None
+        self._pending_effective_date: date | None = None
         self.setWindowTitle("連動の解除" if unlink else "連動の設定")
         self.resize(760, 620)
 
@@ -91,6 +87,7 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self.effective_date.setObjectName("definitionLinkEffectiveDate")
         self.effective_date.setCalendarPopup(True)
         self.effective_date.setDisplayFormat("yyyy/MM/dd")
+        self.effective_date.setKeyboardTracking(False)
         self.effective_date.setDate(
             qdate(max(linked_definition.generation_start_date, services.current_datetime().date()))
         )
@@ -114,6 +111,10 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self.preview_button = QPushButton("プレビュー")
         self.apply_button = QPushButton("プレビューを確定")
         self.apply_button.setEnabled(False)
+        close_button = QPushButton("閉じる")
+        for button in (self.preview_button, self.apply_button, close_button):
+            button.setAutoDefault(False)
+            button.setDefault(False)
         self.preview_text = QPlainTextEdit()
         self.preview_text.setObjectName("definitionLinkPreview")
         self.preview_text.setReadOnly(True)
@@ -123,13 +124,19 @@ class MeasurementDefinitionLinkDialog(QDialog):
         buttons.addWidget(self.preview_button)
         buttons.addWidget(self.apply_button)
         buttons.addStretch()
-        close_button = QPushButton("閉じる")
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
         self.source_combo.currentIndexChanged.connect(self._invalidate_preview)
-        self.effective_date.dateChanged.connect(self._inputs_changed)
-        self.staff_combo.currentIndexChanged.connect(self._inputs_changed)
+        self.effective_date.dateChanged.connect(self._date_changed)
+        date_line_edit = self.effective_date.lineEdit()
+        if date_line_edit is not None:
+            date_line_edit.installEventFilter(self)
+            date_line_edit.textChanged.connect(self._invalidate_preview)
+            date_line_edit.textEdited.connect(self._date_text_edited)
+            date_line_edit.editingFinished.connect(self._commit_effective_date_text)
+        self.staff_combo.currentIndexChanged.connect(self._staff_changed)
         self.reason_edit.textChanged.connect(self._invalidate_preview)
+        self.preview_button.installEventFilter(self)
         self.preview_button.clicked.connect(lambda: run_guarded(self, self._preview))
         self.apply_button.clicked.connect(lambda: run_guarded(self, self._apply))
         close_button.clicked.connect(self.reject)
@@ -145,10 +152,37 @@ class MeasurementDefinitionLinkDialog(QDialog):
             reason=self.reason_edit.text() or None,
         )
 
-    def _inputs_changed(self, *_args: object) -> None:
+    def _date_changed(self, *_args: object) -> None:
+        if self._pending_effective_date == python_date(self.effective_date.date()):
+            self._pending_effective_date = None
         self._invalidate_preview()
         if not self._unlink:
-            self._refresh_candidates()
+            self._refresh_candidates_if_needed()
+
+    def _date_text_edited(self, text: str) -> None:
+        parsed = QDate.fromString(text, self.effective_date.displayFormat())
+        self._pending_effective_date = python_date(parsed) if parsed.isValid() else None
+
+    def _commit_pending_effective_date(self) -> None:
+        pending = self._pending_effective_date
+        self._pending_effective_date = None
+        if pending is not None and pending != python_date(self.effective_date.date()):
+            self.effective_date.setDate(qdate(pending))
+        if pending is not None and not self._unlink:
+            self._refresh_candidates_if_needed()
+
+    def _commit_effective_date_text(self) -> None:
+        date_line_edit = self.effective_date.lineEdit()
+        if date_line_edit is not None:
+            parsed = QDate.fromString(date_line_edit.text(), self.effective_date.displayFormat())
+            if parsed.isValid():
+                self._pending_effective_date = python_date(parsed)
+        self._commit_pending_effective_date()
+
+    def _staff_changed(self, *_args: object) -> None:
+        self._invalidate_preview()
+        if not self._unlink:
+            self._refresh_candidates_if_needed()
 
     def _invalidate_preview(self) -> None:
         self._previewed = None
@@ -156,69 +190,30 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self.preview_text.clear()
 
     def _refresh_candidates(self) -> None:
-        try:
-            staff_id = selected_value(self.staff_combo, "担当者")
-        except ValidationError:
-            staff_id = ""
         on_date = python_date(self.effective_date.date())
-        definitions = self._services.measurement_definitions.list_measurement_definitions(
-            show_inactive=True
+        staff_id = self._selected_staff_id()
+        candidates = self._services.measurement_definition_links.list_source_candidates(
+            self._linked_definition.measurement_definition_id,
+            on_date,
+            staff_id,
         )
-        candidates: list[MeasurementDefinitionRecord] = []
+        eligible: list[MeasurementDefinitionRecord] = []
         excluded: list[str] = []
-        for definition in definitions:
+        for candidate in candidates:
+            definition = candidate.definition
             definition_id = definition.measurement_definition_id
-            if definition_id == self._linked_definition.measurement_definition_id:
-                excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: 同じ定義です"
-                )
-                continue
-            if not definition.is_active:
-                excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: 無効です"
-                )
-                continue
-            if definition.reading_cycle not in _DAILY_CYCLES:
-                excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: "
-                    "日次定義ではありません"
-                )
-                continue
-            if not staff_id:
-                excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: "
-                    "担当者を選択してください"
-                )
-                continue
-            try:
-                preview = self._services.measurement_definition_links.preview(
-                    MeasurementDefinitionLinkChange(
-                        self._linked_definition.measurement_definition_id,
-                        definition_id,
-                        on_date,
-                        staff_id,
-                        self.reason_edit.text() or None,
-                    )
-                )
-            except DomainError as exc:
-                excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: {exc.message}"
-                )
-                continue
-            if preview.can_apply:
-                candidates.append(definition)
+            if candidate.excluded_reason is None:
+                eligible.append(definition)
             else:
-                detail = " / ".join(preview.issues) or next(
-                    (item.error for item in preview.actions if item.error), "設定条件を満たしません"
-                )
                 excluded.append(
-                    f"{definition.display_name or definition_id} [{definition_id}]: {detail}"
+                    f"{definition.display_name or definition_id} [{definition_id}]: "
+                    f"{candidate.excluded_reason}"
                 )
         selected = self.source_combo.currentData()
         with QSignalBlocker(self.source_combo):
             self.source_combo.clear()
             self.source_combo.addItem("主定義を選択してください", "")
-            for definition in candidates:
+            for definition in eligible:
                 self.source_combo.addItem(
                     f"{definition.display_name or definition.measurement_definition_id} "
                     f"[{definition.measurement_definition_id}]",
@@ -228,8 +223,29 @@ class MeasurementDefinitionLinkDialog(QDialog):
         self.excluded_text.setPlainText(
             "\n".join(excluded) if excluded else "候補外の定義はありません。"
         )
+        self._candidate_context = (on_date, staff_id is not None)
+
+    def _refresh_candidates_if_needed(self) -> None:
+        context = (python_date(self.effective_date.date()), self._selected_staff_id() is not None)
+        if context != self._candidate_context:
+            self._refresh_candidates()
+
+    def _selected_staff_id(self) -> str | None:
+        try:
+            staff_id = selected_value(self.staff_combo, "担当者").strip()
+        except ValidationError:
+            return None
+        return staff_id or None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (watched is self.preview_button and event.type() == QEvent.Type.MouseButtonPress) or (
+            watched is self.effective_date.lineEdit() and event.type() == QEvent.Type.FocusOut
+        ):
+            self._commit_effective_date_text()
+        return super().eventFilter(watched, event)
 
     def _preview(self) -> None:
+        self._commit_effective_date_text()
         self._invalidate_preview()
         source_id = None if self._unlink else selected_value(self.source_combo, "主定義")
         change = self._change(source_id)

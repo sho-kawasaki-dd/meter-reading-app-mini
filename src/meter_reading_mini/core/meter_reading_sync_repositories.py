@@ -7,7 +7,7 @@ Service が利用する Protocol と入出力レコードを提供し、lookup �
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -869,6 +869,8 @@ class ReadingLinkReconciliationRepository(
 ):
     def has_measurement_definition_links(self) -> bool: ...
 
+    def list_linked_definition_min_effective_dates(self) -> dict[str, date]: ...
+
     def get_mobile_reading_import_targets(
         self, planned_reading_ids: Collection[str]
     ) -> dict[str, MobileReadingImportTargetRecord]: ...
@@ -904,6 +906,12 @@ class PlannedReadingGenerationRepository(Protocol):
         self, measurement_definition_id: str, reading_cycle: ReadingCycle, business_date: date
     ) -> ScheduleSettings:
         """Return the schedule history effective on the requested business date."""
+        ...
+
+    def load_planned_reading_generation_schedule_resolver(
+        self, measurement_definition_id: str, reading_cycle: ReadingCycle
+    ) -> Callable[[date], ScheduleSettings]:
+        """Load schedule histories once and return an in-memory date resolver."""
         ...
 
     def get_meter_id_for_planned_reading(

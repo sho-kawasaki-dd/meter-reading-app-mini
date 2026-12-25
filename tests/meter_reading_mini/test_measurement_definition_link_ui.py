@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 from playwright.sync_api import expect
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QMessageBox
 from pytestqt.qtbot import QtBot
 
@@ -19,6 +19,9 @@ from meter_reading_mini.core.contract_models import (
     ReadingCycle,
     ResultStatus,
     ValueSchema,
+)
+from meter_reading_mini.core.measurement_definition_link_service import (
+    MeasurementDefinitionLinkCandidate,
 )
 from meter_reading_mini.core.meter_reading_sync_repositories import (
     ManualReadingInput,
@@ -45,7 +48,7 @@ from meter_reading_mini.ui.models.mobile_reading_preview_model import (
 from meter_reading_mini.ui.staff_selection_memory import StaffSelectionMemory
 from meter_reading_mini.ui.widgets.assignment_correction_page import AssignmentCorrectionPage
 
-from .conftest import SheetBrowser, build_test_staff_repository
+from .conftest import SheetBrowser, TestStaffRepository, build_test_staff_repository
 from .mobile_draft_helpers import export_draft, import_text, reload_and_wait, wait_saved
 from .reading_service_helpers import (
     DEFINITION_ID,
@@ -75,6 +78,7 @@ def _linked_services(
     file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
     *,
     existing_link: bool = True,
+    staff_repository: TestStaffRepository | None = None,
 ) -> tuple[sqlite3.Connection, SQLiteRepository, AppContext]:
     connection, repository = file_database_repository
     build_services(connection, repository, multiplier=Decimal("2"), enable_links=True)
@@ -119,7 +123,11 @@ def _linked_services(
                 )
             )
     services = create_app_context(
-        connection, clock=lambda: NOW, staff_repository=build_test_staff_repository()
+        connection,
+        clock=lambda: NOW,
+        staff_repository=(
+            staff_repository if staff_repository is not None else build_test_staff_repository()
+        ),
     )
     return connection, repository, services
 
@@ -297,6 +305,117 @@ def test_link_dialog_excludes_mismatching_existing_results(
 
     assert dialog.source_combo.findData(DEFINITION_ID) == -1
     assert "主定義と連動定義の既存結果が一致しません" in dialog.excluded_text.toPlainText()
+
+
+def test_link_dialog_recalculates_candidates_only_when_candidate_context_changes(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    staff_repository = build_test_staff_repository()
+    other_staff_id = "22222222-2222-4222-8222-222222222222"
+    staff_repository.add_staff("別の試験担当", staff_id=other_staff_id)
+    _connection, _repository, services = _linked_services(
+        file_database_repository,
+        existing_link=False,
+        staff_repository=staff_repository,
+    )
+    list_candidates = services.measurement_definition_links.list_source_candidates
+    calls: list[tuple[str, date, str | None]] = []
+
+    def record_candidates(
+        linked_definition_id: str, effective_from_date: date, staff_id: str | None
+    ) -> list[MeasurementDefinitionLinkCandidate]:
+        calls.append((linked_definition_id, effective_from_date, staff_id))
+        return list_candidates(linked_definition_id, effective_from_date, staff_id)
+
+    monkeypatch.setattr(
+        services.measurement_definition_links, "list_source_candidates", record_candidates
+    )
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    assert len(calls) == 1
+
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    assert len(calls) == 2
+    dialog.source_combo.setCurrentIndex(dialog.source_combo.findData(DEFINITION_ID))
+    dialog.preview_button.click()
+    assert dialog.apply_button.isEnabled()
+
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(other_staff_id))
+    assert len(calls) == 2
+    assert not dialog.apply_button.isEnabled()
+    assert not dialog.preview_text.toPlainText()
+
+    dialog.effective_date.setDate(QDate(2026, 2, 2))
+    assert len(calls) == 3
+    assert calls[-1][1] == date(2026, 2, 2)
+
+
+def test_link_dialog_date_typing_invalidates_preview_until_date_is_committed(
+    file_database_repository: tuple[sqlite3.Connection, SQLiteRepository],
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connection, _repository, services = _linked_services(
+        file_database_repository, existing_link=False
+    )
+    list_candidates = services.measurement_definition_links.list_source_candidates
+    calls: list[tuple[str, date, str | None]] = []
+
+    def record_candidates(
+        linked_definition_id: str, effective_from_date: date, staff_id: str | None
+    ) -> list[MeasurementDefinitionLinkCandidate]:
+        calls.append((linked_definition_id, effective_from_date, staff_id))
+        return list_candidates(linked_definition_id, effective_from_date, staff_id)
+
+    monkeypatch.setattr(
+        services.measurement_definition_links, "list_source_candidates", record_candidates
+    )
+    linked = services.measurement_definitions.get_measurement_definition(LINKED_ID)
+    assert linked is not None
+    dialog = MeasurementDefinitionLinkDialog(services, linked, StaffSelectionMemory())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.staff_combo.setCurrentIndex(dialog.staff_combo.findData(STAFF_ID))
+    dialog.source_combo.setCurrentIndex(dialog.source_combo.findData(DEFINITION_ID))
+    dialog.preview_button.click()
+    assert dialog.apply_button.isEnabled()
+    initial_call_count = len(calls)
+
+    date_line_edit = dialog.effective_date.lineEdit()
+    assert date_line_edit is not None
+    date_line_edit.setFocus()
+    date_line_edit.setSelection(8, 2)
+    qtbot.keyClicks(date_line_edit, "02")
+
+    assert len(calls) == initial_call_count
+    assert not dialog.apply_button.isEnabled()
+    assert not dialog.preview_text.toPlainText()
+    assert dialog.effective_date.keyboardTracking() is False
+    assert all(
+        not button.autoDefault() and not button.isDefault()
+        for button in (dialog.preview_button, dialog.apply_button)
+    )
+
+    qtbot.mouseClick(dialog.preview_button, Qt.MouseButton.LeftButton)
+    assert len(calls) == initial_call_count + 1
+    assert calls[-1][1] == date(2026, 2, 2)
+    assert dialog._previewed is not None
+    assert dialog._previewed[0].effective_from_date == date(2026, 2, 2)
+
+    date_line_edit.setFocus()
+    date_line_edit.setSelection(8, 2)
+    qtbot.keyClicks(date_line_edit, "03")
+    qtbot.keyClick(date_line_edit, Qt.Key.Key_Return)
+
+    assert len(calls) == initial_call_count + 2
+    assert calls[-1][1] == date(2026, 2, 3)
+    assert dialog._previewed is None
+    assert not dialog.apply_button.isEnabled()
+    assert not dialog.preview_text.toPlainText()
 
 
 def test_link_dialog_reports_unexpected_preview_errors(
